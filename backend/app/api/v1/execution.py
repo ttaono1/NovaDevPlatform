@@ -1862,7 +1862,8 @@ class AiReportGenerateRequest(BaseModel):
 
 async def build_ai_report_display_name(db: AsyncSession, execution_id: str) -> str:
     """
-    统一"接口测试报告"命名规则:接口测试报告+对应场景或计划名称+日期时分秒_任务ID前5位。
+    统一"接口测试报告"命名规则:接口测试报告_对应场景或计划名称_日期时分秒_任务ID前5位
+    （各段之间用下划线分隔，避免几段文字连在一起分不清边界）。
     下载文件名(download_ai_report)和在线查看网页标题(写进HTML的<title>)都调这一个
     函数,保证两处看到的名字完全一致,不是各自拼一遍容易走样。
     """
@@ -1889,7 +1890,7 @@ async def build_ai_report_display_name(db: AsyncSession, execution_id: str) -> s
     date_str = dt.strftime("%Y%m%d%H%M%S")
     short_id = execution_id[:5]
 
-    return f"接口测试报告{safe_name_part}{date_str}_{short_id}"
+    return f"接口测试报告_{safe_name_part}_{date_str}_{short_id}"
 
 
 def _inject_report_title(html: str, display_name: str) -> str:
