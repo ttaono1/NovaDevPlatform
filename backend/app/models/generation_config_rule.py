@@ -10,7 +10,7 @@
 import uuid
 from typing import Optional
 
-from sqlalchemy import Boolean, String
+from sqlalchemy import Boolean, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,6 +21,18 @@ class GenerationConfigRule(BaseModel):
     """项目生成配置解析规则(全局去重,project_id 为可编辑归属标记)"""
 
     __tablename__ = "project_generation_config_rules"
+
+    # 真实bug复盘:全局去重靠 flatten_and_upsert_rules 里的
+    # `ON CONFLICT (rule_type, content_hash) DO NOTHING`，这要求数据库上
+    # 真的存在覆盖这两列的唯一约束/索引，否则 Postgres 直接报
+    # "there is no unique or exclusion constraint matching the ON CONFLICT
+    # specification"。这个唯一索引以前只在 v9 迁移里用裸 SQL 建过
+    # （CREATE UNIQUE INDEX ux_generation_config_rules_dedupe），从来没有
+    # 同步声明回模型——凡是数据库结构不是完全跟着这个模型生成出来的环境
+    # （比如直接用 create_all，或者以后重新生成迁移文件）都会漏掉它。
+    __table_args__ = (
+        UniqueConstraint("rule_type", "content_hash", name="ux_generation_config_rules_dedupe"),
+    )
 
     rule_type: Mapped[str] = mapped_column(
         String(30), nullable=False, index=True,
