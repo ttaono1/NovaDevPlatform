@@ -431,9 +431,16 @@ async function saveAuthConfig() {
                     <a-button v-else type="link" size="small" @click.stop="handleActivateEnv(env.id)">激活</a-button>
                     <a-button type="text" size="small" @click.stop="openAuthConfig(env)" title="认证配置(登录取Token)">🔑</a-button>
                     <a-button type="text" size="small" @click.stop="openRenameModal(env)" title="重命名">✏️</a-button>
-                    <a-button type="text" size="small" danger @click.stop="handleDeleteEnv(env.id)">
-                      <DeleteOutlined />
-                    </a-button>
+                    <a-popconfirm
+                      :title="`确定要删除环境「${env.name}」吗？该环境下的所有变量都会一并删除`"
+                      ok-text="确定"
+                      cancel-text="取消"
+                      @confirm="handleDeleteEnv(env.id)"
+                    >
+                      <a-button type="text" size="small" danger @click.stop>
+                        <DeleteOutlined />
+                      </a-button>
+                    </a-popconfirm>
                   </template>
                 </div>
               </div>
