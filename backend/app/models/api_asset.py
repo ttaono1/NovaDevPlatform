@@ -1,0 +1,112 @@
+"""
+API 资产模型
+
+提供接口资产管理与模块树结构
+"""
+
+import uuid
+from sqlalchemy import Enum as SQLEnum, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from typing import TYPE_CHECKING, Optional, Any
+import enum
+
+from app.models.base import BaseModel, SoftDeleteMixin, UserTrackingMixin
+
+if TYPE_CHECKING:
+    from app.models.project import Project
+
+
+class ProtocolType(str, enum.Enum):
+    """协议类型"""
+    HTTP = "http"
+    MQTT = "mqtt"
+    WEBSOCKET = "websocket"
+
+
+class ApiModule(BaseModel, SoftDeleteMixin):
+    """
+    接口模块树
+    
+    用于管理接口资产的无限层级目录
+    """
+    __tablename__ = "api_modules"
+    
+    name: Mapped[str] = mapped_column(String(100), nullable=False, comment="模块名称")
+    parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), 
+        ForeignKey("api_modules.id", ondelete="CASCADE"), 
+        nullable=True, 
+        comment="父节点ID"
+    )
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="所属项目ID，为空则为全局模块"
+    )
+    sort_order: Mapped[int] = mapped_column(default=0, comment="排序序号")
+    category: Mapped[str] = mapped_column(String(20), default="api", server_default="api", comment="模块类别: api/ui")
+    
+    # 关联关系
+    children: Mapped[list["ApiModule"]] = relationship(
+        "ApiModule", 
+        back_populates="parent",
+        cascade="all, delete-orphan",
+    )
+    parent: Mapped["ApiModule"] = relationship("ApiModule", back_populates="children", remote_side="ApiModule.id")
+
+
+class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
+    """
+    接口资产
+    
+    存储可复用的接口定义，如HTTP请求、MQTT主题等
+    """
+    __tablename__ = "api_assets"
+    
+    name: Mapped[str] = mapped_column(String(200), nullable=False, comment="接口名称")
+    case_name: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True,
+        comment="用例名称,区分同一个接口下多条采纳的用例(正向/反向/边界/异常等),接口名称本身不受影响",
+    )
+    case_type: Mapped[Optional[str]] = mapped_column(
+        String(20), nullable=True,
+        comment="用例类型: positive/negative/boundary/exception,采纳AI生成用例时带过来,手工创建的接口没有这个值",
+    )
+    protocol_type: Mapped[ProtocolType] = mapped_column(
+        SQLEnum(ProtocolType, name="protocol_type_kw"), 
+        nullable=False, 
+        comment="协议类型: http/mqtt/websocket"
+    )
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="所属项目ID，为空则为全局资产"
+    )
+    module_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_modules.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属模块ID"
+    )
+    config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, 
+        nullable=False, 
+        default={},
+        comment="完整的请求配置 (URL/method/headers/body 等)"
+    )
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="描述说明")
+    tags: Mapped[Optional[list[str]]] = mapped_column(JSONB, nullable=True, default=[], comment="标签数组")
+    source_generation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_generated_cases.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="AI生成采纳溯源:回指生成记录(api_generated_cases)",
+    )
+

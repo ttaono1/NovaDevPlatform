@@ -1,0 +1,163 @@
+"""
+测试场景管理 API
+"""
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.database import get_async_session
+from app.api.deps import get_current_active_user
+from app.models.user import User
+from app.models.test_scenario import TestScenario
+from app.models.test_step import TestStep
+from app.schemas.test_scenario import TestScenarioCreate, TestScenarioRead, TestScenarioUpdate
+
+router = APIRouter()
+
+
+def _stats_from_asset_ids(step_count: int, asset_ids: list[UUID | None], data_table: list | None) -> dict:
+    """
+    按 asset_id 去重算接口数(没有 asset_id 的手动录入步骤,没有别的身份可判断,各自算一个接口),
+    用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身)。
+    """
+    distinct_assets = {a for a in asset_ids if a is not None}
+    manual_step_count = sum(1 for a in asset_ids if a is None)
+    interface_count = len(distinct_assets) + manual_step_count
+    row_count = len(data_table) if data_table else 0
+    estimated_case_count = step_count * max(1, row_count)
+    return {
+        "step_count": step_count,
+        "interface_count": interface_count,
+        "estimated_case_count": estimated_case_count,
+    }
+
+
+def _attach_stats(scenario: TestScenario, asset_ids: list[UUID | None]) -> TestScenarioRead:
+    read = TestScenarioRead.model_validate(scenario)
+    stats = _stats_from_asset_ids(len(asset_ids), asset_ids, scenario.data_table)
+    return read.model_copy(update=stats)
+
+
+@router.get("", response_model=list[TestScenarioRead])
+async def list_scenarios(
+    suite_id: UUID | None = None,
+    project_id: UUID | None = None,
+    category: str = Query("api", description="背景类别: api/ui"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """获取测试场景列表"""
+    query = select(TestScenario).where(TestScenario.category == category)
+    if suite_id:
+        query = query.where(TestScenario.suite_id == suite_id)
+    if project_id:
+        query = query.where(TestScenario.project_id == project_id)
+    query = query.order_by(TestScenario.updated_at.desc()).offset(skip).limit(limit)
+    result = await db.execute(query)
+    scenarios = result.scalars().all()
+    if not scenarios:
+        return []
+
+    scenario_ids = [s.id for s in scenarios]
+    steps_result = await db.execute(
+        select(TestStep.scenario_id, TestStep.asset_id).where(TestStep.scenario_id.in_(scenario_ids))
+    )
+    asset_ids_by_scenario: dict[UUID, list[UUID | None]] = {sid: [] for sid in scenario_ids}
+    for scenario_id, asset_id in steps_result.all():
+        asset_ids_by_scenario.setdefault(scenario_id, []).append(asset_id)
+
+    return [_attach_stats(s, asset_ids_by_scenario.get(s.id, [])) for s in scenarios]
+
+
+@router.get("/{scenario_id}", response_model=TestScenarioRead)
+async def get_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """获取场景详情（含步骤）"""
+    result = await db.execute(
+        select(TestScenario)
+        .options(selectinload(TestScenario.steps))
+        .where(TestScenario.id == scenario_id)
+    )
+    scenario = result.scalar_one_or_none()
+    if not scenario:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+    asset_ids = [step.asset_id for step in scenario.steps]
+    return _attach_stats(scenario, asset_ids)
+
+
+@router.post("", response_model=TestScenarioRead, status_code=201)
+async def create_scenario(
+    data: TestScenarioCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """创建测试场景"""
+    if data.enable_self_healing and not data.self_healing_model_id:
+        raise HTTPException(status_code=400, detail="开启执行自愈需要先绑定AI模型")
+    scenario = TestScenario(**data.model_dump())
+    scenario.created_by_id = current_user.id
+    scenario.updated_by_id = current_user.id
+    db.add(scenario)
+    await db.flush()
+    await db.refresh(scenario, ["steps", "created_by", "updated_by"])
+    return scenario
+
+
+@router.put("/{scenario_id}", response_model=TestScenarioRead)
+async def update_scenario(
+    scenario_id: UUID,
+    data: TestScenarioUpdate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """更新测试场景"""
+    result = await db.execute(
+        select(TestScenario).where(TestScenario.id == scenario_id)
+    )
+    scenario = result.scalar_one_or_none()
+    if not scenario:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+
+    updates = data.model_dump(exclude_unset=True)
+    # 按这次请求实际会变成的最终状态校验(不是只看这次传了什么),因为字段是部分更新——
+    # 比如只传 enable_self_healing=true、不带 self_healing_model_id,要看场景原来是否
+    # 已经绑定过模型,不能因为这次请求没传这个字段就放过校验
+    final_enable_self_healing = updates.get("enable_self_healing", scenario.enable_self_healing)
+    final_model_id = updates.get("self_healing_model_id", scenario.self_healing_model_id)
+    if final_enable_self_healing and not final_model_id:
+        raise HTTPException(status_code=400, detail="开启执行自愈需要先绑定AI模型")
+
+    for key, value in updates.items():
+        setattr(scenario, key, value)
+    scenario.updated_by_id = current_user.id
+    await db.flush()
+    await db.refresh(scenario, ["steps", "created_by", "updated_by"])
+    return scenario
+
+
+@router.delete("/{scenario_id}")
+async def delete_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """删除测试场景"""
+    result = await db.execute(
+        select(TestScenario).where(TestScenario.id == scenario_id)
+    )
+    scenario = result.scalar_one_or_none()
+    if not scenario:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+
+    await db.delete(scenario)
+    await db.flush()
+    return {"message": "删除成功"}

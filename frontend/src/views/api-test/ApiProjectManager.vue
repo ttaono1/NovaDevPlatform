@@ -1,0 +1,2577 @@
+<!--
+接口资产管理页面
+
+功能：
+- 左侧侧边栏支持 Tab 切换："按项目筛选" / "按模块筛选"
+- 按项目筛选时：左侧显示项目列表，右侧上方显示"按模块筛选"等过滤项
+- 按模块筛选时：左侧显示全局模块列表，右侧上方将"按模块"替换为"按项目筛选"
+-->
+
+<script setup lang="ts">
+import { ref, reactive, onMounted, watch, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { message, Modal } from 'ant-design-vue'
+import dayjs from 'dayjs'
+import {
+  PlusOutlined,
+  MenuUnfoldOutlined,
+  ProjectOutlined,
+  GlobalOutlined,
+  SearchOutlined,
+  ApartmentOutlined,
+  InboxOutlined,
+  BugOutlined,
+  SendOutlined,
+  ThunderboltOutlined,
+  DeleteOutlined,
+  SyncOutlined,
+  AppstoreOutlined,
+  FolderOutlined,
+  MenuFoldOutlined,
+  SaveOutlined,
+  InfoCircleOutlined,
+  UploadOutlined,
+} from '@ant-design/icons-vue'
+
+import { projectApi } from '@/api'
+import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
+import { useUserStore } from '@/stores/user'
+import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+
+// 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
+// 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
+// (runners.py: path = assertion.get("path") or assertion.get("field")),但这个资产编辑表单
+// 之前直接假设了 field,导致 path 类型的断言在这里显示成空的"字段"框(用户反馈过真实案例)。
+// 跟 ScenarioEditor.vue 用同一套 normalize 逻辑,加载时统一转成 field 展示,保存时统一转回
+// path/assertion_type 落库,避免同一个断言对象里 field 和 path 同时存在、互相打架。
+function normalizeAssertionToForm(a: any) {
+  let field = ''
+  if (a.assertion_type === 'status_code' || a.type === 'status_code' || a.field === 'status_code') {
+    field = 'status_code'
+  } else if (a.assertion_type === 'jsonpath' || a.type === 'jsonpath') {
+    field = a.path || a.field || ''
+  } else {
+    field = a.field || a.path || a.type || a.assertion_type || ''
+  }
+  return {
+    field,
+    operator: a.operator || 'eq',
+    expected: a.expected !== undefined ? String(a.expected) : '',
+    enabled: a.enabled !== false,
+  }
+}
+
+function normalizeAssertionToPayload(a: any) {
+  const isStatusCode = a.field === 'status_code'
+  return {
+    assertion_type: isStatusCode ? 'status_code' : 'jsonpath',
+    path: isStatusCode ? null : a.field,
+    operator: a.operator || 'eq',
+    expected: a.expected,
+  }
+}
+
+// body_type='form'/'multipart' 都要把 {key,value} 行数组转成扁平对象,multipart额外带
+// body_files(引用已上传文件的id)——assetForm/debugConfig 两套表单共用这一个转换函数,
+// 不用各自重复实现
+function buildBodyPayload(
+  bodyType: string,
+  rawBody: string,
+  bodyForm: { key: string; value: string }[],
+  bodyFiles?: { key: string; fileId?: string }[]
+): { body: any; body_files?: { field_name: string; file_id: string }[] } {
+  if (bodyType === 'json' && rawBody) {
+    try { return { body: JSON.parse(rawBody) } } catch { return { body: rawBody } }
+  }
+  if (bodyType === 'form') {
+    const b: Record<string, any> = {}
+    bodyForm.forEach(v => { if (v.key) b[v.key] = v.value })
+    return { body: b }
+  }
+  if (bodyType === 'multipart') {
+    const b: Record<string, any> = {}
+    bodyForm.forEach(v => { if (v.key) b[v.key] = v.value })
+    const body_files = (bodyFiles || [])
+      .filter(f => f.fileId && f.key)
+      .map(f => ({ field_name: f.key, file_id: f.fileId! }))
+    return { body: b, body_files }
+  }
+  return { body: rawBody }
+}
+
+async function handleUploadBodyFile(row: { key: string; fileId?: string; filename?: string; uploading?: boolean }, file: File) {
+  row.uploading = true
+  try {
+    const res: any = await testFileApi.upload(file)
+    row.fileId = res.id
+    row.filename = res.filename
+    message.success(`文件已上传: ${res.filename}`)
+  } catch (e: any) {
+    message.error('文件上传失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    row.uploading = false
+  }
+  return false // 阻止 a-upload 自己再发一次请求,上传已经在这里手动做完了
+}
+
+// ============ 环境变量 ============
+const selectedEnvId = ref<string | undefined>(undefined)
+const envVariables = ref<Record<string, string>>({})
+const regenerateTokenBeforeRun = ref(false)
+
+// 断言执行结果里的 operator 是后端存的原始值(eq/ne/...),只读展示时映射成中文,
+// 避免用户在调试结果面板里看到 "ne" 这种看不懂的英文缩写
+const ASSERTION_OPERATOR_LABELS: Record<string, string> = {
+  eq: '等于', ne: '不等于', gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于',
+  contains: '包含', not_contains: '不包含', regex: '正则匹配',
+}
+function operatorLabel(op: string) {
+  return ASSERTION_OPERATOR_LABELS[op] || op
+}
+
+// 勾选了「执行前重新生成Token」时,先跑一遍该环境认证配置里的登录请求,把新 token 写回
+// 环境变量,再刷新本地 envVariables。返回 false 表示应中止本次调试。
+async function ensureFreshToken(): Promise<boolean> {
+  if (!regenerateTokenBeforeRun.value) return true
+  if (!selectedEnvId.value) {
+    message.warning('请先选择一个环境')
+    return false
+  }
+  try {
+    await environmentApi.generateToken(selectedEnvId.value)
+    const env: any = await environmentApi.get(selectedEnvId.value)
+    const variables: Record<string, string> = {}
+    ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
+    envVariables.value = variables
+    return true
+  } catch (e: any) {
+    message.error('生成Token失败: ' + (e.response?.data?.detail || e.message || '未知错误'))
+    return false
+  }
+}
+
+function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
+  envVariables.value = env?.variables || {}
+}
+
+// 记住上次选的环境,切换页面再回来不用重新选。只恢复 selectedEnvId 是不够的——
+// 下拉框会显示回之前的环境,但 envVariables 不会跟着恢复(只有用户手动触发下拉框
+// @change 才会调 handleEnvChange 去填充),所以恢复后要主动补一次变量拉取。
+const ENV_CACHE_KEY = 'api_asset_manager_env_cache'
+try {
+  const cachedEnvId = localStorage.getItem(ENV_CACHE_KEY)
+  if (cachedEnvId) {
+    selectedEnvId.value = cachedEnvId
+    environmentApi.get(cachedEnvId).then((env: any) => {
+      const variables: Record<string, string> = {}
+      ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
+      envVariables.value = variables
+    }).catch((e) => console.error('恢复环境变量失败', e))
+  }
+} catch (e) {
+  console.error('加载环境变量缓存失败', e)
+}
+watch(selectedEnvId, (val) => {
+  if (val) localStorage.setItem(ENV_CACHE_KEY, val)
+  else localStorage.removeItem(ENV_CACHE_KEY)
+})
+
+interface Project { id: string; name: string; description?: string }
+interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[] }
+
+// ============ 证书列表（用于下拉选择） ============
+const certificates = ref<{ id: string; name: string; cert_type: string }[]>([])
+async function loadCertificates() {
+  try {
+    const res = await fetch(`/api/v1/certificates/?_t=${Date.now()}`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` }
+    })
+    if (res.ok) {
+      const data = await res.json()
+      certificates.value = data
+    }
+  } catch { /* 加载失败不影响功能 */ }
+}
+const caCerts = computed(() => certificates.value.filter(c => c.cert_type === 'ca'))
+const clientCerts = computed(() => certificates.value.filter(c => c.cert_type === 'client_cert'))
+const clientKeys = computed(() => certificates.value.filter(c => c.cert_type === 'client_key'))
+
+// === 侧边栏状态 ===
+const SIDEBAR_MODE_CACHE_KEY = 'api_asset_sidebar_mode'
+const collapsed = ref(false)
+// 默认按项目展示,但记住用户上一次的选择(localStorage),下次进入直接用上次的
+const sidebarMode = ref<'project' | 'module'>(
+  (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module') || 'project'
+)
+
+// === 项目列表相关 ===
+const loadingProjects = ref(false)
+const projects = ref<Project[]>([])
+const selectedProjectId = ref<string>('all')
+const selectedProjectKeys = ref<string[]>(['all'])
+watch(selectedProjectKeys, (keys) => {
+  if (keys && keys.length > 0) selectedProjectId.value = keys[0]
+})
+
+// === 模块列表相关 ===
+const allModules = ref<Module[]>([])   // 按模块模式下，左侧所有模块
+const selectedModuleKeys = ref<string[]>(['module-all']) // 按模块模式下，左侧选中的模块
+
+// === 右侧过滤器（互换逻辑） ===
+const modules = ref<Module[]>([])           // 当 sidebarMode=project 时，右侧按模块筛选用
+const filterModuleId = ref<string | undefined>(undefined)  // 右侧模块筛选（仅 sidebarMode='project'）
+const filterProjectId = ref<string | undefined>(undefined) // 右侧项目筛选（仅 sidebarMode='module'）
+const activeProtocol = ref<string | undefined>(undefined)
+const searchText = ref('')
+const tagFilter = ref<string[]>([])
+
+const assets = ref<any[]>([])
+const loadingAssets = ref(false)
+const userStore = useUserStore()
+
+// 用例类型的颜色/中文标签,与 ApiGenerationRecords.vue(AI生成记录审查页)保持一致,
+// 方便同一套配色在两个页面之间对上号
+const caseTypeColor: Record<string, string> = { positive: 'green', negative: 'red', boundary: 'gold', exception: 'orange' }
+const caseTypeLabel: Record<string, string> = { positive: '正向', negative: '反向', boundary: '边界', exception: '异常' }
+
+const assetColumns = ref([
+  { title: '序号', key: 'index', width: 70, align: 'center', fixed: 'left', resizable: true },
+  { title: '接口ID', dataIndex: 'id', key: 'id', width: 100, resizable: true, ellipsis: true },
+  { title: '接口名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
+  { title: '用例名称', dataIndex: 'case_name', key: 'case_name', width: 180, resizable: true, ellipsis: true },
+  { title: '用例类型', key: 'case_type', width: 90, resizable: true },
+  { title: '调试状态', key: 'debug_status', width: 100, resizable: true },
+  { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
+  { title: '请求', key: 'request', width: 300, resizable: true },
+  { title: '模块', dataIndex: 'module_id', key: 'module', width: 140, resizable: true },
+  { title: '标签', dataIndex: 'tags', key: 'tags', width: 160, resizable: true },
+  { title: '创建人', key: 'created_by', width: 100, resizable: true },
+  { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 150, resizable: true },
+  { title: '更新人', key: 'updated_by', width: 100, resizable: true },
+  { title: '更新时间', dataIndex: 'updated_at', key: 'updated_at', width: 150, resizable: true },
+  { title: '操作', key: 'action', width: 220, fixed: 'right' },
+])
+
+const computedAssetColumns = computed(() => {
+  const hasAnyActionPermission = 
+    userStore.hasPermission('api:asset:edit') || 
+    userStore.hasPermission('api:asset:delete') ||
+    userStore.hasPermission('api:debug:view')
+  
+  if (!hasAnyActionPermission) {
+    return assetColumns.value.filter(col => col.key !== 'action')
+  }
+  return assetColumns.value
+})
+
+function handleResizeAssetColumn(w: number, col: any) {
+  col.width = w;
+}
+
+// === 弹窗 ===
+const moduleModalVisible = ref(false)
+const isCreatingModule = ref(true)
+const moduleForm = ref({ name: '', parent_id: null as string | null })
+const selectedModule = ref<Module | null>(null)
+
+// === 数据加载 ===
+async function loadProjects() {
+  loadingProjects.value = true
+  try {
+    const res: any = await projectApi.list({ page: 1, size: 100 })
+    projects.value = res.items || res
+  } catch { message.error('加载项目失败') }
+  finally { loadingProjects.value = false }
+}
+
+function formatDate(date: string | null) {
+  if (!date) return '-'
+  return dayjs(date).format('YYYY-MM-DD HH:mm:ss')
+}
+
+/** 加载右侧模块下拉（按项目模式用） */
+async function loadModulesForFilter() {
+  try {
+    const pid = ['all', 'none'].includes(selectedProjectId.value) ? undefined : selectedProjectId.value
+    const data: any = await apiAssetApi.getModuleTree(pid)
+    modules.value = data || []
+  } catch { /* ignore */ }
+}
+
+// 侧边栏每一行展示的接口数量,{project_id/module_id(或"none"): count}——单独一次GROUP BY
+// 查询拿到,不是把全部资产拉到前端数,跟着 loadAssets() 一起刷新,保证增删资产/切换筛选后
+// 数字不会过期
+const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number> }>({ total: 0, by_project: {}, by_module: {} })
+async function loadAssetCounts() {
+  try {
+    const data: any = await apiAssetApi.getCounts()
+    assetCounts.value = { total: data.total || 0, by_project: data.by_project || {}, by_module: data.by_module || {} }
+  } catch { /* 统计加载失败不影响主功能,侧边栏数字就先不显示 */ }
+}
+
+/** 加载左侧模块列表（按模块模式用）*/
+async function loadAllModules() {
+  try {
+    // 传入 'all' 返回所有模块（包含属于不同项目的）
+    const data: any = await apiAssetApi.getModuleTree('all')
+    allModules.value = flattenModules(data || [])
+  } catch { /* ignore */ }
+}
+
+function flattenModules(list: Module[]): Module[] {
+  const result: Module[] = []
+  for (const m of list) {
+    result.push(m)
+    if (m.children?.length) result.push(...flattenModules(m.children))
+  }
+  return result
+}
+
+async function loadAssets() {
+  loadingAssets.value = true
+  try {
+    const params: any = { keyword: searchText.value || undefined }
+    if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
+
+    if (sidebarMode.value === 'project') {
+      // 左侧按项目，右侧按模块
+      params.project_id = selectedProjectId.value
+      if (filterModuleId.value) params.module_id = filterModuleId.value
+    } else {
+      // 左侧按模块，右侧按项目
+      const selMod = selectedModuleKeys.value[0]
+      if (selMod === 'module-all') {
+        // 全部模块 - 不加模块筛选
+        params.project_id = 'all'
+      } else if (selMod === 'module-none') {
+        // 未归类 - module_id 为 null
+        params.module_id = 'none'
+        params.project_id = 'all'
+      } else if (selMod) {
+        params.module_id = selMod
+      } else {
+        params.project_id = 'all'
+      }
+      if (filterProjectId.value) params.project_id = filterProjectId.value
+    }
+
+    const data: any = await apiAssetApi.listAssets(params)
+    let filtered = data || []
+    if (activeProtocol.value) filtered = filtered.filter((a: any) => a.protocol_type === activeProtocol.value)
+    assets.value = filtered
+    loadAssetCounts()
+  } catch (e: any) { message.error('获取资产失败: ' + (e.response?.data?.detail || e.message)) }
+  finally { loadingAssets.value = false }
+}
+
+// 从"执行记录-结果详情"的"调试"按钮跳转过来:sessionStorage 里带着失败步骤的当前配置
+// +执行时的真实变量快照,直接打开对应接口的调试面板并预填,不用手动重新配一遍
+const route = useRoute()
+const router = useRouter()
+const DEBUG_HANDOFF_KEY = 'api_debug_handoff'
+async function consumeDebugHandoff() {
+  if (route.query.debugFromExecution !== '1') return
+  const raw = sessionStorage.getItem(DEBUG_HANDOFF_KEY)
+  sessionStorage.removeItem(DEBUG_HANDOFF_KEY)
+  // 清掉query,避免刷新页面重复触发
+  router.replace({ query: {} })
+  if (!raw) return
+  try {
+    const handoff = JSON.parse(raw)
+    const asset: any = await apiAssetApi.getAsset(handoff.assetId)
+    // 用失败步骤的实际配置覆盖资产当前config,而不是资产自己存的(可能已经跟当时不一样了)——
+    // 目的是精确复现那次失败,handleDebugAsset 只认这个扁平config形状
+    handleDebugAsset({ ...asset, config: handoff.config })
+    if (handoff.environmentId) {
+      selectedEnvId.value = handoff.environmentId
+      try {
+        const env: any = await environmentApi.get(handoff.environmentId)
+        envVariables.value = { ...(env.variables || []).reduce((acc: Record<string, string>, v: any) => {
+          if (v.key) acc[v.key] = v.value
+          return acc
+        }, {}), ...(handoff.variables || {}) }
+      } catch {
+        envVariables.value = handoff.variables || {}
+      }
+    } else {
+      envVariables.value = handoff.variables || {}
+    }
+    message.info('已带入失败步骤的配置和执行时的真实变量,可以直接调试')
+  } catch (e: any) {
+    message.error('加载调试参数失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadCertificates(), loadAssetCounts()])
+  loadAssets()
+  consumeDebugHandoff()
+})
+
+// 监听侧边栏 Tab 切换: 重置所有筛选，然后加载资产，并记住这次选择供下次进入使用
+watch(sidebarMode, () => {
+  localStorage.setItem(SIDEBAR_MODE_CACHE_KEY, sidebarMode.value)
+  filterModuleId.value = undefined
+  filterProjectId.value = undefined
+  selectedModuleKeys.value = ['module-all']
+  selectedProjectKeys.value = ['all']
+  selectedProjectId.value = 'all'
+  if (sidebarMode.value === 'module') loadAllModules()
+  else loadModulesForFilter()
+  loadAssets()
+})
+
+// 按项目模式：项目切换 (已由 selectedProjectKeys watcher 更新 selectedProjectId)
+watch(selectedProjectId, () => {
+  if (sidebarMode.value !== 'project') return  // 防止跨模式触发
+  filterModuleId.value = undefined
+  loadModulesForFilter()
+  loadAssets()
+})
+
+// 监听其他过滤器
+watch([selectedModuleKeys, filterModuleId, filterProjectId, activeProtocol], () => loadAssets())
+
+function handleSearch() { loadAssets() }
+
+// 新建模块
+function handleCreateModule() {
+  isCreatingModule.value = true
+  moduleForm.value = {
+    name: '',
+    parent_id: null
+  }
+  moduleModalVisible.value = true
+}
+
+// 编辑模块名称——只改 name,不动 id/project_id,已关联该模块的资产(module_id 外键)不受影响
+function handleEditModule(module: Module) {
+  isCreatingModule.value = false
+  selectedModule.value = module
+  moduleForm.value = { name: module.name, parent_id: module.parent_id }
+  moduleModalVisible.value = true
+}
+
+async function handleSaveModule() {
+  if (!moduleForm.value.name.trim()) {
+    message.warning('请输入模块名称')
+    return
+  }
+  try {
+    const pid = sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value)
+      ? selectedProjectId.value
+      : null
+    const payload: any = { name: moduleForm.value.name.trim(), project_id: pid }
+    if (moduleForm.value.parent_id) payload.parent_id = moduleForm.value.parent_id
+    if (isCreatingModule.value) {
+      await apiAssetApi.createModule(payload)
+      message.success('创建成功')
+    } else if (selectedModule.value) {
+      await apiAssetApi.updateModule(selectedModule.value.id, { name: payload.name })
+      message.success('更新成功')
+    }
+    moduleModalVisible.value = false
+    loadModulesForFilter()
+    loadAllModules()
+  } catch (e: any) {
+    message.error(e.response?.data?.detail || '操作失败')
+  }
+}
+
+async function handleDeleteAsset(asset: any) {
+  Modal.confirm({
+    title: '删除资产', content: `确定删除资产「${asset.name}」？`, okType: 'danger',
+    async onOk() {
+      try { await apiAssetApi.deleteAsset(asset.id); message.success('删除成功'); loadAssets() }
+      catch { message.error('删除失败') }
+    },
+  })
+}
+
+async function handleDeleteModule(module: any) {
+  Modal.confirm({
+    title: '删除模块',
+    content: `确定删除模块「${module.name}」？该模块下的接口将被移至“未归类”。`,
+    okType: 'danger',
+    async onOk() {
+      try {
+        await apiAssetApi.deleteModule(module.id)
+        message.success('删除成功')
+        await loadAllModules()
+        if (selectedModuleKeys.value.includes(module.id)) {
+          selectedModuleKeys.value = ['module-all']
+        }
+        loadAssets()
+      } catch (e: any) {
+        message.error(e.response?.data?.detail || '删除失败')
+      }
+    },
+  })
+}
+
+const getProjectName = (id: string) => {
+  if (id === 'all') return '全部接口'
+  if (id === 'none') return '未归类 (空项目)'
+  return projects.value.find(p => p.id === id)?.name || '未知项目'
+}
+const getSelectedModuleName = () =>
+  selectedModuleKeys.value.length > 0
+    ? (allModules.value.find(m => m.id === selectedModuleKeys.value[0])?.name || '选中模块')
+    : '全部接口 (按模块)'
+
+const headerTitle = () => sidebarMode.value === 'project' ? getProjectName(selectedProjectId.value) : getSelectedModuleName()
+
+function getModuleNameByAsset(asset: any): string {
+  if (!asset.module_id) return '-'
+  // 递归寻找
+  const findName = (nodes: Module[], id: string): string | null => {
+    for (const node of nodes) {
+      if (node.id === id) return node.name
+      if (node.children && node.children.length) {
+        const found = findName(node.children, id)
+        if (found) return found
+      }
+    }
+    return null
+  }
+  return findName(allModules.value, asset.module_id) || asset.module_id
+}
+
+// ============ 编辑资产 ============
+const editDrawerVisible = ref(false)
+const editingAsset = ref<any>(null)
+const editingSaving = ref(false)
+const assetForm = ref({
+  name: '',
+  case_name: '',
+  case_description: '',
+  project_id: null as string | null,
+  module_id: null as string | null,
+  protocol_type: 'http',
+  // HTTP fields
+  method: 'GET',
+  url: '',
+  headers: [] as { key: string; value: string }[],
+  params: [] as { key: string; value: string }[],
+  body: '',
+  body_type: 'none',
+  body_form: [] as { key: string; value: string }[],
+  body_files: [{ key: 'file' }] as { key: string; fileId?: string; filename?: string; uploading?: boolean }[],
+  verify_ssl: true,
+  // MQTT fields
+  mqtt_broker: '',
+  mqtt_client_id: '',
+  mqtt_username: '',
+  mqtt_password: '',
+  mqtt_tls_insecure: false,
+  mqtt_ca_cert_id: undefined as string | undefined,
+  mqtt_client_cert_id: undefined as string | undefined,
+  mqtt_client_key_id: undefined as string | undefined,
+  mqtt_pub_topic: '',
+  mqtt_pub_payload: '',
+  mqtt_pub_qos: 1,
+  mqtt_pub_retain: false,
+  mqtt_sub_topic: '',
+  mqtt_sub_qos: 1,
+  // shared
+  pre_script: '',
+  post_script: '',
+  assertions: [] as any[],
+  extractors: [] as any[],
+  tags: [] as string[],
+})
+
+function handleEditAsset(asset: any) {
+  editingAsset.value = asset
+  const cfg = asset.config || {}
+  const isMqtt = asset.protocol_type === 'mqtt'
+  assetForm.value = {
+    name: asset.name || '',
+    case_name: asset.case_name || '',
+    case_description: asset.description || '',
+    project_id: asset.project_id || null,
+    module_id: asset.module_id || null,
+    protocol_type: asset.protocol_type || 'http',
+    // HTTP
+    method: cfg.method || 'GET',
+    url: cfg.url || '',
+    headers: Object.entries(cfg.headers || {}).map(([k, v]) => ({ key: k, value: v as string })),
+    params: Object.entries(cfg.params || {}).map(([k, v]) => ({ key: k, value: v as string })),
+    body: typeof cfg.body === 'object' ? JSON.stringify(cfg.body, null, 2) : (cfg.body || ''),
+    body_type: cfg.body_type || 'none',
+    body_form: (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
+      ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
+      : [],
+    // 已保存的 body_files 只存了 field_name/file_id,没存文件名,重新打开编辑时先显示"已选择文件"
+    // 占位,用户想换文件的话重新上传一个覆盖即可,不强求回显原文件名
+    body_files: Array.isArray(cfg.body_files) && cfg.body_files.length
+      ? cfg.body_files.map((f: any) => ({ key: f.field_name, fileId: f.file_id, filename: '已选择文件' }))
+      : [{ key: 'file' }],
+    verify_ssl: cfg.verify_ssl !== false,
+    // MQTT
+    mqtt_broker: isMqtt ? (cfg.broker || '') : '',
+    mqtt_client_id: isMqtt ? (cfg.client_id || '') : '',
+    mqtt_username: isMqtt ? (cfg.username || '') : '',
+    mqtt_password: isMqtt ? (cfg.password || '') : '',
+    mqtt_tls_insecure: isMqtt ? (cfg.tls_insecure || false) : false,
+    mqtt_ca_cert_id: isMqtt ? (cfg.ca_cert_id || undefined) : undefined,
+    mqtt_client_cert_id: isMqtt ? (cfg.client_cert_id || undefined) : undefined,
+    mqtt_client_key_id: isMqtt ? (cfg.client_key_id || undefined) : undefined,
+    mqtt_pub_topic: isMqtt ? (cfg.pub_topic || '') : '',
+    mqtt_pub_payload: isMqtt ? (cfg.pub_payload || '') : '',
+    mqtt_pub_qos: isMqtt ? (cfg.pub_qos ?? 1) : 1,
+    mqtt_pub_retain: isMqtt ? (cfg.pub_retain || false) : false,
+    mqtt_sub_topic: isMqtt ? (cfg.sub_topic || '') : '',
+    mqtt_sub_qos: isMqtt ? (cfg.sub_qos ?? 1) : 1,
+    // shared
+    pre_script: cfg.pre_script || '',
+    post_script: cfg.post_script || '',
+    assertions: Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : [],
+    extractors: Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : [],
+    tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
+  }
+  editDrawerVisible.value = true
+}
+
+
+async function handleSaveAsset() {
+  if (!assetForm.value.name.trim()) return message.warning('请输入接口名称')
+  editingSaving.value = true
+
+  let config: any = {}
+  const f = assetForm.value
+
+  if (f.protocol_type === 'mqtt') {
+    config = {
+      broker: f.mqtt_broker,
+      client_id: f.mqtt_client_id,
+      username: f.mqtt_username || undefined,
+      password: f.mqtt_password || undefined,
+      tls_insecure: f.mqtt_tls_insecure || undefined,
+      ca_cert_id: f.mqtt_ca_cert_id || undefined,
+      client_cert_id: f.mqtt_client_cert_id || undefined,
+      client_key_id: f.mqtt_client_key_id || undefined,
+      pub_topic: f.mqtt_pub_topic,
+      pub_payload: f.mqtt_pub_payload,
+      pub_qos: f.mqtt_pub_qos,
+      pub_retain: f.mqtt_pub_retain,
+      sub_topic: f.mqtt_sub_topic,
+      sub_qos: f.mqtt_sub_qos,
+      pre_script: f.pre_script || undefined,
+      post_script: f.post_script || undefined,
+      assertions: f.assertions.filter(a => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
+      extractors: f.extractors.filter(e => e.enabled !== false).map(({ enabled, ...rest }) => rest),
+    }
+  } else {
+    const h: Record<string, string> = {}
+    f.headers.forEach(v => { if (v.key) h[v.key] = v.value })
+    const p: Record<string, string> = {}
+    f.params.forEach(v => { if (v.key) p[v.key] = v.value })
+    config = {
+      method: f.method, url: f.url, headers: h, params: p,
+      ...buildBodyPayload(f.body_type, f.body, f.body_form, f.body_files),
+      body_type: f.body_type, verify_ssl: f.verify_ssl,
+      pre_script: f.pre_script, post_script: f.post_script,
+      assertions: f.assertions.filter(a => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
+      extractors: f.extractors.filter(e => e.enabled !== false).map(({ enabled, ...rest }) => rest),
+    }
+  }
+
+  const payload = {
+    name: f.name.trim(),
+    case_name: f.case_name.trim() || null,
+    description: f.case_description.trim() || null,
+    project_id: f.project_id,
+    module_id: f.module_id,
+    protocol_type: f.protocol_type,
+    config,
+    tags: f.tags,
+  }
+
+  try {
+    if (editingAsset.value) {
+      await apiAssetApi.updateAsset(editingAsset.value.id, payload)
+      message.success('保存成功')
+    } else {
+      // 这里的逻辑可以根据你的后端 API 调整
+      await apiAssetApi.createAsset(payload)
+      message.success('创建成功')
+    }
+    editDrawerVisible.value = false
+    loadAssets()
+    
+    // 保存成功后，检查使用情况
+    if (editingAsset.value) detectAssetUsage(editingAsset.value.id)
+  } catch (e: any) {
+    message.error('保存失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    editingSaving.value = false
+  }
+}
+
+function handleCreateAsset() {
+  editingAsset.value = null
+  // 在按项目筛选的场景下,新建接口默认归到当前正在看的项目,仍可在表单里改
+  const defaultProjectId = (sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value))
+    ? selectedProjectId.value
+    : null
+  assetForm.value = {
+    name: '',
+    case_name: '',
+    case_description: '',
+    project_id: defaultProjectId,
+    module_id: null,
+    protocol_type: 'http',
+    method: 'GET',
+    url: '',
+    headers: [{ key: '', value: '' }],
+    params: [{ key: '', value: '' }],
+    body: '',
+    body_type: 'none',
+    body_form: [{ key: '', value: '' }],
+    body_files: [{ key: 'file' }],
+    verify_ssl: true,
+    mqtt_broker: 'mqtt://broker.emqx.io:1883',
+    mqtt_client_id: `aitops-asset-${Date.now().toString(36)}`,
+    mqtt_username: '',
+    mqtt_password: '',
+    mqtt_tls_insecure: false,
+    mqtt_ca_cert_id: undefined,
+    mqtt_client_cert_id: undefined,
+    mqtt_client_key_id: undefined,
+    mqtt_pub_topic: '',
+    mqtt_pub_payload: '{}',
+    mqtt_pub_qos: 1,
+    mqtt_pub_retain: false,
+    mqtt_sub_topic: '',
+    mqtt_sub_qos: 1,
+    pre_script: '',
+    post_script: '',
+    assertions: [],
+    extractors: [],
+    tags: [],
+  }
+  editDrawerVisible.value = true
+}
+
+// ============ 批量同步 ============
+const syncModalVisible = ref(false)
+const syncLoading = ref(false)
+const assetUsages = ref<any[]>([])
+const selectedSyncStepIds = ref<string[]>([])
+const syncOptions = reactive({
+  sync_method_url: true,
+  sync_headers: true,
+  sync_params: true,
+  sync_body: true,
+  sync_scripts: true,
+  sync_assertions: true,
+  sync_extractors: true,
+})
+
+async function handleManualSync(record: any) {
+  editingAsset.value = record
+  // 重置选项到全选
+  Object.keys(syncOptions).forEach(k => (syncOptions as any)[k] = true)
+  
+  try {
+    const usages: any = await apiAssetApi.getAssetUsage(record.id)
+    if (usages && usages.length > 0) {
+      assetUsages.value = usages
+      selectedSyncStepIds.value = usages.map((u: any) => u.step_id)
+      syncModalVisible.value = true
+    } else {
+      message.info('该资产暂未在任何场景中使用')
+    }
+  } catch (e) {
+    message.error('检查资产使用情况失败')
+  }
+}
+
+async function detectAssetUsage(assetId: string) {
+  try {
+    const usages: any = await apiAssetApi.getAssetUsage(assetId)
+    if (usages && usages.length > 0) {
+      assetUsages.value = usages
+      selectedSyncStepIds.value = usages.map((u: any) => u.step_id)
+      // 重置选项
+      Object.keys(syncOptions).forEach(k => (syncOptions as any)[k] = true)
+      syncModalVisible.value = true
+    }
+  } catch (e) {
+    console.error('Failed to detect asset usage', e)
+  }
+}
+
+async function handleDoSync() {
+  if (selectedSyncStepIds.value.length === 0) {
+    return message.warning('请选择至少一个要同步的步骤')
+  }
+  syncLoading.value = true
+  try {
+    await apiAssetApi.syncAssetSteps(editingAsset.value.id, selectedSyncStepIds.value, syncOptions)
+    message.success('同步已完成')
+    syncModalVisible.value = false
+  } catch (e: any) {
+    message.error('同步失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    syncLoading.value = false
+  }
+}
+
+// ============ 资产调试 ============
+const debugDrawerVisible = ref(false)
+const debugAsset = ref<any>(null)
+const debugSending = ref(false)
+const debugConfig = reactive({
+  // HTTP
+  method: 'GET',
+  url: '',
+  params: [] as { key: string; value: string; enabled: boolean }[],
+  headers: [] as { key: string; value: string; enabled: boolean }[],
+  body: '',
+  body_type: 'json',
+  body_form: [] as { key: string; value: string }[],
+  body_files: [{ key: 'file' }] as { key: string; fileId?: string; filename?: string; uploading?: boolean }[],
+  verify_ssl: true,
+  // MQTT
+  mqtt_broker: '',
+  mqtt_client_id: '',
+  mqtt_username: '',
+  mqtt_password: '',
+  mqtt_tls_insecure: false,
+  mqtt_ca_cert_id: undefined as string | undefined,
+  mqtt_client_cert_id: undefined as string | undefined,
+  mqtt_client_key_id: undefined as string | undefined,
+  mqtt_pub_topic: '',
+  mqtt_pub_payload: '',
+  mqtt_pub_qos: 1,
+  mqtt_pub_retain: false,
+  mqtt_sub_topic: '',
+  mqtt_sub_qos: 1,
+  mqtt_timeout_seconds: 10,
+  mqtt_step_type: 'mqtt_publish' as string,
+  // shared
+  pre_script: '',
+  post_script: '',
+  assertions: [] as any[],
+  extractors: [] as any[],
+})
+const debugResponse = reactive({
+  status: 0,
+  statusText: '',
+  time: 0,
+  headers: [] as { key: string; value: string }[],
+  body: '',
+  assertionResults: [] as any[],
+  extractedVariables: {} as Record<string, any>,
+  scriptLogs: [] as string[],
+})
+
+function handleDebugAsset(record: any) {
+  debugAsset.value = record
+  const cfg = record.config || {}
+  const isMqtt = record.protocol_type === 'mqtt'
+
+  if (isMqtt) {
+    debugConfig.mqtt_broker = cfg.broker || ''
+    debugConfig.mqtt_client_id = cfg.client_id || ''
+    debugConfig.mqtt_username = cfg.username || ''
+    debugConfig.mqtt_password = cfg.password || ''
+    debugConfig.mqtt_tls_insecure = cfg.tls_insecure || false
+    debugConfig.mqtt_ca_cert_id = cfg.ca_cert_id || undefined
+    debugConfig.mqtt_client_cert_id = cfg.client_cert_id || undefined
+    debugConfig.mqtt_client_key_id = cfg.client_key_id || undefined
+    debugConfig.mqtt_pub_topic = cfg.pub_topic || ''
+    debugConfig.mqtt_pub_payload = cfg.pub_payload || ''
+    debugConfig.mqtt_pub_qos = cfg.pub_qos ?? 1
+    debugConfig.mqtt_pub_retain = cfg.pub_retain || false
+    debugConfig.mqtt_sub_topic = cfg.sub_topic || ''
+    debugConfig.mqtt_sub_qos = cfg.sub_qos ?? 1
+    debugConfig.mqtt_timeout_seconds = cfg.timeout_seconds ?? 10
+    debugConfig.mqtt_step_type = cfg.step_type || (cfg.pub_topic && cfg.sub_topic ? 'mqtt_pub_sub' : (cfg.sub_topic ? 'mqtt_subscribe' : 'mqtt_publish'))
+  } else {
+    debugConfig.method = cfg.method || 'GET'
+    debugConfig.url = cfg.url || ''
+    const p = cfg.params || {}
+    debugConfig.params = Object.entries(p).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    if (debugConfig.params.length === 0) debugConfig.params.push({ key: '', value: '', enabled: true })
+    const h = cfg.headers || {}
+    debugConfig.headers = Object.entries(h).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    if (debugConfig.headers.length === 0) debugConfig.headers.push({ key: '', value: '', enabled: true })
+    debugConfig.body = typeof cfg.body === 'string' ? cfg.body : JSON.stringify(cfg.body || {}, null, 2)
+    debugConfig.body_type = cfg.body_type || 'json'
+    debugConfig.body_form = (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
+      ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
+      : []
+    debugConfig.body_files = Array.isArray(cfg.body_files) && cfg.body_files.length
+      ? cfg.body_files.map((f: any) => ({ key: f.field_name, fileId: f.file_id, filename: '已选择文件' }))
+      : [{ key: 'file' }]
+    debugConfig.verify_ssl = cfg.verify_ssl !== false
+  }
+  debugConfig.pre_script = cfg.pre_script || ''
+  debugConfig.post_script = cfg.post_script || ''
+  // 同样要 normalize,不然 path/assertion_type 类型的断言会被下面 .filter(a => a.field) 整体
+  // 过滤掉——不止是显示成空的问题,是调试执行时这些断言会被完全跳过、断言形同虚设的真实bug
+  debugConfig.assertions = Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : []
+  debugConfig.extractors = Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : []
+  // Reset response
+  debugResponse.status = 0
+  debugResponse.statusText = ''
+  debugResponse.time = 0
+  debugResponse.headers = []
+  debugResponse.body = ''
+  debugResponse.assertionResults = []
+  debugResponse.extractedVariables = {}
+  debugResponse.scriptLogs = []
+  debugDrawerVisible.value = true
+}
+
+async function handleSendDebug() {
+  if (!(await ensureFreshToken())) return
+  debugSending.value = true
+  try {
+    const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
+    let execPayload: any
+
+    if (isMqtt) {
+      const config: any = {
+        type: debugConfig.mqtt_step_type,
+        broker: debugConfig.mqtt_broker,
+        client_id: debugConfig.mqtt_client_id,
+        username: debugConfig.mqtt_username || undefined,
+        password: debugConfig.mqtt_password || undefined,
+        tls_insecure: debugConfig.mqtt_tls_insecure || undefined,
+        ca_cert_id: debugConfig.mqtt_ca_cert_id || undefined,
+        client_cert_id: debugConfig.mqtt_client_cert_id || undefined,
+        client_key_id: debugConfig.mqtt_client_key_id || undefined,
+      }
+      if (debugConfig.mqtt_step_type === 'mqtt_publish') {
+        config.topic = debugConfig.mqtt_pub_topic
+        config.payload = debugConfig.mqtt_pub_payload
+        config.qos = debugConfig.mqtt_pub_qos
+        config.retain = debugConfig.mqtt_pub_retain
+      } else if (debugConfig.mqtt_step_type === 'mqtt_pub_sub') {
+        config.pub_topic = debugConfig.mqtt_pub_topic
+        config.pub_payload = debugConfig.mqtt_pub_payload
+        config.pub_qos = debugConfig.mqtt_pub_qos
+        config.pub_retain = debugConfig.mqtt_pub_retain
+        config.sub_topic = debugConfig.mqtt_sub_topic
+        config.sub_qos = debugConfig.mqtt_sub_qos
+        config.timeout_seconds = debugConfig.mqtt_timeout_seconds || 10
+      } else {
+        config.topic = debugConfig.mqtt_sub_topic
+        config.qos = debugConfig.mqtt_sub_qos
+      }
+      execPayload = {
+        protocol_type: 'mqtt',
+        config,
+        variables: { ...envVariables.value },
+        pre_script: debugConfig.pre_script || undefined,
+        post_script: debugConfig.post_script || undefined,
+        assertions: debugConfig.assertions.filter((a: any) => a.enabled && a.field).map((a: any) => ({
+          field: a.field, operator: a.operator, expected: a.expected,
+        })),
+        extractors: debugConfig.extractors.filter((e: any) => e.enabled && e.name).map((e: any) => ({
+          name: e.name, source: e.source, expression: e.expression, type: e.type,
+        })),
+      }
+    } else {
+      const params: Record<string, any> = {}
+      debugConfig.params.forEach(p => { if (p.enabled && p.key) params[p.key] = p.value })
+      const headers: Record<string, any> = {}
+      debugConfig.headers.forEach(h => { if (h.enabled && h.key) headers[h.key] = h.value })
+      let bodyPayload: any = undefined
+      let bodyFilesPayload: { field_name: string; file_id: string }[] | undefined
+      if (debugConfig.body_type === 'json' || debugConfig.body_type === 'raw') {
+        bodyPayload = debugConfig.body
+      } else if (debugConfig.body_type === 'form') {
+        const b: Record<string, any> = {}
+        debugConfig.body_form.forEach(v => { if (v.key) b[v.key] = v.value })
+        bodyPayload = b
+      } else if (debugConfig.body_type === 'multipart') {
+        const b: Record<string, any> = {}
+        debugConfig.body_form.forEach(v => { if (v.key) b[v.key] = v.value })
+        bodyPayload = b
+        bodyFilesPayload = debugConfig.body_files
+          .filter(f => f.fileId && f.key)
+          .map(f => ({ field_name: f.key, file_id: f.fileId! }))
+      }
+      execPayload = {
+        protocol_type: 'http',
+        config: {
+          method: debugConfig.method, url: debugConfig.url,
+          params, headers, body: bodyPayload, body_type: debugConfig.body_type,
+          body_files: bodyFilesPayload,
+          verify_ssl: debugConfig.verify_ssl,
+        },
+        variables: { ...envVariables.value },
+        pre_script: debugConfig.pre_script || undefined,
+        post_script: debugConfig.post_script || undefined,
+        assertions: debugConfig.assertions.filter((a: any) => a.enabled && a.field).map((a: any) => ({
+          field: a.field, operator: a.operator, expected: a.expected,
+        })),
+        extractors: debugConfig.extractors.filter((e: any) => e.enabled && e.name).map((e: any) => ({
+          name: e.name, source: e.source, expression: e.expression, type: e.type,
+        })),
+      }
+    }
+
+    const res: any = await debugApi.execute(execPayload)
+    const data = res.data ?? res
+    const success = data.status === 'success'
+    const resp = data.response || {}
+
+    if (success) {
+      debugResponse.status = isMqtt ? 200 : (resp.status_code || 200)
+      debugResponse.statusText = isMqtt ? 'SUCCESS' : 'OK'
+    } else {
+      debugResponse.status = isMqtt ? 500 : (resp.status_code || 500)
+      debugResponse.statusText = isMqtt ? 'FAILED' : (resp.status_code ? 'Error' : 'Execution Failed')
+    }
+    debugResponse.time = data.duration_ms
+    const respHeaders = resp.headers || {}
+    debugResponse.headers = Object.keys(respHeaders).map(k => ({ key: k, value: respHeaders[k] }))
+    let bodyText = resp.text || ''
+    if (resp.json !== undefined) {
+      bodyText = typeof resp.json === 'object' ? JSON.stringify(resp.json, null, 2) : String(resp.json)
+    } else if (resp.body !== undefined) {
+      bodyText = typeof resp.body === 'object' ? JSON.stringify(resp.body, null, 2) : String(resp.body)
+    } else if (resp.payload !== undefined) {
+      bodyText = typeof resp.payload === 'object' ? JSON.stringify(resp.payload, null, 2) : String(resp.payload)
+    } else if (data.response_data) {
+      bodyText = typeof data.response_data === 'object' ? JSON.stringify(data.response_data, null, 2) : String(data.response_data)
+    }
+    debugResponse.body = bodyText || data.error || ''
+    debugResponse.assertionResults = data.assertion_results || []
+    debugResponse.extractedVariables = data.extracted_variables || {}
+    debugResponse.scriptLogs = data.logs || []
+    const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
+    if (debugAsset.value?.id) {
+      assetDebugStatus.value[debugAsset.value.id] = {
+        status: (success && allAssertionsPassed) ? 'success' : 'failed',
+        error: data.error,
+      }
+    }
+    if (success) {
+      message.success('执行成功')
+    } else {
+      if (data.error) {
+        message.error('执行失败: ' + data.error)
+      } else {
+        message.warning('执行完成，但有断言未通过')
+      }
+    }
+  } catch (e: any) {
+    message.error('执行失败: ' + e.message)
+  } finally {
+    debugSending.value = false
+  }
+}
+
+const debugSaving = ref(false)
+
+async function handleSaveDebugConfig() {
+  if (!debugAsset.value) return
+  debugSaving.value = true
+  const isMqtt = debugAsset.value.protocol_type === 'mqtt'
+
+  let config: any
+  if (isMqtt) {
+    config = {
+      broker: debugConfig.mqtt_broker,
+      client_id: debugConfig.mqtt_client_id,
+      username: debugConfig.mqtt_username || undefined,
+      password: debugConfig.mqtt_password || undefined,
+      tls_insecure: debugConfig.mqtt_tls_insecure || undefined,
+      ca_cert_id: debugConfig.mqtt_ca_cert_id || undefined,
+      client_cert_id: debugConfig.mqtt_client_cert_id || undefined,
+      client_key_id: debugConfig.mqtt_client_key_id || undefined,
+      pub_topic: debugConfig.mqtt_pub_topic,
+      pub_payload: debugConfig.mqtt_pub_payload,
+      pub_qos: debugConfig.mqtt_pub_qos,
+      pub_retain: debugConfig.mqtt_pub_retain,
+      sub_topic: debugConfig.mqtt_sub_topic,
+      sub_qos: debugConfig.mqtt_sub_qos,
+      timeout_seconds: debugConfig.mqtt_timeout_seconds || 10,
+      step_type: debugConfig.mqtt_step_type,
+      pre_script: debugConfig.pre_script,
+      post_script: debugConfig.post_script,
+      assertions: debugConfig.assertions.filter((a: any) => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
+      extractors: debugConfig.extractors.filter((e: any) => e.enabled !== false).map(({ enabled, ...rest }) => rest),
+    }
+  } else {
+    const h: Record<string, string> = {}
+    debugConfig.headers.forEach(v => { if (v.key) h[v.key] = v.value })
+    const p: Record<string, string> = {}
+    debugConfig.params.forEach(v => { if (v.key) p[v.key] = v.value })
+    config = {
+      method: debugConfig.method, url: debugConfig.url,
+      headers: h, params: p,
+      ...buildBodyPayload(debugConfig.body_type, debugConfig.body, debugConfig.body_form, debugConfig.body_files),
+      body_type: debugConfig.body_type,
+      verify_ssl: debugConfig.verify_ssl,
+      pre_script: debugConfig.pre_script, post_script: debugConfig.post_script,
+      assertions: debugConfig.assertions.filter((a: any) => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
+      extractors: debugConfig.extractors.filter((e: any) => e.enabled !== false).map(({ enabled, ...rest }) => rest),
+    }
+  }
+
+  try {
+    await apiAssetApi.updateAsset(debugAsset.value.id, {
+      name: debugAsset.value.name,
+      module_id: debugAsset.value.module_id,
+      protocol_type: debugAsset.value.protocol_type || 'http',
+      config,
+    })
+    message.success('调试配置已保存')
+    loadAssets()
+    debugAsset.value.config = config
+  } catch (e: any) {
+    message.error('保存失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    debugSaving.value = false
+  }
+}
+
+// ============ 批量调试 ============
+const selectedAssetIds = ref<string[]>([])
+const batchDebugging = ref(false)
+const batchResultVisible = ref(false)
+const batchResult = ref<{ total: number; passed: number; failed: number; results: any[] }>({ total: 0, passed: 0, failed: 0, results: [] })
+
+// 按 asset_id 记录本次会话里最近一次调试(单个/批量)的结果,展示在资产列表的"调试状态"列,
+// 方便批量调试完之后不用翻结果弹窗,直接在列表里定位失败的接口逐个调试。刷新页面会清空(不落库)。
+const assetDebugStatus = ref<Record<string, { status: 'success' | 'failed'; error?: string }>>({})
+
+const rowSelection = {
+  selectedRowKeys: selectedAssetIds,
+  onChange: (selectedKeys: string[]) => { selectedAssetIds.value = selectedKeys },
+}
+
+async function handleBatchDebug() {
+  if (selectedAssetIds.value.length === 0) {
+    message.warning('请先勾选要调试的接口')
+    return
+  }
+  if (!(await ensureFreshToken())) return
+  batchDebugging.value = true
+  try {
+    const res: any = await debugApi.batchDebug({
+      asset_ids: selectedAssetIds.value,
+      variables: envVariables.value,
+    })
+    const data = res.data ?? res
+    batchResult.value = data
+    batchResultVisible.value = true
+    ;(data.results || []).forEach((r: any) => {
+      if (r.asset_id) assetDebugStatus.value[r.asset_id] = { status: r.status === 'success' ? 'success' : 'failed', error: r.error }
+    })
+    const passed = data.passed ?? 0
+    const failed = data.failed ?? 0
+    if (failed === 0) {
+      message.success(`批量调试完成: 全部通过 (${passed}/${data.total})`)
+    } else {
+      message.warning(`批量调试完成: ${passed} 通过, ${failed} 失败`)
+    }
+  } catch (e: any) {
+    message.error('批量调试失败: ' + e.message)
+  } finally {
+    batchDebugging.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="api-asset-page">
+    <a-layout class="layout-container">
+      <!-- 左侧侧边栏 -->
+      <a-layout-sider
+        v-model:collapsed="collapsed"
+        theme="light"
+        width="240"
+        class="project-sider"
+        :trigger="null"
+      >
+        <!-- Tab 切换 -->
+        <div class="sider-tabs" v-if="!collapsed">
+          <div
+            class="sider-tab"
+            :class="{ active: sidebarMode === 'project' }"
+            @click="sidebarMode = 'project'"
+          >
+            <ProjectOutlined /> 按项目
+          </div>
+          <div
+            class="sider-tab"
+            :class="{ active: sidebarMode === 'module' }"
+            @click="sidebarMode = 'module'"
+          >
+            <ApartmentOutlined /> 按模块
+          </div>
+        </div>
+        <div class="sider-tabs-collapsed" v-else @click="collapsed = false">
+          <ProjectOutlined v-if="sidebarMode === 'project'" />
+          <ApartmentOutlined v-else />
+        </div>
+
+        <!-- 按项目模式的列表 -->
+        <template v-if="sidebarMode === 'project'">
+          <a-menu v-model:selectedKeys="selectedProjectKeys" mode="inline" class="project-menu">
+            <a-menu-item key="all">
+              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
+              <span class="module-item-content"><span>全部接口资产</span><span class="asset-count">{{ assetCounts.total ?? 0 }}</span></span>
+            </a-menu-item>
+            <a-menu-item key="none">
+              <template #icon><GlobalOutlined style="color: #faad14" /></template>
+              <span class="module-item-content"><span>未归类 (空项目)</span><span class="asset-count">{{ assetCounts.by_project['none'] || 0 }}</span></span>
+            </a-menu-item>
+            <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div class="menu-label">所属项目</div>
+            <a-menu-item v-for="p in projects" :key="p.id">
+              <template #icon><FolderOutlined style="color: #52c41a" /></template>
+              <span class="module-item-content"><span>{{ p.name }}</span><span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span></span>
+            </a-menu-item>
+          </a-menu>
+        </template>
+
+        <!-- 按模块模式的列表 -->
+        <template v-else>
+          <a-menu v-model:selectedKeys="selectedModuleKeys" mode="inline" class="project-menu">
+            <a-menu-item key="module-all">
+              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
+              <span class="module-item-content"><span>全部模块</span><span class="asset-count">{{ assetCounts.total ?? 0 }}</span></span>
+            </a-menu-item>
+            <a-menu-item key="module-none">
+              <template #icon><InboxOutlined style="color: #faad14" /></template>
+              <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_module['none'] || 0 }}</span></span>
+            </a-menu-item>
+            <a-divider v-if="allModules.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div v-if="allModules.length > 0" class="menu-label">所有模块</div>
+            <a-menu-item v-for="m in allModules" :key="m.id" class="module-menu-item">
+              <template #icon><FolderOutlined style="color: #722ed1" /></template>
+              <div class="module-item-content">
+                <span class="module-name-stack">
+                  <span class="module-name">{{ m.name }}</span>
+                  <!-- 不同项目下可能有同名模块,靠这行小字区分开,不是真的重复——单行拼在名字
+                  后面在名字长的时候会被省略号截掉整个看不见,换成模块名下面单独一行 -->
+                  <span v-if="m.project_id" class="module-project-tag">{{ getProjectName(m.project_id) }}</span>
+                  <span v-else class="module-project-tag module-project-tag--global">全局</span>
+                </span>
+                <span class="asset-count">{{ assetCounts.by_module[m.id] || 0 }}</span>
+                <a-button
+                  type="text"
+                  size="small"
+                  class="edit-icon"
+                  @click.stop="handleEditModule(m)"
+                >
+                  <template #icon><span style="font-size: 12px">✎</span></template>
+                </a-button>
+                <a-button
+                  type="text"
+                  size="small"
+                  danger
+                  class="delete-icon"
+                  @click.stop="handleDeleteModule(m)"
+                >
+                  <DeleteOutlined />
+                </a-button>
+              </div>
+            </a-menu-item>
+            <a-empty v-if="allModules.length === 0" :image-size="40" description="暂无模块" style="margin: 16px 0" />
+          </a-menu>
+        </template>
+
+        <!-- 折叠按钮 -->
+        <div class="sider-footer" @click="collapsed = !collapsed">
+          <MenuUnfoldOutlined v-if="collapsed" />
+          <MenuFoldOutlined v-else />
+        </div>
+      </a-layout-sider>
+
+      <!-- 右侧内容 -->
+      <a-layout-content class="main-content">
+        <div class="content-header">
+          <div class="header-left">
+            <h2>{{ headerTitle() }}</h2>
+            <div class="mode-indicator">
+              <a-tag :color="sidebarMode === 'project' ? 'blue' : 'purple'">
+                {{ sidebarMode === 'project' ? '📁 按项目筛选' : '📂 按模块筛选' }}
+              </a-tag>
+              <p class="header-desc">展示当前筛选条件下的所有接口资产</p>
+            </div>
+          </div>
+          <div class="header-right" style="display: flex; align-items: center; gap: 12px">
+            <EnvironmentSelector
+              v-model="selectedEnvId"
+              size="middle"
+              width="200px"
+              @change="handleEnvChange"
+            />
+            <a-checkbox v-model:checked="regenerateTokenBeforeRun">执行前重新生成Token</a-checkbox>
+            <a-button
+              :disabled="selectedAssetIds.length === 0"
+              :loading="batchDebugging"
+              @click="handleBatchDebug"
+            >
+              <ThunderboltOutlined /> 批量调试 ({{ selectedAssetIds.length }})
+            </a-button>
+            <a-button type="primary" @click="handleCreateAsset" v-if="userStore.hasPermission('api:asset:edit')">
+              <PlusOutlined /> 新建接口
+            </a-button>
+            <a-button type="primary" @click="handleCreateModule" v-if="userStore.hasPermission('api:module:edit')">
+              <PlusOutlined /> 新建模块
+            </a-button>
+          </div>
+        </div>
+
+        <!-- 过滤器 - 动态互换 -->
+        <a-card class="filter-card">
+          <a-row :gutter="16" align="middle">
+            <!-- 按项目模式：右侧显示模块筛选 -->
+            <template v-if="sidebarMode === 'project'">
+              <a-col :span="6">
+                <a-select v-model:value="filterModuleId" placeholder="按模块筛选" style="width: 100%" allow-clear>
+                  <a-select-option v-for="m in modules" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
+                </a-select>
+              </a-col>
+            </template>
+            <!-- 按模块模式：右侧显示项目筛选 -->
+            <template v-else>
+              <a-col :span="6">
+                <a-select v-model:value="filterProjectId" placeholder="按项目筛选" style="width: 100%" allow-clear>
+                  <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+                </a-select>
+              </a-col>
+            </template>
+
+            <!-- 公共过滤项 -->
+            <a-col :span="5">
+              <a-select v-model:value="activeProtocol" placeholder="协议类型" style="width: 100%" allow-clear>
+                <a-select-option value="http">HTTP</a-select-option>
+                <a-select-option value="mqtt">MQTT</a-select-option>
+                <a-select-option value="websocket">WebSocket</a-select-option>
+              </a-select>
+            </a-col>
+            <a-col :span="9">
+              <a-input v-model:value="searchText" placeholder="搜索接口名称..." @pressEnter="handleSearch">
+                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
+              </a-input>
+            </a-col>
+            <a-col :span="4">
+              <a-button block @click="loadAssets">刷新</a-button>
+            </a-col>
+          </a-row>
+          <a-row :gutter="16" align="middle" style="margin-top: 12px">
+            <a-col :span="10">
+              <a-select
+                v-model:value="tagFilter"
+                mode="tags"
+                placeholder="按标签筛选(需包含全部选中标签)"
+                style="width: 100%"
+                @change="loadAssets"
+              />
+            </a-col>
+          </a-row>
+        </a-card>
+
+        <!-- 资产表 -->
+        <a-card class="asset-card">
+          <div class="case-type-legend">
+            <span>用例类型:</span>
+            <a-tag v-for="(label, key) in caseTypeLabel" :key="key" :color="caseTypeColor[key]">{{ label }}</a-tag>
+            <a-tooltip title="接口名称保持不变;同一个接口下如果有多条正向/反向/边界/异常用例分别采纳,靠“用例名称”“用例类型”区分。想标记冒烟用例等自定义分类,用上面的“标签”筛选即可,不用等这里的类型。">
+              <InfoCircleOutlined style="color: #8c8c8c; cursor: help" />
+            </a-tooltip>
+          </div>
+          <a-table
+            :columns="computedAssetColumns"
+            @resizeColumn="handleResizeAssetColumn"
+            :scroll="{ x: 1600 }"
+            :data-source="assets"
+            :loading="loadingAssets"
+            row-key="id"
+            size="middle"
+            :row-selection="rowSelection"
+            :pagination="{ pageSize: 10, showTotal: (total: number) => `共 ${total} 条` }"
+          >
+            <template #bodyCell="{ column, record, index }">
+              <template v-if="column.key === 'index'">
+                {{ String(index + 1).padStart(3, '0') }}
+              </template>
+              <template v-if="column.key === 'id'">
+                <a-typography-text copyable :content="record.id" style="font-family: monospace; font-size: 11px">
+                  {{ record.id.substring(0, 8) }}
+                </a-typography-text>
+              </template>
+              <template v-if="column.key === 'case_name'">
+                <span v-if="record.case_name">{{ record.case_name }}</span>
+                <span v-else style="color: #8c8c8c">-</span>
+              </template>
+              <template v-if="column.key === 'case_type'">
+                <a-tag v-if="record.case_type" :color="caseTypeColor[record.case_type]">{{ caseTypeLabel[record.case_type] || record.case_type }}</a-tag>
+                <span v-else style="color: #8c8c8c">-</span>
+              </template>
+              <template v-if="column.key === 'debug_status'">
+                <a-tooltip v-if="assetDebugStatus[record.id]?.status === 'failed' && assetDebugStatus[record.id]?.error" :title="assetDebugStatus[record.id]?.error">
+                  <a-tag color="error">❌ 失败</a-tag>
+                </a-tooltip>
+                <a-tag v-else-if="assetDebugStatus[record.id]?.status === 'failed'" color="error">❌ 失败</a-tag>
+                <a-tag v-else-if="assetDebugStatus[record.id]?.status === 'success'" color="success">✅ 通过</a-tag>
+                <span v-else style="color: #8c8c8c">未调试</span>
+              </template>
+              <template v-if="column.key === 'protocol'">
+                <a-tag :color="record.protocol_type === 'http' ? 'blue' : 'green'">{{ record.protocol_type.toUpperCase() }}</a-tag>
+              </template>
+              <template v-if="column.key === 'request'">
+                <!-- HTTP -->
+                <div v-if="record.protocol_type === 'http' && record.config && record.config.method">
+                  <a-tag :color="record.config.method === 'GET' ? 'success' : record.config.method === 'POST' ? 'processing' : 'warning'" size="small">
+                    {{ record.config.method }}
+                  </a-tag>
+                  <span style="font-family: monospace; font-size: 12px; margin-left: 4px; word-break: break-all" :title="record.config.url">
+                    {{ record.config.url || '-' }}
+                  </span>
+                </div>
+                <!-- MQTT -->
+                <div v-else-if="record.protocol_type === 'mqtt' && record.config" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; row-gap: 4px;">
+                  <a-tag color="cyan" size="small" style="margin: 0; flex-shrink: 0;">📡 {{ record.config.broker || '-' }}</a-tag>
+                  <span v-if="record.config.pub_topic" style="white-space: nowrap; display: inline-flex; align-items: center; gap: 2px;">
+                    <span style="font-family: monospace; font-size: 11px; color: #faad14; font-weight: bold;">↑</span>
+                    <a-tooltip :title="record.config.pub_topic" placement="top">
+                      <span style="font-family: monospace; font-size: 11px; color: #faad14; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
+                        {{ record.config.pub_topic }}
+                      </span>
+                    </a-tooltip>
+                  </span>
+                  <span v-if="record.config.sub_topic" style="white-space: nowrap; display: inline-flex; align-items: center; gap: 2px;">
+                    <span style="font-family: monospace; font-size: 11px; color: #52c41a; font-weight: bold;">↓</span>
+                    <a-tooltip :title="record.config.sub_topic" placement="top">
+                      <span style="font-family: monospace; font-size: 11px; color: #52c41a; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
+                        {{ record.config.sub_topic }}
+                      </span>
+                    </a-tooltip>
+                  </span>
+                </div>
+                <div v-else>-</div>
+              </template>
+              <template v-if="column.key === 'module'">
+                {{ getModuleNameByAsset(record) }}
+              </template>
+              <template v-if="column.key === 'tags'">
+                <a-tag v-for="t in (record.tags || [])" :key="t" color="purple">{{ t }}</a-tag>
+                <span v-if="!record.tags?.length" style="color: #8c8c8c">-</span>
+              </template>
+              <template v-if="column.key === 'created_by'">
+                <span v-if="record.created_by">{{ record.created_by.username }}</span>
+                <span v-else>-</span>
+              </template>
+              <template v-if="column.key === 'created_at'">
+                {{ formatDate(record.created_at) }}
+              </template>
+              <template v-if="column.key === 'updated_by'">
+                <span v-if="record.updated_by">{{ record.updated_by.username }}</span>
+                <span v-else>-</span>
+              </template>
+              <template v-if="column.key === 'updated_at'">
+                {{ formatDate(record.updated_at) }}
+              </template>
+              <template v-if="column.key === 'action'">
+                <a-space>
+                  <a-button type="link" size="small" @click="handleDebugAsset(record)"><BugOutlined /> 调试</a-button>
+                  <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-button>
+                  <a-button type="link" size="small" @click="handleEditAsset(record)">编辑</a-button>
+                  <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
+                </a-space>
+              </template>
+            </template>
+          </a-table>
+        </a-card>
+      </a-layout-content>
+    </a-layout>
+
+    <a-modal v-model:open="moduleModalVisible" :title="isCreatingModule ? '新建模块' : '编辑模块'" @ok="handleSaveModule">
+      <a-form layout="vertical">
+        <a-form-item label="模块名称" required>
+          <a-input v-model:value="moduleForm.name" placeholder="请输入模块名称" />
+        </a-form-item>
+        <a-form-item label="上级模块">
+          <a-select v-model:value="moduleForm.parent_id" placeholder="可选父级模块" allow-clear>
+            <a-select-option v-for="m in (sidebarMode === 'project' ? modules : allModules)" :key="m.id" :value="m.id">
+              {{ m.name }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 批量调试结果 -->
+    <a-modal v-model:open="batchResultVisible" title="批量调试结果" width="720px" :footer="null">
+      <div style="margin-bottom: 16px; display: flex; gap: 16px">
+        <a-statistic title="总计" :value="batchResult.total" />
+        <a-statistic title="通过" :value="batchResult.passed" :value-style="{ color: '#52c41a' }" />
+        <a-statistic title="失败" :value="batchResult.failed" :value-style="{ color: '#ff4d4f' }" />
+      </div>
+      <a-table
+        :columns="[
+          { title: '接口名称', dataIndex: 'asset_name', key: 'name', ellipsis: true },
+          { title: '用例名称', dataIndex: 'case_name', key: 'case_name', ellipsis: true },
+          { title: '状态', key: 'status', width: 100 },
+          { title: '状态码', dataIndex: 'status_code', key: 'code', width: 80 },
+          { title: '耗时', key: 'time', width: 100 },
+          { title: '错误信息', dataIndex: 'error', key: 'error', ellipsis: true },
+        ]"
+        :data-source="batchResult.results"
+        row-key="asset_id"
+        size="small"
+        :scroll="{ y: 400, x: 'max-content' }"
+        :pagination="false"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'status'">
+            <a-tag :color="record.status === 'success' ? 'success' : 'error'">
+              {{ record.status === 'success' ? '✅ 通过' : '❌ 失败' }}
+            </a-tag>
+          </template>
+          <template v-if="column.key === 'time'">
+            {{ record.duration_ms }}ms
+          </template>
+        </template>
+      </a-table>
+    </a-modal>
+
+    <!-- 编辑资产抽屉 -->
+    <a-drawer
+      v-model:open="editDrawerVisible"
+      :title="'编辑接口: ' + (editingAsset?.name || '')"
+      placement="right"
+      :width="720"
+      :maskClosable="false"
+      @close="editDrawerVisible = false"
+    >
+      <a-form layout="vertical">
+        <a-row :gutter="16">
+          <a-col :span="8">
+            <a-form-item label="接口名称" required>
+              <a-input v-model:value="assetForm.name" placeholder="如：登录接口" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="8">
+            <a-form-item label="所属项目">
+              <a-select v-model:value="assetForm.project_id" placeholder="不选则为全局接口" allow-clear>
+                <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="8">
+            <a-form-item label="所属模块">
+              <a-tree-select
+                v-model:value="assetForm.module_id"
+                :tree-data="allModules"
+                :field-names="{ label: 'name', value: 'id', children: 'children' }"
+                placeholder="选择所属模块"
+                allow-clear
+                tree-default-expand-all
+              />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <a-row :gutter="16">
+          <a-col :span="8">
+            <a-form-item label="用例名称" help="区分同一个接口下的多条用例(正向/反向/边界/异常等),不影响接口名称本身">
+              <a-input v-model:value="assetForm.case_name" placeholder="如：反向-nickname参数类型错误" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="16">
+            <a-form-item label="用例描述">
+              <a-input v-model:value="assetForm.case_description" placeholder="补充说明这条用例测的是什么场景" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
+          <a-select v-model:value="assetForm.tags" mode="tags" placeholder="输入后回车添加标签" style="width: 100%" />
+        </a-form-item>
+
+        <a-row :gutter="16">
+          <a-col :span="6">
+            <a-form-item label="协议">
+              <a-select v-model:value="assetForm.protocol_type">
+                <a-select-option value="http">HTTP</a-select-option>
+                <a-select-option value="mqtt" disabled>MQTT (暂未支持)</a-select-option>
+                <a-select-option value="websocket" disabled>WebSocket</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="4" v-if="assetForm.protocol_type === 'http'">
+            <a-form-item label="Method">
+              <a-select v-model:value="assetForm.method">
+                <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">{{ m }}</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="14" v-if="assetForm.protocol_type === 'http'">
+            <a-form-item label="URL">
+              <a-input v-model:value="assetForm.url" placeholder="https://api.example.com/endpoint">
+                <template #suffix>
+                  <a-checkbox v-model:checked="assetForm.verify_ssl">SSL 校验</a-checkbox>
+                </template>
+              </a-input>
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <!-- 请求配置 Tabs -->
+        <a-tabs size="small" v-if="assetForm.protocol_type === 'http'">
+          <a-tab-pane key="headers" tab="Headers">
+            <div v-for="(p, i) in assetForm.headers" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+              <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+              <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+              <a-button type="text" danger size="small" @click="assetForm.headers.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button size="small" @click="assetForm.headers.push({ key: '', value: '' })"><PlusOutlined /> 添加 Header</a-button>
+          </a-tab-pane>
+
+          <a-tab-pane key="params" tab="Query Params">
+            <div v-for="(p, i) in assetForm.params" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+              <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+              <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+              <a-button type="text" danger size="small" @click="assetForm.params.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button size="small" @click="assetForm.params.push({ key: '', value: '' })"><PlusOutlined /> 添加 Param</a-button>
+          </a-tab-pane>
+
+          <a-tab-pane key="body" tab="Body">
+            <a-radio-group v-model:value="assetForm.body_type" size="small" style="margin-bottom: 8px">
+              <a-radio-button value="none">none</a-radio-button>
+              <a-radio-button value="form">form-data</a-radio-button>
+              <a-radio-button value="multipart">文件上传</a-radio-button>
+              <a-radio-button value="json">JSON</a-radio-button>
+              <a-radio-button value="raw">Raw</a-radio-button>
+            </a-radio-group>
+
+            <a-textarea
+              v-if="assetForm.body_type === 'json' || assetForm.body_type === 'raw'"
+              v-model:value="assetForm.body"
+              placeholder="请求体内容"
+              :rows="4"
+              style="font-family: monospace; font-size: 12px"
+            />
+
+            <div v-if="assetForm.body_type === 'form'" class="kv-editor" style="margin-top: 8px">
+              <div v-for="(p, i) in assetForm.body_form" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+                <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+                <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+                <a-button type="text" danger size="small" @click="assetForm.body_form.splice(i, 1)"><DeleteOutlined /></a-button>
+              </div>
+              <a-button size="small" @click="assetForm.body_form.push({ key: '', value: '' })"><PlusOutlined /> 添加表单项</a-button>
+            </div>
+
+            <template v-if="assetForm.body_type === 'multipart'">
+              <div style="font-size: 12px; color: #8c8c8c; margin-top: 8px">文本字段</div>
+              <div class="kv-editor" style="margin-top: 4px">
+                <div v-for="(p, i) in assetForm.body_form" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+                  <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+                  <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+                  <a-button type="text" danger size="small" @click="assetForm.body_form.splice(i, 1)"><DeleteOutlined /></a-button>
+                </div>
+                <a-button size="small" @click="assetForm.body_form.push({ key: '', value: '' })"><PlusOutlined /> 添加表单项</a-button>
+              </div>
+              <div style="font-size: 12px; color: #8c8c8c; margin-top: 12px">文件字段</div>
+              <div class="kv-editor" style="margin-top: 4px">
+                <div v-for="(f, i) in assetForm.body_files" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                  <a-input v-model:value="f.key" placeholder="字段名,如 file" size="small" style="width: 140px" />
+                  <a-upload :show-upload-list="false" :before-upload="(file: File) => handleUploadBodyFile(f, file)">
+                    <a-button size="small" :loading="f.uploading"><UploadOutlined /> {{ f.filename || '选择文件' }}</a-button>
+                  </a-upload>
+                  <a-button type="text" danger size="small" @click="assetForm.body_files.splice(i, 1)"><DeleteOutlined /></a-button>
+                </div>
+                <a-button size="small" @click="assetForm.body_files.push({ key: '' })"><PlusOutlined /> 添加文件字段</a-button>
+              </div>
+            </template>
+          </a-tab-pane>
+
+          <a-tab-pane key="pre-script" tab="前置脚本">
+            <a-textarea v-model:value="assetForm.pre_script" :rows="8" placeholder="# 例如：生成时间戳\nimport time\nvariables['timestamp'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
+          </a-tab-pane>
+
+          <a-tab-pane key="assertions" tab="断言">
+            <div class="kv-editor">
+              <div v-for="(a, i) in assetForm.assertions" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                <a-checkbox v-model:checked="a.enabled" />
+                <a-input v-model:value="a.field" placeholder="字段 (status_code)" size="small" style="width:35%" />
+                <a-select v-model:value="a.operator" size="small" style="width:100px">
+                  <a-select-option value="eq">等于</a-select-option>
+                  <a-select-option value="ne">不等于</a-select-option>
+                  <a-select-option value="contains">包含</a-select-option>
+                  <a-select-option value="not_contains">不包含</a-select-option>
+                  <a-select-option value="gt">大于</a-select-option>
+                  <a-select-option value="lt">小于</a-select-option>
+                </a-select>
+                <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+                <a-button type="text" danger size="small" @click="assetForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
+              </div>
+              <a-button size="small" @click="assetForm.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
+            </div>
+          </a-tab-pane>
+
+          <a-tab-pane key="extractors" tab="变量提取">
+            <div class="kv-editor">
+              <div v-for="(e, i) in assetForm.extractors" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                <a-checkbox v-model:checked="e.enabled" />
+                <a-input v-model:value="e.name" placeholder="变量名" size="small" style="width:25%" />
+                <a-select v-model:value="e.type" size="small" style="width:100px">
+                  <a-select-option value="jsonpath">JSONPath</a-select-option>
+                  <a-select-option value="regex">正则</a-select-option>
+                  <a-select-option value="header">Header</a-select-option>
+                </a-select>
+                <a-input v-model:value="e.expression" placeholder="提取表达式 ($.data.token)" size="small" style="flex:1" />
+                <a-button type="text" danger size="small" @click="assetForm.extractors.splice(i, 1)"><DeleteOutlined /></a-button>
+              </div>
+              <a-button size="small" @click="assetForm.extractors.push({ name: '', source: 'body', expression: '', type: 'jsonpath', enabled: true })"><PlusOutlined /> 添加提取规则</a-button>
+            </div>
+          </a-tab-pane>
+
+          <a-tab-pane key="post-script" tab="后置脚本">
+            <a-textarea v-model:value="assetForm.post_script" :rows="8" placeholder="# 例如：处理响应数据\nprint(response)" style="font-family: monospace; font-size: 12px" />
+          </a-tab-pane>
+        </a-tabs>
+
+        <!-- MQTT 配置 -->
+        <template v-if="assetForm.protocol_type === 'mqtt'">
+          <a-divider>📡 MQTT Broker 连接</a-divider>
+          <a-row :gutter="12">
+            <a-col :span="16">
+              <a-form-item label="Broker 地址">
+                <a-input v-model:value="assetForm.mqtt_broker" placeholder="mqtt://host:1883 或 mqtts://host:8883" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="Client ID">
+                <a-input v-model:value="assetForm.mqtt_client_id" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="用户名">
+                <a-input v-model:value="assetForm.mqtt_username" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="密码">
+                <a-input-password v-model:value="assetForm.mqtt_password" size="small" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+
+          <!-- TLS/mTLS 证书配置（折叠区域） -->
+          <a-collapse ghost style="margin-top: 4px; margin-bottom: 12px">
+            <a-collapse-panel key="tls" style="padding: 0">
+              <template #header>
+                <span style="font-size: 12px; color: #8c8c8c">🔒 TLS / mTLS 证书配置</span>
+              </template>
+              <a-row :gutter="12" style="margin-top: 4px">
+                <a-col :span="8">
+                  <a-form-item label="CA 根证书" style="margin-bottom: 8px">
+                    <a-select v-model:value="assetForm.mqtt_ca_cert_id" allow-clear placeholder="选择 CA 证书" size="small">
+                      <a-select-option v-for="c in caCerts" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                    </a-select>
+                  </a-form-item>
+                </a-col>
+                <a-col :span="8">
+                  <a-form-item label="客户端证书" style="margin-bottom: 8px">
+                    <a-select v-model:value="assetForm.mqtt_client_cert_id" allow-clear placeholder="选择客户端证书（mTLS）" size="small">
+                      <a-select-option v-for="c in clientCerts" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                    </a-select>
+                  </a-form-item>
+                </a-col>
+                <a-col :span="8">
+                  <a-form-item label="客户端私钥" style="margin-bottom: 8px">
+                    <a-select v-model:value="assetForm.mqtt_client_key_id" allow-clear placeholder="选择客户端私钥（mTLS）" size="small">
+                      <a-select-option v-for="c in clientKeys" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                    </a-select>
+                  </a-form-item>
+                </a-col>
+                <a-col :span="24">
+                  <a-form-item style="margin-bottom: 8px">
+                    <a-checkbox v-model:checked="assetForm.mqtt_tls_insecure">忽略证书校验（Insecure TLS）</a-checkbox>
+                  </a-form-item>
+                </a-col>
+              </a-row>
+            </a-collapse-panel>
+          </a-collapse>
+
+          <a-divider>⬆️ 发布配置 (Publish)</a-divider>
+          <a-row :gutter="12">
+            <a-col :span="16">
+              <a-form-item label="发布 Topic">
+                <a-input v-model:value="assetForm.mqtt_pub_topic" placeholder="device/cmd/control（支持 {{变量}}）" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="4">
+              <a-form-item label="QoS">
+                <a-select v-model:value="assetForm.mqtt_pub_qos" size="small">
+                  <a-select-option :value="0">0</a-select-option>
+                  <a-select-option :value="1">1</a-select-option>
+                  <a-select-option :value="2">2</a-select-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="4">
+              <a-form-item label="Retain">
+                <a-switch v-model:checked="assetForm.mqtt_pub_retain" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="24">
+              <a-form-item label="Payload">
+                <a-textarea v-model:value="assetForm.mqtt_pub_payload" :rows="4" placeholder='{"key": "value"}' style="font-family: monospace; font-size: 12px" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-divider>⬇️ 订阅配置 (Subscribe)</a-divider>
+          <a-row :gutter="12">
+            <a-col :span="16">
+              <a-form-item label="订阅 Topic">
+                <a-input v-model:value="assetForm.mqtt_sub_topic" placeholder="device/+/status（支持 {{变量}}）" size="small" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="QoS">
+                <a-select v-model:value="assetForm.mqtt_sub_qos" size="small">
+                  <a-select-option :value="0">0</a-select-option>
+                  <a-select-option :value="1">1</a-select-option>
+                  <a-select-option :value="2">2</a-select-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-divider>🔧 脚本 & 断言</a-divider>
+          <a-tabs size="small">
+            <a-tab-pane key="pre-script" tab="前置脚本">
+              <a-textarea v-model:value="assetForm.pre_script" :rows="6" placeholder="# 例如：生成时间戳&#10;import time&#10;variables['ts'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
+            </a-tab-pane>
+            <a-tab-pane key="assertions" tab="断言">
+              <div class="kv-editor">
+                <div v-for="(a, i) in assetForm.assertions" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                  <a-checkbox v-model:checked="a.enabled" />
+                  <a-input v-model:value="a.field" placeholder="字段" size="small" style="width:35%" />
+                  <a-select v-model:value="a.operator" size="small" style="width:100px">
+                    <a-select-option value="eq">等于</a-select-option>
+                    <a-select-option value="contains">包含</a-select-option>
+                  </a-select>
+                  <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+                  <a-button type="text" danger size="small" @click="assetForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
+                </div>
+                <a-button size="small" @click="assetForm.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
+              </div>
+            </a-tab-pane>
+            <a-tab-pane key="extractors" tab="变量提取">
+              <div class="kv-editor">
+                <div v-for="(e, i) in assetForm.extractors" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                  <a-checkbox v-model:checked="e.enabled" />
+                  <a-input v-model:value="e.name" placeholder="变量名" size="small" style="width:25%" />
+                  <a-select v-model:value="e.type" size="small" style="width:100px">
+                    <a-select-option value="jsonpath">JSONPath</a-select-option>
+                    <a-select-option value="regex">正则</a-select-option>
+                  </a-select>
+                  <a-input v-model:value="e.expression" placeholder="提取表达式" size="small" style="flex:1" />
+                  <a-button type="text" danger size="small" @click="assetForm.extractors.splice(i, 1)"><DeleteOutlined /></a-button>
+                </div>
+                <a-button size="small" @click="assetForm.extractors.push({ name: '', source: 'body', expression: '', type: 'jsonpath', enabled: true })"><PlusOutlined /> 添加提取规则</a-button>
+              </div>
+            </a-tab-pane>
+            <a-tab-pane key="post-script" tab="后置脚本">
+              <a-textarea v-model:value="assetForm.post_script" :rows="6" placeholder="# 例如：打印提取结果&#10;print(variables)" style="font-family: monospace; font-size: 12px" />
+            </a-tab-pane>
+          </a-tabs>
+        </template>
+      </a-form>
+      <template #footer>
+        <div style="text-align: right">
+          <a-button style="margin-right: 8px" @click="editDrawerVisible = false">取消</a-button>
+          <a-button type="primary" :loading="editingSaving" @click="handleSaveAsset">保存</a-button>
+        </div>
+      </template>
+    </a-drawer>
+
+    <!-- 资产调试抽屉 -->
+    <a-drawer
+      v-model:open="debugDrawerVisible"
+      :title="'调试: ' + (debugAsset?.name || '') + (debugAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
+      placement="right"
+      :width="720"
+      :destroyOnClose="true"
+    >
+      <!-- 发送 / 保存 按钮行 -->
+      <div style="display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap">
+        <!-- HTTP 请求行 -->
+        <template v-if="debugAsset?.protocol_type !== 'mqtt'">
+          <a-select v-model:value="debugConfig.method" style="width: 120px">
+            <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">{{ m }}</a-select-option>
+          </a-select>
+          <a-input v-model:value="debugConfig.url" placeholder="请求 URL" style="flex: 1">
+            <template #suffix>
+              <a-checkbox v-model:checked="debugConfig.verify_ssl">SSL 校验</a-checkbox>
+            </template>
+          </a-input>
+        </template>
+        <!-- MQTT 步骤类型选择 -->
+        <template v-else>
+          <a-select v-model:value="debugConfig.mqtt_step_type" style="width: 180px">
+            <a-select-option value="mqtt_publish">📤 仅发布 (Publish)</a-select-option>
+            <a-select-option value="mqtt_subscribe">📥 仅订阅 (Subscribe)</a-select-option>
+            <a-select-option value="mqtt_pub_sub">🔄 发布+订阅 (Pub & Sub)</a-select-option>
+          </a-select>
+          <span style="flex:1; font-family:monospace; font-size:12px; line-height:32px; color:#8c8c8c; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
+            {{ debugConfig.mqtt_broker }}
+          </span>
+        </template>
+        <a-button type="primary" :loading="debugSending" @click="handleSendDebug">
+          <SendOutlined /> {{ debugAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
+        </a-button>
+        <a-button type="default" :loading="debugSaving" @click="handleSaveDebugConfig" style="color: #52c41a; border-color: #52c41a">
+          <SaveOutlined /> 保存调试参数
+        </a-button>
+        <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="white-space: nowrap">执行前重新生成Token</a-checkbox>
+      </div>
+
+      <!-- MQTT 调试配置 -->
+      <template v-if="debugAsset?.protocol_type === 'mqtt'">
+        <a-tabs size="small" style="margin-bottom: 16px">
+          <a-tab-pane key="connection" tab="连接">
+            <a-row :gutter="12">
+              <a-col :span="16">
+                <a-form-item label="Broker" size="small">
+                  <a-input v-model:value="debugConfig.mqtt_broker" size="small" placeholder="mqtt://host:1883" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="Client ID" size="small">
+                  <a-input v-model:value="debugConfig.mqtt_client_id" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="12">
+                <a-form-item label="用户名" size="small">
+                  <a-input v-model:value="debugConfig.mqtt_username" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="12">
+                <a-form-item label="密码" size="small">
+                  <a-input-password v-model:value="debugConfig.mqtt_password" size="small" />
+                </a-form-item>
+              </a-col>
+            </a-row>
+            <!-- TLS/mTLS 证书配置（折叠区域） -->
+            <a-collapse ghost style="margin-top: 4px">
+              <a-collapse-panel key="tls" style="padding: 0">
+                <template #header>
+                  <span style="font-size: 11px; color: #8c8c8c">🔒 TLS / mTLS 证书配置</span>
+                </template>
+                <a-row :gutter="12">
+                  <a-col :span="8">
+                    <a-form-item label="CA 根证书" size="small" style="margin-bottom: 4px">
+                      <a-select v-model:value="debugConfig.mqtt_ca_cert_id" allow-clear placeholder="选择 CA" size="small">
+                        <a-select-option v-for="c in caCerts" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="8">
+                    <a-form-item label="客户端证书" size="small" style="margin-bottom: 4px">
+                      <a-select v-model:value="debugConfig.mqtt_client_cert_id" allow-clear placeholder="选择客户端证书" size="small">
+                        <a-select-option v-for="c in clientCerts" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="8">
+                    <a-form-item label="客户端私钥" size="small" style="margin-bottom: 4px">
+                      <a-select v-model:value="debugConfig.mqtt_client_key_id" allow-clear placeholder="选择客户端私钥" size="small">
+                        <a-select-option v-for="c in clientKeys" :key="c.id" :value="c.id">{{ c.name }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="24">
+                    <a-form-item size="small" style="margin-bottom: 4px">
+                      <a-checkbox v-model:checked="debugConfig.mqtt_tls_insecure">忽略证书校验（Insecure TLS）</a-checkbox>
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+              </a-collapse-panel>
+            </a-collapse>
+          </a-tab-pane>
+          <a-tab-pane key="publish" tab="发布 (Publish)" v-if="['mqtt_publish', 'mqtt_pub_sub'].includes(debugConfig.mqtt_step_type)">
+            <a-row :gutter="12">
+              <a-col :span="18">
+                <a-form-item label="Topic" size="small">
+                  <a-input v-model:value="debugConfig.mqtt_pub_topic" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="4">
+                <a-form-item label="QoS" size="small">
+                  <a-select v-model:value="debugConfig.mqtt_pub_qos" size="small">
+                    <a-select-option :value="0">0</a-select-option>
+                    <a-select-option :value="1">1</a-select-option>
+                    <a-select-option :value="2">2</a-select-option>
+                  </a-select>
+                </a-form-item>
+              </a-col>
+              <a-col :span="2">
+                <a-form-item label="Retain" size="small">
+                  <a-switch v-model:checked="debugConfig.mqtt_pub_retain" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="24">
+                <a-form-item label="Payload" size="small">
+                  <a-textarea v-model:value="debugConfig.mqtt_pub_payload" :rows="5" style="font-family:monospace;font-size:12px" />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </a-tab-pane>
+          <a-tab-pane key="subscribe" tab="订阅 (Subscribe)" v-if="['mqtt_subscribe', 'mqtt_pub_sub'].includes(debugConfig.mqtt_step_type)">
+            <a-row :gutter="12">
+              <a-col :span="debugConfig.mqtt_step_type === 'mqtt_pub_sub' ? 12 : 18">
+                <a-form-item label="Topic" size="small">
+                  <a-input v-model:value="debugConfig.mqtt_sub_topic" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="6">
+                <a-form-item label="QoS" size="small">
+                  <a-select v-model:value="debugConfig.mqtt_sub_qos" size="small">
+                    <a-select-option :value="0">0</a-select-option>
+                    <a-select-option :value="1">1</a-select-option>
+                    <a-select-option :value="2">2</a-select-option>
+                  </a-select>
+                </a-form-item>
+              </a-col>
+              <a-col :span="6" v-if="debugConfig.mqtt_step_type === 'mqtt_pub_sub'">
+                <a-form-item label="超时时间(秒)" size="small">
+                  <a-input-number v-model:value="debugConfig.mqtt_timeout_seconds" :min="1" size="small" style="width: 100%" />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </a-tab-pane>
+          <a-tab-pane key="pre-script" tab="前置脚本">
+            <a-textarea v-model:value="debugConfig.pre_script" :rows="6" style="font-family:monospace;font-size:12px" placeholder="# import time&#10;variables['ts'] = str(int(time.time()))" />
+          </a-tab-pane>
+          <a-tab-pane key="post-script" tab="后置脚本">
+            <a-textarea v-model:value="debugConfig.post_script" :rows="6" style="font-family:monospace;font-size:12px" placeholder="# print(response)" />
+          </a-tab-pane>
+        </a-tabs>
+      </template>
+
+      <!-- HTTP 请求配置 -->
+      <a-tabs v-else size="small" style="margin-bottom: 16px">
+        <a-tab-pane key="params" tab="Params">
+          <div class="kv-editor">
+            <div v-for="(p, i) in debugConfig.params" :key="i" class="kv-row" style="display: flex; gap: 8px; margin-bottom: 8px; align-items: center">
+              <a-checkbox v-model:checked="p.enabled" />
+              <a-input v-model:value="p.key" placeholder="Key" size="small" style="width: 30%" />
+              <a-input v-model:value="p.value" placeholder="Value" size="small" style="flex: 1" />
+              <a-button type="text" size="small" danger @click="debugConfig.params.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button type="dashed" size="small" block @click="debugConfig.params.push({ key: '', value: '', enabled: true })">
+              <PlusOutlined /> 添加参数
+            </a-button>
+          </div>
+        </a-tab-pane>
+        <a-tab-pane key="headers" tab="Headers">
+          <div class="kv-editor">
+            <div v-for="(h, i) in debugConfig.headers" :key="i" class="kv-row" style="display: flex; gap: 8px; margin-bottom: 8px; align-items: center">
+              <a-checkbox v-model:checked="h.enabled" />
+              <a-input v-model:value="h.key" placeholder="Key" size="small" style="width: 30%" />
+              <a-input v-model:value="h.value" placeholder="Value" size="small" style="flex: 1" />
+              <a-button type="text" size="small" danger @click="debugConfig.headers.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button type="dashed" size="small" block @click="debugConfig.headers.push({ key: '', value: '', enabled: true })">
+              <PlusOutlined /> 添加 Header
+            </a-button>
+          </div>
+        </a-tab-pane>
+        <a-tab-pane key="body" tab="Body">
+          <a-radio-group v-model:value="debugConfig.body_type" size="small" style="margin-bottom: 8px">
+            <a-radio-button value="none">none</a-radio-button>
+            <a-radio-button value="form">form-data</a-radio-button>
+            <a-radio-button value="multipart">文件上传</a-radio-button>
+            <a-radio-button value="json">JSON</a-radio-button>
+            <a-radio-button value="raw">Raw</a-radio-button>
+          </a-radio-group>
+
+          <a-textarea
+            v-if="debugConfig.body_type === 'json' || debugConfig.body_type === 'raw'"
+            v-model:value="debugConfig.body"
+            :rows="6"
+            style="font-family: monospace; font-size: 12px"
+          />
+
+          <div v-if="debugConfig.body_type === 'form'" class="kv-editor">
+            <div v-for="(p, i) in debugConfig.body_form" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+              <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+              <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+              <a-button type="text" danger size="small" @click="debugConfig.body_form.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button size="small" @click="debugConfig.body_form.push({ key: '', value: '' })"><PlusOutlined /> 添加表单项</a-button>
+          </div>
+
+          <template v-if="debugConfig.body_type === 'multipart'">
+            <div style="font-size: 12px; color: #8c8c8c">文本字段</div>
+            <div class="kv-editor" style="margin-top: 4px">
+              <div v-for="(p, i) in debugConfig.body_form" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
+                <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
+                <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
+                <a-button type="text" danger size="small" @click="debugConfig.body_form.splice(i, 1)"><DeleteOutlined /></a-button>
+              </div>
+              <a-button size="small" @click="debugConfig.body_form.push({ key: '', value: '' })"><PlusOutlined /> 添加表单项</a-button>
+            </div>
+            <div style="font-size: 12px; color: #8c8c8c; margin-top: 12px">文件字段</div>
+            <div class="kv-editor" style="margin-top: 4px">
+              <div v-for="(f, i) in debugConfig.body_files" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+                <a-input v-model:value="f.key" placeholder="字段名,如 file" size="small" style="width: 140px" />
+                <a-upload :show-upload-list="false" :before-upload="(file: File) => handleUploadBodyFile(f, file)">
+                  <a-button size="small" :loading="f.uploading"><UploadOutlined /> {{ f.filename || '选择文件' }}</a-button>
+                </a-upload>
+                <a-button type="text" danger size="small" @click="debugConfig.body_files.splice(i, 1)"><DeleteOutlined /></a-button>
+              </div>
+              <a-button size="small" @click="debugConfig.body_files.push({ key: '' })"><PlusOutlined /> 添加文件字段</a-button>
+            </div>
+          </template>
+        </a-tab-pane>
+
+        <a-tab-pane key="pre-script" tab="前置脚本">
+          <a-textarea v-model:value="debugConfig.pre_script" :rows="8" placeholder="# 例如：生成时间戳\nimport time\nvariables['timestamp'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
+        </a-tab-pane>
+
+        <a-tab-pane key="assertions" tab="断言">
+          <div class="kv-editor">
+            <div v-for="(a, i) in debugConfig.assertions" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+              <a-checkbox v-model:checked="a.enabled" />
+              <a-input v-model:value="a.field" placeholder="字段 (status_code)" size="small" style="width:35%" />
+              <a-select v-model:value="a.operator" size="small" style="width:100px">
+                <a-select-option value="eq">等于</a-select-option>
+                <a-select-option value="ne">不等于</a-select-option>
+                <a-select-option value="contains">包含</a-select-option>
+                <a-select-option value="not_contains">不包含</a-select-option>
+                <a-select-option value="gt">大于</a-select-option>
+                <a-select-option value="lt">小于</a-select-option>
+              </a-select>
+              <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+              <a-button type="text" danger size="small" @click="debugConfig.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button size="small" @click="debugConfig.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
+          </div>
+        </a-tab-pane>
+
+        <a-tab-pane key="extractors" tab="变量提取">
+          <div class="kv-editor">
+            <div v-for="(e, i) in debugConfig.extractors" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
+              <a-checkbox v-model:checked="e.enabled" />
+              <a-input v-model:value="e.name" placeholder="变量名" size="small" style="width:25%" />
+              <a-select v-model:value="e.type" size="small" style="width:100px">
+                <a-select-option value="jsonpath">JSONPath</a-select-option>
+                <a-select-option value="regex">正则</a-select-option>
+                <a-select-option value="header">Header</a-select-option>
+              </a-select>
+              <a-input v-model:value="e.expression" placeholder="提取表达式 ($.data.token)" size="small" style="flex:1" />
+              <a-button type="text" danger size="small" @click="debugConfig.extractors.splice(i, 1)"><DeleteOutlined /></a-button>
+            </div>
+            <a-button size="small" @click="debugConfig.extractors.push({ name: '', source: 'body', expression: '', type: 'jsonpath', enabled: true })"><PlusOutlined /> 添加提取规则</a-button>
+          </div>
+        </a-tab-pane>
+
+        <a-tab-pane key="post-script" tab="后置脚本">
+          <a-textarea v-model:value="debugConfig.post_script" :rows="8" placeholder="# 例如：处理响应数据\nprint(response)" style="font-family: monospace; font-size: 12px" />
+        </a-tab-pane>
+      </a-tabs>
+
+      <!-- 响应区 -->
+      <a-divider>响应</a-divider>
+      <div v-if="debugResponse.status" style="margin-bottom: 12px">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px">
+          <div>
+            <a-tag :color="debugResponse.status < 300 ? 'success' : debugResponse.status < 400 ? 'warning' : 'error'">
+              {{ debugResponse.status }} {{ debugResponse.statusText }}
+            </a-tag>
+            <span style="font-size: 12px; color: #8c8c8c; margin-left: 8px">{{ debugResponse.time }}ms</span>
+          </div>
+        </div>
+
+        <a-tabs size="small" type="card">
+          <a-tab-pane key="body" tab="Body">
+            <pre v-if="debugResponse.body" style="padding: 12px; background: #141414; border-radius: 6px; font-family: monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 400px; overflow-y: auto; color: #52c41a; margin: 0">{{ debugResponse.body }}</pre>
+            <a-empty v-else description="暂无响应体" />
+          </a-tab-pane>
+          
+          <a-tab-pane key="headers" tab="Headers">
+            <div v-if="debugResponse.headers.length" class="response-headers" style="background: #141414; padding: 12px; border-radius: 6px; max-height: 400px; overflow-y: auto;">
+              <div v-for="h in debugResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all;">
+                <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
+                <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
+              </div>
+            </div>
+            <a-empty v-else description="暂无响应头" />
+          </a-tab-pane>
+
+          <a-tab-pane key="assertions" :tab="'断言 (' + debugResponse.assertionResults.length + ')'">
+            <div v-if="debugResponse.assertionResults.length" style="padding: 8px">
+              <div v-for="(ar, i) in debugResponse.assertionResults" :key="i" style="padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 12px">
+                <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 60px; text-align: center">
+                  {{ ar.passed ? 'PASS' : 'FAIL' }}
+                </a-tag>
+                <div style="font-size: 13px; font-family: monospace">
+                  <span style="color: #1890ff">{{ ar.field }}</span>
+                  <span style="margin: 0 8px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                  <span style="color: #faad14">{{ ar.expected }}</span>
+                  <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 4px">实际值: {{ ar.actual }}</div>
+                </div>
+              </div>
+            </div>
+            <a-empty v-else description="无断言结果" />
+          </a-tab-pane>
+
+          <a-tab-pane key="extracted" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
+            <div v-if="Object.keys(debugResponse.extractedVariables).length" style="padding: 12px; background: #141414; border-radius: 6px; max-height: 400px; overflow-y: auto;">
+              <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 13px; word-break: break-all;">
+                <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                <span style="color: #d9d9d9">{{ val }}</span>
+              </div>
+            </div>
+            <a-empty v-else description="无提取变量" />
+          </a-tab-pane>
+
+          <a-tab-pane key="console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
+            <div v-if="debugResponse.scriptLogs.length" class="console-log-container">
+              <div v-for="(log, i) in debugResponse.scriptLogs" :key="i" class="console-log-line" :class="{ error: log.startsWith('[ERROR]') }">
+                <span class="line-num">{{ i + 1 }}</span>
+                <span class="line-content">{{ log }}</span>
+              </div>
+            </div>
+            <a-empty v-else description="无脚本输出 (尝试在脚本中使用 print())" />
+          </a-tab-pane>
+        </a-tabs>
+      </div>
+      <a-empty v-else description="点击发送查看响应" />
+      <template #footer>
+        <div style="text-align: right">
+          <a-button style="margin-right: 8px" @click="debugDrawerVisible = false">关闭</a-button>
+          <a-button type="primary" :loading="debugSaving" @click="handleSaveDebugConfig" style="background: #52c41a; border-color: #52c41a">
+            💾 保存调试参数
+          </a-button>
+        </div>
+      </template>
+    </a-drawer>
+    <!-- 一键同步确认弹窗 -->
+    <a-modal
+      v-model:open="syncModalVisible"
+      title="同步资产到场景步骤"
+      @ok="handleDoSync"
+      :confirm-loading="syncLoading"
+      width="700px"
+    >
+      <div style="margin-bottom: 16px">
+        <a-alert
+          type="info"
+          show-icon
+          message="选择同步内容"
+          description="请勾选需要同步到目标步骤的配置字段。默认全部同步。"
+        />
+      </div>
+
+      <!-- 同步选项 -->
+      <a-card size="small" title="同步选项" style="margin-bottom: 16px; background: rgba(255,255,255,0.02)">
+        <a-row :gutter="[16, 8]">
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_method_url">方法 & URL</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_headers">请求头 (Headers)</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_params">查询参数 (Params)</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_body">请求体 (Body)</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_scripts">前/后置脚本</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_assertions">断言设置</a-checkbox></a-col>
+          <a-col :span="8"><a-checkbox v-model:checked="syncOptions.sync_extractors">变量提取</a-checkbox></a-col>
+        </a-row>
+      </a-card>
+
+      <div style="margin-bottom: 8px; font-weight: 500; color: rgba(255,255,255,0.85)">关联步骤列表：</div>
+      <a-table
+        :columns="[
+          { title: '场景名称', dataIndex: 'scenario_name', key: 'scenario' },
+          { title: '步骤名称', dataIndex: 'step_name', key: 'step' },
+        ]"
+        :data-source="assetUsages"
+        :row-selection="{
+          selectedRowKeys: selectedSyncStepIds,
+          onChange: (keys: any) => { selectedSyncStepIds = keys }
+        }"
+        row-key="step_id"
+        size="small"
+        :pagination="false"
+        :scroll="{ y: 250 }"
+      />
+    </a-modal>
+  </div>
+</template>
+
+<style lang="less" scoped>
+.api-asset-page {
+  height: calc(100vh - 100px);
+  margin: -16px;
+
+  .layout-container {
+    height: 100%;
+    background: transparent;
+  }
+
+  .project-sider {
+    border-right: 1px solid rgba(255, 255, 255, 0.04);
+    background: #1f1f1f;
+    display: flex;
+    flex-direction: column;
+
+    .sider-tabs {
+      display: flex;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+
+      .sider-tab {
+        flex: 1;
+        padding: 12px 8px;
+        text-align: center;
+        font-size: 13px;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.45);
+        cursor: pointer;
+        transition: all 0.2s;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+
+        &:hover { color: rgba(255, 255, 255, 0.75); background: rgba(255, 255, 255, 0.04); }
+        &.active {
+          color: #1890ff;
+          border-bottom: 2px solid #1890ff;
+          background: rgba(24, 144, 255, 0.07);
+        }
+      }
+    }
+
+    .sider-tabs-collapsed {
+      padding: 14px;
+      text-align: center;
+      font-size: 18px;
+      color: rgba(255, 255, 255, 0.65);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      cursor: pointer;
+    }
+
+    .project-menu {
+      flex: 1;
+      overflow-y: auto;
+      background: transparent;
+      border: none;
+
+      :deep(.ant-menu-item) {
+        // 项目行和模块行都用这个类实现"名字左边、数量右边"的布局,不只是模块行专用
+        .module-item-content {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          width: 100%;
+
+          .asset-count {
+            flex-shrink: 0;
+            font-size: 11px;
+            color: rgba(255, 255, 255, 0.4);
+            background: rgba(255, 255, 255, 0.06);
+            border-radius: 10px;
+            padding: 0 7px;
+            line-height: 18px;
+            margin-left: 6px;
+          }
+        }
+
+        // 模块行是"名字 + 所属项目小字"两行堆叠,内容比单行项目行高,菜单项本身的固定行高
+        // 需要放开,不然第二行会被裁掉/挤变形
+        &.module-menu-item {
+          height: auto !important;
+          line-height: 1.3 !important;
+          padding-top: 6px !important;
+          padding-bottom: 6px !important;
+
+          .module-item-content {
+            align-items: flex-start;
+
+            .module-name-stack {
+              flex: 1;
+              min-width: 0;
+              display: flex;
+              flex-direction: column;
+              padding-top: 1px;
+            }
+
+            .module-name {
+              font-size: 13px;
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+            }
+
+            // 不同项目下同名模块靠这行小字区分,不是真的重复的两条记录——独立一行,
+            // 不会因为跟模块名拼在一起被省略号截没了
+            .module-project-tag {
+              font-size: 10px;
+              line-height: 1.4;
+              color: #52c41a;
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+              &.module-project-tag--global { color: #8c8c8c; }
+            }
+
+            .asset-count {
+              margin-top: 2px;
+            }
+
+            .edit-icon, .delete-icon {
+              opacity: 0;
+              transition: opacity 0.2s;
+              padding: 0 4px;
+              height: 22px;
+              line-height: 22px;
+              margin-left: 4px;
+              margin-top: 2px;
+            }
+          }
+
+          &:hover .edit-icon,
+          &:hover .delete-icon {
+            opacity: 1;
+          }
+        }
+      }
+    }
+
+    .menu-label {
+      padding: 8px 16px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: rgba(255, 255, 255, 0.3);
+      font-weight: 600;
+    }
+
+    .sider-footer {
+      padding: 12px;
+      text-align: center;
+      border-top: 1px solid rgba(255, 255, 255, 0.04);
+      cursor: pointer;
+      color: rgba(255, 255, 255, 0.45);
+      &:hover { color: #1890ff; }
+    }
+  }
+
+  .main-content {
+    padding: 24px;
+    overflow-y: auto;
+    background: #141414;
+
+    .content-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 20px;
+
+      h2 { margin: 0 0 4px; font-size: 22px; color: rgba(255, 255, 255, 0.85); }
+      .mode-indicator { display: flex; align-items: center; gap: 8px; }
+      .header-desc { margin: 0; color: rgba(255, 255, 255, 0.45); font-size: 13px; }
+    }
+
+    .filter-card {
+      margin-bottom: 16px;
+      background: #1f1f1f;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .asset-card {
+      background: #1f1f1f;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      :deep(.ant-card-body) { padding: 0; }
+
+      .case-type-legend {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 16px 0;
+        font-size: 12px;
+        color: #8c8c8c;
+      }
+    }
+  }
+} // end .api-asset-page
+
+// Console Log Styles
+.console-log-container {
+  background: #0d0d0d;
+  border-radius: 6px;
+  padding: 12px;
+  max-height: 400px;
+  overflow-y: auto;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.console-log-line {
+  font-family: 'Fira Code', 'Monaco', 'Consolas', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  display: flex;
+  gap: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  padding: 2px 0;
+  color: #a6e22e; // Python style green
+
+  &.error {
+    color: #ff4d4f;
+    background: rgba(255, 77, 79, 0.05);
+  }
+
+  .line-num {
+    color: #555;
+    user-select: none;
+    min-width: 24px;
+    text-align: right;
+  }
+
+  .line-content {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+}
+
+// KV Editor & Inner Drawer Styles
+.kv-editor {
+  background: rgba(255, 255, 255, 0.02);
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+
+  .kv-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+
+    .ant-checkbox-wrapper {
+      margin-right: 4px;
+    }
+
+    .ant-input {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(255, 255, 255, 0.1);
+      color: #d9d9d9;
+
+      &:hover, &:focus {
+        border-color: #1890ff;
+      }
+    }
+  }
+}
+</style>

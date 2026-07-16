@@ -1,0 +1,522 @@
+"""SSE 流式接口压测执行器。
+
+移植自 api-test/scripts/run_sse_stress.py，`SseStressRunner`/`SseResult`/
+`compute_sse_stats` 等核心逻辑原样保留。原文件里耦合平台的部分
+（argparse CLI、SQLite 落库、飞书推送、AI 建议、日志文件）已剥离——
+AI 建议改由路由层调用 AI-TestOps 自己的 `OpenAILLM`，落库改写
+`SpecializedTestRun` 表。
+
+首个落地接口：会议纪要摘要（流式 SSE）。事件顺序：
+  meta → section×N → delta×N（abstract 逐字流出）→ final → done
+成功判定：收到 done 事件（服务端落表完成）才算成功；只收到 final 未收到 done
+单独计入 final_only 桶，不计入成功率。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+import aiohttp
+
+from .e2ee import decrypt_payload, seal_request
+from .signing import ApiTarget, build_headers
+
+DEFAULT_CONTENT = (
+    "本次会议讨论项目进度，张三负责前端开发，李四负责后端开发，"
+    "计划下周完成联调并上线，产品经理王五补充了验收标准。"
+)
+
+
+async def _iter_sse_events(resp: aiohttp.ClientResponse, idle_timeout_s: float,
+                            raw_preview: Optional[List[str]] = None):
+    """按 SSE 规范逐行解析 resp.content，yield (event_name, data)。"""
+    event_name: Optional[str] = None
+    data_lines: List[str] = []
+
+    def _flush() -> Tuple[str, Any]:
+        raw = "\n".join(data_lines)
+        data: Any = raw
+        if raw:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                pass
+        return event_name or "message", data
+
+    while True:
+        raw_line = await asyncio.wait_for(resp.content.readline(), timeout=idle_timeout_s)
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if raw_preview is not None and line and len(raw_preview) < 5:
+            raw_preview.append(line)
+        if line == "":
+            if event_name is not None or data_lines:
+                yield _flush()
+                event_name, data_lines = None, []
+            continue
+        if line.startswith("event:"):
+            event_name = line[len("event:"):].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:"):].strip())
+
+    if event_name is not None or data_lines:
+        yield _flush()
+
+
+@dataclass
+class SseResult:
+    worker_id: int
+    ttfb_ms: float
+    total_ms: float
+    event_count: int
+    events_by_type: Dict[str, int] = field(default_factory=dict)
+    got_final: bool = False
+    got_done: bool = False
+    success: bool = False
+    status: int = 0
+    rate_limited: bool = False
+    limit_reason: str = ""
+    error: str = ""
+
+
+def classify_rate_limit(status: int, text: str):
+    if status != 429:
+        return False, ""
+    low = (text or "").lower()
+    if "queue_full" in low or "queue full" in low or "queuefull" in low:
+        return True, "queue_full"
+    if "wait_timeout" in low or "wait timeout" in low or "waittimeout" in low or "timeout" in low:
+        return True, "wait_timeout"
+    return True, "unknown"
+
+
+class SseStressRunner:
+    def __init__(self, target: ApiTarget, base_url: str,
+                 app_key: str, secret_key: str, token: Optional[str],
+                 content: str, belong_type: str, app_biz_id_prefix: str,
+                 thinking: Optional[str], custom_prompt: Optional[str],
+                 concurrency: int, count: int, duration: Optional[int],
+                 idle_timeout: float,
+                 progress_state: Optional[Dict] = None,
+                 stop_event: Optional[threading.Event] = None,
+                 e2ee: bool = False, cert_pem: Optional[bytes] = None):
+        self.target = target
+        self.base_url = base_url
+        self.app_key = app_key
+        self.secret_key = secret_key
+        self.token = token
+        self.content = content
+        self.belong_type = belong_type
+        self.app_biz_id_prefix = app_biz_id_prefix
+        self.thinking = thinking
+        self.custom_prompt = custom_prompt
+        self.concurrency = concurrency
+        self.count = count
+        self.duration = duration
+        self.idle_timeout = idle_timeout
+        self.progress_state = progress_state
+        self.stop_event = stop_event
+        self.e2ee = e2ee
+        self.cert_pem = cert_pem
+        self.results: List[SseResult] = []
+        self._lock = asyncio.Lock()
+        self._seq = 0
+        self._done_count = 0
+        self._start_time = 0.0
+        self._stop_time: Optional[float] = None
+
+    def _build_body(self, seq: int) -> Dict:
+        body: Dict = {
+            "meeting_text": self.content,
+            "belongType": self.belong_type,
+            "appBizId": f"{self.app_biz_id_prefix}_{seq}",
+        }
+        if self.custom_prompt:
+            body["customPrompt"] = self.custom_prompt
+        if self.thinking:
+            body["thinking"] = self.thinking
+        return body
+
+    async def _next_seq(self) -> Optional[int]:
+        async with self._lock:
+            if self._seq >= self.count:
+                return None
+            self._seq += 1
+            return self._seq
+
+    def _req_desc(self, body: Dict, headers: Dict) -> str:
+        safe_headers = {}
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                bearer = str(v).replace("Bearer ", "")
+                safe_headers[k] = f"Bearer {bearer[:12]}…(已脱敏)"
+            else:
+                safe_headers[k] = v
+        url = self.base_url.rstrip("/") + self.target.path
+        body_str = json.dumps(body, ensure_ascii=False)
+        headers_str = json.dumps(safe_headers, ensure_ascii=False)
+        e2ee_note = "[E2EE 已启用，body 为 envelope 密文] " if self.e2ee else ""
+        return (f"{e2ee_note}{self.target.method} {url}\n      body: {body_str}\n"
+                f"      headers: {headers_str}")
+
+    async def _run_one(self, worker_id: int, seq: int,
+                        session: aiohttp.ClientSession) -> SseResult:
+        body = self._build_body(seq)
+        url = self.base_url.rstrip("/") + self.target.path
+
+        t0 = time.monotonic()
+        ttfb_ms = 0.0
+        events_by_type: Dict[str, int] = {}
+        got_final = got_done = False
+        status = 0
+        first_event = True
+        raw_preview: List[str] = []
+        error_event_data: Any = None
+        decrypt_error = ""
+        sealed: Optional[Dict[str, Any]] = None
+        wire_body: Dict = body
+        headers: Dict = {}
+
+        try:
+            if self.e2ee:
+                assert self.cert_pem is not None
+                request_id = f"sse_stress_{uuid.uuid4().hex}"
+                plaintext = json.dumps(body, ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8")
+                sealed = seal_request(self.cert_pem, plaintext,
+                                       path=self.target.path, request_id=request_id)
+                wire_body = sealed["envelope"]
+
+            headers = build_headers(self.app_key, self.secret_key, wire_body, self.token)
+            headers["Accept"] = "text/event-stream"
+            if self.e2ee:
+                headers["X-E2EE"] = "v1"
+                headers["X-Request-Id"] = request_id
+
+            async with session.request(
+                self.target.method, url, json=wire_body, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+            ) as resp:
+                status = resp.status
+                async for ev_name, ev_data in _iter_sse_events(resp, self.idle_timeout, raw_preview):
+                    if first_event:
+                        ttfb_ms = (time.monotonic() - t0) * 1000
+                        first_event = False
+                    if sealed is not None and isinstance(ev_data, dict) and "ct" in ev_data:
+                        try:
+                            ev_data = decrypt_payload(
+                                ev_data, key1=sealed["key1"],
+                                base_iv=sealed["base_iv"], aad=sealed["aad"])
+                        except Exception as de:
+                            decrypt_error = f"SSE 帧解密失败: {de}"
+                            break
+                    events_by_type[ev_name] = events_by_type.get(ev_name, 0) + 1
+                    if ev_name == "final":
+                        got_final = True
+                    elif ev_name == "done":
+                        got_done = True
+                        break
+                    elif ev_name == "error":
+                        error_event_data = ev_data
+                        break
+            total_ms = (time.monotonic() - t0) * 1000
+            if first_event:
+                ttfb_ms = total_ms
+
+            rl, reason = classify_rate_limit(status, " ".join(raw_preview))
+            diag = ""
+            if not got_done and not rl:
+                req_desc = self._req_desc(wire_body, headers)
+                if decrypt_error:
+                    diag = f"HTTP {status}：{decrypt_error}\n      请求: {req_desc}"
+                elif error_event_data is not None:
+                    diag = (f"HTTP {status}：收到 error 事件 "
+                            f"{str(error_event_data)[:150]}\n      请求: {req_desc}")
+                elif events_by_type:
+                    diag = (f"HTTP {status}：收到事件 {list(events_by_type.keys())} "
+                            f"后流未到 done\n      请求: {req_desc}")
+                elif raw_preview:
+                    diag = (f"HTTP {status}：非 SSE 响应体，预览: "
+                            f"{' | '.join(raw_preview)[:200]}\n      请求: {req_desc}")
+                else:
+                    diag = f"HTTP {status}：空响应，未收到任何数据\n      请求: {req_desc}"
+
+            return SseResult(
+                worker_id=worker_id, ttfb_ms=ttfb_ms, total_ms=total_ms,
+                event_count=sum(events_by_type.values()),
+                events_by_type=events_by_type,
+                got_final=got_final, got_done=got_done, success=got_done,
+                status=status, rate_limited=rl, limit_reason=reason, error=diag,
+            )
+        except asyncio.TimeoutError:
+            total_ms = (time.monotonic() - t0) * 1000
+            return SseResult(
+                worker_id=worker_id,
+                ttfb_ms=ttfb_ms or total_ms, total_ms=total_ms,
+                event_count=sum(events_by_type.values()),
+                events_by_type=events_by_type,
+                got_final=got_final, got_done=got_done, success=False,
+                status=status,
+                error=f"idle-timeout（{self.idle_timeout}s 无新事件）\n      请求: "
+                      f"{self._req_desc(wire_body, headers)}",
+            )
+        except Exception as e:
+            total_ms = (time.monotonic() - t0) * 1000
+            return SseResult(
+                worker_id=worker_id,
+                ttfb_ms=ttfb_ms or total_ms, total_ms=total_ms,
+                event_count=sum(events_by_type.values()),
+                events_by_type=events_by_type,
+                got_final=got_final, got_done=got_done, success=False,
+                status=status,
+                error=f"{str(e)[:150]}\n      请求: {self._req_desc(wire_body, headers)}",
+            )
+
+    async def _worker(self, worker_id: int, session: aiohttp.ClientSession) -> None:
+        while True:
+            if self.stop_event and self.stop_event.is_set():
+                break
+            if self._stop_time is not None and time.monotonic() >= self._stop_time:
+                break
+            seq = await self._next_seq()
+            if seq is None:
+                break
+
+            r = await self._run_one(worker_id, seq, session)
+
+            async with self._lock:
+                self.results.append(r)
+                self._done_count += 1
+                elapsed = max(time.monotonic() - self._start_time, 0.001)
+                if self.progress_state is not None:
+                    ok = sum(1 for x in self.results if x.success)
+                    self.progress_state.update({
+                        "completed": self._done_count,
+                        "total": self.count,
+                        "elapsed": round(elapsed, 1),
+                        "success_rate": round(ok / self._done_count * 100, 1),
+                        "avg_ttfb_ms": round(
+                            sum(x.ttfb_ms for x in self.results) / self._done_count, 1),
+                        "running": True,
+                    })
+
+    async def run(self) -> List[SseResult]:
+        self._start_time = time.monotonic()
+        self._stop_time = (self._start_time + self.duration) if self.duration else None
+        if self.progress_state is not None:
+            self.progress_state.update({"running": True, "completed": 0,
+                                         "total": self.count, "elapsed": 0})
+        connector = aiohttp.TCPConnector(limit=0, limit_per_host=0, ssl=False)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            tasks = [asyncio.create_task(self._worker(i, session))
+                     for i in range(self.concurrency)]
+            await asyncio.gather(*tasks)
+        if self.progress_state is not None:
+            self.progress_state["running"] = False
+        return self.results
+
+
+def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] = None) -> Dict:
+    if not results:
+        return {"total": 0}
+
+    def pct(vals: list, p: float) -> float:
+        if not vals:
+            return 0.0
+        s = sorted(vals)
+        idx = min(int(math.ceil(p / 100 * len(s))) - 1, len(s) - 1)
+        return round(s[max(0, idx)], 1)
+
+    success = [r for r in results if r.success]
+    final_only = [r for r in results if r.got_final and not r.got_done]
+    rate_limited = [r for r in results if r.rate_limited]
+    failed = [r for r in results if not r.success and not r.got_final and not r.rate_limited]
+    accepted = len(results) - len(rate_limited)
+
+    ttfb_vals = [r.ttfb_ms for r in results]
+    total_vals = [r.total_ms for r in success]
+    event_counts = [r.event_count for r in results]
+
+    error_samples: Dict[str, Dict] = {}
+    for r in results:
+        if not r.success and not r.rate_limited and r.error:
+            cause = r.error.splitlines()[0]
+            if cause not in error_samples:
+                error_samples[cause] = {"count": 0, "full": r.error}
+            error_samples[cause]["count"] += 1
+    error_msgs = {v["full"]: v["count"]
+                  for v in sorted(error_samples.values(), key=lambda x: -x["count"])[:5]}
+
+    status_dist: Dict[int, int] = {}
+    reason_dist: Dict[str, int] = {}
+    for r in results:
+        status_dist[r.status] = status_dist.get(r.status, 0) + 1
+        if r.rate_limited:
+            reason_dist[r.limit_reason or "unknown"] = \
+                reason_dist.get(r.limit_reason or "unknown", 0) + 1
+
+    events_agg: Dict[str, List[int]] = {}
+    for r in results:
+        for k, v in r.events_by_type.items():
+            events_agg.setdefault(k, []).append(v)
+
+    return {
+        "total": len(results),
+        "success": len(success),
+        "final_only": len(final_only),
+        "rate_limited": len(rate_limited),
+        "failed": len(failed),
+        "accepted": accepted,
+        "success_rate": round(len(success) / len(results) * 100, 1),
+        "accepted_success_rate": (round(len(success) / accepted * 100, 1) if accepted else 0.0),
+        "rate_limited_rate": round(len(rate_limited) / len(results) * 100, 1),
+        "final_only_rate": round(len(final_only) / len(results) * 100, 1),
+        "status_dist": dict(sorted(status_dist.items())),
+        "limit_reason_dist": reason_dist,
+        "ttfb_ms": {
+            "p50": pct(ttfb_vals, 50), "p95": pct(ttfb_vals, 95), "p99": pct(ttfb_vals, 99),
+            "mean": round(sum(ttfb_vals) / len(ttfb_vals), 1) if ttfb_vals else 0,
+            "max": round(max(ttfb_vals), 1) if ttfb_vals else 0,
+        },
+        "total_ms": {
+            "p50": pct(total_vals, 50), "p95": pct(total_vals, 95), "p99": pct(total_vals, 99),
+            "mean": round(sum(total_vals) / len(total_vals), 1) if total_vals else 0,
+            "max": round(max(total_vals), 1) if total_vals else 0,
+        },
+        "event_count": {
+            "mean": round(sum(event_counts) / len(event_counts), 1) if event_counts else 0,
+            "max": max(event_counts, default=0),
+        },
+        "events_by_type_avg": {k: round(sum(v) / len(v), 1) for k, v in events_agg.items()},
+        "error_msgs": dict(sorted(error_msgs.items(), key=lambda x: -x[1])[:5]),
+        "streams_per_min": (round(len(results) / wall_elapsed_s * 60, 1) if wall_elapsed_s else None),
+    }
+
+
+def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: int,
+                      env: str, ai_advice: str, base_url: str = "", region: str = "",
+                      e2ee: bool = False) -> str:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    t = stats["ttfb_ms"]
+    d = stats["total_ms"]
+    has_success = bool(stats["success"])
+    full_url = (base_url.rstrip("/") + target.path) if base_url else target.path
+
+    lines = [
+        "# SSE 流式压测报告", "",
+        f"**生成时间：** {now}  ",
+        f"**测试接口：** {target.name}  ",
+        f"**请求地址：** `{target.method} {full_url}`  ",
+        f"**环境 / 区域：** {env} / {region or '-'}  ",
+        f"**E2EE 加解密：** {'是' if e2ee else '否'}  ",
+        f"**并发（同时打开的流数）：** {concurrency}  ",
+        f"**总请求数：** {count}  ", "",
+        "## 汇总指标", "",
+        "| 指标 | 值 |", "| --- | --- |",
+        f"| 总请求数 | {stats['total']:,} |",
+        f"| 完成率（整体，收到 done） | {stats['success_rate']}% |",
+        f"| 接纳完成率（剔除429） | {stats.get('accepted_success_rate', stats['success_rate'])}% |",
+        f"| 被限流率（429） | {stats.get('rate_limited_rate', 0)}%（{stats.get('rate_limited', 0)} 个）|",
+        f"| 429 原因分布 | {stats.get('limit_reason_dist', {})} |",
+        f"| 真实失败数 | {stats.get('failed', 0)} |",
+        f"| 半完成率（仅收到 final） | {stats['final_only_rate']}% |",
+        f"| HTTP 状态码分布 | {stats.get('status_dist', {})} |",
+        f"| TTFB P50 | {t['p50']} ms |",
+        f"| TTFB P95 | {t['p95']} ms |",
+        f"| TTFB P99 | {t['p99']} ms |",
+        f"| TTFB 均值/最大 | {t['mean']} ms / {t['max']} ms |",
+        (f"| 端到端流时长 P50（到 done） | {d['p50']/1000:.1f} s |" if has_success
+         else "| 端到端流时长 | 无成功样本（0 条到达 done，无法计算） |"),
+    ]
+    if has_success:
+        lines += [
+            f"| 端到端流时长 P95（到 done） | {d['p95']/1000:.1f} s |",
+            f"| 端到端流时长 P99（到 done） | {d['p99']/1000:.1f} s |",
+        ]
+    lines += [
+        f"| 平均 event 数 | {stats['event_count']['mean']} |", "",
+        "## 事件类型平均计数", "",
+        "| event | 平均次数 |", "| --- | --- |",
+    ]
+    for k, v in stats.get("events_by_type_avg", {}).items():
+        lines.append(f"| `{k}` | {v} |")
+
+    if stats.get("error_msgs"):
+        lines += ["", "## 失败样本（Top 5，含 HTTP 状态码与响应体预览）", ""]
+        for msg, cnt in stats["error_msgs"].items():
+            lines.append(f"- `{msg}` × {cnt}")
+
+    lines += ["", "## AI 性能建议", "", ai_advice]
+    return "\n".join(lines)
+
+
+def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
+                              ai_advice: str, base_url: str = "", region: str = "",
+                              e2ee: bool = False) -> str:
+    """阶梯并发对比报告。per_level: List[(concurrency, stats)]，每档流数=并发×waves。"""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    full_url = (base_url.rstrip("/") + target.path) if base_url else target.path
+    lines = [
+        "# SSE 流式 阶梯并发压测报告", "",
+        f"**生成时间：** {now}  ",
+        f"**测试接口：** {target.name}  ",
+        f"**请求地址：** `{target.method} {full_url}`  ",
+        f"**环境 / 区域：** {env} / {region or '-'}  ",
+        f"**E2EE 加解密：** {'是' if e2ee else '否'}  ",
+        f"**每档波数：** {waves}（每档流数 = 并发 × {waves}）  ",
+        f"**并发档位：** {', '.join(str(c) for c, _ in per_level)}  ", "",
+        "> AI 服务端限流（单台）：会议总结 max_concurrency=50、max_queue=200；"
+        "2 台均分 → 有效 ~100 处理槽 / 400 队列。观察各档完成率、TTFB/流时长拐点、429 何时出现。",
+        "",
+        "## 各档位对比 — 成功率 / 429", "",
+        "| 并发 | 流数 | 接纳完成率 | 被限流率(429) | 真实失败 | 半完成率 | 429 原因分布 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for c, s in per_level:
+        lines.append(
+            f"| {c} | {s['total']} | {s.get('accepted_success_rate', s['success_rate'])}% "
+            f"| {s.get('rate_limited_rate', 0)}% | {s.get('failed', 0)} "
+            f"| {s['final_only_rate']}% | {s.get('limit_reason_dist', {}) or '—'} |")
+
+    lines += ["", "## 各档位对比 — TTFB 首包时延 (ms)", "",
+              "| 并发 | P50 | P95 | P99 | 均值 | 最大 |",
+              "| --- | --- | --- | --- | --- | --- |"]
+    for c, s in per_level:
+        t = s["ttfb_ms"]
+        lines.append(f"| {c} | {t['p50']} | {t['p95']} | {t['p99']} | {t['mean']} | {t['max']} |")
+
+    lines += ["", "## 各档位对比 — 端到端流时长 (s，到 done)", "",
+              "| 并发 | P50 | P95 | P99 | 均值 | 最大 | 平均event数 |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
+    for c, s in per_level:
+        d = s["total_ms"]
+        ev = s.get("event_count", {}).get("mean", "-")
+        if s["success"]:
+            lines.append(
+                f"| {c} | {d['p50']/1000:.1f} | {d['p95']/1000:.1f} | {d['p99']/1000:.1f} "
+                f"| {d['mean']/1000:.1f} | {d['max']/1000:.1f} | {ev} |")
+        else:
+            lines.append(f"| {c} | 无成功样本 | — | — | — | — | {ev} |")
+
+    lines += ["", "## AI 性能建议（最高档）", "", ai_advice]
+    return "\n".join(lines)
+
+
+def parse_steps(raw: str) -> list:
+    """'25,50,100,200' → [25,50,100,200]；空或非法返回 []。"""
+    if not raw or not raw.strip():
+        return []
+    out = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok.isdigit() and int(tok) > 0:
+            out.append(int(tok))
+    return out

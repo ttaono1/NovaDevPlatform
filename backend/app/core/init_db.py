@@ -1,0 +1,201 @@
+"""
+数据库初始化与种子数据
+"""
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import get_password_hash
+from app.models.user import User
+from app.models.sys_admin import Group, Permission
+from app.models.prompt import PromptTemplate
+from seed_all_prompts import PROMPTS as SEED_PROMPTS
+
+# 提示词正文只在 seed_all_prompts.py 里维护一份（"唯一权威来源"），这里按 type 查表取用，
+# 不再各自硬编码一份重复内容——之前 init_db.py 和 seed_all_prompts.py 各存一份，
+# 有人只在其中一边改了正文（比如后来给 SSE/ASR 性能建议提示词加了更详细的分析维度），
+# 另一边没跟着改，导致冷启动种出来的是旧版本，直到人工比对才发现。
+_SEED_PROMPTS_BY_TYPE = {p["type"]: p for p in SEED_PROMPTS}
+
+# 默认权限列表（按导航模块分类，格式：{模块}:{子模块}:{操作}）
+DEFAULT_PERMISSIONS = [
+
+    # ==================== 1. 仪表盘 ====================
+    {"module": "仪表盘", "name": "查看", "code": "dashboard:view"},
+    {"module": "仪表盘", "name": "导出", "code": "dashboard:export"},
+
+    # ==================== 2. 项目管理 ====================
+    {"module": "项目管理", "name": "项目管理:查看", "code": "mgmt:project:view"},
+    {"module": "项目管理", "name": "项目管理:新建/编辑", "code": "mgmt:project:edit"},
+    {"module": "项目管理", "name": "项目管理:删除", "code": "mgmt:project:delete"},
+    {"module": "项目管理", "name": "版本管理:查看", "code": "mgmt:version:view"},
+    {"module": "项目管理", "name": "版本管理:新建/编辑", "code": "mgmt:version:edit"},
+    {"module": "项目管理", "name": "版本管理:删除", "code": "mgmt:version:delete"},
+
+    # ==================== 3. 缺陷管理 ====================
+    {"module": "缺陷管理", "name": "缺陷列表:查看", "code": "defect:list:view"},
+    {"module": "缺陷管理", "name": "缺陷列表:新建/编辑", "code": "defect:list:edit"},
+    {"module": "缺陷管理", "name": "缺陷列表:删除", "code": "defect:list:delete"},
+    {"module": "缺陷管理", "name": "度量报告:查看", "code": "defect:metrics:view"},
+    {"module": "缺陷管理", "name": "度量报告:导出", "code": "defect:metrics:export"},
+    {"module": "缺陷管理", "name": "缺陷配置:查看", "code": "defect:config:view"},
+    {"module": "缺陷管理", "name": "缺陷配置:编辑", "code": "defect:config:edit"},
+
+    # ==================== 4. AI测试用例生成 ====================
+    {"module": "AI测试用例生成", "name": "文档管理:查看", "code": "ai:docs:view"},
+    {"module": "AI测试用例生成", "name": "文档管理:上传/编辑", "code": "ai:docs:edit"},
+    {"module": "AI测试用例生成", "name": "文档管理:删除", "code": "ai:docs:delete"},
+    {"module": "AI测试用例生成", "name": "用例生成:查看", "code": "ai:generate:view"},
+    {"module": "AI测试用例生成", "name": "用例生成:执行", "code": "ai:generate:run"},
+    {"module": "AI测试用例生成", "name": "生成记录:查看", "code": "ai:records:view"},
+    {"module": "AI测试用例生成", "name": "用例评审:查看", "code": "ai:review:view"},
+    {"module": "AI测试用例生成", "name": "用例评审:操作", "code": "ai:review:edit"},
+    {"module": "AI测试用例生成", "name": "评审记录:查看", "code": "ai:review_records:view"},
+
+    # ==================== 5. 测试用例库 ====================
+    {"module": "测试用例库", "name": "用例管理:查看", "code": "case:list:view"},
+    {"module": "测试用例库", "name": "用例管理:新建/编辑", "code": "case:list:edit"},
+    {"module": "测试用例库", "name": "用例管理:删除", "code": "case:list:delete"},
+    {"module": "测试用例库", "name": "用例管理:导出", "code": "case:list:export"},
+    {"module": "测试用例库", "name": "测试套件:查看", "code": "case:suite:view"},
+    {"module": "测试用例库", "name": "测试套件:新建/编辑", "code": "case:suite:edit"},
+    {"module": "测试用例库", "name": "测试套件:删除", "code": "case:suite:delete"},
+    {"module": "测试用例库", "name": "测试套件:执行", "code": "case:suite:run"},
+    {"module": "测试用例库", "name": "执行结果:查看", "code": "case:execution:view"},
+
+    # ==================== 6. 接口测试 ====================
+    {"module": "接口测试", "name": "接口资产:查看", "code": "api:asset:view"},
+    {"module": "接口测试", "name": "接口资产:新建/编辑", "code": "api:asset:edit"},
+    {"module": "接口测试", "name": "接口资产:删除", "code": "api:asset:delete"},
+    {"module": "接口测试", "name": "接口调试:查看", "code": "api:debug:view"},
+    {"module": "接口测试", "name": "测试场景:查看", "code": "api:scenario:view"},
+    {"module": "接口测试", "name": "测试场景:新建/编辑", "code": "api:scenario:edit"},
+    {"module": "接口测试", "name": "测试场景:删除", "code": "api:scenario:delete"},
+    {"module": "接口测试", "name": "测试场景:执行", "code": "api:scenario:run"},
+    {"module": "接口测试", "name": "测试计划:查看", "code": "api:plan:view"},
+    {"module": "接口测试", "name": "测试计划:新建/编辑", "code": "api:plan:edit"},
+    {"module": "接口测试", "name": "测试计划:删除", "code": "api:plan:delete"},
+    {"module": "接口测试", "name": "测试计划:执行", "code": "api:plan:run"},
+    {"module": "接口测试", "name": "环境变量:查看", "code": "api:env:view"},
+    {"module": "接口测试", "name": "环境变量:新建/编辑", "code": "api:env:edit"},
+    {"module": "接口测试", "name": "环境变量:删除", "code": "api:env:delete"},
+    {"module": "接口测试", "name": "定时任务:查看", "code": "api:schedule:view"},
+    {"module": "接口测试", "name": "定时任务:新建/编辑", "code": "api:schedule:edit"},
+    {"module": "接口测试", "name": "定时任务:删除", "code": "api:schedule:delete"},
+    {"module": "接口测试", "name": "执行记录:查看", "code": "api:execution:view"},
+
+    # ==================== 6.5 专项测试 ====================
+    {"module": "专项测试", "name": "查看", "code": "specialized:test:view"},
+    {"module": "专项测试", "name": "执行压测", "code": "specialized:test:run"},
+
+    # ==================== 7. UI自动化测试 ====================
+    {"module": "UI自动化测试", "name": "AI自动化:查看", "code": "ui:ai:view"},
+    {"module": "UI自动化测试", "name": "AI自动化:执行", "code": "ui:ai:run"},
+    {"module": "UI自动化测试", "name": "元素管理:查看", "code": "ui:element:view"},
+    {"module": "UI自动化测试", "name": "元素管理:新建/编辑", "code": "ui:element:edit"},
+    {"module": "UI自动化测试", "name": "元素管理:删除", "code": "ui:element:delete"},
+    {"module": "UI自动化测试", "name": "测试套件:查看", "code": "ui:suite:view"},
+    {"module": "UI自动化测试", "name": "测试套件:新建/编辑", "code": "ui:suite:edit"},
+    {"module": "UI自动化测试", "name": "测试套件:删除", "code": "ui:suite:delete"},
+    {"module": "UI自动化测试", "name": "测试套件:执行", "code": "ui:suite:run"},
+    {"module": "UI自动化测试", "name": "执行记录:查看", "code": "ui:execution:view"},
+
+    # ==================== 8. 其他工具 ====================
+    {"module": "其他工具", "name": "扩展脚本:查看", "code": "tools:script:view"},
+    {"module": "其他工具", "name": "扩展脚本:新建/编辑", "code": "tools:script:edit"},
+    {"module": "其他工具", "name": "扩展脚本:删除", "code": "tools:script:delete"},
+
+    # ==================== 9. 统一配置中心 ====================
+    {"module": "统一配置中心", "name": "AI模型配置:查看", "code": "config:ai:view"},
+    {"module": "统一配置中心", "name": "AI模型配置:编辑", "code": "config:ai:edit"},
+    {"module": "统一配置中心", "name": "提示词管理:查看", "code": "config:prompt:view"},
+    {"module": "统一配置中心", "name": "提示词管理:新建/编辑", "code": "config:prompt:edit"},
+    {"module": "统一配置中心", "name": "提示词管理:删除", "code": "config:prompt:delete"},
+    {"module": "统一配置中心", "name": "通知管理:查看", "code": "config:notify:view"},
+    {"module": "统一配置中心", "name": "通知管理:编辑", "code": "config:notify:edit"},
+    {"module": "统一配置中心", "name": "团队成员:查看", "code": "sys:user:view"},
+    {"module": "统一配置中心", "name": "团队成员:新建/编辑", "code": "sys:user:edit"},
+    {"module": "统一配置中心", "name": "团队成员:删除", "code": "sys:user:delete"},
+    {"module": "统一配置中心", "name": "职能团队:查看", "code": "sys:group:view"},
+    {"module": "统一配置中心", "name": "职能团队:新建/编辑", "code": "sys:group:edit"},
+    {"module": "统一配置中心", "name": "职能团队:删除", "code": "sys:group:delete"},
+]
+
+async def init_data(db: AsyncSession) -> None:
+    """
+    初始化种子数据: 权限、内置组、超级管理员
+    """
+    # 1. 初始化权限
+    db_permissions = []
+    for p in DEFAULT_PERMISSIONS:
+        result = await db.execute(select(Permission).where(Permission.code == p["code"]))
+        db_p = result.scalars().first()
+        if not db_p:
+            db_p = Permission(**p)
+            db.add(db_p)
+        db_permissions.append(db_p)
+    
+    await db.commit() # 先提交权限以便后续关联
+    
+    # 2. 初始化超级管理员组
+    result = await db.execute(select(Group).where(Group.name == "Admin Group"))
+    admin_group = result.scalars().first()
+    if not admin_group:
+        admin_group = Group(name="Admin Group", description="超级管理员组，拥有所有权限")
+        db.add(admin_group)
+    
+    # 获取最新权限列表并全量赋予 Admin Group
+    result = await db.execute(select(Permission))
+    all_perms = list(result.scalars().all())
+    admin_group.permissions = all_perms
+    
+    # 3. 初始化默认管理员
+    result = await db.execute(select(User).where(User.username == "admin"))
+    admin_user = result.scalars().first()
+    
+    if not admin_user:
+        admin_user = User(
+            username="admin",
+            email="admin@example.com",
+            hashed_password=get_password_hash("admin"),
+            is_active=True,
+            is_superuser=True,
+            full_name="System Admin"
+        )
+        db.add(admin_user)
+    else:
+        # 如果已存在，确保其是超级管理员
+        admin_user.is_superuser = True
+    
+    # 强制将 admin 关联到 Admin Group
+    if admin_group not in admin_user.groups:
+        admin_user.groups.append(admin_group)
+        
+    # 4-6. 初始化默认 UI 自动化提示词 + 专项测试相关提示词（会议纪要摘要 customPrompt
+    # 参考默认值 + SSE/ASR 压测 AI 性能建议分析提示词）。正文统一从 seed_all_prompts.py
+    # 按 type 取，只在数据库里还没有这个 type 时才插入（幂等冷启动，不覆盖用户已改的内容）；
+    # description 是 init_db.py 自己补充的管理页说明文案，seed_all_prompts.py 不管这个字段。
+    _INIT_PROMPT_TYPES = {
+        "ui_automation": "用于驱动浏览器进行 UI 自动化测试的标准提示词",
+        "specialized_sse_prompt": "专项测试 - SSE 流式压测（会议纪要摘要接口）customPrompt 参考默认值，"
+                                   "留空走 AI 服务端内置模板；可在此基础上复制修改后用于压测对比",
+        "specialized_sse_advice": "专项测试 - SSE 流式压测完成后，AI 分析统计数据给出的性能建议，用什么提示词分析",
+        "specialized_asr_advice": "专项测试 - 离线 ASR 压测完成后，AI 分析统计数据给出的性能建议，用什么提示词分析",
+    }
+    for prompt_type, description in _INIT_PROMPT_TYPES.items():
+        result = await db.execute(select(PromptTemplate).where(PromptTemplate.type == prompt_type))
+        if result.scalars().first():
+            continue
+        seed = _SEED_PROMPTS_BY_TYPE[prompt_type]
+        db.add(PromptTemplate(
+            name=seed["name"],
+            type=prompt_type,
+            category=seed.get("category"),
+            description=description,
+            content=seed["content"],
+            is_system=True,
+            is_default=seed["is_default"],
+        ))
+
+    await db.commit()
+    print("✅ Initial data seeded successfully.")

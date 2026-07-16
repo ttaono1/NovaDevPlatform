@@ -1,0 +1,116 @@
+"""
+环境变量模型
+"""
+
+import uuid
+from typing import TYPE_CHECKING, List
+
+from sqlalchemy import ForeignKey, String, Text, Boolean, UniqueConstraint
+from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.base import BaseModel, SoftDeleteMixin
+
+if TYPE_CHECKING:
+    from app.models.project import Project
+
+
+class Environment(BaseModel, SoftDeleteMixin):
+    """
+    环境配置模型 (如 DEV, TEST, STAGING)
+    """
+    __tablename__ = "environments"
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False, comment="环境名称")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="环境描述")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为当前激活环境")
+    is_global: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为全局环境")
+    
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+        comment="所属项目 ID (为空则为全局环境)"
+    )
+    auth_config: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True,
+        comment="认证配置(登录请求+token提取规则),用于调试/执行前一键生成token并回写到本环境变量"
+    )
+
+    # 关联关系
+    project: Mapped["Project"] = relationship("Project", backref="environments")
+    variables: Mapped[List["EnvironmentVariable"]] = relationship(
+        "EnvironmentVariable",
+        back_populates="environment",
+        cascade="all, delete-orphan",
+        lazy="selectin"
+    )
+    certificates: Mapped[List["EnvironmentCertificate"]] = relationship(
+        "EnvironmentCertificate",
+        back_populates="environment",
+        cascade="all, delete-orphan",
+        lazy="selectin"
+    )
+
+    def __repr__(self) -> str:
+        return f"<Environment(id={self.id}, name={self.name})>"
+
+
+class EnvironmentVariable(BaseModel):
+    """
+    环境变量项
+    """
+    __tablename__ = "environment_variables"
+    __table_args__ = (
+        UniqueConstraint("environment_id", "key", name="uq_environment_variables_env_key"),
+    )
+
+    environment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("environments.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="所属环境 ID"
+    )
+    key: Mapped[str] = mapped_column(String(255), nullable=False, index=True, comment="变量键")
+    value: Mapped[str] = mapped_column(Text, nullable=False, comment="变量值")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="变量描述")
+
+    # 关联关系
+    environment: Mapped["Environment"] = relationship("Environment", back_populates="variables")
+
+    def __repr__(self) -> str:
+        return f"<EnvironmentVariable(key={self.key})>"
+
+
+class EnvironmentCertificate(BaseModel, SoftDeleteMixin):
+    """
+    环境证书变量：一个环境下可以配置多个命名的证书变量（variable_key），
+    每个证书变量下可以挂多个证书文件，其中一个标记为默认。
+    目前给「专项测试」的 E2EE 功能用——证书里存的是服务端公钥证书（X.509），
+    是公开信息，不是私钥/密钥material，明文存储没有敏感性问题。
+    """
+    __tablename__ = "environment_certificates"
+
+    environment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("environments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="所属环境 ID"
+    )
+    variable_key: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True,
+        comment="证书变量名，用户自定义，如 e2ee_cert_primary"
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, comment="证书文件名")
+    content: Mapped[str] = mapped_column(Text, nullable=False, comment="PEM 证书内容，明文存储")
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False,
+        comment="在同一 (environment_id, variable_key) 分组内是否为默认证书"
+    )
+
+    # 关联关系
+    environment: Mapped["Environment"] = relationship("Environment", back_populates="certificates")
+
+    def __repr__(self) -> str:
+        return f"<EnvironmentCertificate(variable_key={self.variable_key}, filename={self.filename})>"

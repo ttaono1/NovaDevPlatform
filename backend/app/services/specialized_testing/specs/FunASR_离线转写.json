@@ -1,0 +1,100 @@
+{
+  "name": "百炼 FunASR 离线转写（断网OSS补偿）",
+  "method": "POST",
+  "path": "/api/v1/ai_forward/offline_asr/transcribe-await/fun-asr",
+  "module": "AI服务-ASR",
+  "e2ee": true,
+  "summary": "百炼 Fun-ASR 录音文件识别 — 异步提交+同步等待（改造前专用契约）。断网 OSS 补偿链路：客户端断网恢复后先把本地文件传 OSS 拿 URL，再用 audioUrl 请求做 ASR 补偿。",
+  "auth_required": true,
+  "headers": [
+    {
+      "name": "X-E2EE",
+      "type": "string",
+      "required": true,
+      "description": "值固定 v1；正式网关强制 E2EE 加密，见 utils/e2ee.py"
+    }
+  ],
+  "query_parameters": [],
+  "path_parameters": [],
+  "request_body": {
+    "content_type": "application/json（断网默认走 audioUrl），也支持 multipart/form-data",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "audioUrl": {
+          "type": "string",
+          "description": "可公网访问的音频 URL（百炼异步须能直链下载；断网恢复后客户端传 OSS 拿到的 URL）"
+        },
+        "audio": {
+          "type": "string",
+          "format": "binary",
+          "description": "音频文件字节（multipart 场景，与 audioUrl 二选一）"
+        },
+        "audioFormat": {
+          "type": "string",
+          "description": "wav | mp3 | opus | ogg"
+        },
+        "audioOffsetMs": {
+          "type": "integer",
+          "description": "相对录音起点偏移（ms），分段定稿拼接用，默认 0"
+        },
+        "recordingId": {
+          "type": "string",
+          "description": "业务录音 ID，可选"
+        },
+        "requestId": {
+          "type": "string",
+          "description": "客户端追踪 ID，可选"
+        },
+        "vendorHint": {
+          "type": "string",
+          "description": "覆盖 Nacos 默认厂商：auto | bailian_funasr | volc_auc_turbo，可选"
+        }
+      },
+      "required": [
+        "audioUrl",
+        "audioFormat"
+      ]
+    }
+  },
+  "response_data_schema": {
+    "type": "object",
+    "properties": {
+      "success": { "type": "boolean" },
+      "requestId": { "type": "string" },
+      "audioOffsetMs": { "type": "integer" },
+      "durationMs": { "type": "integer" },
+      "fullText": { "type": "string", "description": "转写全文" },
+      "isSilent": { "type": "boolean" },
+      "utterances": {
+        "type": "array",
+        "description": "分句结果，含 text/startMs/endMs/speakerId/words[]"
+      }
+    }
+  },
+  "response_example": {
+    "success": true,
+    "requestId": "31677c71-825e-906a-9b9f-3db2b0ccdb2c",
+    "audioOffsetMs": 0,
+    "durationMs": 8675,
+    "fullText": "试一下。测试一下测试一下。どうも。",
+    "isSilent": false,
+    "utterances": [
+      {
+        "text": "试一下。",
+        "startMs": 720,
+        "endMs": 1240,
+        "speakerId": "0"
+      }
+    ]
+  },
+  "business_rules": [
+    "断网 OSS 补偿链路：客户端断网恢复后先把本地音频传 OSS 存储拿到 URL，再用 audioUrl 请求做 ASR 补偿",
+    "正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；audioUrl 用 seal_request 加密请求体",
+    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密",
+    "成功判定看业务字段：success:true 或响应含 fullText/utterances",
+    "必填：audioUrl + audioFormat",
+    "百炼 Fun-ASR 专用契约，不经过统一 Schema 编排；正式流程经业务服务器网关透传转发到 AI 服务"
+  ],
+  "notes": "改造前专用契约，供断网恢复后的大文件录音精修转写。使用 Nacos offline_asr.file_transcribe.* 独立配置。ASR 转写较慢，客户端超时建议 ≥600s。"
+}
