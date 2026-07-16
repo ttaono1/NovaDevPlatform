@@ -1282,92 +1282,106 @@ print("HTTP 响应状态码为:", response.status_code)</pre>
             <p style="margin-bottom: 6px; font-size: 13px; color: rgba(255, 255, 255, 0.8)">
               在部分需要做 HMAC-SHA256 签名校验、动态添加 Header、格式化紧凑 JSON 请求体等复杂场景下，前置脚本可以按如下结构编写：
             </p>
-            <pre v-pre style="background: #2b2b2b; color: #f8f8f2; padding: 12px; border-radius: 6px; font-size: 12px; margin-bottom: 0; font-family: monospace; border: 1px solid #3d3d3d; max-height: 350px; overflow-y: auto; overflow-x: auto; white-space: pre">import time
-import uuid
+            <pre v-pre style="background: #2b2b2b; color: #f8f8f2; padding: 12px; border-radius: 6px; font-size: 12px; margin-bottom: 0; font-family: monospace; border: 1px solid #3d3d3d; max-height: 350px; overflow-y: auto; overflow-x: auto; white-space: pre">
+import time
 import hmac
 import hashlib
+import random
+import string
 import json
-from urllib.parse import urlparse
+import re
 
-# ===== 读取变量 =====
-base_url = variables.get("baseUrl")
-secret_key = variables.get("secretKey")
-user_id = variables.get("userId")
+# ================= 1. 配置签名基本信息 =================
+app_key = variables.get("app_key")
+secret_key = variables.get("secret_key")
 
-# ===== 当前请求URL =====
-full_url = request.evaluated_url 
+# ================= 2. 准备基础请求参数并安全获取 Body =================
+body = request.body
+if isinstance(body, str) and body.strip():
+    try:
+        body = json.loads(body)
+    except Exception:
+        pass
 
-# ===== 提取URI =====
-parsed = urlparse(full_url)
+body_for_sign = {}
+password_hash_val = None
 
-uri = parsed.path
-if parsed.query:
-    uri = uri + "?" + parsed.query
+# 仅当 body 是正常的 dict 字典时，才去解析字段
+if isinstance(body, dict):
+    body_for_sign = dict(body)
+    
+    # 🌟 核心升级：通用解析并替换 Body 中所有的 {{变量名}} 占位符 🌟
+    for k, v in list(body_for_sign.items()):
+        if isinstance(v, str):
+            # 找出所有的 {{变量名}}，例如 "{{phone}}"
+            matches = re.findall(r"\{\{(\w+)\}\}", v)
+            for var_name in matches:
+                real_val = variables.get(var_name)
+                if real_val is not None:
+                    # 如果整个值就是占位符，且 variables 里的真实值可能是数值，直接替换其类型
+                    if v == f"{{{{{var_name}}}}}":
+                        body_for_sign[k] = real_val
+                        v = real_val
+                    else:
+                        v = v.replace(f"{{{{{var_name}}}}}", str(real_val))
+                        body_for_sign[k] = v
+    
+    # 自动识别密码：如果 Body 里含有 password 或 pwd 字段，且它还不是 64 位哈希，则自动加密
+    for k in list(body_for_sign.keys()):
+        kl = k.lower()
+        if "password" in kl or "pwd" in kl:
+            pwd_val = body_for_sign[k]
+            if isinstance(pwd_val, str) and len(pwd_val) != 64:
+                # 此时 pwd_val 已经是上面通用替换后的真实明文密码了
+                password_hash_val = hashlib.sha256(pwd_val.encode("utf-8")).hexdigest()
+                variables["password_hash"] = password_hash_val
+                body_for_sign[k] = password_hash_val
 
-variables["uri"] = uri
+# ================= 3. 严格计算 X-Sign 签名 =================
+timestamp = str(int(time.time() * 1000))
+nonce = "".join(random.choices(string.ascii_letters + string.digits, k=32))
 
+params = {
+    "appKey": app_key,
+    "nonce": nonce,
+    "timestamp": timestamp,
+}
 
-# ===== 生成参数... =====
-timestamp = str(int(time.time()))
-random_string = uuid.uuid4().hex
-req_id = str(uuid.uuid4())
+# 只有当有 Body 时，才把标量字段放进 params 参与签名排序
+if body_for_sign:
+    for k, v in body_for_sign.items():
+        if v is None or isinstance(v, (dict, list)):
+            continue
+        sv = str(v).lower() if isinstance(v, bool) else str(v)
+        if sv != "":
+            params[k] = sv
 
-variables["timestamp"] = timestamp
-variables["randomString"] = random_string
-variables["reqId"] = req_id
+# 将参数按 ASCII 升序排序并拼接
+sorted_str = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
+sign_str = f"{sorted_str}&secretKey={secret_key}"
 
-# ===== 获取原始请求body =====
-body = request.evaluated_body
-# ====== 修正：统一处理 Dict 和 Str，确保转换为紧凑 JSON ======
-if body:
-    if isinstance(body, (dict, list)):
-        body_dict = body
-    elif isinstance(body, str):
-        try:
-            body_dict = json.loads(body)
-        except Exception:
-            body_dict = None
-    else:
-        body_dict = None
-
-    if body_dict is not None:
-        # 使用 compact separators (',', ':')，且禁用 ascii 转换保持中文字符
-        body = json.dumps(body_dict, separators=(',', ':'), ensure_ascii=False)
-        # 极其重要：写回 request，确保真实发出的 Body 也是紧凑的
-        request.body = body
-# 打印最终用于签名的体
-print("最终用于签名的body:", body)
-
-# ===== 构造签名字符串 =====
-sign_string = (
-    uri + "\n" +
-    timestamp + "\n" +
-    random_string + "\n" +
-    body + "\n"
-)
-
-# ===== HmacSHA256 =====
 signature = hmac.new(
-    secret_key.encode(),
-    sign_string.encode(),
+    secret_key.encode("utf-8"),
+    sign_str.encode("utf-8"),
     hashlib.sha256
-).hexdigest().upper()
+).hexdigest()
 
-variables["signature"] = signature
+# ================= 4. 写入变量，并强行替换实际发送的 Body =================
+variables["xtimestamp"] = timestamp
+variables["xnonce"] = nonce
+variables["xsign"] = signature
 
-# ===== 生成Auth Header =====
-auth_header = f"HGXC_CLIENT {timestamp} {random_string} {signature}"
+# 🌟 核心升级：将已完全渲染和加密的整个 Body 回写发送请求，保证发出去的数据与签名完全对齐
+if isinstance(body, dict):
+    if password_hash_val:
+        for k in list(body_for_sign.keys()):
+            kl = k.lower()
+            if "password" in kl or "pwd" in kl:
+                body_for_sign[k] = password_hash_val
+    request.body = body_for_sign  # 覆盖真实发送的 body 
 
-variables["authHeader"] = auth_header
-
-# ===== 设置Header =====
-request.headers["Auth"] = auth_header
-
-# ===== 调试输出 =====
-print("URI:", uri)
-print("sign_string:", sign_string)
-print("signature:", signature)
-print("Auth:", auth_header)</pre>
+print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]}...")
+</pre>
           </div>
         </div>
       </a-collapse-panel>
