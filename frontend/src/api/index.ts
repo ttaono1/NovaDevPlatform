@@ -86,10 +86,20 @@ http.interceptors.response.use(
     },
     (error: AxiosError<any>) => {
         const status = error.response?.status
-        if (error.response?.data) {
-            error.response.data.detail = formatDetail(error.response.data.detail)
+        // 真实bug复盘:后端/网关有时会返回纯文本响应体(比如 gunicorn/nginx 兜底的
+        // "Internal Server Error"，不是 FastAPI 自己格式化的 JSON 错误)，这时候
+        // error.response.data 是个字符串。字符串是不可变的基本类型，不能加属性，
+        // 下面这行 .detail = ... 会直接抛 TypeError，把真正的报错原因埋掉，页面上
+        // 只会看到"Cannot create property 'detail' on string ..."这种更让人摸不着
+        // 头脑的二次错误。只在 data 真的是对象时才尝试格式化 detail 字段。
+        const responseData = error.response?.data
+        if (responseData && typeof responseData === 'object') {
+            responseData.detail = formatDetail(responseData.detail)
         }
-        const errorMessage = error.response?.data?.detail || error.response?.data?.message || error.message
+        const errorMessage =
+            (responseData && typeof responseData === 'object' ? responseData.detail || responseData.message : undefined)
+            || (typeof responseData === 'string' && responseData.trim() ? responseData : undefined)
+            || error.message
         // skipAuthRedirect: 登录接口标记不走全局 401 跳转
         const skipRedirect = (error.config as any)?.skipAuthRedirect
 
