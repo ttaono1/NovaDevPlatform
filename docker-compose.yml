@@ -12,14 +12,14 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - ai-testops-db-data:/var/lib/postgresql/data  # 保持命名卷挂载，防止误删数据
+      - ai-testops-db-data:/var/lib/postgresql/data # 保持命名卷挂载，防止误删数据
 
   redis:
     image: redis:7-alpine
     container_name: ai-testops-redis
     restart: always
     ports:
-      - "6379:6379"
+      - "6380:6379"
 
   emqx:
     image: emqx:5.5
@@ -36,15 +36,15 @@ services:
     container_name: ai-testops-minio
     restart: always
     ports:
-      - "9090:9000"  # 规避端口冲突
-      - "9091:9001"  # 规避端口冲突
+      - "9090:9000" # 规避端口冲突
+      - "9091:9001" # 规避端口冲突
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     command: server /data --console-address ":9001"
     volumes:
-      - ai-testops-minio-data:/data  # 保持命名卷挂载，防止误删数据
+      - ai-testops-minio-data:/data # 保持命名卷挂载，防止误删数据
 
 volumes:
-  ai-testops-db-data:      # 声明命名卷，数据安全存储在 Docker 内部
-  ai-testops-minio-data:   # 声明命名卷
+  ai-testops-db-data: # 声明命名卷，数据安全存储在 Docker 内部
+  ai-testops-minio-data: # 声明命名卷
