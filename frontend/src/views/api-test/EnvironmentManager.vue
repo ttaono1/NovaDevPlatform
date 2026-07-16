@@ -18,6 +18,8 @@ import {
   CheckCircleOutlined,
   SaveOutlined,
   InfoCircleOutlined,
+  CopyOutlined,
+  MoreOutlined,
 } from '@ant-design/icons-vue'
 import { environmentApi } from '@/api/apiTestApi'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
@@ -276,6 +278,53 @@ async function handleRenameEnv() {
   }
 }
 
+// ============ 复制环境（整组变量一起复制，方便快速新建同类环境） ============
+const duplicateModalVisible = ref(false)
+const duplicateSourceEnv = ref<Environment | null>(null)
+const duplicateEnvName = ref('')
+
+function openDuplicateModal(env: Environment) {
+  duplicateSourceEnv.value = env
+  duplicateEnvName.value = `${env.name} - 副本`
+  duplicateModalVisible.value = true
+}
+
+async function handleDuplicateEnv() {
+  const source = duplicateSourceEnv.value
+  if (!source) return
+  if (!duplicateEnvName.value.trim()) { message.warning('请输入新环境名称'); return }
+  try {
+    await environmentApi.create({
+      name: duplicateEnvName.value.trim(),
+      // 变量整组复制，key/value/description 保留，去掉原来的 id（新环境要生成自己的）
+      variables: (source.variables || []).map(v => ({ key: v.key, value: v.value, description: v.description })),
+      // 认证配置（登录取Token）一起带过去，避免复制完还要重新配一遍
+      auth_config: source.auth_config || null,
+    })
+    message.success(`已复制「${source.name}」为「${duplicateEnvName.value.trim()}」`)
+    duplicateModalVisible.value = false
+    fetchEnvironments()
+  } catch (e: any) {
+    message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+// 环境列表操作按钮太多放不下，收进一个"更多"下拉菜单，删除需要二次确认，走 Modal.confirm
+function handleEnvMenuClick(key: string, env: Environment) {
+  if (key === 'rename') openRenameModal(env)
+  else if (key === 'duplicate') openDuplicateModal(env)
+  else if (key === 'delete') {
+    Modal.confirm({
+      title: `确定要删除环境「${env.name}」吗？`,
+      content: '该环境下的所有变量都会一并删除',
+      okText: '确定',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => handleDeleteEnv(env.id),
+    })
+  }
+}
+
 // ============ 认证配置(登录取Token) ============
 interface KVRow { key: string; value: string }
 
@@ -430,17 +479,23 @@ async function saveAuthConfig() {
                     <a-tag v-if="env.is_active" color="success" size="small">激活</a-tag>
                     <a-button v-else type="link" size="small" @click.stop="handleActivateEnv(env.id)">激活</a-button>
                     <a-button type="text" size="small" @click.stop="openAuthConfig(env)" title="认证配置(登录取Token)">🔑</a-button>
-                    <a-button type="text" size="small" @click.stop="openRenameModal(env)" title="重命名">✏️</a-button>
-                    <a-popconfirm
-                      :title="`确定要删除环境「${env.name}」吗？该环境下的所有变量都会一并删除`"
-                      ok-text="确定"
-                      cancel-text="取消"
-                      @confirm="handleDeleteEnv(env.id)"
-                    >
-                      <a-button type="text" size="small" danger @click.stop>
-                        <DeleteOutlined />
+                    <a-dropdown :trigger="['click']">
+                      <a-button type="text" size="small" @click.stop>
+                        <MoreOutlined />
                       </a-button>
-                    </a-popconfirm>
+                      <template #overlay>
+                        <a-menu @click="(info: any) => handleEnvMenuClick(info.key, env)">
+                          <a-menu-item key="rename">✏️ 重命名</a-menu-item>
+                          <a-menu-item key="duplicate">
+                            <CopyOutlined /> 复制为新环境
+                          </a-menu-item>
+                          <a-menu-divider />
+                          <a-menu-item key="delete" danger>
+                            <DeleteOutlined /> 删除
+                          </a-menu-item>
+                        </a-menu>
+                      </template>
+                    </a-dropdown>
                   </template>
                 </div>
               </div>
@@ -478,7 +533,7 @@ async function saveAuthConfig() {
             <a-button size="small" @click="addVariable"><PlusOutlined /> 添加变量</a-button>
           </template>
 
-          <a-table :data-source="editVars" :pagination="false" row-key="key" size="small">
+          <a-table :data-source="editVars" :pagination="false" :row-key="(_record: any, index: number) => index" size="small">
             <a-table-column title="变量名" key="key">
               <template #default="{ record }">
                 <a-input v-model:value="record.key" size="small" placeholder="KEY" style="font-family: monospace" />
@@ -566,6 +621,17 @@ async function saveAuthConfig() {
         <a-form-item label="环境名称" required>
           <a-input v-model:value="renameEnvName" placeholder="输入新的环境名称" />
         </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <a-modal v-model:open="duplicateModalVisible" title="复制环境" @ok="handleDuplicateEnv">
+      <a-form layout="vertical">
+        <a-form-item label="新环境名称" required>
+          <a-input v-model:value="duplicateEnvName" placeholder="输入新环境名称" />
+        </a-form-item>
+        <a-typography-text type="secondary" style="font-size: 12px">
+          会把「{{ duplicateSourceEnv?.name }}」下的全部变量（{{ (duplicateSourceEnv?.variables || []).length }} 个）和认证配置原样复制到新环境，复制后两边互不影响，可以分别修改。
+        </a-typography-text>
       </a-form>
     </a-modal>
 

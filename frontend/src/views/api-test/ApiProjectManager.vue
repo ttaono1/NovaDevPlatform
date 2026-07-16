@@ -229,6 +229,21 @@ const assets = ref<any[]>([])
 const loadingAssets = ref(false)
 const userStore = useUserStore()
 
+// 真实bug复盘:之前 :pagination 直接传字面量对象 { pageSize: 10, ... },每次父组件
+// 重新渲染(比如勾选行选择)都会生成一个全新对象,把用户刚选好的"每页条数"冲掉，
+// 表现为"选了没反应"。改成绑定这个稳定的响应式对象，配合 @change 写回即可保留选择。
+const assetPagination = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50', '100'],
+  showTotal: (total: number) => `共 ${total} 条`,
+})
+function handleAssetTableChange(pag: { current?: number; pageSize?: number }) {
+  if (pag.current) assetPagination.current = pag.current
+  if (pag.pageSize) assetPagination.pageSize = pag.pageSize
+}
+
 // 用例类型的颜色/中文标签,与 ApiGenerationRecords.vue(AI生成记录审查页)保持一致,
 // 方便同一套配色在两个页面之间对上号
 const caseTypeColor: Record<string, string> = { positive: 'green', negative: 'red', boundary: 'gold', exception: 'orange' }
@@ -768,6 +783,17 @@ const syncOptions = reactive({
   sync_assertions: true,
   sync_extractors: true,
 })
+
+// 真实bug复盘:之前这个 row-selection 是直接内联写在模板里的对象字面量，onChange
+// 里嵌套箭头函数做 `selectedSyncStepIds = keys` 赋值——这种深层嵌套在内联对象里的 ref
+// 赋值，Vue 编译器的模板 ref 自动解包不保证能正确识别并转换成 .value 赋值，实际表现为
+// 勾选/取消勾选步骤后，内部选中状态没有真正更新，最终同步的还是弹窗刚打开时的默认全选，
+// 跟用户手动勾选的结果对不上。改成跟上面"批量调试"那个 rowSelection 完全一样的写法：
+// 在 script 里显式用 .value 赋值，不放在模板里内联。
+const syncRowSelection = {
+  selectedRowKeys: selectedSyncStepIds,
+  onChange: (keys: string[]) => { selectedSyncStepIds.value = keys },
+}
 
 async function handleManualSync(record: any) {
   editingAsset.value = record
@@ -1393,7 +1419,8 @@ async function handleBatchDebug() {
             row-key="id"
             size="middle"
             :row-selection="rowSelection"
-            :pagination="{ pageSize: 10, showTotal: (total: number) => `共 ${total} 条` }"
+            :pagination="assetPagination"
+            @change="handleAssetTableChange"
           >
             <template #bodyCell="{ column, record, index }">
               <template v-if="column.key === 'index'">
@@ -1902,8 +1929,8 @@ async function handleBatchDebug() {
       :width="720"
       :destroyOnClose="true"
     >
-      <!-- 发送 / 保存 按钮行 -->
-      <div style="display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap">
+      <!-- 请求行(方法 + URL，独占一行，避免跟下面的按钮抢空间导致 URL 框太窄看不清) -->
+      <div style="display: flex; gap: 8px; margin-bottom: 8px">
         <!-- HTTP 请求行 -->
         <template v-if="debugAsset?.protocol_type !== 'mqtt'">
           <a-select v-model:value="debugConfig.method" style="width: 120px">
@@ -1926,6 +1953,10 @@ async function handleBatchDebug() {
             {{ debugConfig.mqtt_broker }}
           </span>
         </template>
+      </div>
+
+      <!-- 发送 / 保存 按钮行 -->
+      <div style="display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; align-items: center">
         <a-button type="primary" :loading="debugSending" @click="handleSendDebug">
           <SendOutlined /> {{ debugAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
         </a-button>
@@ -2295,10 +2326,7 @@ async function handleBatchDebug() {
           { title: '步骤名称', dataIndex: 'step_name', key: 'step' },
         ]"
         :data-source="assetUsages"
-        :row-selection="{
-          selectedRowKeys: selectedSyncStepIds,
-          onChange: (keys: any) => { selectedSyncStepIds = keys }
-        }"
+        :row-selection="syncRowSelection"
         row-key="step_id"
         size="small"
         :pagination="false"
