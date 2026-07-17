@@ -31,6 +31,7 @@ import {
   SaveOutlined,
   InfoCircleOutlined,
   UploadOutlined,
+  TagsOutlined,
 } from '@ant-design/icons-vue'
 
 import { projectApi } from '@/api'
@@ -225,6 +226,30 @@ const activeProtocol = ref<string | undefined>(undefined)
 const searchText = ref('')
 const tagFilter = ref<string[]>([])
 
+// 列表"标签"列行内编辑:点哪一行的标签单元格就把那一行的 id 记下来,
+// 编辑态用同一个 draft 数组暂存,失焦/回车再提交保存,避免逐字符触发接口更新
+const editingTagsRowId = ref<string | null>(null)
+const editingTagsDraft = ref<string[]>([])
+function startEditTags(record: any) {
+  if (!userStore.hasPermission('api:asset:edit')) return
+  editingTagsRowId.value = record.id
+  editingTagsDraft.value = Array.isArray(record.tags) ? [...record.tags] : []
+}
+async function saveInlineTags(record: any) {
+  if (editingTagsRowId.value !== record.id) return
+  const newTags = (editingTagsDraft.value || []).map(t => t.trim()).filter(Boolean)
+  editingTagsRowId.value = null
+  const before = JSON.stringify(record.tags || [])
+  if (JSON.stringify(newTags) === before) return
+  try {
+    await apiAssetApi.updateAsset(record.id, { tags: newTags })
+    record.tags = newTags
+    loadPresetTags()
+  } catch (e: any) {
+    message.error('标签保存失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
 const assets = ref<any[]>([])
 const loadingAssets = ref(false)
 const userStore = useUserStore()
@@ -324,6 +349,18 @@ async function loadAssetCounts() {
   } catch { /* 统计加载失败不影响主功能,侧边栏数字就先不显示 */ }
 }
 
+// 预设标签候选,来自现有接口资产已用过的标签,按使用频率降序聚合(非独立标签库表)。
+// 打字筛选时常用标签排前面,减少用户重复造近义词标签;标签保存成功后会重新拉一次
+// 保证新标签立刻进入候选池。
+const presetTags = ref<string[]>([])
+const presetTagOptions = computed(() => presetTags.value.map(t => ({ value: t, label: t })))
+async function loadPresetTags() {
+  try {
+    const data: any = await apiAssetApi.getTags()
+    presetTags.value = (data || []).map((t: any) => t.name)
+  } catch { /* 加载失败不影响主功能,退化为纯自由输入 */ }
+}
+
 /** 加载左侧模块列表（按模块模式用）*/
 async function loadAllModules() {
   try {
@@ -418,7 +455,7 @@ async function consumeDebugHandoff() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadCertificates(), loadAssetCounts()])
+  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
   loadAssets()
   consumeDebugHandoff()
 })
@@ -700,7 +737,7 @@ async function handleSaveAsset() {
     module_id: f.module_id,
     protocol_type: f.protocol_type,
     config,
-    tags: f.tags,
+    tags: f.tags.map((t: string) => t.trim()).filter(Boolean),
   }
 
   try {
@@ -714,7 +751,8 @@ async function handleSaveAsset() {
     }
     editDrawerVisible.value = false
     loadAssets()
-    
+    loadPresetTags()
+
     // 保存成功后，检查使用情况
     if (editingAsset.value) detectAssetUsage(editingAsset.value.id)
   } catch (e: any) {
@@ -1206,6 +1244,65 @@ async function handleBatchDebug() {
     batchDebugging.value = false
   }
 }
+
+// ============ 批量维护标签 ============
+// 复用同一份行选择(selectedAssetIds),对勾选的多个接口批量"添加"或"移除"标签,
+// 不是系统级的标签改名/合并(那个需要独立标签库,已跟用户确认不做)
+const batchTagModalVisible = ref(false)
+const batchTagMode = ref<'add' | 'remove'>('add')
+const batchTagDraft = ref<string[]>([])
+const batchTagSaving = ref(false)
+
+// 移除模式下候选项只给"勾选的这些接口里实际用到的标签"，不然会让人误以为能删全局标签
+const selectedAssetsTagOptions = computed(() => {
+  const tagSet = new Set<string>()
+  assets.value
+    .filter(a => selectedAssetIds.value.includes(a.id))
+    .forEach(a => (a.tags || []).forEach((t: string) => tagSet.add(t)))
+  return Array.from(tagSet).map(t => ({ value: t, label: t }))
+})
+
+function handleOpenBatchTag() {
+  if (selectedAssetIds.value.length === 0) {
+    message.warning('请先勾选要维护标签的接口')
+    return
+  }
+  // 打开批量编辑弹窗前，先关闭行内的单条标签编辑状态
+  editingTagsRowId.value = null
+  
+  batchTagMode.value = 'add'
+  batchTagDraft.value = []
+  batchTagModalVisible.value = true
+}
+
+async function handleConfirmBatchTag() {
+  const draft = batchTagDraft.value.map(t => t.trim()).filter(Boolean)
+  if (draft.length === 0) {
+    message.warning('请先选择或输入标签')
+    return
+  }
+  batchTagSaving.value = true
+  const targets = assets.value.filter(a => selectedAssetIds.value.includes(a.id))
+  try {
+    const results = await Promise.allSettled(targets.map(a => {
+      const current: string[] = a.tags || []
+      const newTags = batchTagMode.value === 'add'
+        ? Array.from(new Set([...current, ...draft]))
+        : current.filter(t => !draft.includes(t))
+      return apiAssetApi.updateAsset(a.id, { tags: newTags }).then(() => { a.tags = newTags })
+    }))
+    const failed = results.filter(r => r.status === 'rejected').length
+    if (failed === 0) {
+      message.success(`批量${batchTagMode.value === 'add' ? '添加' : '移除'}标签成功 (${targets.length} 个接口)`)
+    } else {
+      message.warning(`批量${batchTagMode.value === 'add' ? '添加' : '移除'}完成,但有 ${failed} 个接口失败`)
+    }
+    batchTagModalVisible.value = false
+    loadPresetTags()
+  } finally {
+    batchTagSaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -1342,6 +1439,13 @@ async function handleBatchDebug() {
             >
               <ThunderboltOutlined /> 批量调试 ({{ selectedAssetIds.length }})
             </a-button>
+            <a-button
+              :disabled="selectedAssetIds.length === 0"
+              @click="handleOpenBatchTag"
+              v-if="userStore.hasPermission('api:asset:edit')"
+            >
+              <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
+            </a-button>
             <a-button type="primary" @click="handleCreateAsset" v-if="userStore.hasPermission('api:asset:edit')">
               <PlusOutlined /> 新建接口
             </a-button>
@@ -1393,6 +1497,8 @@ async function handleBatchDebug() {
               <a-select
                 v-model:value="tagFilter"
                 mode="tags"
+                :options="presetTagOptions"
+                show-search
                 placeholder="按标签筛选(需包含全部选中标签)"
                 style="width: 100%"
                 @change="loadAssets"
@@ -1486,8 +1592,23 @@ async function handleBatchDebug() {
                 {{ getModuleNameByAsset(record) }}
               </template>
               <template v-if="column.key === 'tags'">
-                <a-tag v-for="t in (record.tags || [])" :key="t" color="purple">{{ t }}</a-tag>
-                <span v-if="!record.tags?.length" style="color: #8c8c8c">-</span>
+                <a-select
+                  v-if="editingTagsRowId === record.id"
+                  v-model:value="editingTagsDraft"
+                  mode="tags"
+                  :options="presetTagOptions"
+                  show-search
+                  allow-clear
+                  autofocus
+                  style="width: 100%"
+                  placeholder="选择或输入标签"
+                  @blur="saveInlineTags(record)"
+                  @keydown.enter="saveInlineTags(record)"
+                />
+                <div v-else style="cursor: pointer; min-height: 22px" @click="startEditTags(record)">
+                  <a-tag v-for="t in (record.tags || [])" :key="t" color="purple">{{ t }}</a-tag>
+                  <span v-if="!record.tags?.length" style="color: #8c8c8c">点击添加标签</span>
+                </div>
               </template>
               <template v-if="column.key === 'created_by'">
                 <span v-if="record.created_by">{{ record.created_by.username }}</span>
@@ -1529,6 +1650,37 @@ async function handleBatchDebug() {
             </a-select-option>
           </a-select>
         </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 批量维护标签 -->
+    <a-modal
+      v-model:open="batchTagModalVisible"
+      title="批量维护标签"
+      :confirm-loading="batchTagSaving"
+      @ok="handleConfirmBatchTag"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="操作">
+          <a-radio-group v-model:value="batchTagMode" button-style="solid" @change="batchTagDraft = []">
+            <a-radio-button value="add">添加标签</a-radio-button>
+            <a-radio-button value="remove">移除标签</a-radio-button>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item :label="batchTagMode === 'add' ? '要添加的标签(可多选/输入新标签)' : '要移除的标签(仅列出勾选接口已有的标签)'">
+          <a-select
+            v-model:value="batchTagDraft"
+            mode="tags"
+            :options="batchTagMode === 'add' ? presetTagOptions : selectedAssetsTagOptions"
+            show-search
+            allow-clear
+            style="width: 100%"
+            :placeholder="batchTagMode === 'add' ? '选择或输入新标签' : '选择要移除的标签'"
+          />
+        </a-form-item>
+        <div style="color: #8c8c8c; font-size: 12px">
+          将对已勾选的 {{ selectedAssetIds.length }} 个接口生效。
+        </div>
       </a-form>
     </a-modal>
 
@@ -1618,7 +1770,7 @@ async function handleBatchDebug() {
         </a-row>
 
         <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
-          <a-select v-model:value="assetForm.tags" mode="tags" placeholder="输入后回车添加标签" style="width: 100%" />
+          <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入后回车添加标签" style="width: 100%" />
         </a-form-item>
 
         <a-row :gutter="16">

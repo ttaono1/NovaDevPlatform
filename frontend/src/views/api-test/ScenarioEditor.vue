@@ -171,8 +171,20 @@ const stepFormMode = ref<'asset' | 'manual'>('manual')
 // 全部资产已经一次性加载好,筛选直接在客户端做,不用每次切筛选条件都重新请求接口)
 const assetFilterProjectId = ref<string | undefined>(undefined)
 const assetFilterModuleId = ref<string | undefined>(undefined)
+const assetFilterTag = ref<string[]>([])
 const filterProjects = ref<{ id: string; name: string }[]>([])
 const filterModules = ref<any[]>([])
+
+// 预设标签候选,与 ApiProjectManager.vue 同一套聚合接口(现有接口资产已用过的标签,
+// 按使用频率降序),两个导入入口共用同一份
+const presetTags = ref<string[]>([])
+const presetTagOptions = computed(() => presetTags.value.map(t => ({ value: t, label: t })))
+async function loadPresetTags() {
+  try {
+    const data: any = await apiAssetApi.getTags()
+    presetTags.value = (data || []).map((t: any) => t.name)
+  } catch { /* ignore */ }
+}
 
 function flattenModules(list: any[]): any[] {
   const result: any[] = []
@@ -214,6 +226,7 @@ const filteredAssets = computed(() => {
   return assets.value.filter(a => {
     if (assetFilterProjectId.value && a.project_id !== assetFilterProjectId.value) return false
     if (assetFilterModuleId.value && a.module_id !== assetFilterModuleId.value) return false
+    if (assetFilterTag.value.length && !assetFilterTag.value.every(t => a.tags?.includes(t))) return false
     return true
   })
 })
@@ -365,6 +378,7 @@ onMounted(async () => {
   loadCertificates()
   loadFilterProjects()
   loadFilterModules()
+  loadPresetTags()
 })
 
 onUnmounted(() => {
@@ -1155,6 +1169,16 @@ const methodColors: Record<string, string> = {
             <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 160px" size="small">
               <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
             </a-select>
+            <a-select
+              v-model:value="assetFilterTag"
+              mode="tags"
+              :options="presetTagOptions"
+              show-search
+              allow-clear
+              placeholder="按标签筛选"
+              style="width: 160px"
+              size="small"
+            />
           </a-space>
           <a-select
             v-model:value="stepForm.asset_id"
@@ -1733,6 +1757,16 @@ const methodColors: Record<string, string> = {
         <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 180px" size="small">
           <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
         </a-select>
+        <a-select
+          v-model:value="assetFilterTag"
+          mode="tags"
+          :options="presetTagOptions"
+          show-search
+          allow-clear
+          placeholder="按标签筛选"
+          style="width: 180px"
+          size="small"
+        />
       </a-space>
       <a-table
         :columns="assetColumns"

@@ -189,6 +189,27 @@ async def get_asset_counts(
     return {"total": total, "by_project": by_project, "by_module": by_module}
 
 
+@router.get("/assets/tags")
+async def get_asset_tags(
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    聚合当前所有接口资产已使用过的标签(去重+使用次数),用于前端下拉预设候选。
+    不是独立的标签库表,纯粹从 ApiAsset.tags 里统计出来,按使用频率降序,
+    常用标签排前面,减少用户重复造近义词标签。必须注册在 /assets/{asset_id}
+    之前,否则 "tags" 会被当成 asset_id 去解析 UUID 报错。
+    """
+    from sqlalchemy import text
+
+    rows = (await db.execute(text(
+        "SELECT tag, COUNT(*) AS cnt FROM api_assets, "
+        "jsonb_array_elements_text(tags) AS tag "
+        "WHERE tags IS NOT NULL GROUP BY tag ORDER BY cnt DESC"
+    ))).all()
+    return [{"name": r.tag, "count": r.cnt} for r in rows]
+
+
 # ==============================================================================
 # ApiAsset (接口资产) 路由
 # ==============================================================================
