@@ -8,7 +8,12 @@ app/models/ui_design_comparison.py 的 UIComparisonExecution 模型上一直有 
 建出来的表就会缺这一列，一查询就报 UndefinedColumnError。这里把这一列补上，行为对齐
 模型定义（nullable、FK ondelete=SET NULL、加索引）。
 
-Revision ID: v42_ui_comparison_execution_profile_id
+注：revision id 必须 <=32 字符——alembic_version.version_num 是 VARCHAR(32)，第一版
+revision id 'v42_ui_comparison_execution_profile_id' 长达 38 字符，导致迁移最后一步
+UPDATE alembic_version 时报 StringDataRightTruncationError（DDL 本身在事务里，连带
+自动回滚，数据库没有残留半成品状态）。这里改用精简后的 id。
+
+Revision ID: v42_ui_cmp_exec_profile_id
 Revises: v41_ui_comparison_name_and_apply
 Create Date: 2026-07-21
 
@@ -17,7 +22,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = 'v42_ui_comparison_execution_profile_id'
+revision: str = 'v42_ui_cmp_exec_profile_id'
 down_revision: Union[str, Sequence[str], None] = 'v41_ui_comparison_name_and_apply'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
