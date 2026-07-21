@@ -51,7 +51,7 @@ else
     
     # 运行 Gunicorn 并重定向输出
     source venv/bin/activate
-    nohup venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:8000 --timeout 120 > backend_output.log 2>&1 &
+    venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:8000 --timeout 120 --daemon > backend_output.log 2>&1
     
     # 等待服务完全启动并检验
     sleep 3

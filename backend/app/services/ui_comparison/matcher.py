@@ -23,6 +23,15 @@ from app.services.ui_comparison.scorer import _string_similarity
 # 位置+尺寸最近邻匹配的兜底阈值（相对画板对角线长度比例）
 _POSITION_MATCH_THRESHOLD_RATIO = 0.08
 
+# P1: 画板顶层子节点如果贴顶、且高度占画板总高度比例小于这个值，启发式判定为系统状态栏
+# 容器(时间/电量/信号,是模拟器/设备自己画的,不是被测 App 内容)。engine.py 在过滤 actual
+# 侧元素时也要用同一个比例，这里做成公开常量而不是模块私有，避免两边各写一份产生偏差。
+STATUS_BAR_HEIGHT_RATIO = 0.05
+
+# P3: hairline(分隔线/描边)判定——一个维度达到这个长度才认为是"有意义的分隔线"而不是
+# 装饰碎片，另一个维度必须 < 3px(真正的细线宽度)
+_MIN_HAIRLINE_LENGTH = 8
+
 # M1: 文字精确匹配的最大允许距离（相对画板对角线比例）
 # 超过此距离的相同文案不强行配对，防止页面两侧相同按钮文字互配
 _TEXT_MATCH_MAX_DISTANCE_RATIO = 0.30
@@ -58,6 +67,9 @@ class FlatNode:
     raw: dict = field(default_factory=dict)
     # M3: ORB 特征描述子（来自 ocr_cv.py 识别的块），可能为 None
     orb_descriptor: Optional[list] = None
+    # P3: 是否是 hairline(分隔线/描边,一个维度趋近于0、另一个维度有实际长度)。这类节点
+    # 不套用常规的 size/color 数值比分,engine.py 会改用局部"存在性"检测(divider_presence)
+    is_hairline: bool = False
 
 
 @dataclass
@@ -73,7 +85,10 @@ def _localize(x: float, y: float, region: Optional[dict]) -> tuple[float, float]
     return x - region.get("x", 0), y - region.get("y", 0)
 
 
-def flatten_design_tree(node: dict, offset_x: float = 0, offset_y: float = 0, region: Optional[dict] = None) -> list[FlatNode]:
+def flatten_design_tree(
+    node: dict, offset_x: float = 0, offset_y: float = 0, region: Optional[dict] = None,
+    frame_height: Optional[float] = None,
+) -> list[FlatNode]:
     """
     展平 Figma 图层树(client.extract_layer_tree 提取出的精简结构)。
     offset_x/offset_y 是所属 Frame 自身 absoluteBoundingBox 的 x/y,用来把子节点坐标
@@ -81,18 +96,32 @@ def flatten_design_tree(node: dict, offset_x: float = 0, offset_y: float = 0, re
 
     S4 优化：
     - 面积过滤阈值从 60 提高到 150（约 12×12px 以下的碎片跳过）
-    - 过滤 type=LINE 或 type=VECTOR 且无文字的纯装饰节点（视觉模式下）
     - 过滤高度/宽度 < 3px 的分割线/细边框
+
+    修复（假阴性问题）：此前还有一条按 type 的整体过滤——只要节点是 VECTOR/BOOLEAN_OPERATION
+    且无文字，不论尺寸大小一律丢弃。但大量图标（尤其钢笔工具/布尔运算画的、非组件库图标）在
+    Figma 导出结构里正是顶层 VECTOR/BOOLEAN_OPERATION 节点，会被整体误伤——不是匹配不上，是
+    这个设计节点从一开始就没有产出任何测试点，导致图标差异完全没有被比对出来。真正的装饰性碎片
+    已经由下面的面积阈值 _MIN_VISUAL_NODE_AREA 过滤，不需要再叠加按类型的整体过滤。
+
+    P1：frame_height 给定时(视觉模式且用户没有手动框选区域)，画板顶层子节点(depth==1)如果
+    贴顶(rel_y≈0)、高度占画板总高度比例 < STATUS_BAR_HEIGHT_RATIO、类型是 FRAME/GROUP，
+    启发式判定为系统状态栏容器(时间/电量/信号，是模拟器/设备自己画的，不是被测 App 内容)，
+    整个子树直接跳过——避免这类跟被测 App 本身无关的系统差异把失败率拉高、掩盖真正问题。
+
+    P3：新增 hairline(分隔线/描边)豁免——一个维度达到 _MIN_HAIRLINE_LENGTH、另一个维度
+    < 3px 的节点(比如输入框旁的竖线分隔符)，不当装饰碎片过滤掉，而是标记 is_hairline=True
+    保留下来，交给 engine.py 用专门的存在性检测处理，而不是套用不适用的 size/color 数值比分。
     """
     result: list[FlatNode] = []
 
     # S4: 面积阈值从 60 提高到 150
     _MIN_VISUAL_NODE_AREA = 150  # 约 12×12px
 
-    # S4: 这些 type 在无文字时基本是纯装饰，视觉比对中跳过
+    # 纯装饰的分割线/细边框类型（仍按尺寸单独过滤，见 is_thin_line）
     _DECORATIVE_TYPES = {"LINE", "VECTOR", "BOOLEAN_OPERATION"}
 
-    def _walk(n: dict):
+    def _walk(n: dict, depth: int = 0):
         # 隐藏图层(Figma visible=false)或透明度为0的图层,在真实截图里根本不会渲染出来,
         # 拿去跟截图比对必然配不上——这不是"识别误差"，是这个图层压根不该参与比对。
         if n.get("visible") is False or n.get("opacity", 1) == 0:
@@ -103,6 +132,11 @@ def flatten_design_tree(node: dict, offset_x: float = 0, offset_y: float = 0, re
         rel_y = bbox.get("y", 0) - offset_y
         w = bbox.get("width", 0)
         h = bbox.get("height", 0)
+
+        # P1: 顶层子节点里疑似状态栏容器的，整体跳过（不递归进去）
+        if depth == 1 and frame_height and n.get("type") in ("FRAME", "GROUP") \
+                and abs(rel_y) < 2 and 0 < h <= frame_height * STATUS_BAR_HEIGHT_RATIO:
+            return
 
         if region:
             # 只保留和框选区域有交集的节点
@@ -120,16 +154,17 @@ def flatten_design_tree(node: dict, offset_x: float = 0, offset_y: float = 0, re
         node_type = n.get("type", "")
         has_visual = bool(fill) or node_type in ("TEXT", "RECTANGLE", "ELLIPSE", "VECTOR", "COMPONENT", "INSTANCE")
 
+        # P3: hairline 豁免——一边足够长、另一边很细，是"有意为之"的分隔线/描边，
+        # 不当装饰碎片过滤（必须放在 is_tiny_decorative/is_thin_line 判断之前）
+        is_hairline = (not text) and max(w, h) >= _MIN_HAIRLINE_LENGTH and min(w, h) < 3
+
         # S4: 面积小于阈值的碎片跳过（阈值从60提高到150）
-        is_tiny_decorative = (not text) and (w * h < _MIN_VISUAL_NODE_AREA)
+        is_tiny_decorative = (not is_hairline) and (not text) and (w * h < _MIN_VISUAL_NODE_AREA)
 
         # S4: 纯装饰型节点（LINE/VECTOR 且无文字且高度/宽度 < 3px）跳过
-        is_thin_line = (not text) and node_type in _DECORATIVE_TYPES and (w < 3 or h < 3)
+        is_thin_line = (not is_hairline) and (not text) and node_type in _DECORATIVE_TYPES and (w < 3 or h < 3)
 
-        # S4: VECTOR/BOOLEAN_OPERATION 无文字时在视觉模式下跳过（通常是图标路径碎片）
-        is_decorative_vector = (not text) and node_type in ("VECTOR", "BOOLEAN_OPERATION")
-
-        if (text or has_visual) and w > 0 and h > 0 and not is_tiny_decorative and not is_thin_line and not is_decorative_vector:
+        if (text or has_visual) and w > 0 and h > 0 and not is_tiny_decorative and not is_thin_line:
             result.append(FlatNode(
                 node_id=n.get("id"), name=n.get("name", ""), text=text,
                 x=lx, y=ly, width=w, height=h,
@@ -137,11 +172,12 @@ def flatten_design_tree(node: dict, offset_x: float = 0, offset_y: float = 0, re
                 color=(fill["r"], fill["g"], fill["b"]) if fill else None,
                 is_text=bool(text),
                 raw=n,
+                is_hairline=is_hairline,
             ))
         for child in n.get("children", []) or []:
-            _walk(child)
+            _walk(child, depth + 1)
 
-    _walk(node)
+    _walk(node, depth=0)
     return result
 
 
@@ -424,10 +460,15 @@ def _match_text_hungarian(
     return pairs
 
 
-def match(design_nodes: list[FlatNode], actual_nodes: list[FlatNode], frame_diagonal: float) -> list[MatchedPair]:
+def match(design_nodes: list[FlatNode], actual_nodes: list[FlatNode], frame_diagonal: float) -> tuple[list[MatchedPair], list[FlatNode]]:
     """
     核心匹配入口：文本全局最优（匈牙利）/贪心 -> 非文字全局最优（匈牙利）/贪心
-    返回每个设计节点对应的匹配结果（可能是 None）
+    返回 (pairs, remaining_actual)：pairs 是每个设计节点对应的匹配结果（可能是 None），
+    remaining_actual 是两轮匹配完之后剩下的、没有被任何设计节点消费的实际元素——这些是
+    "设计稿里没有、截图里凭空多出来的内容"，此前一直在函数末尾被直接丢弃，导致算法只能
+    检测"设计元素有没有被正确还原"，检测不出"实际界面多渲染了设计稿里没有的东西"这类问题
+    （比如整块 UI 被换成另一种交互形态）。调用方(engine.run_comparison)现在会用它产出
+    extra_content 测试点。
 
     M1: 文字匹配加距离上限，超过画板对角线 30% 的相同文案不强行配对。
     M2: 文字和非文字元素都用匈牙利算法做全局最优配对（scipy 可用时），避免按面积
@@ -459,4 +500,4 @@ def match(design_nodes: list[FlatNode], actual_nodes: list[FlatNode], frame_diag
         visual_pairs = _match_visual_greedy(visual_design, remaining_actual, threshold)
 
     pairs.extend(visual_pairs)
-    return pairs
+    return pairs, remaining_actual

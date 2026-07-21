@@ -12,6 +12,24 @@ from app.services.ui_comparison import matcher, scorer
 
 logger = logging.getLogger(__name__)
 
+# P0: 反向比对——remaining_actual 里非文字元素面积小于这个阈值的当噪音碎片跳过,
+# 跟 matcher._MIN_VISUAL_NODE_AREA 保持同一口径,避免大量识别噪音被当成"多余内容"报出来
+_EXTRA_CONTENT_MIN_AREA = 150
+
+# P3: hairline(分隔线/描边)元素宽度趋近于0,裁不出可比较的图像块,沿细的那个维度各加这么多
+# 设计单位的 padding,裁出一条能算边缘强度的窄条
+_HAIRLINE_PAD = 6
+
+
+def _crop_region(img: Any, x: float, y: float, w: float, h: float) -> Optional[Any]:
+    """按像素坐标裁剪图像区域,坐标越界会被 clamp 到图像范围内,裁剪结果为空则返回 None"""
+    img_h, img_w = img.shape[:2]
+    x0, y0 = max(0, int(x)), max(0, int(y))
+    x1, y1 = min(img_w, int(x + w)), min(img_h, int(y + h))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return img[y0:y1, x0:x1]
+
 
 def run_comparison(
     design_layer_tree: dict,
@@ -25,6 +43,7 @@ def run_comparison(
     is_visual_mode: bool = False,
     design_reference_image_path: Optional[str] = None,
     design_image_scale: float = 1.0,
+    actual_screenshot_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     design_layer_tree: UIDesignFrame.layer_tree(单个Frame根节点,含children)
@@ -34,6 +53,11 @@ def run_comparison(
     design_reference_image_path/design_image_scale: 视觉模式下设计稿参考图路径 + 图像像素/
         设计单位的换算比例,用于给非文字设计节点提取真实 ORB 描述子(修复 M3 死代码问题,
         见 matcher.attach_design_orb_descriptors)。不提供时该步骤跳过,行为等同修复前。
+    actual_screenshot_path: 视觉模式下实际截图路径,与 design_reference_image_path 配合,
+        对匹配上的非文字节点做局部像素级相似度比对(见 scorer.score_visual_content)。
+        修复的问题：position/size/color(均值) 这几个维度检测不出"同尺寸同位置但内容完全
+        不同"的情况(比如图标换了图案但恰好大小、位置、平均色都接近),导致这类差异被算法
+        判定为 passed。不提供该路径时该维度跳过。
 
     聚合判定策略（S1/S2优化）：
     - 未匹配的设计节点产出 warning（而非直接 failed），
@@ -45,9 +69,21 @@ def run_comparison(
     fw, fh = design_frame_size
     frame_diagonal = (fw ** 2 + fh ** 2) ** 0.5 or 1.0
 
-    design_nodes = matcher.flatten_design_tree(design_layer_tree, offset_x=ox, offset_y=oy, region=design_region)
+    # P1: 状态栏(时间/电量/信号)是模拟器/设备自己画的,不是被测 App 内容,不该计入比对——
+    # 只在视觉模式且用户没有手动框选局部区域时启用这个启发式(框选了说明用户自己已经限定了
+    # 比对范围,不需要再猜)。design 侧的判断逻辑在 flatten_design_tree 内部(需要看树结构里
+    # "顶层子节点"这个信息);actual 侧没有树结构,直接按同样的高度比例在展平结果里过滤。
+    apply_status_bar_filter = is_visual_mode and not design_region and not actual_region
+    design_nodes = matcher.flatten_design_tree(
+        design_layer_tree, offset_x=ox, offset_y=oy, region=design_region,
+        frame_height=fh if apply_status_bar_filter else None,
+    )
     actual_nodes = matcher.flatten_actual_elements(actual_elements, region=actual_region, scale=scale)
+    if apply_status_bar_filter:
+        actual_nodes = [a for a in actual_nodes if a.y >= fh * matcher.STATUS_BAR_HEIGHT_RATIO]
 
+    ref_img = None
+    actual_img = None
     if is_visual_mode and design_reference_image_path:
         try:
             import cv2
@@ -56,8 +92,17 @@ def run_comparison(
                 matcher.attach_design_orb_descriptors(design_nodes, ref_img, design_image_scale, design_region)
         except Exception:
             logger.exception("设计侧 ORB 描述子提取失败，跳过特征加权，退化为纯位置/尺寸匹配")
+            ref_img = None
 
-    pairs = matcher.match(design_nodes, actual_nodes, frame_diagonal)
+    if is_visual_mode and actual_screenshot_path:
+        try:
+            import cv2
+            actual_img = cv2.imread(actual_screenshot_path)
+        except Exception:
+            logger.exception("视觉内容比对：读取实际截图失败，跳过该维度")
+            actual_img = None
+
+    pairs, remaining_actual = matcher.match(design_nodes, actual_nodes, frame_diagonal)
 
     # ── 读取聚合策略阈值 ──────────────────────────────────────────────────
     unmatched_fail_ratio = rules.get(
@@ -92,6 +137,13 @@ def run_comparison(
 
         a = pair.actual
 
+        # 设计稿/截图的框选偏移量,视觉内容比对(Fix B)和 P3 hairline 存在性检测都要用同一套
+        # 坐标换算,提到前面算一次,避免重复。
+        dox = design_region.get("x", 0) if design_region else 0
+        doy = design_region.get("y", 0) if design_region else 0
+        aox = actual_region.get("x", 0) if actual_region else 0
+        aoy = actual_region.get("y", 0) if actual_region else 0
+
         # 用包围盒中心点比对位置,而不是左上角——OCR/CV识别出的包围盒跟Figma精确包围盒
         # 大小上难免有些出入(比如OCR框比设计稿文字框更紧凑),左上角坐标对这种"框大小不同
         # 但视觉位置其实对齐"的情况很敏感,中心点更稳健,能过滤掉这类无意义的噪音。
@@ -100,9 +152,42 @@ def run_comparison(
         pos_diff, pos_verdict = scorer.score_position(d_center, a_center, rules, is_visual=is_visual_mode)
         points.append({
             "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "position",
-            "expected_value": {"x": d.x, "y": d.y}, "actual_value": {"x": a.x, "y": a.y},
+            "expected_value": {"x": d.x, "y": d.y},
+            # P2: 补上 actual 侧宽高,overlay_image 画标注框时能贴合实际识别到的元素轮廓,
+            # 不用再退化成固定的 40x20 默认框。
+            "actual_value": {"x": a.x, "y": a.y, "width": a.width, "height": a.height},
             "diff_value": pos_diff, "is_estimated": False, "verdict": pos_verdict,
         })
+
+        if d.is_hairline:
+            # P3: hairline(分隔线/描边,比如输入框旁的竖线分隔符)宽度趋近于0,套用常规的
+            # size/color 数值比分没有意义——不存在有意义的"尺寸差"。改成局部"存在性"检测:
+            # 沿细的那个维度加 padding 裁出一条窄带,比较设计稿/截图对应位置的边缘强度量级,
+            # 而不是精确数值比对。跳过下面的 size/visual_content/text/font_size/color——
+            # hairline 节点不是文字,也没有有意义的 font_size,直接用 continue 收尾这一对。
+            if ref_img is not None and actual_img is not None:
+                if d.width < d.height:
+                    hx, hy, hw, hh = d.x - _HAIRLINE_PAD, d.y, d.width + 2 * _HAIRLINE_PAD, d.height
+                else:
+                    hx, hy, hw, hh = d.x, d.y - _HAIRLINE_PAD, d.width, d.height + 2 * _HAIRLINE_PAD
+                d_crop = _crop_region(
+                    ref_img,
+                    (hx + dox) * design_image_scale, (hy + doy) * design_image_scale,
+                    hw * design_image_scale, hh * design_image_scale,
+                )
+                a_crop = _crop_region(
+                    actual_img,
+                    hx * scale + aox, hy * scale + aoy,
+                    hw * scale, hh * scale,
+                )
+                if d_crop is not None and a_crop is not None:
+                    dp_diff, dp_verdict = scorer.score_divider_presence(d_crop, a_crop, rules)
+                    points.append({
+                        "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "divider_presence",
+                        "expected_value": None, "actual_value": None,
+                        "diff_value": dp_diff, "is_estimated": False, "verdict": dp_verdict,
+                    })
+            continue
 
         size_diff, size_verdict = scorer.score_size((d.width, d.height), (a.width, a.height), rules, is_visual=is_visual_mode)
         points.append({
@@ -110,6 +195,27 @@ def run_comparison(
             "expected_value": {"width": d.width, "height": d.height}, "actual_value": {"width": a.width, "height": a.height},
             "diff_value": size_diff, "is_estimated": False, "verdict": size_verdict,
         })
+
+        # 视觉内容比对：只对非文字节点做，文字内容已经由 OCR 文本比对(score_text)覆盖，
+        # 像素比对反而会因为字体渲染的抗锯齿差异引入新的噪音。
+        if not d.is_text and ref_img is not None and actual_img is not None:
+            d_crop = _crop_region(
+                ref_img,
+                (d.x + dox) * design_image_scale, (d.y + doy) * design_image_scale,
+                d.width * design_image_scale, d.height * design_image_scale,
+            )
+            a_crop = _crop_region(
+                actual_img,
+                a.x * scale + aox, a.y * scale + aoy,
+                a.width * scale, a.height * scale,
+            )
+            if d_crop is not None and a_crop is not None:
+                vc_diff, vc_verdict = scorer.score_visual_content(d_crop, a_crop, rules)
+                points.append({
+                    "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "visual_content",
+                    "expected_value": None, "actual_value": None,
+                    "diff_value": vc_diff, "is_estimated": False, "verdict": vc_verdict,
+                })
 
         if d.is_text:
             text_diff, text_verdict = scorer.score_text(d.text, a.text, rules)
@@ -134,6 +240,32 @@ def run_comparison(
                 "expected_value": {"rgb": list(d.color)}, "actual_value": {"rgb": list(a.color)},
                 "diff_value": color_diff, "is_estimated": is_visual_mode, "verdict": color_verdict,
             })
+
+    # ── P0: 反向比对——截图里设计稿没有的多余内容 ──────────────────────────
+    # remaining_actual 是两轮匹配完之后剩下的、没被任何设计节点消费的实际元素。此前这批
+    # 数据在 matcher.match() 里直接被丢弃，导致算法只能回答"设计元素有没有被正确还原"，
+    # 回答不了"截图里是不是多渲染了设计稿没有的东西"——比如一整块 UI 被换成另一种交互
+    # 形态（密码登录换成验证码登录）这类差异，设计侧对应节点顶多变成 unmatched→warning，
+    # 截图侧多出来的内容完全没有痕迹。这里过滤掉噪音碎片（非文字面积太小/文字太短）后，
+    # 对剩下"足够显著"的元素产出 extra_content 提示。verdict 先给 warning（不跟其它维度
+    # 一样支持升级 failed）——这是全新的检测维度，先温和一点，观察一段时间再考虑要不要
+    # 让严格模式下也能把它算进失败率。
+    for a in remaining_actual:
+        if a.is_text:
+            if len((a.text or "").strip()) < 2:
+                continue
+        elif a.width * a.height < _EXTRA_CONTENT_MIN_AREA:
+            continue
+        points.append({
+            "design_layer_id": None,
+            "design_layer_name": f"__extra__:{(a.text or a.name or 'element')[:50]}",
+            "point_type": "extra_content",
+            "expected_value": None,
+            "actual_value": {"x": a.x, "y": a.y, "width": a.width, "height": a.height, "text": a.text},
+            "diff_value": None,
+            "is_estimated": is_visual_mode,
+            "verdict": "warning",
+        })
 
     # ── S1: 未匹配比例过高时追加整体 failed 测试点 ───────────────────────
     total_design = len(pairs)

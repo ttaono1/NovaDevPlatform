@@ -456,7 +456,7 @@ async def _ensure_default_profiles(db: AsyncSession):
     """
     # 字段补全映射：按模板名称找到对应 DEFAULT_PROFILES key
     _name_to_key = {"宽松": "loose", "标准": "standard", "严格": "strict"}
-    _new_fields = ["unmatched_fail_ratio", "overall_fail_ratio_threshold"]
+    _new_fields = ["unmatched_fail_ratio", "overall_fail_ratio_threshold", "visual_content", "divider_presence"]
 
     existing = (await db.execute(
         select(UIComparisonProfile).where(UIComparisonProfile.project_id.is_(None))
@@ -810,6 +810,7 @@ async def _run_comparison_task_direct(execution_id: str, profile_id: str, scale_
                 is_visual_mode=is_visual,
                 design_reference_image_path=frame.reference_image_path,
                 design_image_scale=design_scale,
+                actual_screenshot_path=execution.actual_screenshot_path,
             )
 
             overall_similarity = None
@@ -966,15 +967,34 @@ async def overlay_image(
     img = cv2.imread(execution.actual_screenshot_path)
     if img is None:
         raise HTTPException(404, "截图文件读取失败")
+
+    # 修复坐标系不匹配问题：UIComparisonPoint.actual_value 里的 x/y/width/height 是
+    # matcher.flatten_actual_elements 换算过的"设计单位"坐标(视觉模式下除过 scale 缩回设计
+    # 单位量纲，见 engine.run_comparison 里 a.x/a.y 的来源)，不是截图本身的像素坐标。之前这里
+    # 直接拿去画框，导致标注框整体往左上偏移(偏移比例=scale)，页面越靠下的元素偏差越明显——
+    # 这正是"图标区域已经判定 failed，叠加高亮里却完全看不到框"的原因。这里换算回像素坐标再画。
+    # 注：只能还原 scale_mode=auto 时的 scale(截图像素宽度/设计宽度，也是绝大多数场景的默认值)；
+    # manual 模式下用户如果填了自定义 scale_value，这个值没有持久化到 execution 上，这里无法
+    # 反推，会退化成 auto 公式——是已知的精度上限，要完全解决需要把 scale 落库。
+    scale = 1.0
+    if execution.comparison_mode == "visual":
+        frame = await db.get(UIDesignFrame, execution.design_frame_id)
+        if frame and frame.design_width and img.shape[1]:
+            scale = img.shape[1] / frame.design_width
+    aox = execution.actual_region.get("x", 0) if execution.actual_region else 0
+    aoy = execution.actual_region.get("y", 0) if execution.actual_region else 0
+
     for p in points:
         av = p.actual_value or {}
         x, y = av.get("x"), av.get("y")
         if x is None or y is None:
             continue
-        w = av.get("width", 40) or 40
-        h = av.get("height", 20) or 20
+        px = x * scale + aox
+        py = y * scale + aoy
+        w = (av.get("width", 40) or 40) * scale
+        h = (av.get("height", 20) or 20) * scale
         color = (0, 0, 255) if p.verdict == "failed" else (0, 200, 255)
-        cv2.rectangle(img, (int(x), int(y)), (int(x + w), int(y + h)), color, 2)
+        cv2.rectangle(img, (int(px), int(py)), (int(px + w), int(py + h)), color, 2)
 
     out_path = os.path.join(SCREENSHOT_DIR, f"overlay_{execution_id}.png")
     cv2.imwrite(out_path, img)

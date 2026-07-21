@@ -21,6 +21,10 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.5,
         # 失败测试点占比不超过此值时，整体判定从 failed 降为 warning（宽松模式）
         "overall_fail_ratio_threshold": 0.4,
+        # 局部裁剪 SSIM 差值（100-相似度%），用于捕捉"位置尺寸对但内容不同"（如图标换了图案）
+        "visual_content": {"warn": 20, "fail": 40},
+        # hairline(分隔线/描边)存在性检测——边缘强度比设计参考图下降的百分比，宽松模式容忍度高
+        "divider_presence": {"warn": 55, "fail": 85},
     },
     "standard": {
         "position": {"warn": 2, "fail": 6},
@@ -35,6 +39,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.35,
         # 标准模式：失败点占比不超过 30% 时整体降为 warning
         "overall_fail_ratio_threshold": 0.3,
+        "visual_content": {"warn": 15, "fail": 30},
+        "divider_presence": {"warn": 40, "fail": 70},
     },
     "strict": {
         "position": {"warn": 1, "fail": 3},
@@ -49,6 +55,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.2,
         # 严格模式：失败点占比不超过 15% 时整体降为 warning
         "overall_fail_ratio_threshold": 0.15,
+        "visual_content": {"warn": 8, "fail": 20},
+        "divider_presence": {"warn": 25, "fail": 55},
     },
 }
 
@@ -217,6 +225,73 @@ def compute_ssim(image_path_a: str, image_path_b: str, region_a: Optional[dict] 
     gray_b = cv2.cvtColor(img_b, cv2.COLOR_BGR2GRAY)
     score, _ = ssim(gray_a, gray_b, full=True)
     return round(max(0.0, min(1.0, score)) * 100, 2)
+
+
+def score_visual_content(design_crop, actual_crop, rules: dict) -> tuple[float, Verdict]:
+    """
+    视觉模式下，对匹配上的非文字节点做局部像素级相似度比对（SSIM），弥补 position/size/
+    color(均值) 这些维度检测不出"同尺寸同位置但内容完全不同"的问题（比如图标换了图案，
+    但两者恰好尺寸、位置、平均色都接近，之前的算法会把这种情况判定为 passed）。
+
+    design_crop/actual_crop 是已经裁剪好的 numpy 图像块(BGR)，不是路径。跟 compute_ssim
+    不同——那边处理的是整张图/大范围裁剪，边长<7px 直接判0是合理的兜底；这里的输入本来就是
+    图标级别的小裁剪块，不能照搬那套早退逻辑（否则绝大多数图标会被跳过），统一 resize 到
+    固定尺寸后再比较。
+    """
+    import cv2
+    from skimage.metrics import structural_similarity as ssim
+
+    if design_crop is None or actual_crop is None or design_crop.size == 0 or actual_crop.size == 0:
+        return 100.0, "failed"
+
+    size = (64, 64)
+    a = cv2.resize(design_crop, size, interpolation=cv2.INTER_CUBIC)
+    b = cv2.resize(actual_crop, size, interpolation=cv2.INTER_CUBIC)
+    gray_a = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+    gray_b = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+    score, _ = ssim(gray_a, gray_b, full=True)
+    similarity = max(0.0, min(1.0, float(score))) * 100
+    diff = round(100 - similarity, 2)
+
+    r = rules.get("visual_content", DEFAULT_PROFILES["standard"]["visual_content"])
+    return diff, _numeric_verdict(diff, r["warn"], r["fail"])
+
+
+def score_divider_presence(design_crop, actual_crop, rules: dict) -> tuple[float, Verdict]:
+    """
+    P3: hairline(分隔线/描边，比如输入框旁边的竖线分隔符)宽度趋近于0，套用常规的
+    position/size/color 数值比分没有意义——0宽度本身就没有"尺寸差"可言。这里改成粗粒度的
+    "存在性"检测：分别算设计参考图和实际截图对应窄条区域的边缘强度(Laplacian方差)，量级
+    差太多就认为"这条线在实际截图里消失了/变淡了"。
+
+    用比值而不是绝对差判定，避免因为整体图像亮度/对比度不同而失真——只要实际截图那条窄带
+    里的边缘强度相对设计参考图没有明显衰减，就认为线还在。
+
+    design_crop/actual_crop 是已经裁剪好的 numpy 图像块(BGR)，裁剪范围是 engine.py 沿细的
+    那个维度加了 padding 之后的窄条（不是精确的0宽度线本身，那样裁不出可分析的图像）。
+    """
+    import cv2
+
+    if design_crop is None or actual_crop is None or design_crop.size == 0 or actual_crop.size == 0:
+        return 100.0, "failed"
+
+    def _edge_strength(img) -> float:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    d_strength = _edge_strength(design_crop)
+    a_strength = _edge_strength(actual_crop)
+
+    if d_strength < 1e-6:
+        # 设计参考图这条线本身裁出来的窄带就量不出边缘强度(太小/太模糊)，没法做有意义的
+        # 比较，直接判 passed，避免把测量噪音误判成"线消失了"。
+        return 0.0, "passed"
+
+    ratio = a_strength / d_strength
+    diff = round(max(0.0, 1 - min(ratio, 1.0)) * 100, 2)
+
+    r = rules.get("divider_presence", DEFAULT_PROFILES["standard"]["divider_presence"])
+    return diff, _numeric_verdict(diff, r["warn"], r["fail"])
 
 
 def aggregate_verdict(verdicts: list[Verdict]) -> Verdict:

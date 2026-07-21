@@ -924,7 +924,7 @@ function verdictLabel(v: string) {
   return { passed: '通过', warning: '警告', failed: '失败', error: '异常', running: '执行中', pending: '等待中' }[v] || v
 }
 function pointTypeLabel(t: string) {
-  return { position: '位置', size: '尺寸', font_size: '字号', text: '文字内容', color: '颜色', spacing: '间距', overall: '整体', font_style: '字体样式' }[t] || t
+  return { position: '位置', size: '尺寸', font_size: '字号', text: '文字内容', color: '颜色', spacing: '间距', overall: '整体', font_style: '字体样式', visual_content: '视觉内容', unmatched_ratio: '未匹配比例', extra_content: '设计稿外内容', divider_presence: '分隔线' }[t] || t
 }
 function sourceStatusColor(s: string) {
   return { pending: 'default', syncing: 'blue', synced: 'green', error: 'red' }[s] || 'default'
