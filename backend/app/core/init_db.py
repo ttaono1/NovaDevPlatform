@@ -99,6 +99,10 @@ DEFAULT_PERMISSIONS = [
     {"module": "UI自动化测试", "name": "测试套件:删除", "code": "ui:suite:delete"},
     {"module": "UI自动化测试", "name": "测试套件:执行", "code": "ui:suite:run"},
     {"module": "UI自动化测试", "name": "执行记录:查看", "code": "ui:execution:view"},
+    {"module": "UI自动化测试", "name": "UI比对:查看", "code": "ui:comparison:view"},
+    {"module": "UI自动化测试", "name": "UI比对:执行比对", "code": "ui:comparison:run"},
+    {"module": "UI自动化测试", "name": "UI比对:容差规则管理", "code": "ui:comparison:profile:manage"},
+    {"module": "UI自动化测试", "name": "UI比对:Figma同步", "code": "ui:design:sync"},
 
     # ==================== 8. 其他工具 ====================
     {"module": "其他工具", "name": "扩展脚本:查看", "code": "tools:script:view"},

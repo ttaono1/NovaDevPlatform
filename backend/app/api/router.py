@@ -89,6 +89,10 @@ api_v1_router.include_router(ai_review.router, prefix="/ai/review", tags=["AI Re
 api_v1_router.include_router(ui_test.router, prefix="/ai/ui-test", tags=["AI UI Test"])
 api_v1_router.include_router(ui_element_api.router, prefix="/ui-elements", tags=["UI-Elements"])
 
+# Figma 设计稿采集 + UI 比对测试(挂在 UI 自动化测试模块下的子功能)
+from app.api.v1 import ui_comparison
+api_v1_router.include_router(ui_comparison.router, prefix="/ui-comparison", tags=["UI Comparison"])
+
 # 配置中心
 api_v1_router.include_router(sys_admin.router, prefix="/sys", tags=["System Admin"])
 api_v1_router.include_router(settings_api.router, prefix="/settings_api", tags=["Settings"])

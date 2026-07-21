@@ -215,6 +215,18 @@ const routes: RouteRecordRaw[] = [
                 component: () => import('@/views/ui-test/UIExecutions.vue'),
                 meta: { title: '执行记录', permission: 'ui:execution:view' }
             },
+            {
+                path: 'ui-test/comparison',
+                name: 'UIComparisonWorkbench',
+                component: () => import('@/views/ui-test/UIComparisonWorkbench.vue'),
+                meta: { title: 'UI 比对测试', permission: 'ui:comparison:view' }
+            },
+            {
+                path: 'ui-test/comparison-profiles',
+                name: 'UIComparisonProfile',
+                component: () => import('@/views/ui-test/UIComparisonProfile.vue'),
+                meta: { title: '比对容差规则', permission: 'ui:comparison:profile:manage' }
+            },
 
             // ==================== 5. 其他工具 ====================
             {

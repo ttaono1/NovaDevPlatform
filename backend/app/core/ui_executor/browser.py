@@ -81,6 +81,52 @@ class PlaywrightBrowser:
         
         return dom_snapshot
 
+    async def capture_ui_comparison_snapshot(self) -> List[Dict[str, Any]]:
+        """
+        为「UI 比对测试」采集完整的可见元素 DOM 快照（模式A，精确比对用）。
+
+        与 capture_state() 里那份"仅交互元素"的简化快照是两回事：这里要覆盖所有
+        视觉上有意义的元素（含纯文本、图片、色块），并且要带 computed style 里的
+        font-size/color/line-height 等字段，供逐字段跟 Figma 图层比对，不是给 AI
+        探索用的，所以单独一个方法，不复用/不改动 capture_state()。
+        """
+        return await self.page.evaluate(r"""() => {
+            const out = [];
+            const all = document.querySelectorAll('body, body *');
+            all.forEach((el, index) => {
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'script' || tag === 'style' || tag === 'noscript') return;
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return;
+                // 只保留直接持有文本的节点或明显的视觉块（图片/背景色块/按钮），避免把每一层无意义的容器都塞进来
+                const ownText = Array.from(el.childNodes)
+                    .filter(n => n.nodeType === 3)
+                    .map(n => n.textContent.trim())
+                    .join(' ').trim();
+                const isVisualBlock = tag === 'img' || tag === 'svg' || tag === 'button' ||
+                    (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent');
+                if (!ownText && !isVisualBlock) return;
+                out.push({
+                    index,
+                    tag,
+                    text: ownText,
+                    name: el.id || el.getAttribute('data-testid') || el.className || '',
+                    rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+                    style: {
+                        fontSize: parseFloat(cs.fontSize) || null,
+                        fontWeight: cs.fontWeight,
+                        color: cs.color,
+                        backgroundColor: cs.backgroundColor,
+                        lineHeight: cs.lineHeight,
+                        borderRadius: cs.borderRadius,
+                    },
+                });
+            });
+            return { url: window.location.href, viewport: { width: window.innerWidth, height: window.innerHeight }, elements: out };
+        }""")
+
     async def execute_action(self, action: str, target: Optional[str] = None, value: Optional[str] = None, timeout: int = 10000):
         """执行具体动作，支持超时配置"""
         action = action.lower()
@@ -98,6 +144,15 @@ class PlaywrightBrowser:
             await self.navigate(value)
         elif action == "screenshot":
             await self.page.screenshot(path=value)
+            # 附带写一份 UI 比对用的 DOM 快照（同名 .json），失败不影响截图本身
+            try:
+                snapshot = await self.capture_ui_comparison_snapshot()
+                json_path = os.path.splitext(value)[0] + ".dom.json"
+                with open(json_path, "w", encoding="utf-8") as f:
+                    import json
+                    json.dump(snapshot, f, ensure_ascii=False)
+            except Exception:
+                pass
         elif action == "scroll":
             await self.page.evaluate(f"window.scrollBy(0, {value or 300})")
         else:

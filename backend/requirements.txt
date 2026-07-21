@@ -62,3 +62,9 @@ apscheduler==3.10.4
 aiohttp>=3.9.0
 pyhpke>=0.6.0
 oss2>=2.18
+
+# UI 比对测试（Figma 设计稿采集 + 视觉比对，一期DOM模式+二期OCR/CV视觉模式）
+opencv-python-headless>=4.8.0
+scikit-image>=0.22.0
+easyocr>=1.7.0
+colormath>=3.0.0

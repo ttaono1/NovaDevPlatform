@@ -76,6 +76,15 @@ from app.models.defect import (
 )
 from app.models.notification import InAppNotification, UserNotificationSetting
 from app.models.specialized_test import SpecializedTestRun
+from app.models.ui_design_comparison import (
+    UIFigmaConfig,
+    UIDesignSource,
+    UIDesignFrame,
+    UIComparisonProfile,
+    UIComparisonTest,
+    UIComparisonExecution,
+    UIComparisonPoint,
+)
 
 # ---------------------------------------------------------
 # 2. 关键修复：导入 RAG 向量库模型
@@ -169,4 +178,11 @@ __all__ = [
     "AiPatchDecision",
     "ScenarioRevision",
     "SpecializedTestRun",
+    "UIFigmaConfig",
+    "UIDesignSource",
+    "UIDesignFrame",
+    "UIComparisonProfile",
+    "UIComparisonTest",
+    "UIComparisonExecution",
+    "UIComparisonPoint",
 ]
