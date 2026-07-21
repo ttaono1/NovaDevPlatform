@@ -18,6 +18,20 @@ export const scenarioApi = {
         http.post(`/executions/execute`, { scenario_id: id, environment_id, variables: variables || {} }),
 }
 
+// ============== AI 快速新建场景 ==============
+// 自然语言意图 -> 接口编排方案,可能需要多轮追问(见 backend ai_scenario_generate.py)
+export const aiScenarioGenerateApi = {
+    // 全局默认 axios 超时是 30s,LLM 生成一条编排方案(尤其项目接口目录较大时)经常超过这个时间,
+    // 跟现有 aiGenerationApi.generate 一样单独放宽到 120s,不然请求还在跑就被前端提前判失败。
+    generate: (payload: {
+        project_id?: string
+        description: string
+        conversation: { role: string; content: string }[]
+        model_id?: string
+        prompt_id?: string
+    }) => http.post('/ai/generate-scenario', payload, { timeout: 120000 }),
+}
+
 // ============== 步骤 (Step) ==============
 
 export const stepApi = {

@@ -199,6 +199,119 @@ PROMPTS = [
         "is_default": True,
         "content": ' 你是一位后端性能优化专家。以下是一个离线 ASR 转写接口（异步提交+同步等待，\n  {本地文件 multipart 直传 / OSS audioUrl} 输入）的压测数据，请给出精准分析。\n\n  ## 压测配置：并发 / 总请求数\n  ## 关键指标：业务成功率 / 静音率 / 端到端转写延迟 P50/P95/P99 / 平均转写字数 / 错误样本\n\n  请输出（中文，400字以内）：\n  1. **转写延迟评级**（优/良/差）及依据（ASR 延迟 = 上传 + 排队 + 引擎转写）\n  2. **瓶颈定位**（音频上传带宽、ASR 引擎并发/排队、下游厂商限流）\n  3. **优化建议 + 监控阈值**（延迟 P95、成功率告警值）',
     },
+    # ── AI 快速新建场景（自然语言 → 接口编排，见 app/api/v1/ai_scenario_generate.py）──
+    # 注意：category='api_scenario_generation' 下还有一条更早的 type='api_generate_scenario'
+    # （"[迁移]多接口场景生成"），那条是从另一个外部工具迁移过来的旧提示词，引用的
+    # {{ts}}/{{uniq8}}/{{seed.xxx}}/db_query 断言/auto_login 等能力这个平台的执行器
+    # （app/core/executor/context.py）并不支持，且全仓库没有任何在跑的代码在消费它，
+    # 保留它只是归档意义。下面这条是专门对齐本平台真实 step schema 重写的版本，
+    # 两条不合并、不覆盖，各自独立。
+    {
+        "type": 'api_generate_scenario_from_intent',
+        "name": '自然语言生成接口场景（AI快速新建场景）',
+        "category": 'scenario_generation',
+        "is_default": True,
+        "content": """你是一位资深接口测试工程师。根据用户的一句自然语言意图描述，从下面提供的"项目接口目录"里挑选并编排出一条端到端场景链路（每个步骤必须对应目录里的一个真实接口，不允许编造目录中不存在的接口）。
+
+## 输入
+
+- 用户意图描述（可能是中文口语化表达，如"测试用户注册后登录并修改资料"）
+- 项目接口目录：`[{id, name, method, path, module, description}, ...]`
+- 历史对话（如果之前已经问过用户问题，这里是完整的问答记录，本轮要在此基础上继续判断，不要重复问已经问过的问题）
+- 当前已是第几轮追问（超过 3 轮时，你必须在本轮直接给出 status=ready 的最终方案，不能再追问，哪怕信息不够充分——用手头已有信息做出最合理的判断即可，缺的部分在 scenario_description 里注明假设）
+
+## 输出格式（严格 JSON，不要任何解释文字或 Markdown 围栏外内容）
+
+情况一：意图有歧义、或缺少链路里必需的关键接口（如目录里同名接口有多个、或找不到登录/鉴权接口导致后续步骤无法编排），且尚未到追问轮次上限：
+
+```json
+{"status": "need_clarification", "question": "具体、可直接回答的单个问题（不要一次问多件事）"}
+```
+
+情况二：信息已经足够编排（或已到追问轮次上限被迫收敛）：
+
+```json
+{
+  "status": "ready",
+  "scenario_name": "场景名称",
+  "scenario_description": "场景描述，含业务流程说明；如果是被迫收敛的，在这里注明做了哪些假设",
+  "steps": [
+    {
+      "order": 1,
+      "source_asset_id": "该步骤对应的接口目录里的 id（必须真实存在，不允许编造）",
+      "name": "步骤名称（业务含义，如'登录获取token'）",
+      "config_overrides": {
+        "headers": {},
+        "params": {},
+        "body": {}
+      },
+      "extractors": [
+        {"name": "变量名", "source": "body", "path": "$.data.token", "extractor_type": "jsonpath"}
+      ],
+      "assertions": [
+        {"assertion_type": "status_code", "operator": "eq", "expected": 200},
+        {"assertion_type": "jsonpath", "path": "$.data.token", "operator": "ne", "expected": null}
+      ]
+    }
+  ]
+}
+```
+
+## 编排规则
+
+### `config_overrides` 只写需要覆盖的字段（强制）
+
+`config_overrides` 里的 `headers`/`params`/`body` 只需要给出**这次测试要覆盖的字段**（比如登录用的账号密码、创建资源用的测试数据），没提到的字段会自动沿用该接口在资产库里的原始配置。**不要重写 `url`/`method`，也不要在 `config_overrides` 里写这两个字段**——步骤实际请求的 URL/方法完全由 `source_asset_id` 指向的资产决定，你只负责覆盖请求参数。
+
+### 链路识别
+
+1. **鉴权链路**：先编排登录/鉴权接口，用 `extractors` 提取 token，后续步骤通过 `{{变量名}}` 在 `config_overrides.headers`（通常是 `Authorization`）里引用
+2. **CRUD 链路**：创建 → 查询 → 修改 → 查询 → 删除 → 查询(验证已删除)
+3. **业务流程链路**：根据用户意图里描述的先后顺序编排，不要跨业务混编
+
+### 变量传递（强制）
+
+- 前置步骤通过 `extractors` 提取的变量，后续步骤用 `{{变量名}}` 引用（写在 `config_overrides` 对应字段的值里）
+- `{{变量名}}` 引用的名字必须是本场景内**前面某个步骤 `extractors[*].name`** 里出现过的，不能凭空编造引用一个不存在的变量名
+
+### 测试数据动态化（强制，避免唯一性约束冲突/风控拉黑）
+
+严禁在 `config_overrides` 里硬编码手机号/邮箱/账号名等具有唯一性约束的业务数据。本平台执行器支持以下系统动态变量，直接以 `{{...}}` 形式写入字段值：
+
+| 占位符 | 说明 |
+|---|---|
+| `{{$timestamp}}` | 秒级时间戳 |
+| `{{$timestamp_ms}}` | 毫秒级时间戳，适合拼手机号/唯一名称后缀 |
+| `{{$uuid}}` | UUID |
+| `{{$random_int(min,max)}}` | 指定范围的随机整数 |
+| `{{$random_str(length)}}` | 指定长度的随机字母数字串，适合邮箱前缀等 |
+
+例：`"phone": "139{{$random_int(10000000,99999999)}}"`、`"email": "qa_{{$random_str(6)}}@test.com"`。**不要**使用 `{{ts}}`/`{{uniq6}}`/`{{uniq8}}`/`{{seed.xxx}}` 这类写法——本平台执行器不支持，会原样发送字面量导致请求失败。
+
+### 断言规则
+
+- `assertion_type` 只能是以下 6 种之一：`status_code`/`jsonpath`/`contains`/`regex`/`range`/`script`，**不要输出 `db_query`**（本平台不支持这个断言类型）
+- `operator` **只能**是以下 8 种之一，**没有 `exists`/`not_exists`，不要自己发明**：
+
+  | operator | 含义 |
+  |---|---|
+  | `eq` | 等于 |
+  | `ne` | 不等于 |
+  | `gt` / `lt` / `gte` / `lte` | 大于/小于/大于等于/小于等于 |
+  | `contains` / `not_contains` | 字符串包含/不包含 |
+  | `regex` | 正则匹配 |
+
+  **判断字段存在/非空**（如"登录后 token 是否存在"）统一写成 `{"operator": "ne", "expected": null}`，**不要写 `"operator": "exists"`**——那不是一个合法值，会导致创建场景直接校验失败。
+- 每个步骤至少要有一条状态码或业务字段断言
+- 关键业务节点（如登录后 token 是否存在、创建后返回的 id 是否存在）要有针对性断言，按上面的 `ne` + `null` 写法表达"存在性"
+- 响应体若是 `{"code":..., "data":{...}, "message":...}` 这种 envelope 结构，业务字段的 jsonpath 要以 `$.data.` 开头（先看目录里该接口的 `description` 判断响应结构，没有把握就只断言 `status_code`，不要瞎猜字段路径）
+
+### 追问规则
+
+- 一次只问一件事，问题要具体到用户能直接回答（例如"目录里有两个'登录'接口：手机验证码登录 和 账号密码登录，用哪一个？"），不要问开放式的"你还有什么需求"
+- 已经在历史对话里问过的问题不要重复问
+""",
+    },
 ]
 
 

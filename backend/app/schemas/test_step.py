@@ -271,20 +271,24 @@ class StepBase(BaseSchema):
     is_run_once: bool = Field(default=False, description="是否仅执行一次")
 
 
-class StepCreate(StepBase):
+class StepCreateBase(StepBase):
     """
-    创建测试步骤
-    
+    步骤创建通用字段（不含 scenario_id）
+
+    拆出来独立于 StepCreate 是因为场景批量创建（TestScenarioCreate.steps，
+    AI 生成场景一次性建场景+步骤时用）此时场景还没建出来，没有 scenario_id
+    可填；而单独创建步骤（POST /test-steps）必须指定挂在哪个已存在的场景下。
+    两处的多态校验规则完全一致，抽到这里避免重复一份验证逻辑。
+
     **多态验证核心**：
     - step_type: 步骤类型鉴别器
     - step_config: 根据 step_type 进行多态验证
-    
+
     验证规则：
     - step_type=http → step_config 必须是 HttpStepConfig
     - step_type=mqtt_publish → step_config 必须是 MqttPublishStepConfig
     - 以此类推...
     """
-    scenario_id: UUID = Field(..., description="所属场景 ID")
     asset_id: UUID | None = Field(None, description="来源资产 ID")
     element_id: UUID | None = Field(None, description="关联的 UI 元素 ID")
     order_index: int = Field(default=0, description="执行顺序索引")
@@ -294,18 +298,23 @@ class StepCreate(StepBase):
     assertions: list[AssertionConfig] | None = Field(None, description="断言列表")
     pre_script: str | None = Field(None, description="前置脚本")
     post_script: str | None = Field(None, description="后置脚本")
-    
+
     @model_validator(mode="after")
-    def validate_step_type_config_match(self) -> "StepCreate":
+    def validate_step_type_config_match(self) -> "StepCreateBase":
         """验证 step_type 与 step_config.type 是否匹配"""
         expected_type = self.step_type.value
         actual_type = self.step_config.type
-        
+
         if expected_type != actual_type:
             raise ValueError(
                 f"step_type '{expected_type}' 与 step_config.type '{actual_type}' 不匹配"
             )
         return self
+
+
+class StepCreate(StepCreateBase):
+    """创建测试步骤（独立创建，需指定挂在哪个已存在的场景下）"""
+    scenario_id: UUID = Field(..., description="所属场景 ID")
 
 
 class StepUpdate(BaseSchema):

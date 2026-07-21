@@ -17,10 +17,12 @@ import {
   EditOutlined,
   DeleteOutlined,
   PlayCircleOutlined,
+  RobotOutlined,
 } from '@ant-design/icons-vue'
 import { scenarioApi } from '@/api/apiTestApi'
 import { executionApi } from '@/api/index'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import AIScenarioGenerateModal from './AIScenarioGenerateModal.vue'
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
@@ -104,6 +106,14 @@ function handleCreate() {
   editingId.value = null
   editForm.value = { name: '', description: '' }
   modalVisible.value = true
+}
+
+const aiGenerateModalRef = ref<InstanceType<typeof AIScenarioGenerateModal> | null>(null)
+function handleAIGenerate() {
+  aiGenerateModalRef.value?.open()
+}
+function handleAIGenerated(scenarioId: string) {
+  router.push(`/api-test/scenarios/${scenarioId}/edit`)
 }
 
 function handleEdit(scenario: Scenario) {
@@ -207,6 +217,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
           width="200px"
           @change="handleEnvChange"
         />
+        <a-button @click="handleAIGenerate"><RobotOutlined /> AI 快速新建</a-button>
         <a-button type="primary" @click="handleCreate"><PlusOutlined /> 新建场景</a-button>
       </a-space>
     </div>
@@ -284,6 +295,8 @@ const onResizeStart = (e: MouseEvent, column: any) => {
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <AIScenarioGenerateModal ref="aiGenerateModalRef" @created="handleAIGenerated" />
   </div>
 </template>
 

@@ -8,6 +8,7 @@ from pydantic import Field
 
 from app.models.test_scenario import DataSourceType, ScenarioStatus
 from app.schemas.base import BaseSchema, IDMixin, TimestampMixin, UserTrackingReadMixin
+from app.schemas.test_step import StepCreateBase
 
 
 class TestScenarioBase(BaseSchema):
@@ -45,6 +46,12 @@ class TestScenarioCreate(TestScenarioBase):
     enable_self_healing: bool = Field(default=False, description="是否启用执行自愈: 场景执行失败时是否允许AI诊断并生成候选补丁")
     self_healing_model_id: UUID | None = Field(default=None, description="执行自愈用的AI模型,开启enable_self_healing时必须绑定")
     self_healing_prompt_content: str | None = Field(default=None, description="执行自愈用的自定义提示词,为空则用系统默认模板")
+    steps: list[StepCreateBase] | None = Field(
+        None,
+        description="随场景一起创建的步骤列表(可选)。传入时会在创建场景的同一事务里按列表顺序"
+                    "批量建好对应 TestStep(order_index 取列表下标),主要给 AI 生成场景一次性落库用；"
+                    "不传则和之前一样只建空场景,步骤仍需逐条调 POST /test-steps 添加。",
+    )
 
 
 class TestScenarioUpdate(BaseSchema):

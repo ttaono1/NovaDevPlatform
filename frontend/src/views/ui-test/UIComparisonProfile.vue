@@ -246,5 +246,13 @@ onMounted(async () => {
 .header-desc { color: #888; margin: 0; font-size: 13px; }
 .rule-card { margin-bottom: 16px; }
 .field-desc { color: #999; font-size: 12px; }
-.active { background: #e6f4ff; }
+.active {
+  background: rgba(22, 119, 255, 0.15) !important;
+  border-left: 3px solid #1677ff;
+  padding-left: 8px !important;
+}
+.active span {
+  color: #1677ff;
+  font-weight: 600;
+}
 </style>

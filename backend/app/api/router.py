@@ -86,6 +86,12 @@ api_v1_router.include_router(
 )
 api_v1_router.include_router(ai_generate.router, prefix="/ai/generate", tags=["AI Generate"])
 api_v1_router.include_router(ai_review.router, prefix="/ai/review", tags=["AI Review"])
+
+# AI 快速新建场景(自然语言意图 -> 接口编排方案,见 test_scenarios 模块的场景列表页入口)
+from app.api.v1 import ai_scenario_generate
+api_v1_router.include_router(
+    ai_scenario_generate.router, prefix="/ai/generate-scenario", tags=["AI Generate Scenario"]
+)
 api_v1_router.include_router(ui_test.router, prefix="/ai/ui-test", tags=["AI UI Test"])
 api_v1_router.include_router(ui_element_api.router, prefix="/ui-elements", tags=["UI-Elements"])
 

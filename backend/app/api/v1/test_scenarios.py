@@ -100,14 +100,25 @@ async def create_scenario(
     db: AsyncSession = Depends(get_async_session),
     current_user: User = Depends(get_current_active_user),
 ):
-    """创建测试场景"""
+    """创建测试场景（可选：随场景一次性批量创建步骤，见 TestScenarioCreate.steps 说明）"""
     if data.enable_self_healing and not data.self_healing_model_id:
         raise HTTPException(status_code=400, detail="开启执行自愈需要先绑定AI模型")
-    scenario = TestScenario(**data.model_dump())
+    scenario = TestScenario(**data.model_dump(exclude={"steps"}))
     scenario.created_by_id = current_user.id
     scenario.updated_by_id = current_user.id
     db.add(scenario)
     await db.flush()
+
+    if data.steps:
+        for index, step_data in enumerate(data.steps):
+            step = TestStep(
+                **step_data.model_dump(exclude={"order_index"}),
+                scenario_id=scenario.id,
+                order_index=index,
+            )
+            db.add(step)
+        await db.flush()
+
     await db.refresh(scenario, ["steps", "created_by", "updated_by"])
     return scenario
 
