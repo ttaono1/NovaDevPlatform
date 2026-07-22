@@ -127,6 +127,55 @@
               <a-switch v-model:checked="form.e2ee" />
             </a-form-item>
 
+            <a-collapse ghost style="margin-bottom: 12px">
+              <a-collapse-panel key="capacity-recommend" header="🧮 根据服务端限流配置推荐参数">
+                <a-row :gutter="8">
+                  <a-col :span="12">
+                    <a-form-item label="单台最大并发">
+                      <a-input-number v-model:value="recommendInput.maxConcurrency" :min="1" style="width: 100%" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="实例数">
+                      <a-input-number v-model:value="recommendInput.instances" :min="1" style="width: 100%" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="单台最大队列">
+                      <a-input-number v-model:value="recommendInput.maxQueue" :min="0" style="width: 100%" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="排队超时(秒)">
+                      <a-input-number v-model:value="recommendInput.queueWaitTimeoutS" :min="1" style="width: 100%" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="预估单请求处理时长(秒)">
+                      <a-input-number v-model:value="recommendInput.streamTimeS" :min="1" style="width: 100%" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12" style="display: flex; align-items: flex-end">
+                    <a-button type="primary" ghost style="margin-bottom: 24px" @click="applyRecommendation">应用</a-button>
+                  </a-col>
+                </a-row>
+                <a-alert type="info" show-icon style="margin-bottom: 8px">
+                  <template #message>
+                    有效容量：{{ recommendPreview.proc }} 处理槽 / {{ recommendPreview.queue }} 队列 →
+                    超过 {{ recommendPreview.rejectAt }} 并发开始 429(queue_full)
+                    <br />
+                    推荐：并发档位 {{ recommendPreview.ladder.join(',') }}｜波数 {{ recommendPreview.waves }}｜
+                    超时 {{ recommendPreview.totalCap }}s
+                  </template>
+                </a-alert>
+                <a-typography-text type="secondary" style="font-size: 12px">
+                  客户端超时必须盖过服务端排队超时，否则会在服务端返回 429(wait_timeout) 前把排队中的请求误判为失败。
+                  queue_full 需要较高并发才能触发，触发不了可以换更长的音频在较低并发下命中限流。
+                  上面的推荐值会随左侧输入实时重算；点击"应用"会切到阶梯模式并回填到下方参数。
+                </a-typography-text>
+              </a-collapse-panel>
+            </a-collapse>
+
             <a-form-item label="并发模式">
               <a-radio-group v-model:value="form.concurrency_mode">
                 <a-radio-button value="single">单档</a-radio-button>
@@ -239,7 +288,7 @@
               :pagination="false"
               row-key="concurrency"
             />
-            <h4 style="margin-top: 16px">AI 性能建议（最高档）</h4>
+            <h4 style="margin-top: 16px">AI 阶梯容量分析（基于完整曲线）</h4>
             <a-typography-paragraph style="white-space: pre-wrap">{{ result.ai_advice }}</a-typography-paragraph>
             <a-space>
               <a-button size="small" @click="downloadReport">下载MD报告</a-button>
@@ -260,9 +309,9 @@
               <a-descriptions-item label="接纳成功率">{{ result.stats?.accepted_success_rate }}%</a-descriptions-item>
               <a-descriptions-item label="被限流(429)">{{ result.stats?.rate_limited }}</a-descriptions-item>
               <a-descriptions-item label="真实失败">{{ result.stats?.failed }}</a-descriptions-item>
-              <a-descriptions-item label="延迟 P50">{{ fmtS(result.stats?.latency_ms?.p50) }} s</a-descriptions-item>
-              <a-descriptions-item label="延迟 P95">{{ fmtS(result.stats?.latency_ms?.p95) }} s</a-descriptions-item>
-              <a-descriptions-item label="延迟 P99">{{ fmtS(result.stats?.latency_ms?.p99) }} s</a-descriptions-item>
+              <a-descriptions-item label="延迟 P50（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p50) }} s</a-descriptions-item>
+              <a-descriptions-item label="延迟 P95（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p95) }} s</a-descriptions-item>
+              <a-descriptions-item label="延迟 P99（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p99) }} s</a-descriptions-item>
               <a-descriptions-item label="静音率">{{ result.stats?.silent_rate }}%</a-descriptions-item>
             </a-descriptions>
 
@@ -304,6 +353,7 @@ import { specializedTestApi } from '@/api/specializedTestApi'
 import { settingsApi } from '@/api'
 import { useSpecializedTestStore } from '@/stores/specializedTest'
 import { buildReportFilename, copyText, reportHtmlUrl } from '@/utils/specializedReport'
+import { recommendCapacityTest } from '@/utils/capacityRecommend'
 import EnvCredentialConfig from './EnvCredentialConfig.vue'
 import TokenInput from './TokenInput.vue'
 
@@ -439,6 +489,26 @@ const stepsPreview = computed(() => {
   if (!steps.length) return '（档位无效）'
   return steps.map(c => `${c}→${Number(c) * form.waves}`).join('  ')
 })
+
+// ============== 根据服务端限流配置推荐压测参数 ==============
+const recommendInput = reactive({
+  maxConcurrency: 5,
+  instances: 2,
+  maxQueue: 200,
+  queueWaitTimeoutS: 240,
+  streamTimeS: 80,
+})
+
+const recommendPreview = computed(() => recommendCapacityTest({ ...recommendInput, protocol: 'asr' }))
+
+function applyRecommendation() {
+  const rec = recommendPreview.value
+  form.concurrency_mode = 'stepped'
+  form.concurrency_steps = rec.ladder.join(',')
+  form.waves = rec.waves
+  form.timeout = rec.totalCap
+  message.success(`已回填：并发档位 ${rec.ladder.join(',')}，超时 ${rec.totalCap}s`)
+}
 
 function fmtS(ms: number | undefined) {
   return ms == null ? '-' : (ms / 1000).toFixed(1)

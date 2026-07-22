@@ -165,6 +165,7 @@ class SseRunRequest(BaseModel):
     waves: int = Field(1, ge=1, le=20, description="阶梯模式每档波数：每档流数=并发×波数")
     duration: Optional[int] = None
     idle_timeout: float = Field(90.0, description="单条流多久没有新事件判定超时(秒)")
+    max_stream_s: float = Field(300.0, description="单条流总时长硬上限(秒)，防服务端排队心跳导致的无限挂起")
     e2ee: bool = Field(True, description="正式网关强制 E2EE，默认开启")
     cert_variable_key: Optional[str] = Field(None, description="该环境下使用哪个证书变量，E2EE=true 时必填")
     cert_id: Optional[str] = Field(None, description="该证书变量下选用哪个具体证书；不传则用其默认证书")
@@ -245,23 +246,82 @@ _SSE_ADVICE_FALLBACK = "你是一位后端性能优化专家，请分析以下 S
 _ASR_ADVICE_FALLBACK = "你是一位后端性能优化专家，请分析以下离线 ASR 转写接口的压测数据，给出评级、瓶颈定位和优化建议（中文，400字以内）。"
 
 
+def _rejection_line(rejection_ms: Dict, unit_divisor: float = 1.0) -> str:
+    """429 拒绝耗时提示行，拼进 AI prompt。unit_divisor=1000 时按秒展示。"""
+    if not rejection_ms:
+        return ""
+    by = "，".join(f"{k} {d['count']}个(均{d['mean']/unit_divisor:.1f}{'s' if unit_divisor != 1 else 'ms'})"
+                   for k, d in rejection_ms.get("by_reason", {}).items())
+    unit = "s" if unit_divisor != 1 else "ms"
+    return (f"\n- 429 拒绝耗时: 均值{rejection_ms['mean']/unit_divisor:.1f}{unit} "
+            f"最大{rejection_ms['max']/unit_divisor:.1f}{unit}（{by}）"
+            f"——queue_full=队列满秒拒，wait_timeout=排队等满超时")
+
+
 async def _sse_ai_advice(stats: Dict, concurrency: int, model_id: Optional[str] = None,
                           prompt_id: Optional[str] = None) -> str:
     t = stats["ttfb_ms"]
     d = stats["total_ms"]
+    rj_line = _rejection_line(stats.get("rejection_ms") or {})
     instruction = await _resolve_advice_prompt(prompt_id, "specialized_sse_advice", _SSE_ADVICE_FALLBACK)
     prompt = f"""{instruction}
 
 ## 压测配置
 - 并发（同时打开的流数）: {concurrency}
-- 总请求数: {stats['total']}
+- 总请求数: {stats['total']}（其中被 429 限流 {stats.get('rate_limited', 0)} 个、真实失败 {stats.get('failed', 0)} 个）
 
 ## 关键指标
-- 完成率（收到 done）: {stats['success_rate']}%
-- 半完成率（收到 final 未收到 done）: {stats['final_only_rate']}%
-- 首包时延 TTFB: P50={t['p50']}ms P95={t['p95']}ms P99={t['p99']}ms
+- 接纳完成率（剔除429后被接纳流的 done 完成率）: {stats.get('accepted_success_rate', stats['success_rate'])}%
+- 被限流率(429): {stats.get('rate_limited_rate', 0)}%
+- 半完成率（收到 final 未收到 done，AI 完成但落表未完成）: {stats['final_only_rate']}%
+- 首包时延 TTFB【仅接纳流，已剔除429】: P50={t['p50']}ms P95={t['p95']}ms P99={t['p99']}ms{rj_line}
 - 端到端流时长（到 done）: P50={d['p50']/1000:.1f}s P95={d['p95']/1000:.1f}s P99={d['p99']/1000:.1f}s
 - 错误样本: {list(stats.get('error_msgs', {}).keys())[:3]}"""
+    try:
+        llm = await _resolve_llm(model_id)
+        resp = await llm.generate([{"role": "user", "content": prompt}])
+        return resp.content
+    except Exception as e:
+        return f"AI 分析失败：{e}"
+
+
+async def _sse_ai_advice_stepped(per_level, model_id: Optional[str] = None,
+                                  prompt_id: Optional[str] = None) -> str:
+    """阶梯并发的 AI 分析：喂入**整条容量曲线**（所有档位），让 AI 定位拐点，
+    而不是只看最高档单点（单点会把"TTFB已暴涨/开始失败"误判成"容量充裕"）。"""
+    rows = []
+    for c, s in per_level:
+        t = s["ttfb_ms"]
+        d = s["total_ms"]
+        na = s.get("accepted", 1) == 0
+        ttfb_str = ("无接纳样本(全被429)" if na else
+                    f"P50={t['p50']}ms P95={t['p95']}ms P99={t['p99']}ms")
+        dur = f"流时长P95={d['p95']/1000:.1f}s" if s["success"] else "无成功样本"
+        rows.append(f"- 并发{c}（{s['total']}流）: 接纳完成率{s.get('accepted_success_rate', 0)}% "
+                    f"429率{s.get('rate_limited_rate', 0)}% 真实失败{s.get('failed', 0)}个 "
+                    f"半完成{s.get('final_only_rate', 0)}% TTFB {ttfb_str} {dur}")
+    curve = "\n".join(rows)
+    instruction = await _resolve_advice_prompt(prompt_id, "specialized_sse_advice", _SSE_ADVICE_FALLBACK)
+    prompt = f"""{instruction}
+
+以下是**阶梯并发压测**结果，每档并发（同时打开的流数）递增。请基于**整条容量曲线的趋势**
+分析，不要只看某一档单点。
+
+## 各并发档位（按并发递增）
+{curve}
+
+判读要点（重要，避免误判）：
+- **无 429 ≠ 容量充裕**：队列没满就不会 429，但超过处理槽后流会排队，排队期间无事件，
+  表现为 **TTFB 随并发爬升**。TTFB 明显上涨就说明进入排队区。
+- **真实失败/超时才是硬瓶颈**：TTFB/流时长出现接近客户端超时的值 = 排队太久卡死；
+  真实失败率上升 = 该并发已处理不过来。
+- 判断容量要综合「TTFB 拐点 + 失败何时出现」，不能只因 429=0 就说容量充裕。
+
+请输出（中文，400字以内）：
+1. **容量拐点定位**：TTFB 从哪一档开始明显爬升？真实失败从哪一档开始出现？
+2. **推荐生产并发上限**（接纳完成率≈100% 且 TTFB 可接受）
+3. **瓶颈判定**：排队（TTFB 爬升无 429）还是拒绝（429）主导？
+4. **优化建议 + 监控阈值**"""
     try:
         llm = await _resolve_llm(model_id)
         resp = await llm.generate([{"role": "user", "content": prompt}])
@@ -273,19 +333,65 @@ async def _sse_ai_advice(stats: Dict, concurrency: int, model_id: Optional[str] 
 async def _asr_ai_advice(stats: Dict, concurrency: int, mode: str, model_id: Optional[str] = None,
                           prompt_id: Optional[str] = None) -> str:
     lat = stats["latency_ms"]
+    rj_line = _rejection_line(stats.get("rejection_ms") or {}, unit_divisor=1000)
     instruction = await _resolve_advice_prompt(prompt_id, "specialized_asr_advice", _ASR_ADVICE_FALLBACK)
     prompt = f"""{instruction}
 
 ## 压测配置
 - 输入模式: {'本地文件 multipart 直传' if mode == 'file' else 'OSS audioUrl'}
 - 并发: {concurrency}
-- 总请求数: {stats['total']}
+- 总请求数: {stats['total']}（其中被 429 限流 {stats.get('rate_limited', 0)} 个、真实失败 {stats.get('failed', 0)} 个）
 
 ## 关键指标
-- 业务成功率: {stats['success_rate']}%
+- 接纳成功率（剔除429后被接纳请求的业务成功率）: {stats.get('accepted_success_rate', stats['success_rate'])}%
+- 被限流率(429): {stats.get('rate_limited_rate', 0)}%
 - 静音率: {stats['silent_rate']}%
-- 端到端转写延迟: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s
+- 端到端转写延迟【仅接纳请求，已剔除429】: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s{rj_line}
+- 平均转写字数: {stats['full_text_len']['mean']}
 - 错误样本: {list(stats.get('error_msgs', {}).keys())[:3]}"""
+    try:
+        llm = await _resolve_llm(model_id)
+        resp = await llm.generate([{"role": "user", "content": prompt}])
+        return resp.content
+    except Exception as e:
+        return f"AI 分析失败：{e}"
+
+
+async def _asr_ai_advice_stepped(per_level, mode: str, model_id: Optional[str] = None,
+                                  prompt_id: Optional[str] = None) -> str:
+    """阶梯并发的 AI 分析：喂入**整条容量曲线**（所有档位），让 AI 定位拐点，
+    而不是只看最高档单点（单点会把"延迟已暴涨/开始失败"误判成"容量充裕"）。"""
+    rows = []
+    for c, s in per_level:
+        lat = s["latency_ms"]
+        na = s.get("accepted", 1) == 0
+        lat_str = ("无接纳样本(全被429)" if na else
+                   f"P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s")
+        rows.append(f"- 并发{c}（{s['total']}请求）: 接纳成功率{s.get('accepted_success_rate', 0)}% "
+                    f"429率{s.get('rate_limited_rate', 0)}% 真实失败{s.get('failed', 0)}个 "
+                    f"延迟{lat_str}")
+    curve = "\n".join(rows)
+    instruction = await _resolve_advice_prompt(prompt_id, "specialized_asr_advice", _ASR_ADVICE_FALLBACK)
+    prompt = f"""{instruction}
+
+以下是{'本地文件直传' if mode == 'file' else 'OSS audioUrl'}模式的**阶梯并发压测**结果，
+每档并发递增。请基于**整条容量曲线的趋势**分析，不要只看某一档单点。
+
+## 各并发档位（按并发递增）
+{curve}
+
+判读要点（重要，避免误判）：
+- **无 429 ≠ 容量充裕**：只要队列没满就不会 429，但超过处理槽后请求会排队，表现为
+  **延迟随并发单调爬升**。延迟明显上涨就说明已进入排队区。
+- **真实失败/超时才是硬瓶颈信号**：延迟 P99 出现接近客户端超时的值 = 请求排队太久卡到
+  超时；真实失败率上升 = 该并发已处理不过来。
+- 判断容量要综合看「延迟拐点 + 失败何时出现」，不能只因 429=0 就说容量充裕。
+
+请输出（中文，400字以内）：
+1. **容量拐点定位**：延迟从哪一档开始明显爬升？真实失败/超时从哪一档开始出现？
+2. **推荐生产并发上限**：在接纳成功率≈100% 且延迟可接受前提下，安全并发大约是多少？
+3. **瓶颈判定**：是排队（延迟爬升但无 429）还是拒绝（429）主导？结合限流参数说明。
+4. **优化建议 + 监控阈值**（接纳成功率、延迟 P95、429率告警线）"""
     try:
         llm = await _resolve_llm(model_id)
         resp = await llm.generate([{"role": "user", "content": prompt}])
@@ -350,7 +456,8 @@ def _make_sse_runner(base: SseStressRunner, concurrency: int, count: int) -> Sse
         belong_type=base.belong_type, app_biz_id_prefix=base.app_biz_id_prefix,
         thinking=base.thinking, custom_prompt=base.custom_prompt,
         concurrency=concurrency, count=count, duration=base.duration,
-        idle_timeout=base.idle_timeout, progress_state=base.progress_state,
+        idle_timeout=base.idle_timeout, max_stream_s=base.max_stream_s,
+        progress_state=base.progress_state,
         stop_event=base.stop_event, e2ee=base.e2ee, cert_pem=base.cert_pem,
     )
 
@@ -385,8 +492,8 @@ async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRun
                                    rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
                                    report_summary={"error": "阶梯压测未跑完任何一档就被停止"})
             return
-        last_c, last_stats = per_level[-1]
-        ai_advice = (await _sse_ai_advice(last_stats, last_c, req.ai_model_id, req.ai_prompt_id)
+        _, last_stats = per_level[-1]
+        ai_advice = (await _sse_ai_advice_stepped(per_level, req.ai_model_id, req.ai_prompt_id)
                      if req.ai_advice else "（已跳过 AI 分析）")
         report_md = build_sse_stepped_report(per_level, target, req.waves, env_name, ai_advice,
                                               base_url=cred["base_url"], region="", e2ee=req.e2ee)
@@ -471,7 +578,8 @@ async def run_sse_stress(
         app_biz_id_prefix=f"stress_{run_id.hex[:8]}",
         thinking=req.thinking, custom_prompt=req.custom_prompt,
         concurrency=top_concurrency, count=top_count, duration=req.duration,
-        idle_timeout=req.idle_timeout, progress_state={}, stop_event=stop_event,
+        idle_timeout=req.idle_timeout, max_stream_s=req.max_stream_s,
+        progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,
     )
     background_tasks.add_task(_run_sse_stress_task, str(run_id), runner, req, target, cred, env_name, steps)
@@ -524,8 +632,8 @@ async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRun
                                    rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
                                    report_summary={"error": "阶梯压测未跑完任何一档就被停止"})
             return
-        last_c, last_stats = per_level[-1]
-        ai_advice = (await _asr_ai_advice(last_stats, last_c, req.mode, req.ai_model_id, req.ai_prompt_id)
+        _, last_stats = per_level[-1]
+        ai_advice = (await _asr_ai_advice_stepped(per_level, req.mode, req.ai_model_id, req.ai_prompt_id)
                      if req.ai_advice else "（已跳过 AI 分析）")
         report_md = build_asr_stepped_report(per_level, target, req.waves, env_name, req.mode,
                                               ai_advice, base_url=cred["base_url"],

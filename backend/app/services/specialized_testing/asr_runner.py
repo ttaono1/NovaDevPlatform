@@ -360,9 +360,26 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
     success = [r for r in results if r.success]
     rate_limited = [r for r in results if r.rate_limited]
     failed = [r for r in results if not r.success and not r.rate_limited]
-    accepted = len(results) - len(rate_limited)
-    latency_vals = [r.latency_ms for r in results]
+    accepted_results = [r for r in results if not r.rate_limited]  # 被接纳（未被 429 挡回）
+    accepted = len(accepted_results)
+    # 延迟分位只统计接纳请求：429 的耗时（queue_full 秒拒 / wait_timeout 苦等）语义不同，
+    # 混进来会污染分位（拉低 P50 或顶高 P99），单独放 rejection_ms 桶
+    latency_vals = [r.latency_ms for r in accepted_results]
     silent = [r for r in results if r.is_silent]
+
+    # 429 拒绝耗时（按原因分：queue_full 应很小、wait_timeout 应接近服务端排队超时）
+    rejection_ms: Dict[str, Any] = {}
+    if rate_limited:
+        rl_lat = [r.latency_ms for r in rate_limited]
+        by_reason: Dict[str, list] = {}
+        for r in rate_limited:
+            by_reason.setdefault(r.limit_reason or "unknown", []).append(r.latency_ms)
+        rejection_ms = {
+            "mean": round(sum(rl_lat) / len(rl_lat), 1),
+            "max": round(max(rl_lat), 1),
+            "by_reason": {k: {"count": len(v), "mean": round(sum(v) / len(v), 1),
+                              "max": round(max(v), 1)} for k, v in by_reason.items()},
+        }
 
     error_samples: Dict[str, Dict] = {}
     for r in results:
@@ -396,11 +413,13 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
         "silent_rate": round(len(silent) / len(results) * 100, 1),
         "status_dist": dict(sorted(status_dist.items())),
         "limit_reason_dist": reason_dist,
+        # latency_ms：仅接纳请求（剔除 429）的转写延迟（含排队+处理）
         "latency_ms": {
             "p50": pct(latency_vals, 50), "p95": pct(latency_vals, 95), "p99": pct(latency_vals, 99),
             "mean": round(sum(latency_vals) / len(latency_vals), 1) if latency_vals else 0,
             "max": round(max(latency_vals), 1) if latency_vals else 0,
         },
+        "rejection_ms": rejection_ms,
         "full_text_len": {
             "mean": round(sum(ft_lens) / len(ft_lens), 1) if ft_lens else 0,
             "max": max(ft_lens, default=0),
@@ -436,18 +455,36 @@ def build_asr_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
         f"| 真实失败数 | {stats.get('failed', 0)} |",
         f"| 静音率 | {stats['silent_rate']}% |",
         f"| HTTP 状态码分布 | {stats.get('status_dist', {})} |",
-        f"| 转写延迟 P50 | {lat['p50']/1000:.1f} s |",
-        f"| 转写延迟 P95 | {lat['p95']/1000:.1f} s |",
-        f"| 转写延迟 P99 | {lat['p99']/1000:.1f} s |",
+        f"| 转写延迟 P50（仅接纳请求） | {lat['p50']/1000:.1f} s |",
+        f"| 转写延迟 P95（仅接纳请求） | {lat['p95']/1000:.1f} s |",
+        f"| 转写延迟 P99（仅接纳请求） | {lat['p99']/1000:.1f} s |",
         f"| 转写延迟 均值/最大 | {lat['mean']/1000:.1f} s / {lat['max']/1000:.1f} s |",
         f"| 平均转写字数 | {stats['full_text_len']['mean']} |",
     ]
+    if stats.get("accepted", 1) == 0:
+        lines.append("| ⚠️ 延迟说明 | 本轮无接纳请求（全部被 429 限流），延迟分位无样本 |")
+    lines += _fmt_rejection_md(stats.get("rejection_ms", {}), unit="s")
     if stats.get("error_msgs"):
         lines += ["", "## 失败样本（Top 5，含 HTTP 状态码与响应体预览）", ""]
         for msg, cnt in stats["error_msgs"].items():
             lines.append(f"- `{msg}` × {cnt}")
     lines += ["", "## AI 性能建议", "", ai_advice]
     return "\n".join(lines)
+
+
+def _fmt_rejection_md(rejection_ms: Dict, unit: str = "ms") -> List[str]:
+    """429 拒绝耗时的 markdown 段落。unit='s' 时按秒展示（除 1000）。"""
+    if not rejection_ms:
+        return []
+    def _v(x):
+        return f"{x/1000:.1f}s" if unit == "s" else f"{x:.0f}ms"
+    lines = ["", "## 429 拒绝耗时（被限流请求，与接纳请求延迟分开看）", "",
+             f"queue_full 应很小（秒拒）、wait_timeout 应接近服务端排队超时。"
+             f"整体：均值 {_v(rejection_ms['mean'])} / 最大 {_v(rejection_ms['max'])}", "",
+             "| 原因 | 个数 | 均值 | 最大 |", "| --- | --- | --- | --- |"]
+    for reason, d in rejection_ms.get("by_reason", {}).items():
+        lines.append(f"| {reason} | {d['count']} | {_v(d['mean'])} | {_v(d['max'])} |")
+    return lines
 
 
 def build_asr_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
@@ -479,17 +516,35 @@ def build_asr_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
             f"| {s.get('rate_limited_rate', 0)}% | {s.get('failed', 0)} "
             f"| {s.get('silent_rate', 0)}% | {s.get('limit_reason_dist', {}) or '—'} |")
 
-    lines += ["", "## 各档位对比 — 转写延迟 (s)", "",
+    lines += ["", "## 各档位对比 — 转写延迟 (s，仅接纳请求，剔除429)", "",
               "| 并发 | P50 | P95 | P99 | 均值 | 最大 | 平均字数 |",
               "| --- | --- | --- | --- | --- | --- | --- |"]
     for c, s in per_level:
         lat = s["latency_ms"]
-        lines.append(
-            f"| {c} | {lat['p50']/1000:.1f} | {lat['p95']/1000:.1f} | {lat['p99']/1000:.1f} "
-            f"| {lat['mean']/1000:.1f} | {lat['max']/1000:.1f} "
-            f"| {s['full_text_len']['mean']} |")
+        if s.get("accepted", 1) == 0:
+            lines.append(f"| {c} | 无接纳样本（全被429） | — | — | — | — | — |")
+        else:
+            lines.append(
+                f"| {c} | {lat['p50']/1000:.1f} | {lat['p95']/1000:.1f} | {lat['p99']/1000:.1f} "
+                f"| {lat['mean']/1000:.1f} | {lat['max']/1000:.1f} "
+                f"| {s['full_text_len']['mean']} |")
 
-    lines += ["", "## AI 性能建议（最高档）", "", ai_advice]
+    # 429 拒绝耗时（各档）
+    if any(s.get("rejection_ms") for _, s in per_level):
+        lines += ["", "## 各档位 429 拒绝耗时 (s)", "",
+                  "| 并发 | 429数 | 拒绝均值 | 拒绝最大 | 按原因 |",
+                  "| --- | --- | --- | --- | --- |"]
+        for c, s in per_level:
+            rj = s.get("rejection_ms") or {}
+            if not rj:
+                lines.append(f"| {c} | 0 | — | — | — |")
+            else:
+                by = "；".join(f"{k}:{d['count']}个 均{d['mean']/1000:.1f}s"
+                              for k, d in rj.get("by_reason", {}).items())
+                lines.append(f"| {c} | {s.get('rate_limited', 0)} "
+                             f"| {rj['mean']/1000:.1f}s | {rj['max']/1000:.1f}s | {by} |")
+
+    lines += ["", "## AI 阶梯容量分析（基于完整曲线）", "", ai_advice]
     return "\n".join(lines)
 
 

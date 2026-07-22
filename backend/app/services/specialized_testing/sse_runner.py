@@ -34,9 +34,19 @@ DEFAULT_CONTENT = (
 )
 
 
+class _StreamTotalTimeout(Exception):
+    """单条流超过总时长上限（心跳挡不住 idle-timeout 时的兜底）。"""
+
+
 async def _iter_sse_events(resp: aiohttp.ClientResponse, idle_timeout_s: float,
-                            raw_preview: Optional[List[str]] = None):
-    """按 SSE 规范逐行解析 resp.content，yield (event_name, data)。"""
+                            raw_preview: Optional[List[str]] = None,
+                            deadline: Optional[float] = None):
+    """按 SSE 规范逐行解析 resp.content，yield (event_name, data)。
+
+    deadline（可选，monotonic 绝对时刻）：单条流总时长硬上限。服务端排队期间会发
+    心跳字节（SSE 注释/空行），每次 readline 都重置 idle-timeout 导致永不超时、无限
+    挂起。故在每次 readline 前额外查 deadline——心跳也挡不住它。超时抛 _StreamTotalTimeout。
+    """
     event_name: Optional[str] = None
     data_lines: List[str] = []
 
@@ -51,6 +61,8 @@ async def _iter_sse_events(resp: aiohttp.ClientResponse, idle_timeout_s: float,
         return event_name or "message", data
 
     while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise _StreamTotalTimeout()
         raw_line = await asyncio.wait_for(resp.content.readline(), timeout=idle_timeout_s)
         if not raw_line:
             break
@@ -104,11 +116,12 @@ class SseStressRunner:
                  content: str, belong_type: str, app_biz_id_prefix: str,
                  thinking: Optional[str], custom_prompt: Optional[str],
                  concurrency: int, count: int, duration: Optional[int],
-                 idle_timeout: float,
+                 idle_timeout: float, max_stream_s: float = 300.0,
                  progress_state: Optional[Dict] = None,
                  stop_event: Optional[threading.Event] = None,
                  e2ee: bool = False, cert_pem: Optional[bytes] = None):
         self.target = target
+        self.max_stream_s = max_stream_s  # 单条流总时长硬上限（防心跳导致的无限挂起）
         self.base_url = base_url
         self.app_key = app_key
         self.secret_key = secret_key
@@ -201,12 +214,16 @@ class SseStressRunner:
                 headers["X-E2EE"] = "v1"
                 headers["X-Request-Id"] = request_id
 
+            stream_deadline = t0 + self.max_stream_s
             async with session.request(
                 self.target.method, url, json=wire_body, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+                # total=max_stream_s：硬性总超时，覆盖「服务端排队不发响应头 → session.request
+                # 一直阻塞在等响应头」的挂起（deadline 检查在读流循环内，进不去就兜不住）。
+                timeout=aiohttp.ClientTimeout(total=self.max_stream_s, sock_connect=15),
             ) as resp:
                 status = resp.status
-                async for ev_name, ev_data in _iter_sse_events(resp, self.idle_timeout, raw_preview):
+                async for ev_name, ev_data in _iter_sse_events(
+                        resp, self.idle_timeout, raw_preview, deadline=stream_deadline):
                     if first_event:
                         ttfb_ms = (time.monotonic() - t0) * 1000
                         first_event = False
@@ -256,7 +273,7 @@ class SseStressRunner:
                 got_final=got_final, got_done=got_done, success=got_done,
                 status=status, rate_limited=rl, limit_reason=reason, error=diag,
             )
-        except asyncio.TimeoutError:
+        except _StreamTotalTimeout:
             total_ms = (time.monotonic() - t0) * 1000
             return SseResult(
                 worker_id=worker_id,
@@ -265,8 +282,24 @@ class SseStressRunner:
                 events_by_type=events_by_type,
                 got_final=got_final, got_done=got_done, success=False,
                 status=status,
-                error=f"idle-timeout（{self.idle_timeout}s 无新事件）\n      请求: "
-                      f"{self._req_desc(wire_body, headers)}",
+                error=f"单流总时长超上限（{self.max_stream_s:.0f}s，疑似服务端排队心跳致 "
+                      f"idle-timeout 失效）\n      请求: {self._req_desc(wire_body, headers)}",
+            )
+        except asyncio.TimeoutError:
+            total_ms = (time.monotonic() - t0) * 1000
+            # 区分：到了总时长上限 vs 单纯 idle（无新事件）——含 aiohttp total 触发的场景
+            if total_ms >= self.max_stream_s * 1000 * 0.98:
+                why = f"单流总时长超上限（{self.max_stream_s:.0f}s，疑似服务端排队未响应/流卡死）"
+            else:
+                why = f"idle-timeout（{self.idle_timeout}s 无新事件）"
+            return SseResult(
+                worker_id=worker_id,
+                ttfb_ms=ttfb_ms or total_ms, total_ms=total_ms,
+                event_count=sum(events_by_type.values()),
+                events_by_type=events_by_type,
+                got_final=got_final, got_done=got_done, success=False,
+                status=status,
+                error=f"{why}\n      请求: {self._req_desc(wire_body, headers)}",
             )
         except Exception as e:
             total_ms = (time.monotonic() - t0) * 1000
@@ -339,11 +372,28 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
     final_only = [r for r in results if r.got_final and not r.got_done]
     rate_limited = [r for r in results if r.rate_limited]
     failed = [r for r in results if not r.success and not r.got_final and not r.rate_limited]
-    accepted = len(results) - len(rate_limited)
+    accepted_results = [r for r in results if not r.rate_limited]  # 被接纳（未被 429 挡回）
+    accepted = len(accepted_results)
 
-    ttfb_vals = [r.ttfb_ms for r in results]
+    # TTFB 分位只统计接纳流：429 无 SSE 事件（ttfb 记的是拿到错误体的时间），语义不同，
+    # 混进来会污染分位，单独放 rejection_ms 桶。total_ms（流时长）本就只统计 success。
+    ttfb_vals = [r.ttfb_ms for r in accepted_results]
     total_vals = [r.total_ms for r in success]
     event_counts = [r.event_count for r in results]
+
+    # 429 拒绝耗时（按原因分：queue_full 应很小、wait_timeout 应接近服务端排队超时）
+    rejection_ms: Dict[str, Any] = {}
+    if rate_limited:
+        rl_lat = [r.ttfb_ms for r in rate_limited]
+        by_reason: Dict[str, list] = {}
+        for r in rate_limited:
+            by_reason.setdefault(r.limit_reason or "unknown", []).append(r.ttfb_ms)
+        rejection_ms = {
+            "mean": round(sum(rl_lat) / len(rl_lat), 1),
+            "max": round(max(rl_lat), 1),
+            "by_reason": {k: {"count": len(v), "mean": round(sum(v) / len(v), 1),
+                              "max": round(max(v), 1)} for k, v in by_reason.items()},
+        }
 
     error_samples: Dict[str, Dict] = {}
     for r in results:
@@ -381,6 +431,8 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
         "final_only_rate": round(len(final_only) / len(results) * 100, 1),
         "status_dist": dict(sorted(status_dist.items())),
         "limit_reason_dist": reason_dist,
+        "rejection_ms": rejection_ms,
+        # ttfb_ms：仅接纳流（剔除 429）的首包时延（含排队）
         "ttfb_ms": {
             "p50": pct(ttfb_vals, 50), "p95": pct(ttfb_vals, 95), "p99": pct(ttfb_vals, 99),
             "mean": round(sum(ttfb_vals) / len(ttfb_vals), 1) if ttfb_vals else 0,
@@ -429,9 +481,9 @@ def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
         f"| 真实失败数 | {stats.get('failed', 0)} |",
         f"| 半完成率（仅收到 final） | {stats['final_only_rate']}% |",
         f"| HTTP 状态码分布 | {stats.get('status_dist', {})} |",
-        f"| TTFB P50 | {t['p50']} ms |",
-        f"| TTFB P95 | {t['p95']} ms |",
-        f"| TTFB P99 | {t['p99']} ms |",
+        f"| TTFB P50（仅接纳流） | {t['p50']} ms |",
+        f"| TTFB P95（仅接纳流） | {t['p95']} ms |",
+        f"| TTFB P99（仅接纳流） | {t['p99']} ms |",
         f"| TTFB 均值/最大 | {t['mean']} ms / {t['max']} ms |",
         (f"| 端到端流时长 P50（到 done） | {d['p50']/1000:.1f} s |" if has_success
          else "| 端到端流时长 | 无成功样本（0 条到达 done，无法计算） |"),
@@ -449,6 +501,8 @@ def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
     for k, v in stats.get("events_by_type_avg", {}).items():
         lines.append(f"| `{k}` | {v} |")
 
+    lines += _fmt_rejection_md(stats.get("rejection_ms", {}))
+
     if stats.get("error_msgs"):
         lines += ["", "## 失败样本（Top 5，含 HTTP 状态码与响应体预览）", ""]
         for msg, cnt in stats["error_msgs"].items():
@@ -456,6 +510,19 @@ def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
 
     lines += ["", "## AI 性能建议", "", ai_advice]
     return "\n".join(lines)
+
+
+def _fmt_rejection_md(rejection_ms: Dict) -> List[str]:
+    """429 拒绝耗时（TTFB 口径，ms）markdown 段落。"""
+    if not rejection_ms:
+        return []
+    lines = ["", "## 429 拒绝耗时（被限流流，与接纳流 TTFB 分开看）", "",
+             f"queue_full 应很小（秒拒）、wait_timeout 应接近服务端排队超时。"
+             f"整体：均值 {rejection_ms['mean']:.0f}ms / 最大 {rejection_ms['max']:.0f}ms", "",
+             "| 原因 | 个数 | 均值(ms) | 最大(ms) |", "| --- | --- | --- | --- |"]
+    for reason, d in rejection_ms.get("by_reason", {}).items():
+        lines.append(f"| {reason} | {d['count']} | {d['mean']:.0f} | {d['max']:.0f} |")
+    return lines
 
 
 def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
@@ -486,12 +553,15 @@ def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
             f"| {s.get('rate_limited_rate', 0)}% | {s.get('failed', 0)} "
             f"| {s['final_only_rate']}% | {s.get('limit_reason_dist', {}) or '—'} |")
 
-    lines += ["", "## 各档位对比 — TTFB 首包时延 (ms)", "",
+    lines += ["", "## 各档位对比 — TTFB 首包时延 (ms，仅接纳流，剔除429)", "",
               "| 并发 | P50 | P95 | P99 | 均值 | 最大 |",
               "| --- | --- | --- | --- | --- | --- |"]
     for c, s in per_level:
         t = s["ttfb_ms"]
-        lines.append(f"| {c} | {t['p50']} | {t['p95']} | {t['p99']} | {t['mean']} | {t['max']} |")
+        if s.get("accepted", 1) == 0:
+            lines.append(f"| {c} | 无接纳样本（全被429） | — | — | — | — |")
+        else:
+            lines.append(f"| {c} | {t['p50']} | {t['p95']} | {t['p99']} | {t['mean']} | {t['max']} |")
 
     lines += ["", "## 各档位对比 — 端到端流时长 (s，到 done)", "",
               "| 并发 | P50 | P95 | P99 | 均值 | 最大 | 平均event数 |",
@@ -506,7 +576,22 @@ def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
         else:
             lines.append(f"| {c} | 无成功样本 | — | — | — | — | {ev} |")
 
-    lines += ["", "## AI 性能建议（最高档）", "", ai_advice]
+    # 429 拒绝耗时（各档，TTFB 口径 ms）
+    if any(s.get("rejection_ms") for _, s in per_level):
+        lines += ["", "## 各档位 429 拒绝耗时 (ms)", "",
+                  "| 并发 | 429数 | 拒绝均值 | 拒绝最大 | 按原因 |",
+                  "| --- | --- | --- | --- | --- |"]
+        for c, s in per_level:
+            rj = s.get("rejection_ms") or {}
+            if not rj:
+                lines.append(f"| {c} | 0 | — | — | — |")
+            else:
+                by = "；".join(f"{k}:{d['count']}个 均{d['mean']:.0f}ms"
+                              for k, d in rj.get("by_reason", {}).items())
+                lines.append(f"| {c} | {s.get('rate_limited', 0)} "
+                             f"| {rj['mean']:.0f}ms | {rj['max']:.0f}ms | {by} |")
+
+    lines += ["", "## AI 阶梯容量分析（基于完整曲线）", "", ai_advice]
     return "\n".join(lines)
 
 
