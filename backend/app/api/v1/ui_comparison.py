@@ -163,6 +163,29 @@ def _extract_file_key(url: str) -> str:
     return m.group(2)
 
 
+# 同步用 FastAPI BackgroundTasks 跑(_sync_frames_task)，不是 Celery/RQ 这类带持久化状态的
+# 任务队列——它跟随发起请求的那个 worker 进程存活，进程被重启/杀掉(比如部署时重启 gunicorn)
+# 时任务直接消失，不会走到 _sync_frames_task 里的 except 分支，sync_status 就会永远停在
+# "syncing"，前端一直转圈。这里做一个简单的超时兜底：轮询时发现 syncing 状态持续太久，
+# 判定为同步被意外中断，标记为 error 并给出明确提示，而不是让状态永久卡死。
+_SYNC_STALE_TIMEOUT_SECONDS = 180
+
+
+async def _reconcile_stale_syncing(db: AsyncSession, rows: list["UIDesignSource"]) -> None:
+    now = datetime.now(timezone.utc)
+    changed = False
+    for row in rows:
+        if row.sync_status != "syncing" or not row.updated_at:
+            continue
+        updated_at = row.updated_at if row.updated_at.tzinfo else row.updated_at.replace(tzinfo=timezone.utc)
+        if (now - updated_at).total_seconds() > _SYNC_STALE_TIMEOUT_SECONDS:
+            row.sync_status = "error"
+            row.sync_error = "同步超时未完成(可能是后端进程重启或网络异常导致任务中断)，请重新发起同步"
+            changed = True
+    if changed:
+        await db.commit()
+
+
 @router.post("/ui-design-sources")
 async def create_design_source(
     req: DesignSourceCreate,
@@ -191,6 +214,7 @@ async def list_design_sources(
     if project_id:
         stmt = stmt.where(UIDesignSource.project_id == project_id)
     rows = (await db.execute(stmt.order_by(UIDesignSource.created_at.desc()))).scalars().all()
+    await _reconcile_stale_syncing(db, rows)
     return [r.to_dict() for r in rows]
 
 
@@ -204,6 +228,7 @@ async def get_design_source(
     row = await db.get(UIDesignSource, source_id)
     if not row or row.is_deleted:
         raise HTTPException(404, "设计稿来源不存在")
+    await _reconcile_stale_syncing(db, [row])
     return row.to_dict()
 
 
