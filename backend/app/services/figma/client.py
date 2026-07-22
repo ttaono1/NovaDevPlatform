@@ -54,7 +54,16 @@ class FigmaClient:
                 except httpx.HTTPError as e:
                     raise FigmaAPIError(f"请求 Figma API 网络错误: {method} {path} ({type(e).__name__}: {e or '无详细信息'})")
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "2"))
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "2"))
+                    except ValueError:
+                        retry_after = 2.0
+                    # 防御性上限：实测观测到 Figma(或链路中间层)在重度限流时返回过 246436s
+                    # (约68.5小时)这种离谱的 Retry-After 值，原来的代码直接拿去 sleep()，
+                    # 会让同步任务"睡"上几十小时——前端看到的是永远转圈的"同步中"，跟真的
+                    # 卡死没有区别，但进程其实活得好好的。这里封顶到 30s，超过 max_retries
+                    # 次还在限流就正常走下面的失败分支，把"被限流"如实报给用户。
+                    retry_after = min(retry_after, 30.0)
                     logger.warning(f"Figma API 限流,{retry_after}s 后重试 ({attempt + 1}/{self.max_retries})")
                     await asyncio.sleep(retry_after)
                     continue
