@@ -1,0 +1,3458 @@
+"""
+执行管理 API
+
+提供：
+- REST API: POST /execute 启动执行
+- WebSocket: /ws/{execution_id} 实时日志推送
+"""
+
+import asyncio
+import time
+import json
+import base64
+import re
+import urllib
+import urllib.parse
+import uuid
+import os
+import secrets
+from datetime import datetime, timezone
+from typing import Optional, Dict, Any, Callable, List
+from contextlib import asynccontextmanager
+import hmac
+import hashlib
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends, BackgroundTasks
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select, update
+from sqlalchemy.orm import selectinload
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_async_session, async_session_factory
+from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
+from app.core.executor.script_utils import install_script_dependencies
+from app.core.executor.engine import ScenarioExecutor, ExecutionEngine
+from app.models import TestScenario, TestStep, TestExecution, ApiAsset, Project, Environment, EnvironmentVariable, TestPlan, PlanItem
+from app.models.execution_details import ScenarioExecution, IterationExecution, StepExecution
+from app.models.ai_report import AiReport
+from app.models.self_healing import SelfHealingAttempt, AiPatchDecision, ScenarioRevision
+from app.core.executor.runners import StepStatus
+from app.core.report_sanitizer import sanitize_report_data, cap_report_data_for_ai
+from app.services.ai.report_generator import generate_html_report
+from app.services.executor import self_healing
+from app.api.deps import get_current_active_user, verify_cicd_api_key
+from app.models.user import User
+
+AI_REPORT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "storage", "ai_reports")
+os.makedirs(AI_REPORT_DIR, exist_ok=True)
+
+
+def safe_uuid(val: Any) -> Optional[uuid.UUID]:
+    """安全转换 UUID，处理 api-xxx 前缀"""
+    if not val:
+        return None
+    try:
+        if isinstance(val, uuid.UUID):
+            return val
+        s_val = str(val)
+        if s_val.startswith("api-"):
+            s_val = s_val[4:]
+        return uuid.UUID(s_val)
+    except (ValueError, TypeError):
+        return None
+
+
+router = APIRouter(tags=["executions"])
+
+
+# ============== Pydantic 模型 ==============
+
+class ExecuteRequest(BaseModel):
+    """执行请求"""
+    scenario_id: Optional[str] = None
+    plan_id: Optional[str] = None
+    environment_id: Optional[str] = None
+    variables: Dict[str, Any] = Field(default_factory=dict)
+
+
+class PlanExecuteRequest(BaseModel):
+    """测试计划执行请求"""
+    environment_id: Optional[str] = None
+    variables: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ExecuteResponse(BaseModel):
+    """执行响应"""
+    execution_id: str
+    status: str
+    message: str
+
+
+class DebuggerRequest(BaseModel):
+    """调试请求"""
+    protocol_type: str = Field(..., description="http/mqtt/websocket")
+    config: Dict[str, Any] = Field(..., description="完整的请求配置")
+    env_id: Optional[str] = None
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    pre_script: Optional[str] = Field(None, description="前置脚本")
+    post_script: Optional[str] = Field(None, description="后置脚本")
+    assertions: List[Dict[str, Any]] = Field(default_factory=list, description="断言规则")
+    extractors: List[Dict[str, Any]] = Field(default_factory=list, description="变量提取器")
+
+
+class DebuggerResponse(BaseModel):
+    """调试响应"""
+    status: str
+    duration_ms: int
+    response: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    assertion_results: List[Dict[str, Any]] = Field(default_factory=list, description="断言结果")
+    extracted_variables: Dict[str, Any] = Field(default_factory=dict, description="提取的变量")
+    logs: List[str] = Field(default_factory=list, description="脚本 print() 输出日志")
+
+
+class LogMessage(BaseModel):
+    """日志消息"""
+    type: str  # log, status, step_result, complete
+    data: Dict[str, Any]
+    timestamp: str
+
+
+# ============== 辅助方法 ==============
+
+async def get_active_env_variables(db: AsyncSession) -> Dict[str, Any]:
+    """
+    获取当前激活环境的所有变量
+    """
+    try:
+        # 查找 is_active=True 的环境
+        stmt = select(Environment).where(Environment.is_active == True).options(selectinload(Environment.variables))
+        result = await db.execute(stmt)
+        env = result.scalar_one_or_none()
+        
+        if not env:
+            return {}
+            
+        # 转换变量列表为字典
+        return {v.key: v.value for v in env.variables if v.key}
+    except Exception as e:
+        print(f"DEBUG: 获取激活环境变量失败: {e}")
+        return {}
+
+
+# ============== WebSocket 连接管理器 ==============
+
+class ConnectionManager:
+    """
+    WebSocket 连接管理器
+    
+    管理所有活跃的 WebSocket 连接，支持按 execution_id 分组
+    """
+    
+    def __init__(self):
+        # execution_id -> List[WebSocket]
+        self.active_connections: Dict[str, List[WebSocket]] = {}
+        # 日志缓存：保留最近 N 条日志，供后连接的客户端获取
+        self.log_cache: Dict[str, List[LogMessage]] = {}
+        self.cache_size = 100
+    
+    async def connect(self, websocket: WebSocket, execution_id: str):
+        """接受 WebSocket 连接"""
+        await websocket.accept()
+        
+        if execution_id not in self.active_connections:
+            self.active_connections[execution_id] = []
+            self.log_cache[execution_id] = []
+        
+        self.active_connections[execution_id].append(websocket)
+        
+        # 发送缓存的日志
+        for log in self.log_cache.get(execution_id, []):
+            try:
+                await websocket.send_json(log.model_dump())
+            except Exception:
+                pass
+    
+    def disconnect(self, websocket: WebSocket, execution_id: str):
+        """断开 WebSocket 连接"""
+        if execution_id in self.active_connections:
+            if websocket in self.active_connections[execution_id]:
+                self.active_connections[execution_id].remove(websocket)
+            
+            # 清理空列表
+            if not self.active_connections[execution_id]:
+                del self.active_connections[execution_id]
+    
+    async def broadcast(self, execution_id: str, message: LogMessage):
+        """广播消息到所有连接"""
+        # 缓存日志
+        if execution_id not in self.log_cache:
+            self.log_cache[execution_id] = []
+        
+        self.log_cache[execution_id].append(message)
+        
+        # 保留最近 N 条
+        if len(self.log_cache[execution_id]) > self.cache_size:
+            self.log_cache[execution_id] = self.log_cache[execution_id][-self.cache_size:]
+        
+        # 广播到所有连接
+        if execution_id in self.active_connections:
+            disconnected = []
+            for websocket in self.active_connections[execution_id]:
+                try:
+                    await websocket.send_json(message.model_dump())
+                except Exception:
+                    disconnected.append(websocket)
+            
+            # 清理断开的连接
+            for ws in disconnected:
+                self.disconnect(ws, execution_id)
+    
+    def clear_cache(self, execution_id: str):
+        """清理日志缓存"""
+        if execution_id in self.log_cache:
+            del self.log_cache[execution_id]
+
+
+# 全局连接管理器
+manager = ConnectionManager()
+
+
+@router.get("/list")
+async def list_executions(
+    plan_id: Optional[str] = None,
+    status: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    获取执行记录列表(分页)。返回 {items, total, status_counts}——status_counts 是
+    不受 status 筛选影响的全量分状态计数(仅受 plan_id 筛选影响),用于页面顶部统计卡片,
+    避免卡片数字随分页变化(卡片要看的是全部记录的总览,不是当前页这20条)。
+    """
+    from sqlalchemy import select, func
+    from sqlalchemy.orm import selectinload
+
+    filters = []
+    if plan_id:
+        filters.append(TestExecution.plan_id == plan_id)
+    if status:
+        filters.append(TestExecution.status == status)
+
+    query = select(TestExecution).options(
+        selectinload(TestExecution.plan),
+        selectinload(TestExecution.scenario),
+        selectinload(TestExecution.environment)
+    )
+    for f in filters:
+        query = query.where(f)
+    query = query.order_by(TestExecution.created_at.desc()).offset(skip).limit(limit)
+
+    count_query = select(func.count()).select_from(TestExecution)
+    for f in filters:
+        count_query = count_query.where(f)
+    total = (await db.execute(count_query)).scalar_one()
+
+    status_counts_query = select(TestExecution.status, func.count()).group_by(TestExecution.status)
+    if plan_id:
+        status_counts_query = status_counts_query.where(TestExecution.plan_id == plan_id)
+    status_rows = (await db.execute(status_counts_query)).all()
+    status_counts = {(s.value if hasattr(s, "value") else s): c for s, c in status_rows}
+
+    result = await db.execute(query)
+    executions = result.scalars().all()
+    items = [
+        {
+            "id": str(e.id),
+            "plan_id": str(e.plan_id) if e.plan_id else None,
+            "plan_name": e.plan.name if e.plan else None,
+            "scenario_name": e.scenario.name if e.scenario else None,
+            "status": e.status.value if hasattr(e.status, 'value') else e.status,
+            "started_at": e.started_at.isoformat() if e.started_at else None,
+            "finished_at": e.finished_at.isoformat() if e.finished_at else None,
+            "duration_ms": e.duration_ms,
+            "total_steps": e.total_steps,
+            "passed_steps": e.passed_steps,
+            "failed_steps": e.failed_steps,
+            "total_scenarios": e.total_scenarios,
+            "passed_scenarios": e.passed_scenarios,
+            "failed_scenarios": e.failed_scenarios,
+            "test_mode": e.test_mode,
+            "avg_iteration_duration_ms": e.avg_iteration_duration_ms,
+            "trigger_by": e.trigger_by,
+            "trigger_source": e.trigger_source,
+            "environment_name": e.environment.name if e.environment else None,
+            "error_message": e.error_message,
+            "scheduled_task_id": str(e.scheduled_task_id) if e.scheduled_task_id else None,
+        }
+        for e in executions
+    ]
+    return {"items": items, "total": total, "status_counts": status_counts}
+
+# ============== 日志回调工厂 ==============
+
+def create_log_callback(execution_id: str) -> Callable:
+    """
+    创建日志回调函数
+    
+    Runner 执行时调用此回调，将日志推送到 WebSocket
+    """
+    async def log_callback(
+        level: str,
+        message: str,
+        step_id: Optional[str] = None,
+        step_name: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None
+    ):
+        log_msg = LogMessage(
+            type="log",
+            data={
+                "level": level,
+                "message": message,
+                "step_id": step_id,
+                "step_name": step_name,
+                **(extra or {})
+            },
+            timestamp=datetime.utcnow().isoformat()
+        )
+        await manager.broadcast(execution_id, log_msg)
+    
+    return log_callback
+
+
+def create_status_callback(execution_id: str) -> Callable:
+    """创建状态变更回调"""
+    async def status_callback(status: str, extra: Optional[Dict[str, Any]] = None):
+        msg = LogMessage(
+            type="status",
+            data={"status": status, **(extra or {})},
+            timestamp=datetime.utcnow().isoformat()
+        )
+        await manager.broadcast(execution_id, msg)
+    
+    return status_callback
+
+
+def create_step_result_callback(execution_id: str) -> Callable:
+    """创建步骤结果回调"""
+    async def step_result_callback(
+        step_id: str,
+        step_name: str,
+        status: str,
+        duration_ms: int,
+        response: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None
+    ):
+        msg = LogMessage(
+            type="step_result",
+            data={
+                "step_id": step_id,
+                "step_name": step_name,
+                "status": status,
+                "duration_ms": duration_ms,
+                "response": response,
+                "error": error
+            },
+            timestamp=datetime.utcnow().isoformat()
+        )
+        await manager.broadcast(execution_id, msg)
+    
+    return step_result_callback
+
+
+# ============== 异步执行任务 ==============
+
+async def run_scenario_async(
+    scenario_id: str,
+    execution_id: str,
+    variables: Dict[str, Any],
+    environment_id: str | None = None,
+):
+    """
+    异步执行场景 (已重构：使用统一引擎 + 4层数据持久化)
+    """
+    from sqlalchemy import update, select
+    from sqlalchemy.orm import selectinload
+
+    log_callback = create_log_callback(execution_id)
+    status_callback = create_status_callback(execution_id)
+    step_result_callback = create_step_result_callback(execution_id)
+    
+    # 持久化上下文状态
+    current_scenario_exec_id = None
+    # 压测模式下多个迭代真正并发执行,各自的 iteration_start/step_end/iteration_end
+    # 事件会交替触发——不能用单个共享变量记"当前"迭代execution id(会被后触发的
+    # 别的迭代覆盖,导致断言记录/终态状态串到别的迭代头上,自己那条永远停在running)。
+    # 按 iteration_index 分开记录,每个迭代读写自己的那一份。
+    iteration_exec_ids: Dict[int, uuid.UUID] = {}
+
+    # 0. 立即更新 TestExecution 状态为 running
+    async with async_session_factory() as session:
+        await session.execute(
+            update(TestExecution)
+            .where(TestExecution.id == uuid.UUID(execution_id))
+            .values(status="running", started_at=datetime.now(timezone.utc))
+        )
+        await session.commit()
+
+    async def engine_status_callback(event_type: str, data: Dict[str, Any]):
+        nonlocal current_scenario_exec_id
+        
+        async with async_session_factory() as session:
+            try:
+                if event_type == "scenario_start":
+                    # 1. 创建场景执行记录
+                    scenario_exec = ScenarioExecution(
+                        execution_id=uuid.UUID(execution_id),
+                        scenario_id=uuid.UUID(data["scenario_id"]),
+                        scenario_name=data.get("scenario_name"),
+                        status="running",
+                        iteration_count=0 # 初始为0
+                    )
+                    session.add(scenario_exec)
+                    await session.commit()
+                    await session.refresh(scenario_exec)
+                    current_scenario_exec_id = scenario_exec.id
+                    
+                    await log_callback("info", f"开始执行场景: {data['scenario_name']}")
+                    await status_callback("running")
+
+                elif event_type == "iteration_start":
+                    # 2. 创建迭代执行记录
+                    iteration_exec = IterationExecution(
+                        scenario_execution_id=current_scenario_exec_id,
+                        iteration_index=data["iteration_index"],
+                        data_row=data["data_row"],
+                        status="running"
+                    )
+                    session.add(iteration_exec)
+                    await session.commit()
+                    await session.refresh(iteration_exec)
+                    iteration_exec_ids[data["iteration_index"]] = iteration_exec.id
+
+                    if data["data_row"]:
+                        await log_callback("info", f"开始迭代 [{data['iteration_index']}], 数据: {data['data_row']}")
+                    else:
+                        await log_callback("info", f"开始执行步骤...")
+
+                elif event_type == "step_end":
+                    # 3. 创建步骤执行记录
+                    step_exec = StepExecution(
+                        iteration_execution_id=iteration_exec_ids.get(data.get("iteration_index")),
+                        step_id=data.get("step_id"),
+                        step_name=data.get("step_name") or f"Unnamed {data.get('step_type', 'UNKNOWN').upper()} Step",
+                        step_type=data.get("step_type", "http"),
+                        status=data["status"],
+                        duration_ms=data["duration_ms"],
+                        error_message=data.get("error_message"),
+                        request_data=data.get("request_data"),
+                        response_data=data.get("response_data"),
+                        extracted_vars=data.get("extracted_vars"),
+                        assertions_result=data.get("assertions_result")
+                    )
+                    session.add(step_exec)
+                    await session.commit()
+                    
+                    # 发送 WebSocket 实时结果
+                    await step_result_callback(
+                        step_id=data["step_id"],
+                        step_name=data["step_name"],
+                        status=data["status"],
+                        duration_ms=data["duration_ms"],
+                        error=data.get("error_message")
+                    )
+                    
+                    status_icon = "✓" if data["status"] == "passed" else "✗"
+                    await log_callback("info" if data["status"] == "passed" else "error", 
+                                     f"{status_icon} 步骤 [{data['step_name']}] 执行{data['status']} ({data['duration_ms']}ms)")
+
+                elif event_type == "iteration_end":
+                    # 4. 更新迭代状态
+                    iter_exec_id = iteration_exec_ids.get(data.get("iteration_index"))
+                    if iter_exec_id:
+                        await session.execute(
+                            update(IterationExecution)
+                            .where(IterationExecution.id == iter_exec_id)
+                            .values(
+                                status=data["status"],
+                                duration_ms=data["duration_ms"],
+                                error_message=data.get("error_message")
+                            )
+                        )
+                        await session.commit()
+
+                elif event_type == "scenario_end":
+                    # 5. 更新场景执行状态
+                    if current_scenario_exec_id:
+                        await session.execute(
+                            update(ScenarioExecution)
+                            .where(ScenarioExecution.id == current_scenario_exec_id)
+                            .values(
+                                status=data["status"], 
+                                duration_ms=data["duration_ms"],
+                                iteration_count=data.get("iteration_count", 0),
+                                error_message=data.get("error_message")
+                            )
+                        )
+                        await session.commit()
+                        
+                        await log_callback("info", f"场景执行结束，状态: {data['status']}, 总耗时: {data['duration_ms']}ms")
+                        await status_callback(data["status"])
+
+            except Exception as e:
+                import traceback
+                print(f"Error in engine_status_callback: {e}")
+                traceback.print_exc()
+
+    try:
+        async with async_session_factory() as session:
+            from sqlalchemy import select
+            from sqlalchemy.orm import selectinload
+            from app.models.environment import Environment
+
+            # ─── 变量优先级合并 ───────────────────────────────────────
+            # 优先级(从低到高): 全局公共环境变量 < 指定环境变量 < 调用方传入 variables
+            merged_vars: Dict[str, Any] = {}
+
+            # (1) 全局公共变量 (is_global=True)，始终自动加载
+            global_env_res = await session.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(Environment.is_global == True)  # noqa: E712
+            )
+            global_env = global_env_res.scalars().first()
+            if global_env:
+                merged_vars.update({v.key: v.value for v in global_env.variables if v.key})
+
+            # (2) 指定环境变量（覆盖全局）
+            if environment_id:
+                env_res = await session.execute(
+                    select(Environment)
+                    .options(selectinload(Environment.variables))
+                    .where(Environment.id == environment_id)
+                )
+                spec_env = env_res.scalar_one_or_none()
+                if spec_env:
+                    merged_vars.update({v.key: v.value for v in spec_env.variables if v.key})
+
+            # (3) 调用方传入变量（最高优先级）
+            if variables:
+                merged_vars.update(variables)
+
+            # 更新 variables 为最终合并结果，并同步快照
+            variables = merged_vars
+            from sqlalchemy import update as sql_update
+            await session.execute(
+                sql_update(TestExecution)
+                .where(TestExecution.id == uuid.UUID(execution_id))
+                .values(
+                    environment_snapshot=variables,
+                    environment_id=environment_id
+                )
+            )
+            await session.commit()
+
+            # 加载场景及所有配置
+            result = await session.execute(
+                select(TestScenario)
+                .options(selectinload(TestScenario.steps))
+                .where(TestScenario.id == scenario_id)
+            )
+            scenario = result.scalar_one_or_none()
+            
+            if not scenario:
+                await log_callback("error", f"场景 {scenario_id} 不存在")
+                await status_callback("error")
+                return
+
+            # 转换为引擎格式
+            steps_config = []
+            for s in sorted(scenario.steps, key=lambda x: x.order_index):
+                # 合并 element_id 到 step_config，方便 Runner 获取
+                config = {**(s.step_config or {})}
+                if hasattr(s, "element_id") and s.element_id:
+                    config["element_id"] = str(s.element_id)
+                
+                steps_config.append({
+                    "id": str(s.id),
+                    "name": s.name,
+                    "step_type": s.step_type,
+                    "step_config": config,
+                    "extractors": s.extractors,
+                    "assertions": s.assertions,
+                    "pre_script": s.pre_script,
+                    "post_script": s.post_script,
+                    "is_enabled": s.is_enabled,
+                    "is_run_once": s.is_run_once,
+                    "timeout_seconds": s.timeout_seconds
+                })
+
+            # 使用重构后的 ScenarioExecutor
+            executor = ScenarioExecutor()
+            context = ExecutionContext(global_vars=variables)
+
+            
+            scenario_result = await executor.execute_scenario(
+                scenario_id=str(scenario.id),
+                scenario_name=scenario.name,
+                steps=steps_config,
+                context=context,
+                variables=scenario.variables,
+                data_table=scenario.data_table,
+                setup_hooks=scenario.setup_hooks,
+                teardown_hooks=scenario.teardown_hooks,
+                continue_on_failure=scenario.continue_on_failure,
+                is_perf_test=scenario.is_perf_test,
+                concurrency_count=scenario.concurrency_count,
+                perf_iteration_count=scenario.perf_iteration_count,
+                perf_stop_mode=scenario.perf_stop_mode,
+                ramp_up_seconds=scenario.ramp_up_seconds,
+                duration_seconds=scenario.duration_seconds,
+                perf_mode=scenario.perf_mode,
+                on_status_change=engine_status_callback
+            )
+
+            # 场景执行完毕后，更新父执行级别 TestExecution 的汇总状态
+            # 注意：on_status_change 里的 scenario_end 只是更新了 ScenarioExecution
+            # 我们还需要根据所有场景的整体情况更新 TestExecution
+            # 或者由于目前是一次执行一个场景，可以直接更新
+            # 实际上 executor.execute_scenario 会返回整个结果，我们也可以用那个
+            # 但这里我们主要依赖回调来异步更新
+            iteration_durations = [
+                ir.duration_ms for ir in scenario_result.iteration_results if ir.duration_ms is not None
+            ]
+            avg_iteration_duration_ms = (
+                round(sum(iteration_durations) / len(iteration_durations)) if iteration_durations else None
+            )
+            # 按接口聚合的耗时/成功率统计,供测试报告(尤其是压测报告)直接读，
+            # 不用每次现查 step_executions 全表
+            step_stats = ExecutionEngine.compute_step_stats([scenario_result])
+            overall_perf_stats = ExecutionEngine.compute_overall_perf_stats([scenario_result])
+            case_stats = ExecutionEngine.compute_case_stats([scenario_result])
+            # 数据驱动模式下实际用过的数据行(不是场景当前配置里的 data_table——场景配置
+            # 后续可能被改动，报告要展示的是"这次执行当时真正跑过的数据范围")
+            data_rows = [ir.data_row for ir in scenario_result.iteration_results if ir.data_row]
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == uuid.UUID(execution_id))
+                .values(
+                    status=context.scenario_vars.get("_final_status", scenario_result.status.value),
+                    finished_at=datetime.utcnow(),
+                    duration_ms=scenario_result.duration_ms,
+                    total_scenarios=1,
+                    passed_scenarios=1 if scenario_result.status.value == "passed" else 0,
+                    failed_scenarios=1 if scenario_result.status.value != "passed" else 0,
+                    total_steps=scenario_result.total_steps,
+                    passed_steps=scenario_result.passed_steps,
+                    failed_steps=scenario_result.failed_steps,
+                    avg_iteration_duration_ms=avg_iteration_duration_ms,
+                    report_data={
+                        "step_stats": step_stats,
+                        "overall_perf_stats": overall_perf_stats,
+                        "concurrency_samples": scenario_result.concurrency_samples,
+                        "data_rows": data_rows,
+                        **case_stats,
+                    },
+                )
+            )
+            await session.commit()
+            # 实际上 executor.execute_scenario 会返回整个结果，我们也可以用那个
+            # 但这里我们主要依赖回调来异步更新
+
+            # 执行自愈钩子:场景开启了 enable_self_healing 且本次执行未全部通过时,
+            # 异步触发AI诊断(不阻塞当前函数返回,不影响执行记录本身的落库)。
+            # scenario 变量在本函数上方(536-541行)已加载,直接读 scenario.enable_self_healing。
+            # model_id 直接读场景自身绑定的 self_healing_model_id——开启自愈时保存场景已经
+            # 强制要求绑定过模型(见 test_scenarios.py 的校验),这里理论上不会是 None,
+            # 但历史数据/绕过校验的边缘情况下兜底跳过,而不是让后台任务传 None 给 AI 调用炸掉。
+            if scenario.enable_self_healing and scenario_result.status != StepStatus.PASSED:
+                if scenario.self_healing_model_id:
+                    asyncio.create_task(run_self_healing_diagnosis_async(
+                        execution_id, str(scenario.id),
+                        model_id=str(scenario.self_healing_model_id),
+                        prompt_content=scenario.self_healing_prompt_content,
+                    ))
+                else:
+                    print(f"场景 {scenario.id} 开启了自愈但未绑定AI模型,跳过本次自动诊断: execution_id={execution_id}")
+
+    except Exception as e:
+        error_msg = f"场景执行异常: {str(e)}"
+        await log_callback("error", error_msg)
+        await status_callback("error", {"error": error_msg})
+        
+        # 更新数据库中的 TestExecution 状态
+        async with async_session_factory() as session:
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == uuid.UUID(execution_id))
+                .values(status="error", error_message=error_msg, finished_at=datetime.utcnow())
+            )
+            await session.commit()
+
+
+def _get_runner(step_type: str):
+    """
+    根据步骤类型获取 Runner
+    """
+    from app.core.executor.runners import get_runner
+    from app.services.ui.runner import UIRunner
+    
+    if step_type == "ui":
+        return UIRunner()
+    
+    try:
+        return get_runner(step_type)
+    except ValueError:
+        return None
+
+
+# ============== REST API ==============
+
+@router.post("/debugger/execute", response_model=DebuggerResponse)
+async def debug_execute(request_data: DebuggerRequest):
+    """
+    单接口调试执行
+    
+    同步返回执行结果（不走后台任务，不生成 Execution 记录）
+    支持前置脚本、后置脚本、断言、变量提取
+    """
+    import time
+    import io
+    import sys
+    from app.core.executor.runners import get_runner, StepStatus
+    from app.core.executor.context import ExecutionContext
+    
+    start_time = time.perf_counter()
+    context = ExecutionContext()
+    script_logs: List[str] = []
+
+    def _capture_print(*args, **kwargs):
+        """捕获脚本中的 print() 输出"""
+        sep = kwargs.get('sep', ' ')
+        end = kwargs.get('end', '\n')
+        line = sep.join(str(a) for a in args)
+        script_logs.append(line)
+        # 同时输出到 stdout 方便服务端调试
+        print(*args, **kwargs)
+    
+    # 注入变量
+    if request_data.variables:
+        for k, v in request_data.variables.items():
+            context.set(k, v, scope="global")
+
+    # 包装 Request 对象供脚本使用
+    variables_dict = context.variables
+    req_wrapper = ScriptRequest(request_data.config, ctx=context, variables=variables_dict)
+    
+    # 构建脚本执行环境，注入常用库及 print 捕获
+    script_env = {
+        "variables": variables_dict,
+        "request": req_wrapper,
+        "ctx": context,
+        "time": time,
+        "uuid": uuid,
+        "hmac": hmac,
+        "hashlib": hashlib,
+        "json": json,
+        "base64": base64,
+        "urllib": urllib,
+        "quote": urllib.parse.quote,
+        "urlparse": urllib.parse.urlparse,
+        "print": _capture_print,
+    }
+    
+    # 尝试注入 Crypto (pycryptodome)
+    try:
+        from Crypto.PublicKey import RSA
+        from Crypto.Cipher import PKCS1_v1_5
+        script_env["RSA"] = RSA
+        script_env["PKCS1_v1_5"] = PKCS1_v1_5
+        # 也把整个 Crypto 注入，方便用户 from Crypto... import
+        import Crypto
+        script_env["Crypto"] = Crypto
+    except ImportError:
+        pass
+
+    try:
+        # 1. 前置脚本
+        if request_data.pre_script:
+            # 自动安装依赖
+            install_script_dependencies(request_data.pre_script)
+            try:
+                exec(request_data.pre_script, script_env)
+                # 脚本可能修改了请求对象，同步回请求配置
+                request_data.config.update(req_wrapper.to_dict())
+                # 脚本也可能通过 variables[key]=val 修改了变量，写回 context
+                vars_snapshot = script_env.get("variables")
+                if isinstance(vars_snapshot, dict):
+                    for k, v in vars_snapshot.items():
+                        context.set(k, v, scope="extracted")
+                # 刷新 script_env 中的 variables 为最新快照
+                script_env["variables"] = context.variables
+            except Exception as e:
+                import traceback
+                script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                return DebuggerResponse(
+                    status="failed",
+                    error=f"前置脚本执行错误: {str(e)}",
+                    duration_ms=int((time.perf_counter() - start_time) * 1000),
+                    logs=script_logs
+                )
+
+        # 2. 发送请求
+        # MQTT 协议按 config.type 字段分发到对应的 step_type
+        if request_data.protocol_type == "mqtt":
+            step_type = request_data.config.get("type", "mqtt_publish")
+            runner = get_runner(step_type)
+        else:
+            runner_type = "http" if request_data.protocol_type == "http" else request_data.protocol_type
+            runner = get_runner(runner_type)
+
+        step_result = await runner.execute(
+            step_config=request_data.config,
+            context=context,
+            assertions=request_data.assertions,
+            extractors=request_data.extractors,
+        )
+
+        # 3. 后置脚本
+        if request_data.post_script and step_result.status != StepStatus.ERROR:
+            # 自动安装依赖
+            install_script_dependencies(request_data.post_script)
+            resp_data = step_result.response_data or {}
+            resp_wrapper = ScriptResponse(resp_data)
+            script_env["response"] = resp_wrapper
+            script_env["variables"] = context.variables
+            try:
+                exec(request_data.post_script, script_env)
+                # 后置脚本也可能修改了变量
+                vars_snapshot = script_env.get("variables")
+                if isinstance(vars_snapshot, dict):
+                    for k, v in vars_snapshot.items():
+                        context.set(k, v, scope="extracted")
+            except Exception as e:
+                import traceback
+                script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                # 后置脚本错误不影响请求结果，但记录错误
+                step_result.error_message = (step_result.error_message or "") + f"\n后置脚本执行错误: {str(e)}"
+
+        duration_ms = int((time.perf_counter() - start_time) * 1000)
+        # 判断整体状态：请求通过 + 断言全通过 才算 success
+        is_passed = step_result.status == StepStatus.PASSED
+        return DebuggerResponse(
+            status="success" if is_passed else "failed",
+            duration_ms=duration_ms,
+            response=step_result.response_data or None,
+            assertion_results=step_result.assertions_result,
+            extracted_variables=context.extracted_vars,
+            error=step_result.error_message,
+            logs=script_logs
+        )
+
+    except Exception as e:
+        import traceback
+        script_logs.append(f"[ERROR] {traceback.format_exc()}")
+        return DebuggerResponse(
+            status="failed",
+            error=str(e),
+            duration_ms=int((time.perf_counter() - start_time) * 1000),
+            logs=script_logs
+        )
+
+
+# ============== MQTT 调试专用 WebSocket 网关 ==============
+
+@router.websocket("/debugger/mqtt/ws")
+async def mqtt_debugger_ws(websocket: WebSocket):
+    """
+    MQTT 接口调试 WebSocket 网关
+
+    每个 WebSocket 连接对应一个独立的 MQTT 调试会话：
+    - 前端发送指令：connect / subscribe / publish / disconnect
+    - 后端实时推送：连接状态 / 收到的消息 / 发布确认 / 错误信息
+
+    消息格式 (JSON):
+      前端->后端:
+        {"action":"connect","broker":"mqtt://...","client_id":"...","username":"...","password":"..."}
+        {"action":"subscribe","topic":"...","qos":1}
+        {"action":"publish","topic":"...","payload":"...","qos":1,"retain":false}
+        {"action":"disconnect"}
+      后端->前端:
+        {"type":"status","connected":true/false,"message":"..."}
+        {"type":"message","topic":"...","payload":"...","qos":0,"time":"..."}
+        {"type":"published","topic":"...","status":"success"}
+        {"type":"error","message":"..."}
+    """
+    from app.core.executor.runners import MqttClientPool, MqttClientWrapper, MqttMessage
+
+    await websocket.accept()
+
+    # 每个调试会话维护独立的客户端，不复用全局连接池（避免 ClientID 冲突）
+    session_key = uuid.uuid4().hex
+    session_pool = MqttClientPool()
+    session_client: Optional[MqttClientWrapper] = None
+    session_variables: dict = {}
+
+    async def push(data: dict):
+        """安全推送消息到前端"""
+        try:
+            await websocket.send_json(data)
+        except Exception:
+            pass
+
+    async def on_mqtt_message(msg: MqttMessage):
+        """MQTT 消息推送到前端"""
+        payload_str = msg.payload
+        if isinstance(payload_str, (dict, list)):
+            payload_str = json.dumps(payload_str, ensure_ascii=False)
+        elif not isinstance(payload_str, str):
+            payload_str = str(payload_str)
+        await push({
+            "type": "message",
+            "topic": msg.topic,
+            "payload": payload_str,
+            "qos": msg.qos,
+            "time": datetime.utcnow().strftime("%H:%M:%S"),
+        })
+
+    async def on_mqtt_status(connected: bool, message: str):
+        """MQTT 连接状态推送到前端"""
+        await push({
+            "type": "status",
+            "connected": connected,
+            "message": message,
+        })
+
+    # 注册消息推送回调
+    session_pool.register_ws_callback(session_key, on_mqtt_message)
+
+    try:
+        await push({"type": "status", "connected": False, "message": "调试会话已启动，请连接 Broker"})
+
+        while True:
+            try:
+                raw = await websocket.receive_text()
+            except WebSocketDisconnect:
+                break
+
+            try:
+                cmd = json.loads(raw)
+            except json.JSONDecodeError:
+                await push({"type": "error", "message": "无效的 JSON 指令"})
+                continue
+
+            action = cmd.get("action", "")
+
+            # ---- connect ----
+            # ---- connect ----
+            if action == "connect":
+                # Execute pre-script if present
+                pre_script = cmd.get("pre_script")
+                variables = cmd.get("variables") or {}
+                session_variables.update(variables)
+                script_logs = []
+                
+                def _capture_print_ws(*args, **kwargs):
+                    sep = kwargs.get('sep', ' ')
+                    end = kwargs.get('end', '\n')
+                    line = sep.join(str(a) for a in args)
+                    script_logs.append(line)
+                
+                from app.core.executor.context import ExecutionContext
+                context = ExecutionContext()
+                for k, v in session_variables.items():
+                    context.set(k, v, scope="global")
+                
+                if pre_script:
+                    install_script_dependencies(pre_script)
+                    step_config = {
+                        "broker": cmd.get("broker", ""),
+                        "client_id": cmd.get("client_id", ""),
+                        "username": cmd.get("username", ""),
+                        "password": cmd.get("password", ""),
+                    }
+                    req_wrapper = ScriptRequest(step_config, ctx=context, variables=context.variables)
+                    script_env = {
+                        "variables": context.variables,
+                        "request": req_wrapper,
+                        "ctx": context,
+                        "time": time,
+                        "uuid": uuid,
+                        "hmac": hmac,
+                        "hashlib": hashlib,
+                        "json": json,
+                        "base64": base64,
+                        "urllib": urllib,
+                        "quote": urllib.parse.quote,
+                        "urlparse": urllib.parse.urlparse,
+                        "print": _capture_print_ws,
+                    }
+                    try:
+                        from Crypto.PublicKey import RSA
+                        from Crypto.Cipher import PKCS1_v1_5
+                        script_env["RSA"] = RSA
+                        script_env["PKCS1_v1_5"] = PKCS1_v1_5
+                        import Crypto
+                        script_env["Crypto"] = Crypto
+                    except ImportError:
+                        pass
+                    
+                    try:
+                        exec(pre_script, script_env)
+                        vars_snapshot = script_env.get("variables")
+                        if isinstance(vars_snapshot, dict):
+                            for k, v in vars_snapshot.items():
+                                context.set(k, v, scope="extracted")
+                                session_variables[k] = v
+                        step_config.update(req_wrapper.to_dict())
+                        cmd["broker"] = step_config.get("broker")
+                        cmd["client_id"] = step_config.get("client_id")
+                        cmd["username"] = step_config.get("username")
+                        cmd["password"] = step_config.get("password")
+                    except Exception as e:
+                        import traceback
+                        script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                        await push({
+                            "type": "status",
+                            "connected": False,
+                            "message": f"前置脚本执行错误: {str(e)}",
+                            "logs": script_logs,
+                        })
+                        continue
+
+                broker = context.substitute(cmd.get("broker", "")).strip()
+                client_id = context.substitute(cmd.get("client_id", ""))
+                username = context.substitute(cmd.get("username", "")) if cmd.get("username") else None
+                password = context.substitute(cmd.get("password", "")) if cmd.get("password") else None
+                
+                await push({
+                    "type": "script_executed",
+                    "logs": script_logs,
+                    "extracted_variables": context.extracted_vars,
+                    "evaluated": {
+                        "broker": broker,
+                        "client_id": client_id,
+                        "username": username,
+                        "password": password,
+                    }
+                })
+
+                if not broker:
+                    await push({"type": "error", "message": "Broker 地址不能为空"})
+                    continue
+                # 若已有旧连接，先断开
+                if session_client and session_client.is_connected:
+                    try:
+                        await session_client.disconnect()
+                    except Exception:
+                        pass
+                try:
+                    client_id = client_id or f"aitops-debug-{uuid.uuid4().hex[:8]}"
+                    
+                    # 构造 TLS/mTLS 配置
+                    tls_config = {}
+                    if cmd.get("ca_cert_id") or cmd.get("client_cert_id") or cmd.get("client_key_id") or cmd.get("tls_insecure"):
+                        if cmd.get("ca_cert_id"):
+                            tls_config["ca_cert_id"] = cmd["ca_cert_id"]
+                        if cmd.get("client_cert_id"):
+                            tls_config["client_cert_id"] = cmd["client_cert_id"]
+                        if cmd.get("client_key_id"):
+                            tls_config["client_key_id"] = cmd["client_key_id"]
+                        if cmd.get("tls_insecure"):
+                            tls_config["insecure"] = True
+
+                    session_client = MqttClientWrapper(
+                        pool=session_pool,
+                        broker=broker,
+                        client_id=client_id,
+                        username=username,
+                        password=password,
+                        tls_config=tls_config or None,
+                        status_callback=on_mqtt_status,
+                    )
+                    # connect 会阻塞直到 MQTT 握手完成或超时，状态回调会自动推送 connected=True
+                    await session_client.connect()
+                except Exception as e:
+                    err_str = str(e)
+                    friendly_msg = f"连接失败: {err_str}"
+                    if "CERTIFICATE_VERIFY_FAILED" in err_str:
+                        friendly_msg = "连接失败：SSL证书验证失败。如果使用的是自签名/私有证书，请尝试展开下方「TLS / mTLS 证书配置」并开启「跳过证书验证 (Insecure)」配置。"
+                    elif "ConnectionRefusedError" in err_str or "connection refused" in err_str.lower() or "errno 111" in err_str.lower():
+                        friendly_msg = "连接失败：Broker 拒绝了连接，请检查主机名和端口号是否正确，或服务是否正常开启。"
+                    elif "TimeoutError" in err_str or "timeout" in err_str.lower():
+                        friendly_msg = "连接失败：连接超时，请检查网络是否能够连通 Broker 端口。"
+                    elif "gaierror" in err_str or "name or service not known" in err_str.lower():
+                        friendly_msg = "连接失败：DNS 域名解析失败，请检查 Broker 域名是否正确。"
+                    elif "CONNACK" in err_str:
+                        friendly_msg = f"连接失败：MQTT Broker 拒绝连接 (可能用户名密码错误或 Client ID 冲突)。错误详情: {err_str}"
+                    elif "证书加载失败" in err_str:
+                        friendly_msg = f"连接失败：加载 TLS/mTLS 证书文件失败，请确保所选证书在系统证书管理中有效。错误详情: {err_str}"
+
+                    await push({"type": "status", "connected": False, "message": friendly_msg})
+
+            # ---- subscribe ----
+            elif action == "subscribe":
+                if not session_client or not session_client.is_connected:
+                    await push({"type": "error", "message": "请先连接 Broker"})
+                    continue
+                variables = cmd.get("variables") or {}
+                session_variables.update(variables)
+                from app.core.executor.context import ExecutionContext
+                context = ExecutionContext()
+                for k, v in session_variables.items():
+                    context.set(k, v, scope="global")
+                
+                raw_topic = cmd.get("topic", "").strip()
+                topic = context.substitute(raw_topic).strip()
+                if not topic:
+                    await push({"type": "error", "message": "Topic 不能为空"})
+                    continue
+                qos = int(cmd.get("qos", 1))
+                try:
+                    await session_client.subscribe(topic, qos=qos)
+                    await push({
+                        "type": "subscribed",
+                        "topic": topic,
+                        "message": f"已订阅 {topic}",
+                    })
+                except Exception as e:
+                    await push({"type": "error", "message": f"订阅失败: {e}"})
+
+            # ---- unsubscribe ----
+            elif action == "unsubscribe":
+                if not session_client or not session_client.is_connected:
+                    await push({"type": "error", "message": "请先连接 Broker"})
+                    continue
+                variables = cmd.get("variables") or {}
+                session_variables.update(variables)
+                from app.core.executor.context import ExecutionContext
+                context = ExecutionContext()
+                for k, v in session_variables.items():
+                    context.set(k, v, scope="global")
+                
+                raw_topic = cmd.get("topic", "").strip()
+                topic = context.substitute(raw_topic).strip()
+                if not topic:
+                    await push({"type": "error", "message": "Topic 不能为空"})
+                    continue
+                try:
+                    await session_client.unsubscribe(topic)
+                    await push({
+                        "type": "unsubscribed",
+                        "topic": topic,
+                        "message": f"已取消订阅 {topic}",
+                    })
+                except Exception as e:
+                    await push({"type": "error", "message": f"取消订阅失败: {e}"})
+
+            # ---- publish ----
+            elif action == "publish":
+                if not session_client or not session_client.is_connected:
+                    await push({"type": "error", "message": "请先连接 Broker"})
+                    continue
+                
+                pre_script = cmd.get("pre_script")
+                post_script = cmd.get("post_script")
+                assertions = cmd.get("assertions")
+                extractors = cmd.get("extractors")
+                variables = cmd.get("variables") or {}
+                session_variables.update(variables)
+                script_logs = []
+                
+                def _capture_print_ws(*args, **kwargs):
+                    sep = kwargs.get('sep', ' ')
+                    end = kwargs.get('end', '\n')
+                    line = sep.join(str(a) for a in args)
+                    script_logs.append(line)
+                
+                from app.core.executor.context import ExecutionContext
+                context = ExecutionContext()
+                for k, v in session_variables.items():
+                    context.set(k, v, scope="global")
+
+                topic = cmd.get("topic", "").strip()
+                raw_payload = cmd.get("payload", "")
+
+                # 1. 前置脚本
+                if pre_script:
+                    install_script_dependencies(pre_script)
+                    step_config = {
+                        "topic": topic,
+                        "payload": raw_payload,
+                        "qos": cmd.get("qos", 1),
+                        "retain": cmd.get("retain", False),
+                    }
+                    req_wrapper = ScriptRequest(step_config, ctx=context, variables=context.variables)
+                    script_env = {
+                        "variables": context.variables,
+                        "request": req_wrapper,
+                        "ctx": context,
+                        "time": time,
+                        "uuid": uuid,
+                        "hmac": hmac,
+                        "hashlib": hashlib,
+                        "json": json,
+                        "base64": base64,
+                        "urllib": urllib,
+                        "quote": urllib.parse.quote,
+                        "urlparse": urllib.parse.urlparse,
+                        "print": _capture_print_ws,
+                    }
+                    try:
+                        from Crypto.PublicKey import RSA
+                        from Crypto.Cipher import PKCS1_v1_5
+                        script_env["RSA"] = RSA
+                        script_env["PKCS1_v1_5"] = PKCS1_v1_5
+                        import Crypto
+                        script_env["Crypto"] = Crypto
+                    except ImportError:
+                        pass
+                    
+                    try:
+                        exec(pre_script, script_env)
+                        vars_snapshot = script_env.get("variables")
+                        if isinstance(vars_snapshot, dict):
+                            for k, v in vars_snapshot.items():
+                                context.set(k, v, scope="extracted")
+                                session_variables[k] = v
+                        step_config.update(req_wrapper.to_dict())
+                        topic = step_config.get("topic", topic)
+                        raw_payload = step_config.get("payload", raw_payload)
+                    except Exception as e:
+                        import traceback
+                        script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                        await push({
+                            "type": "error",
+                            "message": f"前置脚本执行错误: {str(e)}",
+                            "logs": script_logs,
+                        })
+                        continue
+
+                # Replace placeholders
+                topic = context.substitute(topic).strip()
+                raw_payload = context.substitute(raw_payload)
+
+                if not topic:
+                    await push({"type": "error", "message": "Topic 不能为空"})
+                    continue
+
+                # 尝试解析为 JSON
+                try:
+                    payload = json.loads(raw_payload)
+                except (json.JSONDecodeError, TypeError):
+                    payload = raw_payload
+                
+                qos = int(cmd.get("qos", 1))
+                retain = bool(cmd.get("retain", False))
+                
+                try:
+                    # Publish the message
+                    start_publish_time = time.perf_counter()
+                    await session_client.publish(topic, payload, qos=qos, retain=retain)
+                    duration_ms = int((time.perf_counter() - start_publish_time) * 1000)
+                    
+                    # We treat the published message as the response_data for assertions and extractors
+                    response_data = {
+                        "status_code": 200,
+                        "body": payload,
+                        "headers": {
+                            "topic": topic,
+                            "qos": qos,
+                            "retain": retain
+                        }
+                    }
+
+                    # Run assertions & extractors
+                    assertion_results = []
+                    all_passed = True
+                    if assertions:
+                        from app.core.executor.runners import BaseRunner
+                        class DummyRunner(BaseRunner):
+                            async def execute(self, *args, **kwargs):
+                                pass
+                        dummy = DummyRunner()
+                        all_passed, assertion_results = dummy._run_assertions(assertions, response_data)
+
+                    # Run variable extraction
+                    if extractors:
+                        from app.core.executor.context import VariableExtractor
+                        ext = VariableExtractor()
+                        for extractor_config in extractors:
+                            if not extractor_config.get("enabled", True):
+                                continue
+                            name = extractor_config.get("name")
+                            expr = extractor_config.get("expression")
+                            ext_type = extractor_config.get("type", "jsonpath")
+                            source = extractor_config.get("source", "body")
+                            
+                            val = None
+                            if source == "body":
+                                if ext_type == "jsonpath":
+                                    val = ext.extract_jsonpath(payload, expr)
+                                elif ext_type == "regex":
+                                    val = ext.extract_regex(str(payload), expr)
+                            
+                            if val is not None:
+                                context.set(name, val, scope="extracted")
+
+                    # 3. 后置脚本
+                    if post_script:
+                        install_script_dependencies(post_script)
+                        resp_wrapper = ScriptResponse(response_data)
+                        script_env["response"] = resp_wrapper
+                        script_env["variables"] = context.variables
+                        try:
+                            exec(post_script, script_env)
+                            vars_snapshot = script_env.get("variables")
+                            if isinstance(vars_snapshot, dict):
+                                for k, v in vars_snapshot.items():
+                                    context.set(k, v, scope="extracted")
+                        except Exception as e:
+                            import traceback
+                            script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                            script_logs.append(f"后置脚本执行错误: {str(e)}")
+
+                    await push({
+                        "type": "published",
+                        "topic": topic,
+                        "payload": payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False),
+                        "status": "success" if all_passed else "failed",
+                        "message": f"消息已发布到 {topic}",
+                        "logs": script_logs,
+                        "assertion_results": assertion_results,
+                        "extracted_variables": context.extracted_vars,
+                    })
+
+                except Exception as e:
+                    await push({
+                        "type": "error",
+                        "message": f"发布失败: {e}",
+                        "logs": script_logs,
+                    })
+
+            # ---- disconnect ----
+            elif action == "disconnect":
+                if session_client:
+                    try:
+                        await session_client.disconnect()
+                    except Exception:
+                        pass
+                    session_client = None
+                await push({"type": "status", "connected": False, "message": "已主动断开连接"})
+
+            else:
+                await push({"type": "error", "message": f"未知指令: {action}"})
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await push({"type": "error", "message": f"会话异常: {e}"})
+        except Exception:
+            pass
+    finally:
+        # 清理：断开 MQTT 连接、注销推送回调
+        session_pool.unregister_ws_callback(session_key)
+        if session_client:
+            try:
+                await session_client.disconnect()
+            except Exception:
+                pass
+        try:
+            await session_pool.close_all()
+        except Exception:
+            pass
+
+
+class BatchDebugRequest(BaseModel):
+    """批量调试请求"""
+    asset_ids: List[str] = Field(..., description="资产 ID 列表")
+    variables: Dict[str, Any] = Field(default_factory=dict, description="环境变量")
+
+
+class BatchDebugItemResult(BaseModel):
+    """单个资产调试结果"""
+    asset_id: str
+    asset_name: str
+    case_name: Optional[str] = None
+    status: str  # success / failed / error
+    status_code: Optional[int] = None
+    duration_ms: int = 0
+    error: Optional[str] = None
+
+
+class BatchDebugResponse(BaseModel):
+    """批量调试响应"""
+    total: int
+    passed: int
+    failed: int
+    results: List[BatchDebugItemResult]
+
+
+@router.post("/debugger/batch", response_model=BatchDebugResponse)
+async def batch_debug_execute(
+    request: BatchDebugRequest,
+    db: AsyncSession = Depends(get_async_session)
+):
+    """
+    批量调试接口资产
+
+    逐个调试给定的资产列表，返回每个资产的调试结果并支持脚本/断言执行
+    """
+    import copy
+    import time
+    import hmac
+    import hashlib
+    import json
+    import base64
+    import urllib
+    import urllib.parse
+    from app.core.executor.runners import get_runner, StepStatus
+    from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
+    from sqlalchemy import select
+    from app.models.api_asset import ApiAsset
+
+    results: List[BatchDebugItemResult] = []
+    passed = 0
+
+    # 加载所有资产
+    stmt = select(ApiAsset).where(ApiAsset.id.in_([uuid.UUID(aid) for aid in request.asset_ids]))
+    db_result = await db.execute(stmt)
+    assets_map = {str(a.id): a for a in db_result.scalars().all()}
+
+    for asset_id in request.asset_ids:
+        asset = assets_map.get(asset_id)
+        if not asset:
+            results.append(BatchDebugItemResult(
+                asset_id=asset_id, asset_name="未找到", case_name=None,
+                status="error", duration_ms=0, error="资产不存在"
+            ))
+            continue
+
+        start_time = time.perf_counter()
+        script_logs: List[str] = []
+
+        def _capture_print(*args, **kwargs):
+            sep = kwargs.get('sep', ' ')
+            line = sep.join(str(a) for a in args)
+            script_logs.append(line)
+
+        try:
+            cfg = copy.deepcopy(asset.config or {})
+            pre_script = cfg.get("pre_script")
+            post_script = cfg.get("post_script")
+            assertions = cfg.get("assertions", [])
+            extractors = cfg.get("extractors", [])
+            
+            # 协议类型映射
+            protocol_val = asset.protocol_type.value if hasattr(asset.protocol_type, "value") else str(asset.protocol_type)
+
+            context = ExecutionContext()
+            if request.variables:
+                for k, v in request.variables.items():
+                    context.set(k, v, scope="global")
+
+            variables_dict = context.variables
+            req_wrapper = ScriptRequest(cfg, ctx=context, variables=variables_dict)
+
+            script_env = {
+                "variables": variables_dict,
+                "request": req_wrapper,
+                "ctx": context,
+                "time": time,
+                "uuid": uuid,
+                "hmac": hmac,
+                "hashlib": hashlib,
+                "json": json,
+                "base64": base64,
+                "urllib": urllib,
+                "quote": urllib.parse.quote,
+                "urlparse": urllib.parse.urlparse,
+                "print": _capture_print,
+            }
+
+            try:
+                from Crypto.PublicKey import RSA
+                from Crypto.Cipher import PKCS1_v1_5
+                script_env["RSA"] = RSA
+                script_env["PKCS1_v1_5"] = PKCS1_v1_5
+                import Crypto
+                script_env["Crypto"] = Crypto
+            except ImportError:
+                pass
+
+            # 1. 执行前置脚本
+            if pre_script:
+                install_script_dependencies(pre_script)
+                exec(pre_script, script_env)
+                # 同步回请求配置和变量到 context
+                cfg.update(req_wrapper.to_dict())
+                vars_snapshot = script_env.get("variables")
+                if isinstance(vars_snapshot, dict):
+                    for k, v in vars_snapshot.items():
+                        context.set(k, v, scope="extracted")
+                script_env["variables"] = context.variables
+
+            # 2. 执行网络请求
+            if protocol_val == "mqtt":
+                step_type = cfg.get("type", "mqtt_publish")
+                runner = get_runner(step_type)
+            else:
+                runner_type = "http" if protocol_val == "http" else protocol_val
+                runner = get_runner(runner_type)
+
+            step_result = await runner.execute(
+                step_config=cfg,
+                context=context,
+                assertions=assertions,
+                extractors=extractors,
+            )
+
+            # 3. 执行后置脚本
+            if post_script and step_result.status != StepStatus.ERROR:
+                install_script_dependencies(post_script)
+                resp_data = step_result.response_data or {}
+                resp_wrapper = ScriptResponse(resp_data)
+                script_env["response"] = resp_wrapper
+                script_env["variables"] = context.variables
+                try:
+                    exec(post_script, script_env)
+                    vars_snapshot = script_env.get("variables")
+                    if isinstance(vars_snapshot, dict):
+                        for k, v in vars_snapshot.items():
+                            context.set(k, v, scope="extracted")
+                except Exception as e:
+                    step_result.error_message = (step_result.error_message or "") + f"\n后置脚本执行错误: {str(e)}"
+
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
+            status_code = step_result.response_data.get("status_code") if step_result.response_data else None
+            is_passed = step_result.status == StepStatus.PASSED
+
+            results.append(BatchDebugItemResult(
+                asset_id=asset_id,
+                asset_name=asset.name,
+                case_name=asset.case_name,
+                status="success" if is_passed else "failed",
+                status_code=status_code,
+                duration_ms=duration_ms,
+                error=step_result.error_message
+            ))
+            if is_passed:
+                passed += 1
+
+        except Exception as e:
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
+            results.append(BatchDebugItemResult(
+                asset_id=asset_id,
+                asset_name=asset.name,
+                case_name=asset.case_name if asset else None,
+                status="error",
+                duration_ms=duration_ms,
+                error=str(e)
+            ))
+
+    return BatchDebugResponse(
+        total=len(results),
+        passed=passed,
+        failed=len(results) - passed,
+        results=results
+    )
+
+async def determine_test_mode(
+    db: AsyncSession,
+    scenario_id: str | uuid.UUID | None = None,
+    plan_id: str | uuid.UUID | None = None,
+) -> str:
+    """
+    在触发执行的那一刻,按当时读到的场景(或计划里的场景)配置判定 test_mode,
+    永久快照到 TestExecution 上,后续场景配置被改动不影响历史记录的展示。
+
+    判定优先级: 只要涉及的场景里有一个是压测(is_perf_test),整体就算 perf_test；
+    其次只要有一个配了 data_table 就算 data_driven；否则 normal。
+
+    以场景自己的 is_perf_test 为准，不看 TestPlan.plan_type(那是计划级别独立的一套
+    历史字段，仅 LOAD 类型能用自己的 concurrency/duration_seconds，和场景级压测配置
+    没有关联，这次不采用它做判定依据)。
+
+    计划里压测场景不能和其他任何项(普通/数据驱动场景、单接口用例)混在一起——这里
+    作为触发执行前的最后一道校验(创建计划项时已经校验过一次，这里是兜底，防止
+    数据通过其它路径变得不一致)，混了就直接拒绝执行，不强行给个"总体算哪种模式"的结果。
+    """
+    if scenario_id:
+        scenario = await db.get(TestScenario, scenario_id)
+        if not scenario:
+            return "normal"
+        if scenario.is_perf_test:
+            return "perf_test"
+        if scenario.data_table:
+            return "data_driven"
+        return "normal"
+
+    if plan_id:
+        items = (await db.execute(select(PlanItem).where(PlanItem.plan_id == plan_id))).scalars().all()
+        scenario_item_ids = [item.item_id for item in items if item.item_type == "scenario"]
+        scenarios = []
+        if scenario_item_ids:
+            scenarios = (
+                await db.execute(select(TestScenario).where(TestScenario.id.in_(scenario_item_ids)))
+            ).scalars().all()
+
+        has_perf = any(s.is_perf_test for s in scenarios)
+        has_non_perf_scenario = any(not s.is_perf_test for s in scenarios)
+        has_single_api = any(item.item_type == "single_api" for item in items)
+
+        if has_perf and (has_non_perf_scenario or has_single_api):
+            raise HTTPException(
+                status_code=400,
+                detail="这个计划里压测场景和其他普通/数据驱动场景或单接口用例混在一起了,无法确定执行模式,请把压测场景单独放到一个计划里再执行",
+            )
+
+        if has_perf:
+            return "perf_test"
+        if any(s.data_table for s in scenarios):
+            return "data_driven"
+        return "normal"
+
+    return "normal"
+
+
+@router.post("/execute", response_model=ExecuteResponse)
+async def execute_scenario(
+    request: ExecuteRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session)
+):
+    """
+    执行场景
+    如果 request.variables 为空，尝试自动加载当前激活的环境变量
+    """
+    if not request.scenario_id and not request.plan_id:
+        raise HTTPException(status_code=400, detail="必须提供 scenario_id 或 plan_id")
+
+    variables = request.variables
+    if not variables:
+        variables = await get_active_env_variables(db)
+        if variables:
+            print(f"DEBUG: Request variables empty, falling back to active env: {list(variables.keys())}")
+
+    # 1. 创建执行记录
+    exc_id = uuid.uuid4()
+    test_mode = await determine_test_mode(db, scenario_id=request.scenario_id, plan_id=request.plan_id)
+
+    execution = TestExecution(
+        id=exc_id,
+        scenario_id=request.scenario_id,
+        plan_id=request.plan_id,
+        status="pending",
+        started_at=datetime.now(timezone.utc),
+        trigger_by=user.username if user else "system",
+        trigger_source="manual",
+        test_mode=test_mode,
+        total_steps=0,
+        passed_steps=0,
+        failed_steps=0,
+        environment_snapshot=variables,
+        environment_id=request.environment_id
+    )
+    
+    db.add(execution)
+    await db.commit()
+    
+    # 2. 添加后台任务
+    if request.scenario_id:
+        background_tasks.add_task(
+            run_scenario_async,
+            scenario_id=request.scenario_id,
+            execution_id=str(exc_id),
+            variables=variables,
+            environment_id=request.environment_id
+        )
+    elif request.plan_id:
+        background_tasks.add_task(
+            run_plan_async,
+            plan_id=request.plan_id,
+            execution_id=str(exc_id),
+            variables=variables,
+            environment_id=request.environment_id
+        )
+    
+    # 3. 立即返回
+    return ExecuteResponse(
+        execution_id=str(exc_id),
+        status="pending",
+        message="执行已启动，请通过 WebSocket 连接获取实时日志"
+    )
+
+
+@router.get("/{execution_id}")
+async def get_execution(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session)
+):
+    """获取执行详情"""
+    from sqlalchemy import select
+    
+    result = await db.execute(
+        select(TestExecution).where(TestExecution.id == execution_id)
+    )
+    execution = result.scalar_one_or_none()
+    
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    
+    return execution.to_dict()
+
+
+async def build_execution_report_data(db: AsyncSession, execution_id: str) -> dict[str, Any] | None:
+    """
+    测试报告:域名 + 开始/结束时间 + 总用例数/通过率 + 按接口统计(含P90/95/99)。
+    压测模式额外算 TPS/RT 趋势(按秒分桶查 step_executions 的完成时间)，
+    和执行时采样好的并发数趋势(report_data.concurrency_samples)对齐合并成一条时间轴。
+    数据驱动模式额外带上这次执行实际用过的数据行(report_data.data_rows)。
+
+    抽成独立函数(不依赖 FastAPI Depends)是因为 AI 报告后台生成任务用的是独立
+    async_session_factory() session,不经过 FastAPI 请求依赖注入,需要能直接传 db 调用。
+    返回 None 表示 execution_id 不存在。
+    """
+    result = await db.execute(
+        select(TestExecution)
+        .options(
+            selectinload(TestExecution.environment),
+            selectinload(TestExecution.plan),
+            selectinload(TestExecution.scenario),
+        )
+        .where(TestExecution.id == uuid.UUID(execution_id))
+    )
+    execution = result.scalar_one_or_none()
+    if not execution:
+        return None
+
+    env_snapshot = execution.environment_snapshot or {}
+    # 域名没有专门的结构化字段,约定从环境变量快照里按常见 key 名取
+    domain = (
+        env_snapshot.get("base_url") or env_snapshot.get("domain")
+        or env_snapshot.get("host") or env_snapshot.get("api_base_url")
+    )
+
+    report_data = execution.report_data or {}
+
+    trend: list[dict[str, Any]] = []
+    if execution.test_mode == "perf_test" and execution.started_at:
+        rows = (await db.execute(
+            select(StepExecution.created_at, StepExecution.duration_ms)
+            .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+            .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+            .where(ScenarioExecution.execution_id == uuid.UUID(execution_id))
+        )).all()
+
+        buckets: dict[int, dict[str, int]] = {}
+        for created_at, duration_ms in rows:
+            t = int((created_at - execution.started_at).total_seconds())
+            b = buckets.setdefault(t, {"count": 0, "total_ms": 0})
+            b["count"] += 1
+            b["total_ms"] += duration_ms or 0
+
+        concurrency_by_t = {
+            int(round(s["t"])): s["concurrency"] for s in report_data.get("concurrency_samples", [])
+        }
+        max_t = max([*buckets.keys(), *concurrency_by_t.keys()], default=-1)
+        for t in range(0, max_t + 1):
+            b = buckets.get(t, {"count": 0, "total_ms": 0})
+            trend.append({
+                "t": t,
+                "tps": b["count"],
+                "rt_avg_ms": round(b["total_ms"] / b["count"]) if b["count"] else 0,
+                "concurrency": concurrency_by_t.get(t, 0),
+            })
+
+    # 报告标题:场景执行 -> 场景名;计划执行 -> 计划名 + 场景数/单接口用例数
+    # (计划可以同时包含场景和单接口用例,数量需要分开写清楚,不能笼统写"N项")
+    if execution.scenario_id:
+        report_title = execution.scenario.name if execution.scenario else "未知场景"
+        title_detail = None
+    elif execution.plan_id:
+        report_title = execution.plan.name if execution.plan else "未知计划"
+        items = (
+            await db.execute(select(PlanItem).where(PlanItem.plan_id == execution.plan_id))
+        ).scalars().all()
+        scenario_count = sum(1 for item in items if item.item_type == "scenario")
+        single_api_count = sum(1 for item in items if item.item_type == "single_api")
+        title_detail = f"包含 {scenario_count} 个场景、{single_api_count} 个单接口用例"
+    else:
+        report_title = "未知"
+        title_detail = None
+
+    # 失败根因:step_stats 只有聚合的失败次数,没有"为什么失败"。这里把非 passed 的
+    # step 的 error_message/assertions_result(具体哪个断言、期望值vs实际值)取出来,
+    # 按"接口名+错误信息+失败断言"去重(压测/DDT模式同一个原因可能重复失败几十上百次,
+    # 不去重的话报告数据会被灌满重复内容),每种失败模式只保留一条 + 出现次数。
+    failure_rows = (await db.execute(
+        select(StepExecution.step_name, StepExecution.status, StepExecution.error_message, StepExecution.assertions_result)
+        .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+        .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+        .where(ScenarioExecution.execution_id == uuid.UUID(execution_id), StepExecution.status != "passed")
+    )).all()
+
+    failure_groups: dict[str, dict[str, Any]] = {}
+    for step_name, step_status, error_message, assertions_result in failure_rows:
+        failed_assertions = [a for a in (assertions_result or []) if not a.get("passed", True)]
+        key = json.dumps([step_name, step_status, error_message, failed_assertions], sort_keys=True, ensure_ascii=False)
+        if key not in failure_groups:
+            failure_groups[key] = {
+                "step_name": step_name,
+                "status": step_status,
+                "error_message": error_message,
+                "failed_assertions": failed_assertions,
+                "occurrence_count": 0,
+            }
+        failure_groups[key]["occurrence_count"] += 1
+
+    return {
+        "id": str(execution.id),
+        "report_title": report_title,
+        "report_title_detail": title_detail,
+        "test_mode": execution.test_mode,
+        # 压测模式(link/individual):跟 report_title 一样直接读关联场景的当前配置,
+        # 不做执行时快照——场景执行完之后一般不会再改压测模式,足够report展示用
+        "perf_mode": execution.scenario.perf_mode if execution.scenario_id and execution.scenario else None,
+        "status": execution.status,
+        "domain": domain,
+        "environment_name": execution.environment.name if execution.environment else None,
+        "started_at": execution.started_at.isoformat() if execution.started_at else None,
+        "finished_at": execution.finished_at.isoformat() if execution.finished_at else None,
+        "duration_ms": execution.duration_ms,
+        "total_steps": execution.total_steps,
+        "passed_steps": execution.passed_steps,
+        "failed_steps": execution.failed_steps,
+        "pass_rate": round(execution.passed_steps / execution.total_steps * 100, 2) if execution.total_steps else 0,
+        "avg_iteration_duration_ms": execution.avg_iteration_duration_ms,
+        # 按用例(接口步骤)/接口URL去重的数量,不受 DDT 多行数据、压测多轮迭代影响；
+        # 老执行记录的 report_data 里没有这两个字段,前端拿到 None 时自行回退到 total_steps
+        "case_count": report_data.get("case_count"),
+        "interface_count": report_data.get("interface_count"),
+        "step_stats": report_data.get("step_stats", []),
+        "overall_perf_stats": report_data.get("overall_perf_stats"),
+        "data_rows": report_data.get("data_rows", []),
+        "trend": trend,
+        "failures": list(failure_groups.values()),
+    }
+
+
+@router.get("/{execution_id}/report")
+async def get_execution_report(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    data = await build_execution_report_data(db, execution_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    return data
+
+
+class AiReportGenerateRequest(BaseModel):
+    model_id: str
+    prompt_content: str
+
+
+async def build_ai_report_display_name(db: AsyncSession, execution_id: str) -> str:
+    """
+    统一"接口测试报告"命名规则:接口测试报告_对应场景或计划名称_日期时分秒_任务ID前5位
+    （各段之间用下划线分隔，避免几段文字连在一起分不清边界）。
+    下载文件名(download_ai_report)和在线查看网页标题(写进HTML的<title>)都调这一个
+    函数,保证两处看到的名字完全一致,不是各自拼一遍容易走样。
+    """
+    result = await db.execute(
+        select(TestExecution)
+        .options(selectinload(TestExecution.scenario), selectinload(TestExecution.plan))
+        .where(TestExecution.id == uuid.UUID(execution_id))
+    )
+    execution = result.scalar_one_or_none()
+    if not execution:
+        return f"接口测试报告_{execution_id[:5]}"
+
+    if execution.scenario_id:
+        name_part = execution.scenario.name if execution.scenario else "未知场景"
+    elif execution.plan_id:
+        name_part = execution.plan.name if execution.plan else "未知计划"
+    else:
+        name_part = "未知任务"
+    # 场景/计划名称是用户随便起的,可能带文件名非法字符(比如 / \ : 等),清理成下划线,
+    # 避免下载文件名/HTML title里混入这些字符
+    safe_name_part = re.sub(r'[\\/:*?"<>|]', "_", name_part)
+
+    dt = execution.started_at or execution.created_at or datetime.utcnow()
+    date_str = dt.strftime("%Y%m%d%H%M%S")
+    short_id = execution_id[:5]
+
+    return f"接口测试报告_{safe_name_part}_{date_str}_{short_id}"
+
+
+def _inject_report_title(html: str, display_name: str) -> str:
+    """
+    AI生成的HTML报告正文里可能带<title>也可能不带,统一改成 build_ai_report_display_name
+    算出来的名字——在线查看(分享链接直接返回文件,浏览器标签页标题读的就是这个<title>)
+    跟下载文件名用同一个名字,不会对不上。
+    """
+    escaped = display_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if re.search(r"<title>.*?</title>", html, flags=re.IGNORECASE | re.DOTALL):
+        return re.sub(r"<title>.*?</title>", f"<title>{escaped}</title>", html, count=1, flags=re.IGNORECASE | re.DOTALL)
+    if re.search(r"<head[^>]*>", html, flags=re.IGNORECASE):
+        return re.sub(r"(<head[^>]*>)", rf"\1<title>{escaped}</title>", html, count=1, flags=re.IGNORECASE)
+    # 连<head>都没有(极端情况,AI没按标准HTML文档格式输出),直接在最前面拼一个极简head
+    return f"<head><title>{escaped}</title></head>{html}"
+
+
+async def generate_ai_report_async(ai_report_id: str, execution_id: str, model_id: str, prompt_content: str):
+    """后台任务:独立 session,不经过 FastAPI 请求依赖注入(避免占用请求周期,LLM调用可能耗时超过
+    gunicorn worker 120秒超时,必须异步跑,不能同步等待返回给前端)。"""
+    async with async_session_factory() as session:
+        ai_report = await session.get(AiReport, uuid.UUID(ai_report_id))
+        if not ai_report:
+            return
+        ai_report.status = "generating"
+        ai_report.started_at = datetime.utcnow()
+        await session.commit()
+
+        try:
+            report_data = await build_execution_report_data(session, execution_id)
+            sanitized = sanitize_report_data(report_data or {})
+            capped = cap_report_data_for_ai(sanitized)
+            html = await generate_html_report(prompt_content, capped, model_id)
+            display_name = await build_ai_report_display_name(session, execution_id)
+            html = _inject_report_title(html, display_name)
+            file_path = os.path.join(AI_REPORT_DIR, f"{ai_report_id}.html")
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(html)
+            ai_report.status = "completed"
+            ai_report.file_path = file_path
+            ai_report.error_message = None
+            ai_report.finished_at = datetime.utcnow()
+        except Exception as e:
+            ai_report.status = "failed"
+            ai_report.error_message = str(e)
+            ai_report.finished_at = datetime.utcnow()
+        await session.commit()
+
+
+@router.post("/{execution_id}/ai-report")
+async def trigger_ai_report(
+    execution_id: str,
+    data: AiReportGenerateRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """触发AI分析生成HTML报告。异步后台任务+前端轮询状态,不同步等待
+    (LLM调用可能耗时超过gunicorn worker 120秒超时)。"""
+    execution = await db.get(TestExecution, uuid.UUID(execution_id))
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    if execution.status in ("pending", "running"):
+        raise HTTPException(status_code=400, detail="执行尚未结束,不能生成AI报告")
+
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if ai_report and ai_report.status == "generating":
+        raise HTTPException(status_code=400, detail="AI报告正在生成中,请稍候")
+
+    if ai_report:
+        ai_report.status = "pending"
+        ai_report.error_message = None
+    else:
+        ai_report = AiReport(execution_id=uuid.UUID(execution_id), status="pending")
+        db.add(ai_report)
+    await db.commit()
+    await db.refresh(ai_report)
+
+    background_tasks.add_task(
+        generate_ai_report_async, str(ai_report.id), execution_id, data.model_id, data.prompt_content
+    )
+    return {"status": "pending"}
+
+
+@router.get("/{execution_id}/ai-report")
+async def get_ai_report_status(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if not ai_report:
+        return {"exists": False}
+    # display_name 只在生成完成时才需要给前端拼下载文件名用,跟 download 接口的
+    # Content-Disposition 用同一个 build_ai_report_display_name,避免前端自己再拼一遍
+    # 拼出不一样的名字——之前就是因为前端自己硬编码了旧格式的名字,没读这个字段
+    display_name = await build_ai_report_display_name(db, execution_id) if ai_report.status == "completed" else None
+    return {
+        "exists": True,
+        "status": ai_report.status,
+        "error_message": ai_report.error_message,
+        "share_token": ai_report.share_token,
+        "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}" if ai_report.share_token else None,
+        "display_name": display_name,
+    }
+
+
+@router.get("/{execution_id}/ai-report/download")
+async def download_ai_report(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if not ai_report or ai_report.status != "completed" or not ai_report.file_path:
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+    display_name = await build_ai_report_display_name(db, execution_id)
+    return FileResponse(ai_report.file_path, media_type="text/html", filename=f"{display_name}.html")
+
+
+@router.post("/{execution_id}/ai-report/share")
+async def share_ai_report(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if not ai_report or ai_report.status != "completed":
+        raise HTTPException(status_code=400, detail="报告尚未生成完成,不能分享")
+    if not ai_report.share_token:
+        ai_report.share_token = secrets.token_urlsafe(32)
+        await db.commit()
+    return {"share_token": ai_report.share_token, "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}"}
+
+
+@router.post("/{execution_id}/ai-report/unshare")
+async def unshare_ai_report(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """撤销分享:清空 share_token(不是加一个 revoked 布尔位),旧 token 字符串本身
+    不再对应任何记录,避免"复用同一个已泄露过的token重新分享"这种设计缺陷。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if ai_report:
+        ai_report.share_token = None
+        await db.commit()
+    return {"message": "已撤销分享"}
+
+
+# ============== 执行自愈 (Self-Healing) ==============
+# 场景/计划执行失败后,AI诊断失败原因并提出候选补丁,人工审批合并后写回
+# TestStep.step_config。人工审批是唯一最后防线,所有写库动作只在 /approve 时发生,
+# 诊断(/diagnose)、验证(/verify)本身都不修改任何现有数据。
+
+class SelfHealingDiagnoseRequest(BaseModel):
+    model_id: str
+    scenario_id: str | None = Field(default=None, description="计划执行需要显式传具体场景id;单场景执行不传则用execution.scenario_id")
+    step_ids: list[str] | None = Field(default=None, description="不传则对本次执行所有失败步骤联合诊断")
+    prompt_content: str | None = Field(default=None, description="前端预览/编辑过的提示词内容,不传则用数据库里type=self_healing_diagnose的系统默认模板")
+
+
+class SelfHealingVerifyRequest(BaseModel):
+    step_overrides: dict[str, dict[str, Any]] = Field(
+        description="{step_id: {step_config?, assertions?, extractors?}},三个key按需提供,不提供的保留原值;"
+                    "update_request_field类补丁改step_config,update_assertion类改assertions,add_extract类改extractors"
+    )
+
+
+class SelfHealingApproveRequest(BaseModel):
+    step_overrides: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="{step_id: {step_config?, assertions?, extractors?}},更新已有步骤,三个key按需提供"
+    )
+    new_steps: list[dict[str, Any]] = Field(default_factory=list, description="add_setup_step类补丁需要新增的步骤定义")
+    deleted_step_ids: list[str] = Field(default_factory=list, description="delete_case类补丁要删除的步骤id")
+    change_summary: str | None = None
+
+
+class SelfHealingSyncAssetRequest(BaseModel):
+    asset_updates: dict[str, dict[str, Any]] = Field(description="{asset_id: 要写回的config}")
+
+
+def _step_to_engine_dict(s: TestStep) -> dict[str, Any]:
+    config = {**(s.step_config or {})}
+    if getattr(s, "element_id", None):
+        config["element_id"] = str(s.element_id)
+    return {
+        "id": str(s.id),
+        "name": s.name,
+        "step_type": s.step_type,
+        "step_config": config,
+        "extractors": s.extractors,
+        "assertions": s.assertions,
+        "pre_script": s.pre_script,
+        "post_script": s.post_script,
+        "is_enabled": s.is_enabled,
+        "is_run_once": s.is_run_once,
+        "timeout_seconds": s.timeout_seconds,
+        "asset_id": str(s.asset_id) if getattr(s, "asset_id", None) else None,
+    }
+
+
+async def _load_scenario_with_steps(db: AsyncSession, scenario_id: str) -> TestScenario:
+    result = await db.execute(
+        select(TestScenario).options(selectinload(TestScenario.steps)).where(TestScenario.id == uuid.UUID(scenario_id))
+    )
+    scenario = result.scalar_one_or_none()
+    if not scenario:
+        raise HTTPException(status_code=404, detail="场景不存在")
+    return scenario
+
+
+async def _diagnose_core(
+    db: AsyncSession,
+    execution_id: str,
+    scenario_id: str,
+    target_step_ids: list[str] | None,
+    model_id: str,
+    prompt_content: str | None = None,
+) -> dict[str, Any]:
+    """
+    纯诊断计算:查失败步骤 + AI联合诊断 + 跨会话拒绝集过滤,不落库(调用方决定怎么持久化)。
+    这一步会真正调用LLM,耗时可能超过前端默认30s axios超时、甚至逼近gunicorn worker
+    120s超时(尤其推理模型的思维链会拉长耗时)——调用方必须走后台任务,不能在请求-响应
+    周期里同步等这个函数跑完(参照 generate_ai_report_async 的既有教训)。
+    """
+    scenario = await _load_scenario_with_steps(db, scenario_id)
+    scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
+
+    query = (
+        select(StepExecution)
+        .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+        .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+        .where(
+            ScenarioExecution.execution_id == uuid.UUID(execution_id),
+            StepExecution.status != "passed",
+            StepExecution.step_id.isnot(None),
+        )
+    )
+    if target_step_ids:
+        query = query.where(StepExecution.step_id.in_([uuid.UUID(sid) for sid in target_step_ids]))
+    failed_rows = (await db.execute(query)).scalars().all()
+
+    if not failed_rows:
+        raise HTTPException(status_code=400, detail="没有找到失败的步骤,无法诊断")
+
+    # 同一 step_id 在DDT/压测多轮里可能失败多次,按 step_id 去重,只取第一条代表性证据
+    seen_step_ids: set[str] = set()
+    failures: list[dict[str, Any]] = []
+    for r in failed_rows:
+        sid = str(r.step_id)
+        if sid in seen_step_ids:
+            continue
+        seen_step_ids.add(sid)
+        failures.append({
+            "step_id": sid,
+            "step_name": r.step_name,
+            "error_message": r.error_message,
+            "request_data": r.request_data,
+            "response_data": r.response_data,
+            "failed_assertions": [a for a in (r.assertions_result or []) if not a.get("passed", True)],
+        })
+
+    diagnoses = await self_healing.diagnose_and_propose_patches(failures, scenario_steps, model_id, prompt_content)
+
+    patch_keys = {
+        d["step_id"]: self_healing.make_patch_key(d["step_id"], d.get("patch"))
+        for d in diagnoses if d.get("patch")
+    }
+    rejected_keys = await self_healing.check_reject_history(db, list(patch_keys.values()))
+    for d in diagnoses:
+        sid = d["step_id"]
+        if sid in patch_keys and patch_keys[sid] in rejected_keys:
+            d["patch"] = None
+            d["evidence"] = (d.get("evidence") or "") + "（此补丁此前已被人工拒绝过,本轮不再建议）"
+
+    distinct_types = {d["failure_type"] for d in diagnoses}
+    failure_type = next(iter(distinct_types)) if len(distinct_types) == 1 else "mixed"
+
+    return {
+        "target_step_ids": [d["step_id"] for d in diagnoses],
+        "failure_type": failure_type,
+        "diagnoses": diagnoses,
+    }
+
+
+async def _run_diagnosis(
+    db: AsyncSession,
+    execution_id: str,
+    scenario_id: str,
+    target_step_ids: list[str] | None,
+    model_id: str,
+    prompt_content: str | None = None,
+) -> SelfHealingAttempt:
+    """引擎钩子自动触发专用:本身已经在后台任务里跑(asyncio.create_task),不需要
+    "先占位再补完"这套异步化,一次性诊断完直接建好attempt记录。"""
+    result = await _diagnose_core(db, execution_id, scenario_id, target_step_ids, model_id, prompt_content)
+    attempt = SelfHealingAttempt(
+        execution_id=uuid.UUID(execution_id),
+        target_step_ids=result["target_step_ids"],
+        failure_type=result["failure_type"],
+        patch_json={"diagnoses": result["diagnoses"]},
+        status="pending",
+        # target_step_ids 参数为空/None 表示"没有指定具体步骤",即对本次执行所有失败步骤
+        # 联合诊断——引擎钩子自动触发走的就是这条路径,永远是全量诊断,不是针对单个步骤
+        is_batch=not target_step_ids,
+    )
+    db.add(attempt)
+    await db.commit()
+    await db.refresh(attempt)
+    return attempt
+
+
+async def _finish_diagnosis(
+    db: AsyncSession,
+    attempt_id: uuid.UUID,
+    execution_id: str,
+    scenario_id: str,
+    target_step_ids: list[str] | None,
+    model_id: str,
+    prompt_content: str | None = None,
+):
+    """
+    人工点"开始诊断"专用:/diagnose 端点已经先建好一条 status='diagnosing' 的占位记录并
+    立即返回(避免前端HTTP请求同步等LLM调用),这个函数在后台任务里补完诊断结果,更新
+    同一条记录,不新建。诊断失败(如AI调用异常)时把 status 置为 failed,附带错误信息,
+    不是让前端一直转圈或吞掉异常。
+    """
+    attempt = await db.get(SelfHealingAttempt, attempt_id)
+    if not attempt:
+        return
+    try:
+        result = await _diagnose_core(db, execution_id, scenario_id, target_step_ids, model_id, prompt_content)
+        attempt.target_step_ids = result["target_step_ids"]
+        attempt.failure_type = result["failure_type"]
+        attempt.patch_json = {"diagnoses": result["diagnoses"]}
+        attempt.status = "pending"
+    except Exception as e:
+        attempt.status = "failed"
+        attempt.patch_json = {"error": str(e)}
+    await db.commit()
+
+
+async def run_self_healing_diagnosis_async(
+    execution_id: str, scenario_id: str, model_id: str, prompt_content: str | None = None,
+    step_ids: list[str] | None = None,
+):
+    """
+    引擎钩子的自动触发入口:独立session,不复用请求session(参照generate_ai_report_async的模式)。
+    model_id/prompt_content 由调用方(触发钩子处)从场景自身的 self_healing_model_id/
+    self_healing_prompt_content 读出来直接传入——场景级显式绑定,不再依赖容易被忽略的
+    全局"默认生成模型"配置(之前那套经常没人设置,导致开了自愈却在后台被静默跳过)。
+    """
+    async with async_session_factory() as session:
+        try:
+            await _run_diagnosis(session, execution_id, scenario_id, step_ids, model_id, prompt_content)
+        except Exception as e:
+            print(f"自愈诊断异常: {e}")
+            import traceback
+            traceback.print_exc()
+
+
+async def run_self_healing_diagnosis_finish_async(
+    attempt_id: str, execution_id: str, scenario_id: str, step_ids: list[str] | None, model_id: str,
+    prompt_content: str | None = None,
+):
+    """人工诊断的后台补完任务:独立session,不复用请求session。"""
+    async with async_session_factory() as session:
+        try:
+            await _finish_diagnosis(session, uuid.UUID(attempt_id), execution_id, scenario_id, step_ids, model_id, prompt_content)
+        except Exception as e:
+            print(f"自愈诊断异常: {e}")
+            import traceback
+            traceback.print_exc()
+
+
+@router.get("/{execution_id}/steps/{step_id}/debug-context")
+async def get_step_debug_context(
+    execution_id: str,
+    step_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    结果详情页"调试"入口用:把失败步骤的当前配置 + 该次执行时的真实变量快照打包返回,
+    供前端跳转到接口资产的调试面板时预填——不需要先有一条自愈诊断记录(跟 self-healing/diff
+    不一样,那个必须先有 attempt 才能查),这里是纯粹"把参数带过去手动调"的轻量入口,
+    不涉及AI、不写库。
+    """
+    step = await db.get(TestStep, uuid.UUID(step_id))
+    if not step:
+        raise HTTPException(status_code=404, detail="步骤不存在")
+
+    execution = await db.get(TestExecution, uuid.UUID(execution_id))
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+
+    return {
+        "step": _step_to_engine_dict(step),
+        "variables": execution.environment_snapshot or {},
+        "environment_id": str(execution.environment_id) if execution.environment_id else None,
+    }
+
+
+@router.get("/{execution_id}/self-healing/attempts")
+async def list_self_healing_attempts(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """查看本次执行的自愈尝试记录,含被拒绝/回滚的。"""
+    result = await db.execute(
+        select(SelfHealingAttempt)
+        .where(SelfHealingAttempt.execution_id == uuid.UUID(execution_id))
+        .order_by(SelfHealingAttempt.created_at.desc())
+    )
+    return result.scalars().all()
+
+
+@router.post("/{execution_id}/self-healing/diagnose")
+async def diagnose_self_healing(
+    execution_id: str,
+    request: SelfHealingDiagnoseRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    报告级批量诊断入口:不传step_ids则对本次执行所有失败步骤联合诊断。
+    立即建一条 status='diagnosing' 的占位记录并返回,真正的AI诊断放后台任务里做——
+    LLM调用耗时不可控(尤其推理模型),不能让前端HTTP请求同步等,否则会撞上前端
+    axios默认30s超时(参照 ai-report 功能已有的同类教训)。前端拿到 diagnosing 状态后
+    轮询 GET /self-healing/attempts/{id}/diff 直到状态变化。
+    """
+    execution = await db.get(TestExecution, uuid.UUID(execution_id))
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    target_scenario_id = request.scenario_id or (str(execution.scenario_id) if execution.scenario_id else None)
+    if not target_scenario_id:
+        raise HTTPException(status_code=400, detail="计划执行需要显式指定 scenario_id")
+
+    attempt = SelfHealingAttempt(
+        execution_id=uuid.UUID(execution_id),
+        target_step_ids=request.step_ids or [],
+        failure_type="diagnosing",
+        patch_json=None,
+        status="diagnosing",
+        # 不传step_ids = 批量诊断本次执行所有失败步骤;传了具体step_ids = 单独诊断——
+        # 前端按这个字段区分"批量入口该展示哪条记录",不能靠target_step_ids数组长度反推
+        is_batch=not request.step_ids,
+    )
+    db.add(attempt)
+    await db.commit()
+    await db.refresh(attempt)
+
+    background_tasks.add_task(
+        run_self_healing_diagnosis_finish_async,
+        str(attempt.id), execution_id, target_scenario_id, request.step_ids, request.model_id, request.prompt_content,
+    )
+    return attempt
+
+
+@router.get("/self-healing/attempts/{attempt_id}/diff")
+async def get_self_healing_diff(
+    attempt_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """AI补丁的诊断详情:当前(旧)配置 + AI建议,前端渲染成可编辑表单。"""
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+
+    step_ids = attempt.target_step_ids or []
+    steps_result = await db.execute(select(TestStep).where(TestStep.id.in_([uuid.UUID(sid) for sid in step_ids])))
+    current_steps = {str(s.id): _step_to_engine_dict(s) for s in steps_result.scalars().all()}
+
+    return {
+        "attempt": attempt,
+        "current_steps": current_steps,
+        "diagnoses": (attempt.patch_json or {}).get("diagnoses", []),
+    }
+
+
+@router.post("/self-healing/attempts/{attempt_id}/verify")
+async def verify_self_healing_patch(
+    attempt_id: str,
+    request: SelfHealingVerifyRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    内嵌调试试跑/沙盒验证:用户在编辑面板里改完草稿后随时可调,内存里跑一次真实执行引擎
+    (不写库,不需要事务回滚),返回真实断言/提取器结果,不是只看HTTP响应。
+    """
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+
+    execution = await db.get(TestExecution, attempt.execution_id)
+    if not execution or not execution.scenario_id:
+        raise HTTPException(status_code=400, detail="找不到对应场景")
+    scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
+
+    verify_result = await self_healing.sandbox_verify(
+        scenario_steps=scenario_steps,
+        target_step_ids=list(request.step_overrides.keys()),
+        step_overrides=request.step_overrides,
+        global_vars=execution.environment_snapshot or {},
+        # 同一轮诊断里其它已知失败、但本次没提交修改的步骤(比如批量诊断出3个失败,只改了1个
+        # 就点调试试跑)不算这次改动导致的回归,排除掉,否则会误报"导致其他步骤变失败"
+        known_failing_step_ids=attempt.target_step_ids,
+    )
+    attempt.verify_result = verify_result
+    # partially_applied 说明批量诊断里已经有步骤单独合并过了,不能因为又调试试跑通过了
+    # 另一条就把状态退回"verified"(那会误导前端以为整批都还没合并)
+    if verify_result.get("passed") and attempt.status not in ("partially_applied", "applied"):
+        attempt.status = "verified"
+    await db.commit()
+    return verify_result
+
+
+@router.post("/self-healing/attempts/{attempt_id}/approve")
+async def approve_self_healing_patch(
+    attempt_id: str,
+    request: SelfHealingApproveRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    人工确认合并——唯一最后防线。body里的配置是用户最终确认的版本(可能已经在AI建议基础上
+    编辑过),不是AI原始建议原样落地。合并作用于TestStep的step_config/assertions/extractors
+    三者(按step_overrides里实际提供的key更新,没提供的字段保持不变),不碰ApiAsset
+    (同步资产库是独立的 /sync-to-asset 端点)。合并成功后生成新的ScenarioRevision版本。
+
+    支持批量诊断里逐条合并:一次只提交部分 step_overrides/deleted_step_ids 也可以,
+    已经合并过的 step_id(merged_step_ids)会被跳过,不会重复写入/重复计入决策记录。
+    只有当所有带补丁的目标step都合并完了,status才置为applied;否则是partially_applied,
+    还能继续对剩下的step调用本端点。
+    """
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+    if attempt.status == "applied":
+        raise HTTPException(status_code=400, detail="该尝试已经全部合并过")
+    if not attempt.target_step_ids:
+        raise HTTPException(status_code=400, detail="该尝试没有关联任何步骤")
+
+    merged_already = set(attempt.merged_step_ids or [])
+    new_overrides = {sid: ov for sid, ov in request.step_overrides.items() if sid not in merged_already}
+    new_deleted = [sid for sid in request.deleted_step_ids if sid not in merged_already]
+    if not new_overrides and not new_deleted and not request.new_steps:
+        raise HTTPException(status_code=400, detail="本次提交的步骤都已经合并过了,无需重复操作")
+
+    first_step = await db.get(TestStep, uuid.UUID(attempt.target_step_ids[0]))
+    if not first_step:
+        raise HTTPException(status_code=404, detail="找不到对应步骤")
+    scenario = await _load_scenario_with_steps(db, str(first_step.scenario_id))
+
+    # 更新已有步骤:step_config/assertions/extractors 按 override 里实际带的key更新,
+    # 没带的字段保持原值不变——update_assertion类补丁只改assertions、不动step_config,
+    # 反之亦然,不能因为只提供了一部分就把另一部分清空
+    for step_id, override in new_overrides.items():
+        step = await db.get(TestStep, uuid.UUID(step_id))
+        if not step:
+            continue
+        if "step_config" in override:
+            step.step_config = override["step_config"]
+        if "assertions" in override:
+            step.assertions = override["assertions"]
+        if "extractors" in override:
+            step.extractors = override["extractors"]
+
+    # 新增步骤(add_setup_step类补丁)
+    max_order = max([s.order_index for s in scenario.steps], default=-1)
+    for i, new_step_def in enumerate(request.new_steps):
+        db.add(TestStep(
+            scenario_id=scenario.id,
+            name=new_step_def.get("name", "自愈新增步骤"),
+            step_type=new_step_def.get("step_type", "http"),
+            step_config=new_step_def.get("step_config", {}),
+            extractors=new_step_def.get("extractors"),
+            assertions=new_step_def.get("assertions"),
+            order_index=max_order + 1 + i,
+            is_run_once=new_step_def.get("is_run_once", False),
+        ))
+
+    # 删除步骤(delete_case类补丁,软删除,不影响历史执行记录里的关联)
+    for step_id in new_deleted:
+        step = await db.get(TestStep, uuid.UUID(step_id))
+        if step:
+            step.is_deleted = True
+
+    await db.flush()
+
+    # 生成场景配置版本快照(本次合并后的最终状态)——批量逐条合并时每次调用都生成一条,
+    # 天然形成"这一条是哪次单独合并产生的"的细粒度版本历史
+    refreshed = await db.execute(
+        select(TestScenario).options(selectinload(TestScenario.steps)).where(TestScenario.id == scenario.id)
+    )
+    scenario = refreshed.scalar_one()
+    max_revision = (await db.execute(
+        select(ScenarioRevision.revision_number).where(ScenarioRevision.scenario_id == scenario.id)
+        .order_by(ScenarioRevision.revision_number.desc()).limit(1)
+    )).scalar_one_or_none()
+
+    revision = ScenarioRevision(
+        scenario_id=scenario.id,
+        revision_number=(max_revision or 0) + 1,
+        config_snapshot={
+            "steps": [_step_to_engine_dict(s) for s in scenario.steps if not s.is_deleted],
+        },
+        source_type="ai_self_healing",
+        source_attempt_id=attempt.id,
+        change_summary=request.change_summary,
+    )
+    db.add(revision)
+
+    merged_this_call = set(new_overrides.keys()) | set(new_deleted)
+    merged_already |= merged_this_call
+    attempt.merged_step_ids = list(merged_already)
+
+    all_patch_target_ids = {
+        d["step_id"] for d in (attempt.patch_json or {}).get("diagnoses", []) if d.get("patch")
+    }
+    attempt.status = "applied" if all_patch_target_ids and all_patch_target_ids.issubset(merged_already) else "partially_applied"
+
+    # 决策记录只给这次真正合并的step记accepted,不能像老逻辑那样把整批diagnoses都记上——
+    # 否则没被这次提交覆盖的step会被误标记为"已批准",跨会话拒绝集会错误跳过它们
+    diagnoses_by_step = {d["step_id"]: d for d in (attempt.patch_json or {}).get("diagnoses", [])}
+    for step_id in merged_this_call:
+        d = diagnoses_by_step.get(step_id)
+        if d and d.get("patch"):
+            db.add(AiPatchDecision(
+                attempt_id=attempt.id,
+                patch_key=self_healing.make_patch_key(step_id, d.get("patch")),
+                decision="accepted",
+                decided_by_id=user.id if user else None,
+            ))
+
+    await db.commit()
+    await db.refresh(revision)
+    return {"attempt": attempt, "revision": revision}
+
+
+@router.post("/self-healing/attempts/{attempt_id}/reject")
+async def reject_self_healing_patch(
+    attempt_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """人工拒绝,写入ai_patch_decisions供跨会话拒绝集去重使用。"""
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+    if attempt.merged_step_ids:
+        raise HTTPException(status_code=400, detail="部分步骤已经单独合并过,不能整体拒绝(已合并的步骤对场景的修改不会被撤销)")
+
+    for d in (attempt.patch_json or {}).get("diagnoses", []):
+        if d.get("patch"):
+            db.add(AiPatchDecision(
+                attempt_id=attempt.id,
+                patch_key=self_healing.make_patch_key(d["step_id"], d.get("patch")),
+                decision="rejected",
+                decided_by_id=user.id if user else None,
+            ))
+    attempt.status = "rejected"
+    await db.commit()
+    return {"message": "已拒绝"}
+
+
+@router.post("/self-healing/attempts/{attempt_id}/sync-to-asset")
+async def sync_self_healing_to_asset(
+    attempt_id: str,
+    request: SelfHealingSyncAssetRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    显式的资产库同步,独立确认动作,不是合并的默认行为。代码已验证:场景执行时只读
+    TestStep.step_config,不反查ApiAsset,所以这个动作不会影响任何已存在的场景/步骤,
+    唯一效果是"以后新建步骤选到这个资产时能拿到修复后的版本"。
+    """
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+
+    synced_ids = []
+    for asset_id, config in request.asset_updates.items():
+        asset = await db.get(ApiAsset, uuid.UUID(asset_id))
+        if asset:
+            asset.config = config
+            synced_ids.append(asset_id)
+
+    attempt.synced_asset_ids = list(set((attempt.synced_asset_ids or []) + synced_ids))
+    await db.commit()
+    return {"synced_asset_ids": attempt.synced_asset_ids}
+
+
+@router.post("/self-healing/attempts/{attempt_id}/revalidate")
+async def revalidate_self_healing_patch(
+    attempt_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    局部重跑验证:只对本次尝试涉及的步骤(已合并进TestStep的最终配置)发起一次真实执行,
+    产生一条新的执行记录并关联回attempt,不修改原始失败的StepExecution记录——不需要
+    重跑整个场景/计划,原始执行记录保持不可变。
+    """
+    attempt = await db.get(SelfHealingAttempt, uuid.UUID(attempt_id))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
+    if attempt.status not in ("applied", "partially_applied"):
+        raise HTTPException(status_code=400, detail="补丁尚未合并,无法局部重跑验证")
+
+    execution = await db.get(TestExecution, attempt.execution_id)
+    if not execution or not execution.scenario_id:
+        raise HTTPException(status_code=400, detail="找不到对应场景")
+    scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
+    verify_steps = self_healing.select_verify_steps(scenario_steps, attempt.target_step_ids, {})
+
+    context = ExecutionContext(global_vars=execution.environment_snapshot or {})
+    scenario_result = await ScenarioExecutor().execute_scenario(
+        scenario_id=str(scenario.id),
+        scenario_name=f"{scenario.name}(局部重跑验证)",
+        steps=verify_steps,
+        context=context,
+        on_status_change=None,
+    )
+
+    new_execution = TestExecution(
+        scenario_id=scenario.id,
+        status=scenario_result.status.value,
+        started_at=datetime.now(timezone.utc),
+        finished_at=datetime.utcnow(),
+        duration_ms=scenario_result.duration_ms,
+        trigger_by=user.username if user else "system",
+        trigger_source="self_healing_revalidate",
+        test_mode="normal",
+        total_scenarios=1,
+        passed_scenarios=1 if scenario_result.status == StepStatus.PASSED else 0,
+        failed_scenarios=0 if scenario_result.status == StepStatus.PASSED else 1,
+        total_steps=scenario_result.total_steps,
+        passed_steps=scenario_result.passed_steps,
+        failed_steps=scenario_result.failed_steps,
+        environment_snapshot=execution.environment_snapshot,
+        environment_id=execution.environment_id,
+        report_data={
+            "step_stats": ExecutionEngine.compute_step_stats([scenario_result]),
+            "note": "局部重跑验证记录,只覆盖自愈补丁涉及的步骤,不是完整场景执行",
+        },
+    )
+    db.add(new_execution)
+    await db.flush()
+
+    scenario_exec = ScenarioExecution(
+        execution_id=new_execution.id,
+        scenario_id=scenario.id,
+        scenario_name=scenario.name,
+        status=scenario_result.status.value,
+        duration_ms=scenario_result.duration_ms,
+        iteration_count=scenario_result.iteration_count,
+    )
+    db.add(scenario_exec)
+    await db.flush()
+
+    for ir in scenario_result.iteration_results:
+        iteration_exec = IterationExecution(
+            scenario_execution_id=scenario_exec.id,
+            iteration_index=ir.iteration_index,
+            data_row=ir.data_row,
+            status=ir.status.value,
+            duration_ms=ir.duration_ms,
+            error_message=ir.error_message,
+        )
+        db.add(iteration_exec)
+        await db.flush()
+        for sr in ir.step_results:
+            db.add(StepExecution(
+                iteration_execution_id=iteration_exec.id,
+                step_id=uuid.UUID(sr.step_id) if sr.step_id else None,
+                step_name=sr.step_name,
+                step_type=sr.step_type,
+                status=sr.status.value,
+                duration_ms=sr.duration_ms,
+                request_data=sr.request_data,
+                response_data=sr.response_data,
+                extracted_vars=sr.extracted_vars,
+                assertions_result=sr.assertions_result,
+                error_message=sr.error_message,
+            ))
+
+    attempt.revalidation_execution_id = new_execution.id
+    await db.commit()
+    return {"revalidation_execution_id": str(new_execution.id), "status": scenario_result.status.value}
+
+
+@router.post("/{execution_id}/stop")
+async def stop_execution(
+    execution_id: str,
+    db: AsyncSession = Depends(get_async_session)
+):
+    """停止执行（暂未实现完整的中断逻辑）"""
+    from sqlalchemy import select
+    
+    result = await db.execute(
+        select(TestExecution).where(TestExecution.id == execution_id)
+    )
+    execution = result.scalar_one_or_none()
+    
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+    
+    execution.status = "cancelled"
+    execution.finished_at = datetime.utcnow()
+    await db.commit()
+    
+    # 广播取消消息
+    cancel_msg = LogMessage(
+        type="complete",
+        data={"status": "cancelled"},
+        timestamp=datetime.utcnow().isoformat()
+    )
+    await manager.broadcast(execution_id, cancel_msg)
+    
+    return {"message": "执行已取消"}
+
+
+# ============== WebSocket API ==============
+
+@router.websocket("/ws/{execution_id}")
+async def websocket_endpoint(
+    websocket: WebSocket,
+    execution_id: str
+):
+    """
+    WebSocket 实时日志端点
+    
+    前端连接后，实时接收执行日志
+    """
+    await manager.connect(websocket, execution_id)
+    
+    try:
+        # 发送连接成功消息
+        await websocket.send_json({
+            "type": "connected",
+            "data": {"execution_id": execution_id},
+            "timestamp": datetime.utcnow().isoformat()
+        })
+        
+        # 保持连接，监听客户端消息
+        while True:
+            try:
+                # 接收客户端消息（如心跳）
+                data = await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=30.0  # 30秒超时
+                )
+                
+                # 处理客户端消息
+                try:
+                    msg = json.loads(data)
+                    if msg.get("type") == "ping":
+                        await websocket.send_json({
+                            "type": "pong",
+                            "timestamp": datetime.utcnow().isoformat()
+                        })
+                except json.JSONDecodeError:
+                    pass
+                    
+            except asyncio.TimeoutError:
+                # 发送心跳保持连接
+                try:
+                    await websocket.send_json({
+                        "type": "heartbeat",
+                        "timestamp": datetime.utcnow().isoformat()
+                    })
+                except Exception:
+                    break
+            except Exception:
+                break
+                    
+    except WebSocketDisconnect:
+        pass
+    finally:
+        manager.disconnect(websocket, execution_id)
+
+
+# ============== Phase 4: Plan 级执行 & 四级下钻 ==============
+
+
+@router.post("/plan/{plan_id}/execute", response_model=ExecuteResponse)
+async def execute_plan(
+    plan_id: str,
+    request: PlanExecuteRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    执行测试计划
+    """
+    # 处理 variables
+    variables = {}
+    if request and request.variables:
+        variables = request.variables
+    
+    if not variables:
+        variables = await get_active_env_variables(db)
+        if variables:
+            print(f"DEBUG: Plan variables empty, falling back to active env: {list(variables.keys())}")
+
+    # 创建执行记录
+    exc_id = uuid.uuid4()
+    test_mode = await determine_test_mode(db, plan_id=plan_id)
+    execution = TestExecution(
+        id=exc_id,
+        plan_id=uuid.UUID(plan_id),
+        status="pending",
+        test_mode=test_mode,
+        trigger_by=user.username if user else "system",
+        trigger_source="manual",
+        environment_snapshot=variables,
+        environment_id=request.environment_id if request else None,
+    )
+    db.add(execution)
+    await db.commit()
+
+    # 启动异步任务
+    background_tasks.add_task(
+        run_plan_async,
+        plan_id=plan_id,
+        execution_id=str(exc_id),
+        variables=variables,
+        environment_id=request.environment_id if request else None
+    )
+
+    return ExecuteResponse(
+        execution_id=str(exc_id),
+        status="pending",
+        message="计划执行已启动",
+    )
+
+
+# ============== CI/CD 触发接口 ==============
+#
+# 给 Jenkins/GitLab Runner 这类没有登录态的 CI 节点用，X-API-Key 鉴权（不是 JWT）。
+# 见 需求文档/平台级CICD接入_实施方案.md。逻辑直接复用 execute_plan 同款的
+# "建执行记录 + BackgroundTasks 异步跑 + 立即返回" 模式和 run_plan_async/
+# determine_test_mode，不重新实现执行引擎；只是鉴权方式、trigger_by/trigger_source
+# 取值、以及状态查询的响应形状（不暴露 error_stack/report_data 等内部字段）不同。
+# 完全独立于上面 execute_plan/get_execution 两个端点，不改它们的任何行为。
+
+class CicdExecutionStatus(BaseModel):
+    """CI/CD 状态轮询专用响应——只给判断通过/失败所需的字段，不暴露内部详情，
+    跟长期有效密钥的信任级别匹配（不像 JWT 会话那样是登录用户本人在看）。"""
+    execution_id: str
+    status: str
+    total_scenarios: Optional[int] = None
+    passed_scenarios: Optional[int] = None
+    failed_scenarios: Optional[int] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+
+
+@router.post(
+    "/cicd/plan/{plan_id}/execute",
+    response_model=ExecuteResponse,
+    dependencies=[Depends(verify_cicd_api_key)],
+)
+async def cicd_execute_plan(
+    plan_id: str,
+    request: PlanExecuteRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """CI/CD 专属计划触发（X-API-Key 鉴权，不需要登录态）"""
+    variables = {}
+    if request and request.variables:
+        variables = request.variables
+    if not variables:
+        variables = await get_active_env_variables(db)
+
+    exc_id = uuid.uuid4()
+    test_mode = await determine_test_mode(db, plan_id=plan_id)
+    execution = TestExecution(
+        id=exc_id,
+        plan_id=uuid.UUID(plan_id),
+        status="pending",
+        test_mode=test_mode,
+        trigger_by="CI_System",
+        trigger_source="ci",
+        environment_snapshot=variables,
+        environment_id=uuid.UUID(request.environment_id) if request and request.environment_id else None,
+    )
+    db.add(execution)
+    await db.commit()
+
+    background_tasks.add_task(
+        run_plan_async,
+        plan_id=plan_id,
+        execution_id=str(exc_id),
+        variables=variables,
+        environment_id=request.environment_id if request else None,
+    )
+
+    return ExecuteResponse(
+        execution_id=str(exc_id),
+        status="pending",
+        message="CI/CD 测试计划执行已异步拉起",
+    )
+
+
+@router.get(
+    "/cicd/{execution_id}",
+    response_model=CicdExecutionStatus,
+    dependencies=[Depends(verify_cicd_api_key)],
+)
+async def cicd_get_execution_status(
+    execution_id: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """CI/CD 专属状态轮询（X-API-Key 鉴权，不需要登录态）"""
+    result = await db.execute(select(TestExecution).where(TestExecution.id == execution_id))
+    execution = result.scalar_one_or_none()
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+
+    return CicdExecutionStatus(
+        execution_id=str(execution.id),
+        status=execution.status,
+        total_scenarios=execution.total_scenarios,
+        passed_scenarios=execution.passed_scenarios,
+        failed_scenarios=execution.failed_scenarios,
+        started_at=execution.started_at.isoformat() if execution.started_at else None,
+        finished_at=execution.finished_at.isoformat() if execution.finished_at else None,
+    )
+
+
+async def run_plan_async(
+    plan_id: str,
+    execution_id: str,
+    variables: Dict[str, Any],
+    environment_id: str | None = None,
+):
+    """
+    后台执行测试计划
+
+    流程：
+    1. 加载 Plan → PlanItems → Scenarios → Steps
+    2. 构造 scenario dict 列表
+    """
+    from app.core.database import async_session_factory
+    from sqlalchemy import select, update
+    from sqlalchemy.orm import selectinload
+    from app.models.test_plan import TestPlan
+    from app.models.plan_item import PlanItem
+    from app.models.execution_details import ScenarioExecution, IterationExecution, StepExecution
+
+    log_callback = create_log_callback(execution_id)
+    status_callback = create_status_callback(execution_id)
+
+    # 内部使用的映射，用于在回调中查找数据库记录 ID
+    scenario_exec_map = {} # scenario_id -> scenario_execution_id
+    iteration_exec_map = {} # (scenario_id, iteration_index) -> iteration_execution_id
+
+    async def engine_status_callback(event_type: str, data: Dict[str, Any]):
+        """执行引擎发出的状态回调，实时写入数据库"""
+        try:
+            async with async_session_factory() as session:
+                if event_type == "scenario_start":
+                    raw_scen_id = str(data["scenario_id"])
+                    
+                    # 关键修复：单接口的 ID 以 "api-" 开头，不在 test_scenarios 表中。
+                    # 如果直接传入，会触发外键约束错误 (ForeignKeyViolationError)。
+                    db_scenario_id = None if raw_scen_id.startswith("api-") else safe_uuid(raw_scen_id)
+                    
+                    scenario_exec = ScenarioExecution(
+                        execution_id=uuid.UUID(execution_id),
+                        scenario_id=db_scenario_id,
+                        scenario_name=data.get("scenario_name"),
+                        order_index=data.get("order_index", 0),
+                        status="running",
+                    )
+                    session.add(scenario_exec)
+                    await session.commit()
+                    await session.refresh(scenario_exec)
+                    scenario_exec_map[raw_scen_id] = scenario_exec.id
+                    
+                elif event_type == "iteration_start":
+                    raw_scen_id = str(data.get("scenario_id") or list(scenario_exec_map.keys())[-1])
+                    iter_idx = data["iteration_index"]
+                    # 归一化索引：引擎发送 -1 表示前置步骤，1+ 表示 DDT 迭代
+                    stored_idx = iter_idx - 1 if iter_idx > 0 else (0 if iter_idx == -1 else iter_idx)
+                    
+                    iter_exec = IterationExecution(
+                        scenario_execution_id=scenario_exec_map[raw_scen_id],
+                        iteration_index=stored_idx,
+                        data_row=data.get("data_row"),
+                        status="running",
+                    )
+                    session.add(iter_exec)
+                    await session.commit()
+                    await session.refresh(iter_exec)
+                    iteration_exec_map[(raw_scen_id, iter_idx)] = iter_exec.id
+                    
+                elif event_type == "step_end":
+                    raw_scen_id = str(data.get("scenario_id") or list(scenario_exec_map.keys())[-1])
+                    iter_idx = data.get("iteration_index", 0)
+                    iter_exec_id = iteration_exec_map.get((raw_scen_id, iter_idx))
+                    
+                    if not iter_exec_id:
+                        # 兼容处理：如果找不到对应的迭代，尝试取最后一个在该场景下的迭代
+                        possible_iters = [v for k, v in iteration_exec_map.items() if k[0] == raw_scen_id]
+                        iter_exec_id = possible_iters[-1] if possible_iters else None
+                    
+                    if iter_exec_id:
+                        # 核心修正：字段名称必须与引擎 Event 发送的键一致 (request_data, response_data, extracts, assertions, error)
+                        raw_step_id = str(data.get("step_id", ""))
+                        db_step_id = None if raw_step_id.startswith("api-") else safe_uuid(raw_step_id)
+                        
+                        step_exec = StepExecution(
+                            iteration_execution_id=iter_exec_id,
+                            step_id=db_step_id,
+                            step_name=data.get("step_name") or "未命名步骤",
+                            step_type=data.get("step_type", "unknown"),
+                            status=data.get("status", "unknown"),
+                            duration_ms=data.get("duration_ms", 0),
+                            request_data=data.get("request_data") or data.get("request"),
+                            response_data=data.get("response_data") or data.get("response"),
+                            extracted_vars=data.get("extracts") or data.get("extracted_vars"),
+                            assertions_result=data.get("assertions") or data.get("assertions_result"),
+                            error_message=data.get("error") or data.get("error_message")
+                        )
+                        session.add(step_exec)
+                        await session.commit()
+                
+                elif event_type == "iteration_end":
+                    raw_scen_id = str(data.get("scenario_id") or list(scenario_exec_map.keys())[-1])
+                    iter_idx = data.get("iteration_index", 0)
+                    iter_id = iteration_exec_map.get((raw_scen_id, iter_idx))
+                    if iter_id:
+                        await session.execute(
+                            update(IterationExecution)
+                            .where(IterationExecution.id == iter_id)
+                            .values(
+                                status=data.get("status", "unknown"),
+                                duration_ms=data.get("duration_ms", 0),
+                                error_message=data.get("error") or data.get("error_message")
+                            )
+                        )
+                        await session.commit()
+
+                elif event_type == "scenario_end":
+                    raw_scen_id = str(data["scenario_id"])
+                    if raw_scen_id in scenario_exec_map:
+                        await session.execute(
+                            update(ScenarioExecution)
+                            .where(ScenarioExecution.id == scenario_exec_map[raw_scen_id])
+                            .values(
+                                status=data.get("status", "unknown"),
+                                duration_ms=data.get("duration_ms", 0),
+                                iteration_count=data.get("iteration_count", 1),
+                                error_message=data.get("error") or data.get("error_message")
+                            )
+                        )
+                        await session.commit()
+
+                    # 计划级自愈:委托场景级逻辑,不单独实现算法。只有计划本身和该场景都
+                    # 开启了 enable_self_healing、且这个场景没跑通,才触发;"api-"开头的
+                    # 单接口用例不在 test_scenarios 表里，没有自愈的场景配置可改，跳过。
+                    if not raw_scen_id.startswith("api-") and data.get("status") != "passed":
+                        plan_row = await session.get(TestPlan, uuid.UUID(plan_id))
+                        scenario_row = await session.get(TestScenario, safe_uuid(raw_scen_id)) if safe_uuid(raw_scen_id) else None
+                        if plan_row and plan_row.enable_self_healing and scenario_row and scenario_row.enable_self_healing:
+                            if scenario_row.self_healing_model_id:
+                                asyncio.create_task(run_self_healing_diagnosis_async(
+                                    execution_id, raw_scen_id,
+                                    model_id=str(scenario_row.self_healing_model_id),
+                                    prompt_content=scenario_row.self_healing_prompt_content,
+                                ))
+                            else:
+                                print(f"场景 {raw_scen_id} 开启了自愈但未绑定AI模型,跳过本次自动诊断: execution_id={execution_id}")
+
+                    # 同时通知 WebSocket
+                    await log_callback("info", f"场景 {data.get('scenario_name', raw_scen_id)} 执行结束: {data['status']}")
+
+        except Exception as e:
+            print(f"Error in plan engine_status_callback: {e}")
+            import traceback
+            traceback.print_exc()
+
+    try:
+        # 1. 立即更新 TestExecution 状态为 running
+        async with async_session_factory() as session:
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == execution_id)
+                .values(status="running", started_at=datetime.now(timezone.utc))
+            )
+            await session.commit()
+        
+        await status_callback("running")
+
+        async with async_session_factory() as session:
+            # 2. 加载计划及其项
+            plan_result = await session.execute(
+                select(TestPlan)
+                .options(selectinload(TestPlan.items))
+                .where(TestPlan.id == plan_id)
+            )
+            plan = plan_result.scalar_one_or_none()
+            if not plan:
+                error_msg = f"计划 {plan_id} 不存在"
+                await log_callback("error", error_msg)
+                await session.execute(
+                    update(TestExecution)
+                    .where(TestExecution.id == execution_id)
+                    .values(status="error", error_message=error_msg, finished_at=datetime.now(timezone.utc))
+                )
+                await session.commit()
+                return
+
+            # 2.5 加载环境变量汇总
+            # 优先级(从低到高): 全局公共变量 < 基础环境变量 < 计划级覆盖 < 执行传入变量
+            final_vars: Dict[str, Any] = {}
+
+            # A. 全局公共变量 (is_global=True)，始终自动加载
+            from app.models.environment import Environment
+            global_env_res = await session.execute(
+                select(Environment)
+                .options(selectinload(Environment.variables))
+                .where(Environment.is_global == True)  # noqa: E712
+            )
+            global_env = global_env_res.scalars().first()
+            if global_env:
+                global_vars = {v.key: v.value for v in global_env.variables if v.key}
+                final_vars.update(global_vars)
+                if global_vars:
+                    await log_callback("info", f"已加载全局公共变量 {len(global_vars)} 个")
+
+            # B. 基础环境变量（覆盖全局）
+            # 优先使用传入的 environment_id，否则使用 plan 原生的 environment_id
+            target_env_id = environment_id or plan.environment_id
+            
+            if target_env_id:
+                env_stmt = select(Environment).where(Environment.id == target_env_id).options(selectinload(Environment.variables))
+                env_res = await session.execute(env_stmt)
+                env = env_res.scalar_one_or_none()
+                if env:
+                    final_vars.update({v.key: v.value for v in env.variables if v.key})
+                    await log_callback("info", f"已加载环境 [{env.name}] 的 {len(env.variables)} 个变量")
+                else:
+                    await log_callback("warning", f"环境 ID {target_env_id} 不存在，跳过基础变量加载")
+            
+            # C. 计划级别覆盖
+            if plan.env_overrides:
+                final_vars.update(plan.env_overrides)
+            
+            # D. 执行传入变量 (最高优先级)
+            if variables:
+                final_vars.update(variables)
+            
+            # 更新执行快照和环境 ID 追踪
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == execution_id)
+                .values(
+                    environment_snapshot=final_vars,
+                    environment_id=target_env_id
+                )
+            )
+            await session.commit()
+            
+            # 将 merged 后的变量赋值给后续使用的变量名
+            variables = final_vars
+
+            scenarios_data = []
+            from app.models.api_asset import ApiAsset
+            from app.models.test_scenario import TestScenario
+            
+            for item in sorted(plan.items, key=lambda i: i.order_index):
+                if not item.is_enabled:
+                    continue
+
+                if item.item_type == "scenario" or item.item_type is None:
+                    scenario_result = await session.execute(
+                        select(TestScenario)
+                        .options(selectinload(TestScenario.steps))
+                        .where(TestScenario.id == item.item_id)
+                    )
+                    scenario = scenario_result.scalar_one_or_none()
+                    if not scenario:
+                        await log_callback("warning", f"场景 {item.item_id} 不存在, 跳过")
+                        continue
+
+                    steps_data = [
+                        {
+                            "id": str(step.id),
+                            "name": step.name,
+                            "step_type": step.step_type.value if hasattr(step.step_type, 'value') else step.step_type,
+                            "step_config": step.step_config or {},
+                            "extractors": step.extractors,
+                            "assertions": step.assertions,
+                            "pre_script": step.pre_script,
+                            "post_script": step.post_script,
+                            "timeout_seconds": step.timeout_seconds,
+                            "is_enabled": step.is_enabled,
+                            "is_run_once": step.is_run_once,
+                        }
+                        for step in sorted(scenario.steps, key=lambda s: s.order_index)
+                    ]
+
+                    # 合并变量: 场景变量 + PlanItem 覆盖
+                    merged_vars = dict(scenario.variables or {})
+                    if item.override_variables:
+                        merged_vars.update(item.override_variables)
+
+                    scenarios_data.append({
+                        "id": str(scenario.id),
+                        "name": scenario.name,
+                        "steps": steps_data,
+                        "variables": merged_vars,
+                        "data_table": scenario.data_table,
+                        "setup_hooks": scenario.setup_hooks,
+                        "teardown_hooks": scenario.teardown_hooks,
+                        "continue_on_failure": scenario.continue_on_failure,
+                        "order_index": item.order_index
+                    })
+
+                elif item.item_type == "single_api":
+                    asset_result = await session.execute(
+                        select(ApiAsset).where(ApiAsset.id == item.item_id)
+                    )
+                    asset = asset_result.scalar_one_or_none()
+                    if not asset:
+                        await log_callback("warning", f"接口资产 {item.item_id} 不存在, 跳过")
+                        continue
+
+                    # 将单接口包装为一个单步骤的场景
+                    step_cfg = dict(asset.config) if asset.config else {}
+                    if "verify_ssl" not in step_cfg:
+                        step_cfg["verify_ssl"] = False  # 计划执行时，接口资产默认不校验 SSL，提高兼容性
+
+                    protocol = asset.protocol_type.value if hasattr(asset.protocol_type, 'value') else asset.protocol_type
+                    if protocol == "mqtt":
+                        # 识别具体的 MQTT 动作类型
+                        has_pub = bool(step_cfg.get("pub_topic") or step_cfg.get("topic"))
+                        has_sub = bool(step_cfg.get("sub_topic"))
+                        if has_pub and has_sub:
+                            mqtt_action = "mqtt_pub_sub"
+                        elif has_sub:
+                            mqtt_action = "mqtt_wait"  # 接口测试/调试等待接收
+                        else:
+                            mqtt_action = "mqtt_publish"
+                        
+                        step_type = mqtt_action
+                        step_cfg["type"] = mqtt_action
+                        # 兼容 topic -> pub_topic / payload -> pub_payload 等字段映射
+                        if mqtt_action == "mqtt_publish":
+                            if "topic" not in step_cfg and "pub_topic" in step_cfg:
+                                step_cfg["topic"] = step_cfg["pub_topic"]
+                            if "payload" not in step_cfg and "pub_payload" in step_cfg:
+                                step_cfg["payload"] = step_cfg["pub_payload"]
+                            if "qos" not in step_cfg and "pub_qos" in step_cfg:
+                                step_cfg["qos"] = step_cfg["pub_qos"]
+                            if "retain" not in step_cfg and "pub_retain" in step_cfg:
+                                step_cfg["retain"] = step_cfg["pub_retain"]
+                        elif mqtt_action == "mqtt_wait":
+                            if "topic" not in step_cfg and "sub_topic" in step_cfg:
+                                step_cfg["topic"] = step_cfg["sub_topic"]
+                            if "qos" not in step_cfg and "sub_qos" in step_cfg:
+                                step_cfg["qos"] = step_cfg["sub_qos"]
+                    else:
+                        step_type = protocol
+
+                    # 提取脚本、断言、提取器 (接口资产的数据可能在 config 中)
+                    pre_script = step_cfg.get("pre_script")
+                    post_script = step_cfg.get("post_script")
+                    assertions = step_cfg.get("assertions", [])
+                    extractors = step_cfg.get("extractors", [])
+
+                    proto_display = {
+                        "http": "HTTP",
+                        "mqtt": "MQTT",
+                        "websocket": "WebSocket"
+                    }.get(protocol, protocol.upper())
+
+                    scenarios_data.append({
+                        "id": f"api-{asset.id}",
+                        "name": f"[接口: {proto_display}] {asset.name}",
+                        "steps": [{
+                            "id": f"api-{asset.id}",
+                            "name": asset.name,
+                            "step_type": step_type,
+                            "step_config": step_cfg,
+                            "is_enabled": True,
+                            "pre_script": pre_script,
+                            "post_script": post_script,
+                            "assertions": assertions,
+                            "extractors": extractors,
+                            "timeout_seconds": step_cfg.get("timeout", 60)
+                        }],
+                        "variables": item.override_variables or {},
+                        "data_table": [],
+                        "setup_hooks": [],
+                        "teardown_hooks": [],
+                        "order_index": item.order_index
+                    })
+
+            await log_callback("info", f"加载计划 [{plan.name}], 共 {len(scenarios_data)} 个场景")
+
+            # 4. 调用引擎执行 (传入回调)
+            engine = ExecutionEngine()
+            exec_result = await engine.execute(
+                execution_id=execution_id,
+                scenarios=scenarios_data,
+                global_vars=variables,
+                on_status_change=engine_status_callback
+            )
+
+            # 5. 更新顶层执行记录汇总
+            report_data = engine.generate_report_data(exec_result)
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == execution_id)
+                .values(
+                    status=exec_result.status.value,
+                    finished_at=datetime.now(timezone.utc),
+                    duration_ms=exec_result.duration_ms,
+                    total_steps=report_data["summary"]["total_steps"],
+                    passed_steps=report_data["summary"]["passed_steps"],
+                    failed_steps=report_data["summary"]["failed_steps"],
+                    total_scenarios=report_data["summary"]["total_scenarios"],
+                    passed_scenarios=report_data["summary"]["passed_scenarios"],
+                    failed_scenarios=report_data["summary"]["failed_scenarios"],
+                    avg_iteration_duration_ms=report_data["summary"]["avg_iteration_duration_ms"],
+                    report_data=report_data
+                )
+            )
+            await session.commit()
+
+            # 6. 广播完成消息
+            await manager.broadcast(execution_id, LogMessage(
+                type="complete",
+                data=report_data["summary"],
+                timestamp=datetime.utcnow().isoformat(),
+            ))
+
+    except Exception as e:
+        error_msg = f"计划执行异常: {str(e)}"
+        await log_callback("error", error_msg)
+        await status_callback("error")
+        
+        async with async_session_factory() as session:
+            await session.execute(
+                update(TestExecution)
+                .where(TestExecution.id == execution_id)
+                .values(status="error", error_message=error_msg, finished_at=datetime.now(timezone.utc))
+            )
+            await session.commit()
+@router.get("/{execution_id}/scenarios")
+async def get_execution_scenarios(
+    execution_id: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """获取执行记录的场景列表 (第 2 级下钻)"""
+    from sqlalchemy import select
+    from app.models.execution_details import ScenarioExecution
+    from app.models.test_scenario import TestScenario
+
+    result = await db.execute(
+        select(ScenarioExecution)
+        .where(ScenarioExecution.execution_id == execution_id)
+        .order_by(ScenarioExecution.created_at.asc())
+    )
+    scenarios = result.scalars().all()
+
+    return [
+        {
+            "id": str(s.id),
+            "scenario_id": str(s.scenario_id),
+            "scenario_name": s.scenario_name or str(s.scenario_id),
+            "status": s.status,
+            "duration_ms": s.duration_ms,
+            "iteration_count": s.iteration_count,
+            "error_message": s.error_message,
+            "created_at": s.created_at,
+            "is_single_api": str(s.scenario_name).startswith("[接口]") or s.scenario_id is None
+        }
+        for s in scenarios
+    ]
+
+
+@router.get("/{execution_id}/scenarios/{scenario_exec_id}/iterations")
+async def get_scenario_iterations(
+    execution_id: str,
+    scenario_exec_id: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """获取场景执行的迭代列表 (第 3 级下钻 — DDT 核心)"""
+    from sqlalchemy import select
+    from app.models.execution_details import IterationExecution
+
+    result = await db.execute(
+        select(IterationExecution)
+        .where(IterationExecution.scenario_execution_id == scenario_exec_id)
+        .order_by(IterationExecution.iteration_index.asc(), IterationExecution.created_at.asc())
+    )
+    iterations = result.scalars().all()
+    return [
+        {
+            "id": str(i.id),
+            "iteration_index": i.iteration_index,
+            "data_row": i.data_row,
+            "status": i.status.value if hasattr(i.status, 'value') else i.status,
+            "duration_ms": i.duration_ms,
+            "error_message": i.error_message,
+        }
+        for i in iterations
+    ]
+
+
+@router.get("/{execution_id}/iterations/{iteration_exec_id}/steps")
+async def get_iteration_steps(
+    execution_id: str,
+    iteration_exec_id: str,
+    db: AsyncSession = Depends(get_async_session),
+):
+    """获取迭代执行的步骤列表 (第 4 级下钻)"""
+    from sqlalchemy import select
+    from app.models.execution_details import StepExecution
+
+    result = await db.execute(
+        select(StepExecution)
+        .where(StepExecution.iteration_execution_id == iteration_exec_id)
+        .order_by(StepExecution.created_at.asc())
+    )
+    steps = result.scalars().all()
+    return [
+        {
+            "id": str(s.id),
+            "step_id": str(s.step_id) if s.step_id else None,
+            "step_name": s.step_name,
+            "step_type": s.step_type,
+            "status": s.status.value if hasattr(s.status, 'value') else s.status,
+            "duration_ms": s.duration_ms,
+            "request_data": s.request_data,
+            "response_data": s.response_data,
+            "extracted_vars": s.extracted_vars,
+            "assertions_result": s.assertions_result,
+            "error_message": s.error_message,
+        }
+        for s in steps
+    ]
+

@@ -1,0 +1,784 @@
+<script setup lang="ts">
+/**
+ * 主布局组件
+ * 
+ * 包含侧边栏菜单（6大功能模块）、顶部导航和内容区域
+ */
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  DashboardOutlined,
+  FileTextOutlined,
+  RobotOutlined,
+  SettingOutlined,
+  UserOutlined,
+  TeamOutlined,
+  LogoutOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
+  ApiOutlined,
+  DesktopOutlined,
+  ThunderboltOutlined,
+  AuditOutlined,
+  ToolOutlined,
+  FolderOpenOutlined,
+  BugOutlined,
+  ClockCircleOutlined,
+  PlayCircleOutlined,
+  ExperimentOutlined,
+  BlockOutlined,
+  GlobalOutlined,
+  BellOutlined,
+  CodeOutlined,
+  DatabaseOutlined,
+  AppstoreOutlined,
+  FormOutlined,
+  HistoryOutlined,
+  OrderedListOutlined,
+  UnorderedListOutlined,
+  BarChartOutlined,
+  DiffOutlined,
+} from '@ant-design/icons-vue'
+
+const route = useRoute()
+const router = useRouter()
+
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
+
+// 侧边栏折叠状态持久化
+const SIDER_COLLAPSED_KEY = 'v_main_sider_collapsed'
+const storedCollapsed = localStorage.getItem(SIDER_COLLAPSED_KEY)
+const collapsed = ref(storedCollapsed === 'true')
+
+// 监听状态变化并保存
+watch(collapsed, (val) => {
+  localStorage.setItem(SIDER_COLLAPSED_KEY, String(val))
+})
+
+// 记录展开的子菜单 (仅在非折叠状态下生效)
+const SIDER_OPEN_KEYS_KEY = 'v_main_sider_open_keys'
+const getStoredOpenKeys = () => {
+  const stored = localStorage.getItem(SIDER_OPEN_KEYS_KEY)
+  try {
+    return stored ? JSON.parse(stored) : null
+  } catch {
+    return null
+  }
+}
+
+// 默认展开所有或根据路由计算
+const defaultOpenKeys = ['management', 'defects', 'ai', 'cases', 'api-test', 'ui-test', 'tools', 'settings']
+const savedOpenKeys = ref<string[]>(getStoredOpenKeys() || defaultOpenKeys)
+const openKeys = ref<string[]>([])
+
+// 根据当前路由规律自动找出需要展开的 Key
+function getOpenKeyFromRoute() {
+  const path = route.path
+  if (path.startsWith('/management')) return 'management'
+  if (path.startsWith('/defects')) return 'defects'
+  if (path.startsWith('/ai')) return 'ai'
+  if (path.startsWith('/cases')) return 'cases'
+  if (path.startsWith('/api-test')) return 'api-test'
+  if (path.startsWith('/ui-test')) return 'ui-test'
+  if (path.startsWith('/tools')) return 'tools'
+  if (path.startsWith('/settings') || path.startsWith('/sys')) return 'settings'
+  return ''
+}
+
+// 初始化逻辑
+if (!collapsed.value) {
+  // 如果本地有存过偏好用本地的，否则按路由自动计算
+  const stored = getStoredOpenKeys()
+  if (stored) {
+    openKeys.value = stored
+  } else {
+    const activeKey = getOpenKeyFromRoute()
+    openKeys.value = activeKey ? [activeKey] : []
+  }
+}
+
+// 监听 openKeys 变化并实时保存用户偏好 (仅在展开模式下保存有效操作)
+watch(openKeys, (newKeys) => {
+  if (!collapsed.value && newKeys.length > 0) {
+    localStorage.setItem(SIDER_OPEN_KEYS_KEY, JSON.stringify(newKeys))
+    savedOpenKeys.value = [...newKeys]
+  }
+}, { deep: true })
+
+// 监听折叠状态，动态切换 openKeys 以防浮窗闪烁
+watch(collapsed, (isCollapsed) => {
+  if (isCollapsed) {
+    // 折叠时备份当前真实状态并清空，防止 Ant Design 弹出浮窗
+    savedOpenKeys.value = [...openKeys.value]
+    openKeys.value = []
+  } else {
+    // 展开时：优先恢复备份的状态，如果备份为空则重新计算
+    if (savedOpenKeys.value.length > 0) {
+      openKeys.value = [...savedOpenKeys.value]
+    } else {
+      const activeKey = getOpenKeyFromRoute()
+      openKeys.value = activeKey ? [activeKey] : []
+    }
+  }
+})
+
+// 当前选中的菜单
+const selectedKeys = computed(() => {
+  const path = route.path
+  if (path === '/dashboard') return ['dashboard']
+  // AI 测试用例生成
+  if (path === '/ai/documents') return ['ai-documents']
+  if (path === '/ai/generate') return ['ai-generate']
+  if (path.startsWith('/ai/records')) return ['ai-records']
+  if (path === '/ai/review') return ['ai-review']
+  if (path === '/ai/review-records') return ['ai-review-records']
+  // 测试用例库
+  if (path === '/cases/list') return ['case-list']
+  if (path === '/cases/suites') return ['test-suites']
+  if (path === '/cases/executions') return ['case-executions']
+  // 接口测试
+  if (path === '/api-test/projects') return ['api-projects']
+  if (path === '/api-test/debug') return ['api-debug']
+  if (path.startsWith('/api-test/scenarios')) return ['api-scenarios']
+  if (path === '/api-test/plans') return ['api-plans']
+  if (path === '/api-test/executions') return ['api-executions']
+  if (path === '/api-test/environments') return ['api-environments']
+  if (path === '/api-test/schedules') return ['api-schedules']
+  if (path === '/api-test/documents') return ['api-documents']
+  if (path === '/api-test/generate') return ['api-generate']
+  if (path === '/api-test/generation-records') return ['api-generation-records']
+  if (path === '/api-test/settings') return ['api-test-settings']
+  if (path === '/api-test/specialized-test') return ['specialized-test']
+  // UI 自动化
+  if (path === '/ui-test/ai-automation') return ['ai-ui-automation']
+  if (path === '/ui-test/elements') return ['ui-elements']
+  if (path === '/ui-test/suites') return ['ui-suites']
+  if (path === '/ui-test/executions') return ['ui-executions']
+  if (path === '/ui-test/comparison') return ['ui-comparison']
+  if (path === '/ui-test/comparison-profiles') return ['ui-comparison-profiles']
+  // 其他工具
+  if (path === '/tools/scripts') return ['tools-scripts']
+  // 统一配置中心
+  if (path === '/settings/ai-models') return ['settings-ai']
+  if (path === '/settings/prompts') return ['settings-prompts']
+  if (path === '/settings/notifications') return ['settings-notifications']
+  // 项目管理
+  if (path === '/management/projects') return ['mgmt-projects']
+  if (path === '/management/versions') return ['mgmt-versions']
+  // 缺陷管理
+  if (path === '/defects' || path.startsWith('/defects/')) {
+    if (path === '/defects/metrics') return ['defect-metrics']
+    if (path === '/defects/config') return ['defect-config']
+    return ['defect-list']
+  }
+  return ['dashboard']
+})
+
+// 菜单点击处理
+function handleMenuClick({ key }: { key: string }) {
+  const routes: Record<string, string> = {
+    'dashboard': '/dashboard',
+    // AI
+    'ai-documents': '/ai/documents',
+    'ai-generate': '/ai/generate',
+    'ai-records': '/ai/records',
+    'ai-review': '/ai/review',
+    'ai-review-records': '/ai/review-records',
+    // 用例库
+    'case-list': '/cases/list',
+    'test-suites': '/cases/suites',
+    'case-executions': '/cases/executions',
+    // 接口测试
+    'api-projects': '/api-test/projects',
+    'api-debug': '/api-test/debug',
+    'api-scenarios': '/api-test/scenarios',
+    'api-plans': '/api-test/plans',
+    'api-executions': '/api-test/executions',
+    'api-environments': '/api-test/environments',
+    'api-schedules': '/api-test/schedules',
+    'api-documents': '/api-test/documents',
+    'api-generate': '/api-test/generate',
+    'api-generation-records': '/api-test/generation-records',
+    'api-test-settings': '/api-test/settings',
+    // 专项测试
+    'specialized-test': '/api-test/specialized-test',
+    // UI 自动化
+    'ai-ui-automation': '/ui-test/ai-automation',
+    'ui-elements': '/ui-test/elements',
+    'ui-suites': '/ui-test/suites',
+    'ui-executions': '/ui-test/executions',
+    'ui-comparison': '/ui-test/comparison',
+    'ui-comparison-profiles': '/ui-test/comparison-profiles',
+    // 工具
+    'tools-scripts': '/tools/scripts',
+    // 配置
+    'settings-ai': '/settings/ai-models',
+    'settings-prompts': '/settings/prompts',
+    'settings-notifications': '/settings/notifications',
+    // 项目管理
+    'mgmt-projects': '/management/projects',
+    'mgmt-versions': '/management/versions',
+    // 系统管理
+    'settings-users': '/sys/users',
+    'settings-groups': '/sys/groups',
+    // 缺陷管理
+    'defect-list': '/defects',
+    'defect-metrics': '/defects/metrics',
+    'defect-config': '/defects/config',
+  }
+  
+  if (routes[key]) {
+    router.push(routes[key])
+  }
+}
+
+import { message } from 'ant-design-vue'
+import { userApi } from '@/api'
+import { useNotificationStore } from '@/stores/notification'
+import NotificationBell from '@/components/NotificationBell.vue'
+import NotificationToast from '@/components/NotificationToast.vue'
+
+const notifStore = useNotificationStore()
+
+onMounted(() => {
+  if (userStore.isLoggedIn) notifStore.init()
+})
+onUnmounted(() => notifStore.stopPolling())
+
+// 退出登录
+function handleLogout() {
+  userStore.logout()
+  router.push('/login')
+}
+
+// 修改密码逻辑
+const pwdModalVisible = ref(false)
+const pwdLoading = ref(false)
+const pwdFormRef = ref()
+const pwdForm = ref({
+  old_password: '',
+  new_password: '',
+  confirm_password: ''
+})
+
+const validateConfirmPwd = async (_rule: any, value: string) => {
+  if (value && value !== pwdForm.value.new_password) {
+    throw new Error('两次输入的新密码不一致')
+  }
+}
+
+const handleCancelPwd = () => {
+  pwdFormRef.value?.resetFields()
+  pwdModalVisible.value = false
+}
+
+const handleUpdatePwd = async () => {
+  try {
+    await pwdFormRef.value.validate()
+    pwdLoading.value = true
+    await userApi.updatePassword({
+      old_password: pwdForm.value.old_password,
+      new_password: pwdForm.value.new_password
+    })
+    message.success('密码修改成功，请重新登录')
+    pwdModalVisible.value = false
+    // 强制重新登录
+    setTimeout(() => {
+      handleLogout()
+    }, 1000)
+  } catch (e: any) {
+    if (e.errorFields) return // 表单校验失败
+    // 接口报错拦截器已处理显示
+  } finally {
+    pwdLoading.value = false
+  }
+}
+</script>
+
+<template>
+  <a-layout class="main-layout">
+    <!-- 侧边栏 -->
+    <a-layout-sider
+      v-model:collapsed="collapsed"
+      :trigger="null"
+      collapsible
+      :width="240"
+      :collapsed-width="80"
+      class="sider"
+    >
+      <!-- Logo -->
+      <div class="logo">
+        <div class="logo-icon">
+          <BugOutlined />
+        </div>
+        <span v-if="!collapsed" class="logo-text">AI-TestOps</span>
+      </div>
+      
+      <!-- 菜单 -->
+      <a-menu
+        mode="inline"
+        theme="dark"
+        v-model:openKeys="openKeys"
+        :selected-keys="selectedKeys"
+        @click="handleMenuClick"
+        class="menu"
+      >
+        <!-- 仪表盘 -->
+        <a-menu-item key="dashboard" v-if="userStore.hasPermission('dashboard:view')">
+          <DashboardOutlined />
+          <span>仪表盘</span>
+        </a-menu-item>
+        
+        <!-- 项目管理模块 -->
+        <a-sub-menu key="management" v-if="userStore.hasPermission('mgmt:project:view') || userStore.hasPermission('mgmt:version:view')">
+          <template #icon><AppstoreOutlined /></template>
+          <template #title>项目管理</template>
+          <a-menu-item key="mgmt-projects" v-if="userStore.hasPermission('mgmt:project:view')">
+            <AppstoreOutlined />
+            <span>项目管理</span>
+          </a-menu-item>
+          <a-menu-item key="mgmt-versions" v-if="userStore.hasPermission('mgmt:version:view')">
+            <BlockOutlined />
+            <span>版本管理</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <!-- 缺陷管理 -->
+        <a-sub-menu key="defects" v-if="userStore.hasPermission('defect:list:view') || userStore.hasPermission('defect:metrics:view') || userStore.hasPermission('defect:config:view')">
+          <template #icon><BugOutlined /></template>
+          <template #title>缺陷管理</template>
+          <a-menu-item key="defect-list" v-if="userStore.hasPermission('defect:list:view')">
+            <UnorderedListOutlined />
+            <span>缺陷列表</span>
+          </a-menu-item>
+          <a-menu-item key="defect-metrics" v-if="userStore.hasPermission('defect:metrics:view')">
+            <BarChartOutlined />
+            <span>度量报告</span>
+          </a-menu-item>
+          <a-menu-item key="defect-config" v-if="userStore.hasPermission('defect:config:view')">
+            <SettingOutlined />
+            <span>缺陷配置</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <a-sub-menu key="ai" v-if="userStore.hasPermission('ai:docs:view') || userStore.hasPermission('ai:generate:view') || userStore.hasPermission('ai:records:view') || userStore.hasPermission('ai:review:view')">
+          <template #icon><RobotOutlined /></template>
+          <template #title>AI测试用例生成</template>
+          <a-menu-item key="ai-documents" v-if="userStore.hasPermission('ai:docs:view')">
+            <FolderOpenOutlined />
+            <span>文档管理</span>
+          </a-menu-item>
+          <a-menu-item key="ai-generate" v-if="userStore.hasPermission('ai:generate:view')">
+            <ThunderboltOutlined />
+            <span>用例生成</span>
+          </a-menu-item>
+          <a-menu-item key="ai-records" v-if="userStore.hasPermission('ai:records:view')">
+            <HistoryOutlined />
+            <span>生成记录</span>
+          </a-menu-item>
+          <a-menu-item key="ai-review" v-if="userStore.hasPermission('ai:review:view')">
+            <AuditOutlined />
+            <span>用例评审</span>
+          </a-menu-item>
+          <a-menu-item key="ai-review-records" v-if="userStore.hasPermission('ai:review_records:view')">
+            <HistoryOutlined />
+            <span>评审记录</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <!-- 2. 测试用例库 -->
+        <a-sub-menu key="cases" v-if="userStore.hasPermission('case:list:view') || userStore.hasPermission('case:suite:view') || userStore.hasPermission('case:execution:view')">
+          <template #icon><DatabaseOutlined /></template>
+          <template #title>测试用例库</template>
+          <a-menu-item key="case-list" v-if="userStore.hasPermission('case:list:view')">
+            <DatabaseOutlined />
+            <span>用例管理</span>
+          </a-menu-item>
+          <a-menu-item key="test-suites" v-if="userStore.hasPermission('case:suite:view')">
+            <BlockOutlined />
+            <span>测试套件</span>
+          </a-menu-item>
+          <a-menu-item key="case-executions" v-if="userStore.hasPermission('case:execution:view')">
+             <PlayCircleOutlined />
+            <span>执行结果</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <!-- 3. 接口测试 -->
+        <a-sub-menu key="api-test" v-if="userStore.hasPermission('api:asset:view') || userStore.hasPermission('api:scenario:view') || userStore.hasPermission('api:plan:view') || userStore.hasPermission('api:env:view') || userStore.hasPermission('api:schedule:view') || userStore.hasPermission('api:execution:view') || userStore.hasPermission('specialized:test:view')">
+          <template #icon><ApiOutlined /></template>
+          <template #title>接口测试</template>
+          <a-menu-item key="api-projects" v-if="userStore.hasPermission('api:asset:view')">
+            <AppstoreOutlined />
+            <span>接口资产</span>
+          </a-menu-item>
+          <a-menu-item key="api-debug" v-if="userStore.hasPermission('api:debug:view')">
+            <BugOutlined />
+            <span>接口调试</span>
+          </a-menu-item>
+          <a-menu-item key="api-scenarios" v-if="userStore.hasPermission('api:scenario:view')">
+            <BlockOutlined />
+            <span>测试场景</span>
+          </a-menu-item>
+          <a-menu-item key="api-plans" v-if="userStore.hasPermission('api:plan:view')">
+            <OrderedListOutlined />
+            <span>测试计划</span>
+          </a-menu-item>
+          <a-menu-item key="api-environments" v-if="userStore.hasPermission('api:env:view')">
+            <GlobalOutlined />
+            <span>环境变量</span>
+          </a-menu-item>
+          <a-menu-item key="api-schedules" v-if="userStore.hasPermission('api:schedule:view')">
+            <ClockCircleOutlined />
+            <span>定时任务</span>
+          </a-menu-item>
+          <a-menu-item key="api-executions" v-if="userStore.hasPermission('api:execution:view')">
+            <PlayCircleOutlined />
+            <span>执行记录</span>
+          </a-menu-item>
+          <a-menu-item key="api-documents" v-if="userStore.hasPermission('api:asset:view')">
+            <FileTextOutlined />
+            <span>接口文档管理</span>
+          </a-menu-item>
+          <a-menu-item key="api-generate" v-if="userStore.hasPermission('api:asset:view')">
+            <RobotOutlined />
+            <span>AI用例生成</span>
+          </a-menu-item>
+          <a-menu-item key="api-generation-records" v-if="userStore.hasPermission('api:asset:view')">
+            <HistoryOutlined />
+            <span>AI生成记录</span>
+          </a-menu-item>
+          <a-menu-item key="api-test-settings" v-if="userStore.hasPermission('api:asset:view')">
+            <SettingOutlined />
+            <span>接口测试配置</span>
+          </a-menu-item>
+          <a-menu-item key="specialized-test" v-if="userStore.hasPermission('specialized:test:view')">
+            <ThunderboltOutlined />
+            <span>专项测试</span>
+          </a-menu-item>
+        </a-sub-menu>
+
+        <!-- 4. UI 自动化测试 -->
+        <a-sub-menu key="ui-test" v-if="userStore.hasPermission('ui:ai:view') || userStore.hasPermission('ui:element:view') || userStore.hasPermission('ui:suite:view') || userStore.hasPermission('ui:execution:view') || userStore.hasPermission('ui:comparison:view') || userStore.hasPermission('ui:comparison:profile:manage')">
+          <template #icon><DesktopOutlined /></template>
+          <template #title>UI自动化测试</template>
+          <a-menu-item key="ai-ui-automation" v-if="userStore.hasPermission('ui:ai:view')">
+            <ThunderboltOutlined />
+            <span>AI 自动化</span>
+          </a-menu-item>
+          <a-menu-item key="ui-elements" v-if="userStore.hasPermission('ui:element:view')">
+            <FormOutlined />
+            <span>元素管理</span>
+          </a-menu-item>
+          <a-menu-item key="ui-suites" v-if="userStore.hasPermission('ui:suite:view')">
+            <ExperimentOutlined />
+            <span>测试套件</span>
+          </a-menu-item>
+          <a-menu-item key="ui-executions" v-if="userStore.hasPermission('ui:execution:view')">
+            <PlayCircleOutlined />
+            <span>执行记录</span>
+          </a-menu-item>
+          <a-menu-item key="ui-comparison" v-if="userStore.hasPermission('ui:comparison:view')">
+            <DiffOutlined />
+            <span>UI 比对测试</span>
+          </a-menu-item>
+          <a-menu-item key="ui-comparison-profiles" v-if="userStore.hasPermission('ui:comparison:profile:manage')">
+            <SettingOutlined />
+            <span>比对容差规则</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <!-- 5. 其他工具 -->
+        <a-sub-menu key="tools" v-if="userStore.hasPermission('tools:script:view')">
+          <template #icon><ToolOutlined /></template>
+          <template #title>其他工具</template>
+          <a-menu-item key="tools-scripts" v-if="userStore.hasPermission('tools:script:view')">
+            <CodeOutlined />
+            <span>扩展脚本</span>
+          </a-menu-item>
+        </a-sub-menu>
+        
+        <!-- 6. 统一配置中心 -->
+        <a-sub-menu key="settings" v-if="userStore.hasPermission('config:ai:view') || userStore.hasPermission('config:prompt:view') || userStore.hasPermission('config:notify:view') || userStore.hasPermission('sys:user:view') || userStore.hasPermission('sys:group:view')">
+          <template #icon><SettingOutlined /></template>
+          <template #title>统一配置中心</template>
+          <a-menu-item key="settings-ai" v-if="userStore.hasPermission('config:ai:view')">
+            <RobotOutlined />
+            <span>AI模型配置</span>
+          </a-menu-item>
+          <a-menu-item key="settings-prompts" v-if="userStore.hasPermission('config:prompt:view')">
+            <FileTextOutlined />
+            <span>提示词管理</span>
+          </a-menu-item>
+          <a-menu-item key="settings-notifications" v-if="userStore.hasPermission('config:notify:view')">
+            <BellOutlined />
+            <span>通知管理</span>
+          </a-menu-item>
+          <a-menu-item key="settings-users" v-if="userStore.hasPermission('sys:user:view')">
+            <UserOutlined />
+            <span>团队成员</span>
+          </a-menu-item>
+          <a-menu-item key="settings-groups" v-if="userStore.hasPermission('sys:group:view')">
+            <TeamOutlined />
+            <span>职能团队</span>
+          </a-menu-item>
+        </a-sub-menu>
+      </a-menu>
+    </a-layout-sider>
+    
+    <!-- 右侧内容区 -->
+    <a-layout>
+      <!-- 顶部导航 -->
+      <a-layout-header class="header">
+        <div class="header-left">
+          <!-- 折叠按钮 -->
+          <a-button type="text" @click="collapsed = !collapsed" class="collapse-btn">
+            <MenuUnfoldOutlined v-if="collapsed" />
+            <MenuFoldOutlined v-else />
+          </a-button>
+          
+          <!-- 面包屑 -->
+          <a-breadcrumb class="breadcrumb">
+            <a-breadcrumb-item>
+              <router-link to="/">首页</router-link>
+            </a-breadcrumb-item>
+            <a-breadcrumb-item v-if="route.meta.title">
+              {{ route.meta.title }}
+            </a-breadcrumb-item>
+          </a-breadcrumb>
+        </div>
+        
+        <div class="header-right">
+          <!-- 站内通知铃铛 -->
+          <NotificationBell />
+          <!-- 用户菜单 -->
+          <a-dropdown>
+            <a-button type="text" class="user-btn">
+              <a-avatar :size="28" class="user-avatar">
+                <template #icon><UserOutlined /></template>
+              </a-avatar>
+              <span class="username">{{ userStore.userInfo?.username || 'User' }}</span>
+            </a-button>
+            <template #overlay>
+              <a-menu>
+                <a-menu-item key="profile">
+                  <UserOutlined />
+                  <span style="margin-left: 8px">个人中心</span>
+                </a-menu-item>
+                <a-menu-item key="password" @click="pwdModalVisible = true">
+                  <SettingOutlined />
+                  <span style="margin-left: 8px">修改密码</span>
+                </a-menu-item>
+                <a-menu-divider />
+                <a-menu-item key="logout" @click="handleLogout">
+                  <LogoutOutlined />
+                  <span style="margin-left: 8px">退出登录</span>
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+        </div>
+      </a-layout-header>
+
+      <!-- 全局 Toast 弹窗 -->
+      <NotificationToast />
+      
+      <!-- 修改密码弹窗 -->
+      <a-modal
+        v-model:open="pwdModalVisible"
+        title="修改登录密码"
+        @ok="handleUpdatePwd"
+        :confirm-loading="pwdLoading"
+        @cancel="handleCancelPwd"
+      >
+        <a-form :model="pwdForm" layout="vertical" ref="pwdFormRef">
+          <a-form-item 
+            label="原密码" 
+            name="old_password" 
+            :rules="[{ required: true, message: '请输入原密码' }]"
+          >
+            <a-input-password v-model:value="pwdForm.old_password" placeholder="请输入当前使用的密码" />
+          </a-form-item>
+          <a-form-item 
+            label="新密码" 
+            name="new_password" 
+            :rules="[
+              { required: true, message: '请输入新密码' },
+              { min: 6, message: '密码长度至少为 6 位' }
+            ]"
+          >
+            <a-input-password v-model:value="pwdForm.new_password" placeholder="请输入新密码" />
+          </a-form-item>
+          <a-form-item 
+            label="确认新密码" 
+            name="confirm_password" 
+            :rules="[
+              { required: true, message: '请再次输入新密码' },
+              { validator: validateConfirmPwd, trigger: 'change' }
+            ]"
+          >
+            <a-input-password v-model:value="pwdForm.confirm_password" placeholder="请再次输入新密码" />
+          </a-form-item>
+        </a-form>
+      </a-modal>
+      
+      <!-- 主内容区 -->
+      <a-layout-content class="content">
+        <router-view v-slot="{ Component }">
+          <transition name="fade" mode="out-in">
+            <component :is="Component" :key="route.path" />
+          </transition>
+        </router-view>
+      </a-layout-content>
+    </a-layout>
+  </a-layout>
+</template>
+
+<style lang="less" scoped>
+.main-layout {
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+.sider {
+  position: relative;
+  overflow: hidden;
+  box-shadow: 2px 0 8px rgba(0, 0, 0, 0.3);
+  
+  .logo {
+    height: 64px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background: linear-gradient(135deg, rgba(24, 144, 255, 0.08), transparent);
+    
+    .logo-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #1890ff, #722ed1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 20px;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    
+    .logo-text {
+      margin-left: 12px;
+      font-size: 17px;
+      font-weight: 700;
+      color: #fff;
+      white-space: nowrap;
+      letter-spacing: 0.5px;
+      background: linear-gradient(135deg, #fff, rgba(255,255,255,0.7));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+  }
+  
+  .menu {
+    height: calc(100vh - 64px);
+    overflow-y: auto;
+    border-right: none;
+    padding-top: 4px;
+    
+    &::-webkit-scrollbar {
+      width: 4px;
+    }
+    
+    &::-webkit-scrollbar-thumb {
+      background: #404040;
+      border-radius: 2px;
+    }
+  }
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 24px;
+  height: 64px;
+  backdrop-filter: blur(8px);
+  flex-shrink: 0;
+  
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  
+  .collapse-btn {
+    font-size: 18px;
+    color: rgba(255, 255, 255, 0.65);
+    transition: color 0.3s;
+    
+    &:hover {
+      color: #1890ff;
+    }
+  }
+  
+  .breadcrumb {
+    margin: 0;
+  }
+  
+  .user-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 20px;
+    transition: all 0.3s;
+    
+    &:hover {
+      background: rgba(255, 255, 255, 0.06);
+    }
+    
+    .user-avatar {
+      background: linear-gradient(135deg, #1890ff, #722ed1);
+    }
+    
+    .username {
+      color: rgba(255, 255, 255, 0.85);
+      font-weight: 500;
+    }
+  }
+}
+
+.content {
+  flex: 1;
+  min-height: 0;
+  margin: 16px;
+  padding: 24px;
+  background: #1f1f1f;
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+// 页面切换动画
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+</style>

@@ -1,0 +1,23 @@
+# 统一仓库里所有文本文件的行尾为 LF,避免 Windows 编辑器/挂载盘产生的 CRLF
+# 和仓库里的 LF 版本打架,导致 git status/diff 把整个文件误判成"已修改"。
+# text=auto 让 git 按内容自动识别文本/二进制,不会强行转换真正的二进制文件。
+* text=auto eol=lf
+
+# Ensure shell scripts always use LF line endings
+*.sh text eol=lf
+
+# 真正的二进制资源,禁止 git 做任何行尾/内容转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pdf binary
+*.crt binary
+*.pem binary
+*.key binary
+*.zip binary

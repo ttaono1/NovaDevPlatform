@@ -1,0 +1,28 @@
+# IDE & Tools
+.codesight/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+backend/venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.node.tsbuildinfo
+*.tsbuildinfo
+
+# Application Storage & Logs
+backend/storage/
+backend/backend_output.log
+*.log
+
+# Temporary / Draft files
+tpm/

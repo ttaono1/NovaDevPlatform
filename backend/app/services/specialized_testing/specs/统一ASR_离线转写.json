@@ -1,0 +1,134 @@
+{
+  "name": "统一 ASR 离线转写（联网直传）",
+  "method": "POST",
+  "path": "/api/v1/ai_forward/offline_asr/transcribe-await",
+  "module": "AI服务-ASR",
+  "e2ee": true,
+  "summary": "统一 ASR 入口 — 异步提交+同步等待，按 Qwen3 统一 Schema 归一化输出。联网链路：客户端本地音频文件直传（multipart）或传公网 audioUrl。",
+  "auth_required": true,
+  "headers": [
+    {
+      "name": "X-E2EE",
+      "type": "string",
+      "required": true,
+      "description": "值固定 v1；正式网关强制 E2EE 加密，见 utils/e2ee.py"
+    }
+  ],
+  "query_parameters": [],
+  "path_parameters": [],
+  "request_body": {
+    "content_type": "multipart/form-data 或 application/json（联网默认走 multipart 本地文件直传）",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "audio": {
+          "type": "string",
+          "format": "binary",
+          "description": "音频文件字节（multipart 本地直传，与 audioUrl 二选一，同时提供以 audio 优先）"
+        },
+        "audioUrl": {
+          "type": "string",
+          "description": "可公网访问的音频 URL（JSON 场景，与 audio 二选一）"
+        },
+        "audioFormat": {
+          "type": "string",
+          "description": "wav | mp3 | opus | ogg"
+        },
+        "audioOffsetMs": {
+          "type": "integer",
+          "description": "相对录音起点偏移（ms），= segment.startMs，默认 0"
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "多包续传会话 ID，首包起固定"
+        },
+        "isFinal": {
+          "type": "boolean",
+          "description": "pause / finish flush 为 true"
+        },
+        "chunkStartMs": {
+          "type": "integer",
+          "description": "= segment.startMs"
+        },
+        "chunkEndMs": {
+          "type": "integer",
+          "description": "= segment.endMs"
+        },
+        "recordingId": {
+          "type": "string",
+          "description": "业务录音 ID（segment.audioId），可选"
+        },
+        "requestId": {
+          "type": "string",
+          "description": "建议 = segment.segmentId，可选"
+        },
+        "id": {
+          "type": "string",
+          "description": "segment.segmentId，日志/追踪，可选"
+        },
+        "speakerCount": {
+          "type": "integer",
+          "description": "已知说话人数（暂不回传引擎），可选"
+        },
+        "vendorHint": {
+          "type": "string",
+          "description": "覆盖 Nacos 默认厂商：auto | bailian_funasr | volc_auc_turbo，可选"
+        }
+      },
+      "required": [
+        "audioFormat",
+        "sessionId",
+        "isFinal",
+        "chunkStartMs",
+        "chunkEndMs"
+      ]
+    }
+  },
+  "response_data_schema": {
+    "type": "object",
+    "description": "统一 Schema（不含 processedEndMs）",
+    "properties": {
+      "success": { "type": "boolean" },
+      "status": { "type": "string", "description": "如 FINISHED" },
+      "requestId": { "type": "string" },
+      "sessionId": { "type": "string" },
+      "language": { "type": "string" },
+      "durationMs": { "type": "integer" },
+      "fullText": { "type": "string", "description": "转写全文" },
+      "isSilent": { "type": "boolean" },
+      "utterances": {
+        "type": "array",
+        "description": "分句结果，含 text/startMs/endMs/speakerId/words[]"
+      },
+      "words": { "type": "array" },
+      "diarTurns": { "type": "array", "description": "说话人分离轮次" }
+    }
+  },
+  "response_example": {
+    "success": true,
+    "status": "FINISHED",
+    "requestId": "local-sess001-seg-0",
+    "sessionId": "local-sess001",
+    "language": "zh",
+    "durationMs": 8675,
+    "fullText": "试一下。测试一下测试一下。",
+    "isSilent": false,
+    "utterances": [
+      {
+        "text": "试一下。",
+        "startMs": 720,
+        "endMs": 1240,
+        "speakerId": "0"
+      }
+    ]
+  },
+  "business_rules": [
+    "联网链路：客户端本地音频文件直传（multipart/form-data 上传 audio 字节），或传公网 audioUrl（JSON）",
+    "正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），audioUrl 用 seal_request 加密",
+    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密",
+    "成功判定看业务字段：success:true 或 status:FINISHED 或响应含 fullText/utterances",
+    "必填：audioFormat/sessionId/isFinal/chunkStartMs/chunkEndMs，加上 audio 或 audioUrl 二选一",
+    "正式流程经业务服务器网关透传转发到 AI 服务；参考工程直连 IP:18003 仅为绕过网关的隔离单测，非生产路径"
+  ],
+  "notes": "响应为统一 Qwen3 Schema，不含 processedEndMs。改造前百炼专用契约见 fun-asr 接口（断网 OSS 补偿）。ASR 转写较慢，客户端超时建议 ≥600s。"
+}
