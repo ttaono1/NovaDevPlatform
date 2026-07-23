@@ -26,3 +26,10 @@ backend/backend_output.log
 
 # Temporary / Draft files
 tpm/
+
+# Environment Configurations
+.env
+.env.*
+!.env.example
+!.env.production.example
+

@@ -10,6 +10,8 @@ from app.core.database import get_async_session
 from app.models.project import Project
 from app.models.user import User
 from app.schemas.project import ProjectCreate, ProjectRead, ProjectUpdate
+from app.services.webtmux_client import webtmux_client
+from app.services.webtmux_sync import upsert_shadow_project
 
 router = APIRouter()
 
@@ -23,7 +25,16 @@ async def list_projects(
 ) -> list[ProjectRead]:
     """
     获取项目列表
+
+    webtmux_client 已配置时，先按 webtmux 当前的项目集合影子同步本地记录（见
+    app/services/webtmux_sync.py），保证接口测试搬进 ai-work-testing 后项目选择器
+    里看到的项目跟 webtmux 一致；未配置（独立部署场景）时这一步直接跳过，行为
+    跟改动前完全一样。本地原生项目（无 webtmux_project_id）不受影响，继续保留。
     """
+    if webtmux_client.enabled:
+        for item in await webtmux_client.list_projects():
+            await upsert_shadow_project(db, item)
+
     stmt = (
         select(Project)
         .options(
@@ -125,7 +136,19 @@ async def get_project(
 ) -> ProjectRead:
     """
     获取项目详情
+
+    project_id 命中一条本地 webtmux 影子记录时，webtmux_client 已配置的话顺带刷新一次
+    （见 list_projects 的同样处理）；project_id 是本地原生项目或 webtmux_client 未配置
+    时，这一步是无操作，直接走原有查询。
     """
+    if webtmux_client.enabled:
+        existing = await db.execute(select(Project).where(Project.id == project_id))
+        existing_project = existing.scalars().first()
+        if existing_project is not None and existing_project.webtmux_project_id:
+            info = await webtmux_client.get_project(existing_project.webtmux_project_id)
+            if info is not None:
+                await upsert_shadow_project(db, info)
+
     stmt = (
         select(Project)
         .options(

@@ -102,6 +102,30 @@ class Settings(BaseSettings):
                      "实际人人都知道的弱默认值，宁可明确报错也不要形同虚设的默认密钥"
     )
 
+    # ============== webtmux 对接配置（接口测试迁移进 ai-work-testing 后的双认证） ==============
+    # 接口测试页面搬进 ai-work-testing 后，浏览器带的是 webtmux 签发的 widget-token（不是本地
+    # JWT），这里的配置用于向 webtmux 主服务校验该 token、以及按需拉取 project/user 列表做
+    # "影子同步"（本地表不删，见 app/services/webtmux_sync.py）。留空则 widget-token 分支
+    # 直接跳过，退化为只认 JWT——不影响 AI-TestOps 自己独立部署时的登录鉴权。
+    webtmux_base_url: str = Field(
+        default="",
+        description="webtmux 主服务 base url，例如 http://127.0.0.1:8721（留空则不启用 widget-token 鉴权分支）"
+    )
+    webtmux_widget_secret: str = Field(
+        default="",
+        description="webtmux /api/widget/introspect 校验用的共享密钥，须跟 webtmux 主服务配置的一致"
+    )
+    webtmux_service_token: str = Field(
+        default="",
+        description="调 webtmux /api/projects、/api/users 等只读接口用的服务账号 Bearer token"
+    )
+    webtmux_client_id: str = Field(
+        default="testing",
+        description="传给 webtmux /api/widget/introspect 的 client_id——固定用 \"testing\"，"
+                     "跟 ai-work-testing 的 Go mainclient 用同一个值（接口测试本来就挂在测试"
+                     "管理模块下）；这个值在 Go 源码里也是硬编码字面量，不是需要另外分配的白名单值"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:
