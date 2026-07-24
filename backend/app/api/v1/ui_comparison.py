@@ -13,7 +13,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
@@ -788,11 +788,24 @@ async def _run_comparison_task_direct(execution_id: str, profile_id: str, scale_
             rules = profile.rules if profile else DEFAULT_PROFILES["standard"]
 
             scale = scale_value if (scale_mode == "manual" and scale_value) else 1.0
+            scale_y = None
             if scale_mode == "auto" and execution.comparison_mode == "visual":
                 import cv2
                 img = cv2.imread(execution.actual_screenshot_path)
                 if img is not None and frame.design_width:
                     scale = img.shape[1] / frame.design_width
+                    # P0-1: 之前 Y 轴换算一直复用宽度算出来的 scale，如果用户截图跟设计稿
+                    # 画板宽高比对不上（手动截图很常见），Y 轴坐标会系统性跑偏。这里单独
+                    # 按高度算一份 scale_y，两者差异较大时打日志方便定位，不阻断执行。
+                    if frame.design_height:
+                        scale_y = img.shape[0] / frame.design_height
+                        if scale_y and abs(scale_y - scale) / scale > 0.05:
+                            logger.warning(
+                                "截图与设计稿画板宽高比不匹配 (execution_id=%s name=%s): "
+                                "scale_x=%.4f scale_y=%.4f 相差%.1f%%，Y轴坐标可能存在系统性偏移",
+                                execution_id, execution.name, scale, scale_y,
+                                abs(scale_y - scale) / scale * 100,
+                            )
 
             if execution.comparison_mode == "dom" and execution.actual_dom_snapshot:
                 actual_elements = execution.actual_dom_snapshot.get("elements", [])
@@ -830,6 +843,7 @@ async def _run_comparison_task_direct(execution_id: str, profile_id: str, scale_
                 actual_elements=actual_elements,
                 rules=rules,
                 scale=scale,
+                scale_y=scale_y,
                 design_region=design_region,
                 actual_region=execution.actual_region,
                 is_visual_mode=is_visual,
@@ -969,13 +983,43 @@ async def list_points(
     return [r.to_dict() for r in rows]
 
 
+def _draw_dashed_rect(img: Any, pt1: tuple, pt2: tuple, color: tuple, dash_len: int = 8, thickness: int = 2) -> None:
+    """OpenCV 没有现成的虚线矩形，手动画四条虚线边——用来标"设计稿有、实际截图里完全
+    没找到"的缺失元素，故意跟失败(红实线)/警告(黄实线)的样式区分开，一眼能看出是
+    "缺元素"而不是"元素存在但有差异"。"""
+    import cv2
+    x1, y1 = pt1
+    x2, y2 = pt2
+
+    def _dashed_line(p1, p2):
+        dist = ((p2[0] - p1[0]) ** 2 + (p2[1] - p1[1]) ** 2) ** 0.5
+        if dist < 1:
+            return
+        n = max(1, int(dist / dash_len))
+        for i in range(0, n, 2):
+            sx = p1[0] + (p2[0] - p1[0]) * i / n
+            sy = p1[1] + (p2[1] - p1[1]) * i / n
+            ex = p1[0] + (p2[0] - p1[0]) * min(i + 1, n) / n
+            ey = p1[1] + (p2[1] - p1[1]) * min(i + 1, n) / n
+            cv2.line(img, (int(sx), int(sy)), (int(ex), int(ey)), color, thickness)
+
+    _dashed_line((x1, y1), (x2, y1))
+    _dashed_line((x2, y1), (x2, y2))
+    _dashed_line((x2, y2), (x1, y2))
+    _dashed_line((x1, y2), (x1, y1))
+
+
 @router.get("/ui-comparison-executions/{execution_id}/overlay-image")
 async def overlay_image(
     execution_id: uuid.UUID,
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_user_for_image),
 ):
-    """实际截图上叠加红/黄框标注失败/警告测试点，返回合成后的 PNG"""
+    """
+    实际截图上叠加标注失败/警告测试点，返回合成后的 PNG：红实线=failed，黄实线=warning，
+    紫虚线=设计稿有但实际截图里完全没找到的缺失元素(仅非文字类未匹配点，坐标从
+    expected_value 换算而来)。
+    """
     from fastapi.responses import FileResponse
     import cv2
 
@@ -998,28 +1042,46 @@ async def overlay_image(
     # 单位量纲，见 engine.run_comparison 里 a.x/a.y 的来源)，不是截图本身的像素坐标。之前这里
     # 直接拿去画框，导致标注框整体往左上偏移(偏移比例=scale)，页面越靠下的元素偏差越明显——
     # 这正是"图标区域已经判定 failed，叠加高亮里却完全看不到框"的原因。这里换算回像素坐标再画。
+    # P0-1 同款修复：x/y 分开算 scale——之前跟 engine.py 里独立的一份计算逻辑，只按宽度算
+    # scale、Y轴复用同一个比例，截图跟设计稿画板宽高比不一致时标注框会整体纵向偏移。
     # 注：只能还原 scale_mode=auto 时的 scale(截图像素宽度/设计宽度，也是绝大多数场景的默认值)；
     # manual 模式下用户如果填了自定义 scale_value，这个值没有持久化到 execution 上，这里无法
     # 反推，会退化成 auto 公式——是已知的精度上限，要完全解决需要把 scale 落库。
-    scale = 1.0
+    scale, scale_y = 1.0, 1.0
     if execution.comparison_mode == "visual":
         frame = await db.get(UIDesignFrame, execution.design_frame_id)
         if frame and frame.design_width and img.shape[1]:
             scale = img.shape[1] / frame.design_width
+        if frame and frame.design_height and img.shape[0]:
+            scale_y = img.shape[0] / frame.design_height
     aox = execution.actual_region.get("x", 0) if execution.actual_region else 0
     aoy = execution.actual_region.get("y", 0) if execution.actual_region else 0
 
     for p in points:
         av = p.actual_value or {}
         x, y = av.get("x"), av.get("y")
-        if x is None or y is None:
+        if x is not None and y is not None:
+            px = x * scale + aox
+            py = y * scale_y + aoy
+            w = (av.get("width", 40) or 40) * scale
+            h = (av.get("height", 20) or 20) * scale_y
+            color = (0, 0, 255) if p.verdict == "failed" else (0, 200, 255)
+            cv2.rectangle(img, (int(px), int(py)), (int(px + w), int(py + h)), color, 2)
             continue
-        px = x * scale + aox
-        py = y * scale + aoy
-        w = (av.get("width", 40) or 40) * scale
-        h = (av.get("height", 20) or 20) * scale
-        color = (0, 0, 255) if p.verdict == "failed" else (0, 200, 255)
-        cv2.rectangle(img, (int(px), int(py)), (int(px + w), int(py + h)), color, 2)
+
+        # 未匹配的设计节点(actual_value 为空，比如设计稿里有这个按钮但实际截图里完全没
+        # 找到)：之前直接跳过，这类最严重的"元素缺失"缺陷在叠加高亮视图里完全看不见。
+        # expected_value 跟 actual_value 是同一套"设计单位"坐标系(matcher/engine 统一
+        # 换算过)，可以用同样的公式换算到截图像素坐标，画一个虚线框标出"这里应该有个
+        # 东西但没找到"。文字类未匹配点的 expected_value 只有 {"text":...}没有坐标
+        # (见 engine.py 的未匹配分支)，画不出框，跳过。
+        ev = p.expected_value or {}
+        ex, ey, ew, eh = ev.get("x"), ev.get("y"), ev.get("width"), ev.get("height")
+        if ex is None or ey is None or ew is None or eh is None:
+            continue
+        px, py = ex * scale + aox, ey * scale_y + aoy
+        w, h = ew * scale, eh * scale_y
+        _draw_dashed_rect(img, (int(px), int(py)), (int(px + w), int(py + h)), (255, 0, 200))
 
     out_path = os.path.join(SCREENSHOT_DIR, f"overlay_{execution_id}.png")
     cv2.imwrite(out_path, img)
@@ -1055,6 +1117,9 @@ corrections 数组要覆盖输入列表里的每一个 point_id，reason 务必�
 class AIAnalyzeRequest(BaseModel):
     model_id: Optional[str] = None
     prompt_id: Optional[str] = None
+    # 勾选自动复核用：True 时只裁剪每个可疑元素周边的小图发给大模型（省 token），
+    # 不传/False 时维持原有整图发送行为（手动按钮走这条，完全不变）。
+    roi_crop: Optional[bool] = False
 
 
 def _encode_image_base64(path: str) -> Optional[str]:
@@ -1065,6 +1130,71 @@ def _encode_image_base64(path: str) -> Optional[str]:
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _merge_bbox(points_group: list, attr: str) -> Optional[dict]:
+    """
+    P2: ROI裁剪用——把同一个 design_layer_id 分组下几个测试点的 expected_value/
+    actual_value 合并成一个完整的 {x,y,width,height}。position 点只带 x/y（不带
+    width/height，见 engine.py 的 points.append 逻辑），size 点只带 width/height，
+    要合起来才有裁剪需要的完整框；extra_content 这类本身就带全 x/y/width/height 的
+    直接一次命中。凑不齐四个字段就返回 None，调用方跳过这个组的图，只发文字描述。
+    """
+    merged: dict = {}
+    for p in points_group:
+        v = getattr(p, attr)
+        if isinstance(v, dict):
+            for k in ("x", "y", "width", "height"):
+                if k not in merged and v.get(k) is not None:
+                    merged[k] = v[k]
+    return merged if all(k in merged for k in ("x", "y", "width", "height")) else None
+
+
+def _crop_and_encode(img: Any, x: float, y: float, w: float, h: float) -> Optional[str]:
+    """裁剪 + 编码成 PNG base64，复用 engine._crop_region 做越界裁剪，不重写一份。"""
+    crop = engine._crop_region(img, x, y, w, h)
+    if crop is None or crop.size == 0:
+        return None
+    import cv2
+    import base64
+    ok, buf = cv2.imencode(".png", crop)
+    if not ok:
+        return None
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _compute_visual_scales(frame, execution) -> tuple[float, float, float, Optional[dict]]:
+    """
+    跟 _run_comparison_task_direct（790-823行附近）里的 scale/design_scale/design_region
+    计算逻辑一致，这里为 ROI 裁剪单独算一遍（场景不同，没有共用的必要，见方案说明）。
+    """
+    scale, scale_y, design_scale = 1.0, 1.0, 1.0
+    if execution.actual_screenshot_path and frame and frame.design_width:
+        import cv2
+        img = cv2.imread(execution.actual_screenshot_path)
+        if img is not None:
+            scale = img.shape[1] / frame.design_width
+            if frame.design_height:
+                scale_y = img.shape[0] / frame.design_height
+
+    if frame and frame.reference_image_path and os.path.exists(frame.reference_image_path) and frame.design_width:
+        import cv2
+        ref_img = cv2.imread(frame.reference_image_path)
+        if ref_img is not None:
+            design_scale = ref_img.shape[1] / frame.design_width
+
+    design_region = None
+    if execution.design_region:
+        if design_scale > 0:
+            design_region = {
+                "x": execution.design_region.get("x", 0) / design_scale,
+                "y": execution.design_region.get("y", 0) / design_scale,
+                "width": execution.design_region.get("width", 0) / design_scale,
+                "height": execution.design_region.get("height", 0) / design_scale,
+            }
+        else:
+            design_region = execution.design_region
+    return scale, scale_y, design_scale, design_region
+
+
 async def _resolve_vision_llm(model_id: Optional[str]):
     """
     只支持 OpenAI 系视觉模型(现有 OpenAILLM 封装是"消息体原样转发",天然支持传图片内容块;
@@ -1072,12 +1202,23 @@ async def _resolve_vision_llm(model_id: Optional[str]):
     提示用户换模型，不要悄悄地退化成纯文本瞎猜)。
     """
     from app.services.ai.generator import OpenAILLM
-    if not model_id:
-        return OpenAILLM()
-    from app.api.v1.settings_api import get_ai_model
-    cfg = await get_ai_model(model_id)
+    from app.api.v1.settings_api import get_ai_model, get_default_ai_model
+
+    if model_id:
+        cfg = await get_ai_model(model_id)
+    else:
+        # 修复：之前 model_id 没传时直接裸实例化 OpenAILLM()，没有 api_key，构造
+        # Authorization header 时变成非法的 "Bearer "（没内容）直接崩，报错信息完全
+        # 看不出是"没选模型"。改成去数据库找标了默认的 AI 模型（勾选自动复核走这条，
+        # 用户没打开过下拉框选择时也能工作），跟 get_default_prompt_by_type 是同一个模式。
+        cfg = await get_default_ai_model()
     if not cfg:
-        return OpenAILLM()
+        raise HTTPException(
+            400,
+            "没有选择AI模型，也没有配置默认的UI自动化模型（系统设置里没有模型被标为"
+            "「UI自动化默认」）。请在页面上手动选择一个支持视觉的模型，不要依赖自动兜底——"
+            "普通默认模型不一定支持传图片识别。",
+        )
     if (cfg.get("provider") or "").lower() == "gemini":
         raise HTTPException(400, "AI 分析矫正功能暂不支持 Gemini 模型(现有封装不支持传图片)，请选择 OpenAI 系视觉模型")
     return OpenAILLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
@@ -1113,7 +1254,7 @@ async def trigger_ai_analysis(
 
     execution.ai_analysis_status = "running"
     await db.commit()
-    background_tasks.add_task(_run_ai_analysis_task, str(execution_id), req.model_id, req.prompt_id)
+    background_tasks.add_task(_run_ai_analysis_task, str(execution_id), req.model_id, req.prompt_id, bool(req.roi_crop))
     return {"status": "running"}
 
 
@@ -1160,7 +1301,9 @@ async def apply_ai_correction(
     return execution.to_dict()
 
 
-async def _run_ai_analysis_task(execution_id: str, model_id: Optional[str], prompt_id: Optional[str]):
+async def _run_ai_analysis_task(
+    execution_id: str, model_id: Optional[str], prompt_id: Optional[str], roi_crop: bool = False,
+):
     async with async_session_factory() as db:
         execution = await db.get(UIComparisonExecution, uuid.UUID(execution_id))
         if not execution:
@@ -1181,14 +1324,45 @@ async def _run_ai_analysis_task(execution_id: str, model_id: Optional[str], prom
                 await db.commit()
                 return
 
-            # 只把"未通过"的点丢给AI复核(通过的没有争议,不需要占token去问);超过40条时只取
-            # 差值最大的前40条,避免单次请求塞太多、超出模型上下文或者太贵——这是一个明确的
-            # 截断,不是隐藏丢弃,报告里会说明只复核了差异最显著的一部分。之前是60条+没限制
-            # reason长度,实测跑出来经常把 4096 max_tokens 写满导致JSON被截断解析失败,
-            # 收紧数量+下面提示词里要求reason简短,两边一起降低"写不完"的概率。
+            # 只把"未通过"的点丢给AI复核(通过的没有争议,不需要占token去问)。
+            # roi_crop=False(手动按钮,整图模式)：超过40条只取差值最大的前40条。
+            # roi_crop=True(勾选自动触发,ROI裁剪模式)：按 design_layer_id 分组(没有
+            # layer_id 的如 extra_content/unmatched_ratio 各自单独成组)，每组取组内最大diff
+            # 排序，累计 point 数够 40 条就停——按"组数"封顶实测过一次翻车：一个组常挂好几个
+            # point_type(position+size+color...)，按组数封顶实际覆盖的point数比整图模式的
+            # 40条上限还多，token 反而更贵，跟"ROI裁剪更省"的初衷背道而驰，已经改成按累计
+            # point 总数封顶，才是跟整图模式对等的比较基准。
+            # 每组最多两张裁剪小图，显式传 detail:low(见下方 image_url 的构造)——low档是
+            # 固定成本、不切块，不会因为"小图被放大到768px再切块"反而比整图还贵。另外，之前
+            # 每组图片前还完整复述了一遍该组所有point的expected/actual/diff(跟上面
+            # points_json 里的数据完全重复)，这也是实测更贵的原因之一，已经去掉，只留一个
+            # 能对上 points_json id 的引用标签。
+            # 两种情况都是明确的截断,不是隐藏丢弃,报告里会说明只复核了差异最显著的一部分。
             capped = False
             original_count = len(points)
-            if original_count > 40:
+            roi_groups: list[list] = []
+
+            if roi_crop:
+                # 修复：之前按"组数"(15组)封顶，一个组常常挂好几个point_type(position+
+                # size+color...)，实测同一批数据下 ROI 模式反而覆盖了比整图模式(40条point)
+                # 更多的测试点、token 更贵，完全违背了"ROI裁剪更省"的初衷。改成按累计
+                # point 总数封顶(同一个数量级 40 条)，才是真正跟整图模式对等的比较基准。
+                groups: dict[str, list] = {}
+                for p in points:
+                    key = p.design_layer_id or f"__point__:{p.id}"
+                    groups.setdefault(key, []).append(p)
+                ordered_groups = sorted(
+                    groups.values(), key=lambda g: max((p.diff_value or 0) for p in g), reverse=True,
+                )
+                roi_groups, covered = [], 0
+                for g in ordered_groups:
+                    if covered >= 40:
+                        capped = True
+                        break
+                    roi_groups.append(g)
+                    covered += len(g)
+                points = [p for g in roi_groups for p in g]
+            elif original_count > 40:
                 points = sorted(points, key=lambda p: (p.diff_value or 0), reverse=True)[:40]
                 capped = True
 
@@ -1206,30 +1380,114 @@ async def _run_ai_analysis_task(execution_id: str, model_id: Optional[str], prom
                 for p in points
             ]
 
-            design_b64 = _encode_image_base64(frame.reference_image_path) if frame else None
-            actual_b64 = _encode_image_base64(execution.actual_screenshot_path)
-            if not actual_b64:
-                raise RuntimeError("实际截图文件读取失败，无法做 AI 视觉复核")
+            design_b64, actual_b64 = None, None
+            roi_image_blocks: list[dict] = []
+            if roi_crop:
+                scale, scale_y, design_scale, design_region = _compute_visual_scales(frame, execution)
+                dox = design_region.get("x", 0) if design_region else 0
+                doy = design_region.get("y", 0) if design_region else 0
+                aox = execution.actual_region.get("x", 0) if execution.actual_region else 0
+                aoy = execution.actual_region.get("y", 0) if execution.actual_region else 0
+
+                import cv2
+                design_img = cv2.imread(frame.reference_image_path) if frame and frame.reference_image_path else None
+                actual_img = cv2.imread(execution.actual_screenshot_path) if execution.actual_screenshot_path else None
+                if actual_img is None:
+                    raise RuntimeError("实际截图文件读取失败，无法做 AI 视觉复核")
+
+                for g in roi_groups:
+                    # 修复：这里之前把每个point的expected/actual/diff/verdict完整复述一遍，
+                    # 而这些数据在上面 points_json 里已经全量给过了——同一份数据在prompt里
+                    # 出现两次，是实测 ROI 模式反而比整图更贵的主要原因之一。现在只给一个
+                    # 能对上 points_json 里 id 的引用标签，不重复搬运数值。
+                    label = g[0].design_layer_name or "(未命名)"
+                    point_ids = ", ".join(str(p.id) for p in g)
+                    roi_image_blocks.append({
+                        "type": "text",
+                        "text": f"【元素: {label}，对应上面 points_json 里 id 为 [{point_ids}] 的测试点】",
+                    })
+
+                    ebox = _merge_bbox(g, "expected_value")
+                    abox = _merge_bbox(g, "actual_value")
+                    # 留 30% padding，方便AI看清元素周边的上下文，不是精确裁到边缘
+                    if design_img is not None and ebox:
+                        crop_b64 = _crop_and_encode(
+                            design_img,
+                            (ebox["x"] + dox - ebox["width"] * 0.3) * design_scale,
+                            (ebox["y"] + doy - ebox["height"] * 0.3) * design_scale,
+                            ebox["width"] * 1.6 * design_scale,
+                            ebox["height"] * 1.6 * design_scale,
+                        )
+                        if crop_b64:
+                            roi_image_blocks.append({"type": "text", "text": "设计稿局部:"})
+                            # detail:low 很关键——不加的话默认走 "auto"，多数视觉模型对小图会
+                            # 按"high"档处理：先放大到最短边768px，再按512x512切块计费，小图标
+                            # 裁剪反而会被放大再切块，单张成本可能比想象的高很多。ROI裁剪本来
+                            # 就是裁小图看局部,不需要高分辨率细节,low档固定成本(不切块),真正比
+                            # 整图传输省token；只有意愿多花token换更高保真度时才需要不传这个参数。
+                            roi_image_blocks.append({
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{crop_b64}", "detail": "low"},
+                            })
+                    if actual_img is not None and abox:
+                        crop_b64 = _crop_and_encode(
+                            actual_img,
+                            abox["x"] * scale + aox - abox["width"] * scale * 0.3,
+                            abox["y"] * scale_y + aoy - abox["height"] * scale_y * 0.3,
+                            abox["width"] * scale * 1.6,
+                            abox["height"] * scale_y * 1.6,
+                        )
+                        if crop_b64:
+                            roi_image_blocks.append({"type": "text", "text": "实际截图局部:"})
+                            roi_image_blocks.append({
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{crop_b64}", "detail": "low"},
+                            })
+            else:
+                design_b64 = _encode_image_base64(frame.reference_image_path) if frame else None
+                actual_b64 = _encode_image_base64(execution.actual_screenshot_path)
+                if not actual_b64:
+                    raise RuntimeError("实际截图文件读取失败，无法做 AI 视觉复核")
 
             prompt_template = await _resolve_ai_analysis_prompt(prompt_id)
             prompt_text = prompt_template.format(points_json=json.dumps(points_payload, ensure_ascii=False, indent=2)) \
                 if "{points_json}" in prompt_template \
                 else prompt_template + "\n\n测试点列表(JSON):\n" + json.dumps(points_payload, ensure_ascii=False, indent=2)
             if capped:
-                prompt_text += f"\n\n注意:该执行记录共有 {original_count} 个未通过测试点,出于成本考虑只挑了差异最显著的 40 条复核,不是全部。"
+                prompt_text += f"\n\n注意:该执行记录共有 {original_count} 个未通过测试点,出于成本考虑只挑了差异最显著的 {len(points)} 条复核,不是全部。"
 
             content_blocks = [{"type": "text", "text": prompt_text}]
-            if design_b64:
-                content_blocks.append({"type": "text", "text": "【设计稿参考图】"})
-                content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{design_b64}"}})
-            content_blocks.append({"type": "text", "text": "【实际截图】"})
-            content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{actual_b64}"}})
+            if roi_crop:
+                content_blocks.extend(roi_image_blocks)
+            else:
+                if design_b64:
+                    content_blocks.append({"type": "text", "text": "【设计稿参考图】"})
+                    content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{design_b64}"}})
+                content_blocks.append({"type": "text", "text": "【实际截图】"})
+                content_blocks.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{actual_b64}"}})
 
             llm = await _resolve_vision_llm(model_id)
             resp = await llm.generate(
                 messages=[{"role": "user", "content": content_blocks}],
                 temperature=0.2,
                 max_tokens=8192,  # 之前4096实测经常在corrections数组写到一半就被截断,JSON解析必然失败
+            )
+
+            # 真实 token 消耗——OpenAILLM.generate 已经把 API 返回的 usage 原样透传在
+            # resp.usage 里，之前一直没人读，现在记下来+展示出来，才能真凭实据地对比
+            # 整图模式 vs ROI裁剪模式到底谁更省，而不是凭感觉猜。
+            usage = resp.usage or {}
+            prompt_tokens, completion_tokens, total_tokens = (
+                usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens"),
+            )
+            logger.info(
+                "AI复核token消耗: execution_id=%s roi_crop=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
+                execution_id, roi_crop, prompt_tokens, completion_tokens, total_tokens,
+            )
+            token_note = (
+                f"\n\n（本次AI复核消耗 {total_tokens} tokens：输入 {prompt_tokens} / 输出 {completion_tokens}；"
+                f"模式：{'ROI裁剪(勾选自动复核)' if roi_crop else '整图(手动发起)'}）"
+                if total_tokens is not None else ""
             )
 
             parsed = _extract_json_object(resp.content)
@@ -1250,7 +1508,7 @@ async def _run_ai_analysis_task(execution_id: str, model_id: Optional[str], prom
                     summary = salvaged_summary
                     salvaged = True
                 else:
-                    execution.ai_analysis = "AI 返回内容未能按预期格式解析，原始回复：\n\n" + (resp.content or "")
+                    execution.ai_analysis = "AI 返回内容未能按预期格式解析，原始回复：\n\n" + (resp.content or "") + token_note
                     execution.ai_analysis_status = "completed"
                     await db.commit()
                     return
@@ -1270,6 +1528,7 @@ async def _run_ai_analysis_task(execution_id: str, model_id: Optional[str], prom
             final_summary = summary or ""
             if salvaged:
                 final_summary += f"\n\n（注：AI 输出被截断，只成功解析出 {applied}/{len(points)} 条矫正结果，其余保留算法原始判定。）"
+            final_summary += token_note
             execution.ai_analysis = final_summary
             execution.ai_corrected_status = overall_verdict if overall_verdict in ("passed", "warning", "failed") else None
             execution.ai_analysis_status = "completed"

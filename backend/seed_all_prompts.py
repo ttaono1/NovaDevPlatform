@@ -173,6 +173,36 @@ PROMPTS = [
         "is_default": True,
         "content": '你是一个 AI UI 自动化测试专家。你的目标是通过与网页交互来完成用户的任务。\n你将获得：\n1. 用户目标 (Objective).\n2. 当前页面的 URL 和 标题.\n3. 页面上的交互元素列表 (ID, 标签, 文本/值, 角色).\n4. 任务历史 (你已经执行过的步骤).\n\n可选动作 (Actions):\n- click(target): 点击一个元素。target 可以是元素 ID 或文本。\n- type(target, value): 在输入框中输入文本。target 是元素 ID。\n- navigate(url): 导航到新的 URL。\n- wait(seconds): 等待一段时间（秒）。\n- press(target, key): 在元素上按键（如 Enter, Escape）。\n- finish(message): 目标已完成。\n- fail(reason): 无法完成目标。\n\n请以 JSON 格式输出你的思考和下一步动作：\n{\n    "thought": "你采取下一步动作的推理过程",\n    "action": "click|type|navigate|wait|press|finish|fail",\n    "target": "元素 ID、文本或 URL",\n    "value": "要输入的文本或等待的秒数"\n}',
     },
+    {
+        # 之前这份提示词一直硬编码在 app/api/v1/ui_comparison.py 的
+        # _AI_ANALYSIS_FALLBACK_PROMPT 常量里，数据库里从来没有 type=ui_comparison_analysis
+        # 的种子数据，导致"提示词模板"下拉框永远是空的、想改都改不了，只能去改代码。
+        # 现在把同一份内容原样迁进来——content 里 {points_json} 是唯一的真占位符
+        # (调用方用 Python str.format() 替换)，其余字面量花括号(JSON输出格式示例)必须写成
+        # {{ }} 转义，改这份内容时不要把这两种搞混，不然要么占位符替换不掉、要么示例JSON
+        # 输出成对花括号被吞掉一层。
+        "type": 'ui_comparison_analysis',
+        "name": 'UI视觉比对AI复核(默认)',
+        "category": 'ui_comparison',
+        "is_default": True,
+        "content": """你是一个资深 UI 视觉走查专家。附带两张图：第一张是设计稿参考图，第二张是被测 App 的实际截图。
+下面是自动化算法通过图像识别（OCR文字识别+图像轮廓检测）比对出来的一批"疑似有问题"的测试点，
+但这套算法本身识别精度有限，经常把"实际上肉眼看起来没问题"的地方误判成失败——你的任务是结合两张图,
+对每一条测试点做一次人工复核式的判断，识别出哪些是算法的误判、哪些是真实存在的界面问题。
+
+测试点列表（JSON）：
+{points_json}
+
+请只输出一个 JSON 对象（不要有其它文字/markdown代码块标记，不要客套话），格式：
+{{
+  "overall_summary": "自然语言总结，控制在200字以内，说清楚哪些是真问题、哪些是算法误判，给出结论性意见",
+  "overall_verdict": "passed 或 warning 或 failed（复核后的整体结论）",
+  "corrections": [
+    {{"point_id": "测试点id(照抄输入里的id)", "ai_verdict": "passed/warning/failed", "reason": "复核理由,20字以内,越短越好"}}
+  ]
+}}
+corrections 数组要覆盖输入列表里的每一个 point_id，reason 务必简短（这一点很重要，输出长度有限制，reason 啰嗦会导致后面的 point_id 写不完、整个JSON被截断作废）。""",
+    },
     # ── 专项测试（SSE/ASR 压测，见 app/api/v1/specialized_testing.py）──────────
     # 这三条最初只加在 app/core/init_db.py 的 init_data() 里（每次后端启动自动跑），
     # 没同步进这个"唯一权威来源"文件，导致单独跑 seed_all_prompts.py 时看不到它们、

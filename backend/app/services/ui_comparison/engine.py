@@ -8,7 +8,7 @@
 import logging
 from typing import Any, Optional
 
-from app.services.ui_comparison import matcher, scorer
+from app.services.ui_comparison import matcher, registration, scorer
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ def run_comparison(
     actual_elements: list[dict],
     rules: dict,
     scale: float = 1.0,
+    scale_y: Optional[float] = None,
     design_region: Optional[dict] = None,
     actual_region: Optional[dict] = None,
     is_visual_mode: bool = False,
@@ -50,6 +51,9 @@ def run_comparison(
     design_frame_origin: Frame 自身 absoluteBoundingBox 的 (x, y),用来把子节点坐标转成相对坐标
     actual_elements: DOM快照的 elements 列表 或 OCR/CV 识别结果(统一形状,见 matcher.flatten_actual_elements)
     is_visual_mode: True=模式B(视觉比对),font_size 类测试点会标记 is_estimated=True
+    scale/scale_y: P0-1 修复——实际截图坐标换算回设计单位时,x/y 分开算。此前只有一个 scale
+        (按截图宽度/设计稿宽度算),Y轴换算复用同一个比例,如果截图跟设计稿画板宽高比不一致
+        (手动截图很常见),Y轴坐标会系统性跑偏。scale_y 不提供时退化成等于 scale,行为等同修复前。
     design_reference_image_path/design_image_scale: 视觉模式下设计稿参考图路径 + 图像像素/
         设计单位的换算比例,用于给非文字设计节点提取真实 ORB 描述子(修复 M3 死代码问题,
         见 matcher.attach_design_orb_descriptors)。不提供时该步骤跳过,行为等同修复前。
@@ -68,6 +72,8 @@ def run_comparison(
     ox, oy = design_frame_origin
     fw, fh = design_frame_size
     frame_diagonal = (fw ** 2 + fh ** 2) ** 0.5 or 1.0
+    # P0-1: 不提供 scale_y 时退化成等于 scale，行为等同修复前（DOM 模式/旧调用方不受影响）
+    scale_y = scale_y if scale_y is not None else scale
 
     # P1: 状态栏(时间/电量/信号)是模拟器/设备自己画的,不是被测 App 内容,不该计入比对——
     # 只在视觉模式且用户没有手动框选局部区域时启用这个启发式(框选了说明用户自己已经限定了
@@ -78,7 +84,7 @@ def run_comparison(
         design_layer_tree, offset_x=ox, offset_y=oy, region=design_region,
         frame_height=fh if apply_status_bar_filter else None,
     )
-    actual_nodes = matcher.flatten_actual_elements(actual_elements, region=actual_region, scale=scale)
+    actual_nodes = matcher.flatten_actual_elements(actual_elements, region=actual_region, scale=scale, scale_y=scale_y)
     if apply_status_bar_filter:
         actual_nodes = [a for a in actual_nodes if a.y >= fh * matcher.STATUS_BAR_HEIGHT_RATIO]
 
@@ -102,7 +108,33 @@ def run_comparison(
             logger.exception("视觉内容比对：读取实际截图失败，跳过该维度")
             actual_img = None
 
-    pairs, remaining_actual = matcher.match(design_nodes, actual_nodes, frame_diagonal)
+    # P2-A: ECC 全局配准，求 P0-1 独立 x/y scale 之上残余的子像素平移偏差。收敛质量不够
+    # (相关系数低于阈值/报错)时 registration.compute_ecc_offset 会返回 (0,0)，等同没做
+    # 这一步，不影响 P0-1 已经算好的结果。
+    ecc_dx, ecc_dy = 0.0, 0.0
+    if is_visual_mode and ref_img is not None and actual_img is not None:
+        ecc_dx, ecc_dy = registration.compute_ecc_offset(ref_img, actual_img, scale, scale_y, design_image_scale)
+
+    # P0-4: 定向搜索先行——利用设计节点已知的位置/尺寸/颜色/形状信息，在截图对应位置附近
+    # 开窗口直接找目标，命中的节点不再参与后面的全局 Canny+匈牙利匹配(那套流程对紧挨着的
+    # 小图标容易合并识别错误，见 matcher.match_targeted 的说明)。没命中的节点原样交给
+    # 下面的 matcher.match() 走原有流程兜底，行为不变。
+    pairs: list = []
+    if is_visual_mode and actual_img is not None:
+        targeted_pairs, design_nodes = matcher.match_targeted(
+            design_nodes, actual_img, scale, scale_y, design_region, actual_region,
+            ecc_dx=ecc_dx, ecc_dy=ecc_dy,
+        )
+        pairs.extend(targeted_pairs)
+        # P0-4 补丁：定向搜索命中的区域没有消费 actual_nodes(Canny候选池)，这里把跟命中
+        # 区域重叠的残留候选摘掉，避免后面 fallback 匹配把它错配给别的设计节点，或者让
+        # remaining_actual 里出现重复/误导性的 extra_content 提示(见 matcher.remove_overlapping_actual)
+        hit_nodes = [p.actual for p in targeted_pairs if p.actual is not None]
+        if hit_nodes:
+            actual_nodes = matcher.remove_overlapping_actual(actual_nodes, hit_nodes)
+
+    fallback_pairs, remaining_actual = matcher.match(design_nodes, actual_nodes, frame_diagonal)
+    pairs.extend(fallback_pairs)
 
     # ── 读取聚合策略阈值 ──────────────────────────────────────────────────
     unmatched_fail_ratio = rules.get(
@@ -138,18 +170,21 @@ def run_comparison(
         a = pair.actual
 
         # 设计稿/截图的框选偏移量,视觉内容比对(Fix B)和 P3 hairline 存在性检测都要用同一套
-        # 坐标换算,提到前面算一次,避免重复。
+        # 坐标换算,提到前面算一次,避免重复。P2-A: actual 侧叠加 ECC 求出的残余平移偏差
+        # (未收敛/未开启视觉模式时 ecc_dx/ecc_dy 恒为0，行为不变)。
         dox = design_region.get("x", 0) if design_region else 0
         doy = design_region.get("y", 0) if design_region else 0
-        aox = actual_region.get("x", 0) if actual_region else 0
-        aoy = actual_region.get("y", 0) if actual_region else 0
+        aox = (actual_region.get("x", 0) if actual_region else 0) + ecc_dx
+        aoy = (actual_region.get("y", 0) if actual_region else 0) + ecc_dy
 
         # 用包围盒中心点比对位置,而不是左上角——OCR/CV识别出的包围盒跟Figma精确包围盒
         # 大小上难免有些出入(比如OCR框比设计稿文字框更紧凑),左上角坐标对这种"框大小不同
         # 但视觉位置其实对齐"的情况很敏感,中心点更稳健,能过滤掉这类无意义的噪音。
         d_center = (d.x + d.width / 2, d.y + d.height / 2)
         a_center = (a.x + a.width / 2, a.y + a.height / 2)
-        pos_diff, pos_verdict = scorer.score_position(d_center, a_center, rules, is_visual=is_visual_mode)
+        pos_diff, pos_verdict = scorer.score_position(
+            d_center, a_center, rules, is_visual=is_visual_mode, expected_wh=(d.width, d.height),
+        )
         points.append({
             "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "position",
             "expected_value": {"x": d.x, "y": d.y},
@@ -234,7 +269,9 @@ def run_comparison(
             })
 
         if d.color is not None and a.color is not None:
-            color_diff, color_verdict = scorer.score_color(d.color, a.color, rules, is_visual=is_visual_mode)
+            color_diff, color_verdict = scorer.score_color(
+                d.color, a.color, rules, is_visual=is_visual_mode, is_text=d.is_text,
+            )
             points.append({
                 "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "color",
                 "expected_value": {"rgb": list(d.color)}, "actual_value": {"rgb": list(a.color)},

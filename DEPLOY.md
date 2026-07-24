@@ -344,6 +344,12 @@ nohup gunicorn app.main:app \
   -b 127.0.0.1:8986 --timeout 120 \
   > backend_output.log 2>&1 &
 
+
+nohup gunicorn app.main:app \
+  -w 4 -k uvicorn.workers.UvicornWorker \
+  -b 0.0.0.0:8986 --timeout 120 \
+  > backend_output.log 2>&1 &
+
 curl http://127.0.0.1:8986/api/v1/health   # 确认新进程正常起来
 ```
 

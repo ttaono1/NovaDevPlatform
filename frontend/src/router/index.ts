@@ -103,6 +103,14 @@ const routes: RouteRecordRaw[] = [
             },
 
             // ==================== 3. 接口测试 ====================
+            // /api-test 本身没有对应组件，只有 api-test/* 这些扁平子路由——之前没有这条
+            // redirect，直接访问 /api-test（或者权限守卫兜底跳转到这里时）会因为路由匹配不上
+            // 落到最后的 404 通配符路由。跳到 api-test/scenarios，跟下面 ORDERED_PERMISSION_ROUTES
+            // 里 '/api-test' 那条用的是同一个权限(api:scenario:view)，语义一致。
+            {
+                path: 'api-test',
+                redirect: 'api-test/scenarios',
+            },
             {
                 path: 'api-test/projects',
                 name: 'ApiProjects',

@@ -185,6 +185,8 @@ async def init_data(db: AsyncSession) -> None:
                                    "留空走 AI 服务端内置模板；可在此基础上复制修改后用于压测对比",
         "specialized_sse_advice": "专项测试 - SSE 流式压测完成后，AI 分析统计数据给出的性能建议，用什么提示词分析",
         "specialized_asr_advice": "专项测试 - 离线 ASR 压测完成后，AI 分析统计数据给出的性能建议，用什么提示词分析",
+        "ui_comparison_analysis": "UI视觉比对结果的AI二次复核（工作台「发起AI复核」/勾选自动复核用），"
+                                    "没有这条种子数据时 app/api/v1/ui_comparison.py 会退化用代码里硬编码的兜底版本",
     }
     for prompt_type, description in _INIT_PROMPT_TYPES.items():
         result = await db.execute(select(PromptTemplate).where(PromptTemplate.type == prompt_type))
