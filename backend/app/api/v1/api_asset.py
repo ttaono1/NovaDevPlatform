@@ -293,6 +293,7 @@ async def list_assets(
     module_id: str | None = Query(None, description="所属模块 ID, 支持 'none' 或 UUID"),
     keyword: str | None = Query(None, description="搜索关键词"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
+    case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -333,6 +334,9 @@ async def list_assets(
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         if tag_list:
             query = query.where(ApiAsset.tags.op("@>")(tag_list))
+
+    if case_type:
+        query = query.where(ApiAsset.case_type == case_type)
 
     query = query.order_by(ApiAsset.created_at.desc())
     

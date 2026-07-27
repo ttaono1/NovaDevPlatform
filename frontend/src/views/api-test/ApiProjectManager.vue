@@ -225,6 +225,7 @@ const filterProjectId = ref<string | undefined>(undefined) // 右侧项目筛选
 const activeProtocol = ref<string | undefined>(undefined)
 const searchText = ref('')
 const tagFilter = ref<string[]>([])
+const caseTypeFilter = ref<string | undefined>(undefined)
 
 // 列表"标签"列行内编辑:点哪一行的标签单元格就把那一行的 id 记下来,
 // 编辑态用同一个 draft 数组暂存,失焦/回车再提交保存,避免逐字符触发接口更新
@@ -384,6 +385,7 @@ async function loadAssets() {
   try {
     const params: any = { keyword: searchText.value || undefined }
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
+    if (caseTypeFilter.value) params.case_type = caseTypeFilter.value
 
     if (sidebarMode.value === 'project') {
       // 左侧按项目，右侧按模块
@@ -482,7 +484,7 @@ watch(selectedProjectId, () => {
 })
 
 // 监听其他过滤器
-watch([selectedModuleKeys, filterModuleId, filterProjectId, activeProtocol], () => loadAssets())
+watch([selectedModuleKeys, filterModuleId, filterProjectId, activeProtocol, caseTypeFilter], () => loadAssets())
 
 function handleSearch() { loadAssets() }
 
@@ -1503,6 +1505,18 @@ async function handleConfirmBatchTag() {
                 style="width: 100%"
                 @change="loadAssets"
               />
+            </a-col>
+            <a-col :span="6">
+              <a-select
+                v-model:value="caseTypeFilter"
+                placeholder="按用例类型筛选"
+                allow-clear
+                style="width: 100%"
+              >
+                <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
+                  {{ label }}
+                </a-select-option>
+              </a-select>
             </a-col>
           </a-row>
         </a-card>
