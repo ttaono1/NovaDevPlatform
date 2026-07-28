@@ -9,7 +9,7 @@
 -->
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import draggable from 'vuedraggable'
 import dayjs from 'dayjs'
@@ -325,8 +325,13 @@ async function loadScenario() {
   }
 }
 
-async function loadSteps() {
-  loadingSteps.value = true
+async function loadSteps(preserveScroll = false) {
+  const mainEl = (document.querySelector('.ant-layout-content') || document.documentElement || document.body) as HTMLElement
+  const savedTop = preserveScroll && mainEl ? (mainEl.scrollTop || window.scrollY || 0) : 0
+
+  if (!preserveScroll) {
+    loadingSteps.value = true
+  }
   try {
     const data: any = await stepApi.list(scenarioId.value)
     steps.value = data || []
@@ -334,6 +339,12 @@ async function loadSteps() {
     message.error('加载步骤失败')
   } finally {
     loadingSteps.value = false
+    if (preserveScroll && mainEl) {
+      nextTick(() => {
+        if (mainEl.scrollTop !== undefined) mainEl.scrollTop = savedTop
+        window.scrollTo(0, savedTop)
+      })
+    }
   }
 }
 
@@ -729,7 +740,14 @@ function handleEditStep(step: any) {
       : [{ key: 'file' }],
     pre_script: step.pre_script || cfg.pre_script || '',
     post_script: step.post_script || cfg.post_script || '',
-    extractors: (step.extractors || []).map((e: any) => ({ ...e, type: e.type || 'jsonpath' })),
+    extractors: (step.extractors || []).map((e: any) => ({
+      ...e,
+      name: e.name || '',
+      path: e.path || e.expression || '',
+      expression: e.expression || e.path || '',
+      source: e.source || 'body',
+      type: e.type || e.extractor_type || 'jsonpath',
+    })),
     assertions: (step.assertions || []).map((a: any) => normalizeAssertionToForm(a)),
     verify_ssl: cfg.verify_ssl !== false,
     is_stream: cfg.is_stream || false,
@@ -825,8 +843,9 @@ function handleAssetSelected(assetId: string) {
   stepForm.value.extractors = (cfg.extractors || asset.extractors || []).map((e: any) => ({
     name: e.name || '',
     path: e.path || e.expression || '',
+    expression: e.expression || e.path || '',
     source: e.source || 'body',
-    type: e.type || 'jsonpath',
+    type: e.type || e.extractor_type || 'jsonpath',
   }))
   stepForm.value.is_run_once = false
 }
@@ -959,10 +978,12 @@ async function handleSaveStep() {
     enabled: true,
     step_config: stepConfigPayload,
     extractors: stepForm.value.extractors.map((e: any) => ({
-      name: e.name,
-      path: e.path,
-      source: e.source,
-      extractor_type: e.type || e.extractor_type || 'jsonpath'
+      name: e.name || '',
+      path: e.path || e.expression || '',
+      expression: e.path || e.expression || '',
+      source: e.source || 'body',
+      extractor_type: e.type || e.extractor_type || 'jsonpath',
+      type: e.type || e.extractor_type || 'jsonpath',
     })),
     assertions: stepForm.value.assertions.filter(a => a.enabled && a.field).map((a: any) => normalizeAssertionToPayload(a)),
     pre_script: stepForm.value.pre_script || undefined,
@@ -979,7 +1000,7 @@ async function handleSaveStep() {
       message.success('步骤已更新')
     }
     stepModalVisible.value = false
-    loadSteps()
+    loadSteps(true)
   } catch (e: any) {
     message.error(e.response?.data?.detail || '操作失败')
   }
@@ -994,7 +1015,7 @@ function handleDeleteStep(step: any) {
       try {
         await stepApi.delete(step.id)
         message.success('删除成功')
-        loadSteps()
+        loadSteps(true)
       } catch { message.error('删除失败') }
     },
   })

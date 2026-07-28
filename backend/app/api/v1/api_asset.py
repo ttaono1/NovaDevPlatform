@@ -458,7 +458,20 @@ async def sync_asset_to_steps(
         # 7. 同步提取器
         if opts.sync_extractors:
             if "extractors" in new_config:
-                step.extractors = new_config["extractors"]
+                exts = []
+                for e in (new_config.get("extractors") or []):
+                    if isinstance(e, dict):
+                        expr = e.get("expression") or e.get("path") or ""
+                        exts.append({
+                            "name": e.get("name", ""),
+                            "path": expr,
+                            "expression": expr,
+                            "source": e.get("source", "body"),
+                            "type": e.get("type") or e.get("extractor_type") or "jsonpath",
+                            "extractor_type": e.get("type") or e.get("extractor_type") or "jsonpath",
+                            "enabled": e.get("enabled", True),
+                        })
+                step.extractors = exts
                 
         db.add(step)
         updated_count += 1
