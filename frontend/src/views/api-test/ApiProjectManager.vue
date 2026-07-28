@@ -408,6 +408,7 @@ async function loadAssets() {
         params.project_id = 'all'
       } else if (selMod) {
         params.module_id = selMod
+        params.project_id = 'all'
       } else {
         params.project_id = 'all'
       }

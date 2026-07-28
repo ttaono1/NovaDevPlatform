@@ -287,6 +287,23 @@ async def delete_asset(
     return {"message": "Asset deleted successfully"}
 
 
+async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -> list[uuid.UUID]:
+    """获取指定模块及其所有下级子孙模块的 ID 列表"""
+    module_ids = [root_module_id]
+    current_parents = [root_module_id]
+    
+    while current_parents:
+        stmt = select(ApiModule.id).where(ApiModule.parent_id.in_(current_parents), ApiModule.deleted_at.is_(None))
+        result = await db.execute(stmt)
+        children = result.scalars().all()
+        if not children:
+            break
+        module_ids.extend(children)
+        current_parents = children
+        
+    return module_ids
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
@@ -302,28 +319,28 @@ async def list_assets(
     """
     query = select(ApiAsset)
     
-    if project_id == "all":
-        # Do not filter by project_id, show everything
+    if project_id == "all" or project_id is None:
+        # 不限制 project_id
         pass
-    elif project_id is None or project_id == "none":
-        # Show global assets (project_id IS NULL)
+    elif project_id == "none":
+        # 仅展示全局/无项目资产 (project_id IS NULL)
         query = query.where(ApiAsset.project_id.is_(None))
     else:
-        # Try to parse as UUID and filter by specific project
+        # 尝试解析为 UUID 并按具体项目过滤
         try:
             project_uuid = uuid.UUID(project_id)
             query = query.where(ApiAsset.project_id == project_uuid)
         except ValueError:
-            # Invalid UUID string, treat as no filter
-            query = query.where(ApiAsset.project_id.is_(None))
+            pass
         
     if module_id == 'none':
-        # Filter for uncategorized assets (module_id IS NULL)
+        # 过滤未归类资产 (module_id IS NULL)
         query = query.where(ApiAsset.module_id.is_(None))
     elif module_id:
         try:
             mod_uuid = uuid.UUID(module_id)
-            query = query.where(ApiAsset.module_id == mod_uuid)
+            all_mod_ids = await _get_all_sub_module_ids(db, mod_uuid)
+            query = query.where(ApiAsset.module_id.in_(all_mod_ids))
         except ValueError:
             pass
         
