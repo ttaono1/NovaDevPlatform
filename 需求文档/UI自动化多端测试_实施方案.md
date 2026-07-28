@@ -113,8 +113,8 @@ Midscene.js 的核心能力是"给一张截图 + 一句自然语言指令（如"
 
 | 表 | 说明 | 关键字段 |
 |---|---|---|
-| **TestScenario** | 一个 UI 测试场景 | `platform`(web/android/ios)、`device_requirement`(JSONB，可选指定设备/自动分配)、原有 name/description/steps 关联不变 |
-| **TestStep** | 场景内的一个步骤 | `step_type=ui_action`，`step_config` 为 Midscene 风格 JSON：`instruction`(自然语言指令)、`action_hint`(tap/input/scroll/swipe/assert/wait 等提示)、`value`(输入值，支持变量插值)、`assertion`(可选，AI 视觉断言指令) |
+| **TestScenario** | 一个 UI 测试场景 | `platform`(web/android/ios)、`device_requirement`(JSONB，可选指定设备/自动分配)、`app_launch_policy`(JSONB，可选 `no_reset`/`full_reset`/`app_install_url` 等 App 初始化策略)、原有 name/description/steps 关联不变 |
+| **TestStep** | 场景内的一个步骤 | `step_type`支持 `ui_action`(UI视觉动作) 和 `http`(接口请求步骤，支持 API+UI 混合编排)；`step_config` 为 Midscene 风格 JSON：`instruction`(自然语言指令)、`action_hint`(tap/input/scroll/swipe/assert/assert_visual_precision/wait 等提示)、`value`(输入值，支持变量插值)、`assertion`(可选，AI 视觉断言指令)、`design_frame_id`(可选，绑定确定性 UI 比对设计稿 ID) |
 | **TestExecution** | 一次场景执行记录 | 新增 `platform`、`device_id`(实际使用的设备)；沿用现有的执行状态/耗时/统计字段 |
 | **UIDevice** | 设备/浏览器环境登记 | `platform`、`status`(idle/busy/offline)、`config`(JSONB，平台差异化：Web 是浏览器类型/视口，Android 是 adb 序列号/App 包名，iOS 是 UDID/Bundle ID/WDA 地址)、`agent_id`(当前归属哪个 Agent 管理)、`concurrency_limit`(Web 默认不限，移动端默认 1) |
 | **UIAgentInstance** | UI Agent Worker 的持久化注册记录 | `agent_type`、`host`、`capabilities`(支持的平台列表)、`max_tasks`/`current_tasks`、`last_heartbeat_at`（实时匹配走 Redis，这张表是管理页面查看"在线 Agent"用的持久化副本） |
@@ -136,6 +136,9 @@ Midscene.js 的核心能力是"给一张截图 + 一句自然语言指令（如"
   "category": "ui",
   "platform": "web",
   "device_requirement": null,
+  "app_launch_policy": {
+    "reset_mode": "no_reset"
+  },
   "variables": { "test_username": "qa_demo", "test_password": "Aa123456" },
   "status": "draft"
 }
@@ -146,16 +149,17 @@ Midscene.js 的核心能力是"给一张截图 + 一句自然语言指令（如"
 
 ### 5.2 再按顺序建 TestStep（场景里的每一步）
 
-| # | instruction（自然语言指令） | action_hint | value | 说明 |
-|---|---|---|---|---|
-| 1 | 打开登录页 | navigate | `https://app.example.com/login` | 起始动作，navigate 类不需要"找元素"，直接跳转 |
-| 2 | 在用户名输入框填入账号 | input | `{{test_username}}` | AI 视觉定位"用户名输入框"，不需要知道它的 CSS class |
-| 3 | 在密码输入框填入密码 | input | `{{test_password}}` | 同上 |
-| 4 | 点击登录按钮 | tap | — | AI 定位"登录"字样的按钮并点击 |
-| 5 | 断言页面已跳转到个人中心，并显示欢迎语 | assert | — | 视觉断言，不依赖具体 DOM 结构 |
-| 6 | 断言页面显示的用户昵称与登录账号一致 | assert | — | 语义级断言，AI 理解"昵称"和"账号"的对应关系 |
+| # | step_type | instruction（自然语言指令） | action_hint | value | 说明 |
+|---|---|---|---|---|---|
+| 1 | http | 调接口生成测试 Token 与临时用户 | — | — | 前置接口步骤：通过 API 快速准备测试数据，避免耗时的 UI 注册流程 |
+| 2 | ui_action | 打开登录页 | navigate | `https://app.example.com/login` | 起始 UI 动作，navigate 类不需要"找元素"，直接跳转 |
+| 3 | ui_action | 在用户名输入框填入账号 | input | `{{test_username}}` | AI 视觉定位"用户名输入框"，不需要知道它的 CSS class |
+| 4 | ui_action | 在密码输入框填入密码 | input | `{{test_password}}` | 同上 |
+| 5 | ui_action | 点击登录按钮 | tap | — | AI 定位"登录"字样的按钮并点击 |
+| 6 | ui_action | 断言页面已跳转到个人中心，并显示欢迎语 | assert | — | 视觉断言，不依赖具体 DOM 结构 |
+| 7 | ui_action | 比对当前个人中心页面与设计稿规范 | assert_visual_precision | — | 确定性视觉比对断言：触发与已绑定 `design_frame_id` 的像素/布局比对 |
 
-对应落库的 `TestStep.step_config`，以第 4 步"点击登录按钮"为例：
+对应落库的 `TestStep.step_config`，以第 5 步"点击登录按钮"为例：
 
 ```json
 {
@@ -165,32 +169,32 @@ Midscene.js 的核心能力是"给一张截图 + 一句自然语言指令（如"
 }
 ```
 
-第 6 步"断言昵称"：
+第 7 步"确定性视觉比对断言"：
 
 ```json
 {
   "type": "ui_action",
-  "instruction": "确认页面右上角显示的用户昵称是 qa_demo",
-  "action_hint": "assert",
-  "assertion": { "instruction": "页面右上角用户昵称显示为 qa_demo" }
+  "instruction": "确认个人中心页面符合设计稿规范",
+  "action_hint": "assert_visual_precision",
+  "design_frame_id": "c9a71b2d-..."
 }
 ```
 
-六条 `TestStep` 记录，`order_index` 依次是 0-5，`scenario_id` 都指向上面那个场景——这就是"一个完整 UI 测试用例"在数据库里的样子：**一条 TestScenario + N 条有序的 TestStep**，和现有接口自动化测试"场景+步骤"的结构完全一致，只是 `step_config` 里装的是自然语言指令，而不是 HTTP 请求参数。
+七条 `TestStep` 记录，`order_index` 依次是 0-6，`scenario_id` 都指向上面那个场景——这就是"一个完整 UI 测试用例"在数据库里的样子：**一条 TestScenario + N 条有序的 TestStep**。
 
 ### 5.3 跨端复用：同一份步骤，换个平台就能跑
 
 如果要在 Android 原生 App 上测试同一个业务流程，**不需要重写步骤**，只需要：
 
 1. 复制这个场景（或新建一个 `platform=android` 的场景，复用同一组 `instruction` 文案）；
-2. 把第 1 步的 `navigate` 换成"启动 App"（Android 场景不需要 URL，Worker 会用 adb 拉起指定包名的 App）；
+2. 把第 2 步的 `navigate` 换成"启动 App"（Android 场景不需要 URL，Worker 会用 adb 拉起指定包名的 App）；
 3. `device_requirement` 指定一台已登记的 Android 设备（或留空自动分配）。
 
-第 2-6 步的自然语言指令**原封不动**——"在用户名输入框填入账号""点击登录按钮""确认页面显示昵称"，这几句话对 Web 和 Android 的 AI 视觉理解同样有效。这正是"跨端统一"的落地方式：跨平台不是靠维护三套选择器，而是复用同一份对人也友好、可读的指令文案。
+第 3-7 步的自然语言指令**原封不动**——"在用户名输入框填入账号""点击登录按钮""确认页面显示昵称"，这几句话对 Web 和 Android 的 AI 视觉理解同样有效。这正是"跨端统一"的落地方式：跨平台不是靠维护三套选择器，而是复用同一份对人也友好、可读的指令文案。
 
 ### 5.4 执行后：一次 TestExecution 串起所有步骤的结果
 
-场景执行一次，产生一条 `TestExecution` 记录（含 `platform`、实际用的 `device_id`、总耗时、通过/失败步骤数）；每个 `TestStep` 这次执行的结果（截图路径、AI 判断依据、成功/失败）挂在这条执行记录下。前端执行记录页展示的，就是"`TestExecution` + 逐步 `TestStep` 结果"这两层数据拼出来的完整报告。
+场景执行一次，产生一条 `TestExecution` 记录（含 `platform`、实际用的 `device_id`、总耗时、通过/失败步骤数）；每个 `TestStep` 这次执行的结果（截图路径、AI 判断依据、确定性 UI 比对分值、成功/失败）挂在这条执行记录下。前端执行记录页展示的，就是"`TestExecution` + 逐步 `TestStep` 结果"这两层数据拼出来的完整报告。
 
 ---
 
@@ -210,22 +214,25 @@ sequenceDiagram
     U->>FE: 点击"执行"
     FE->>BE: POST /executions/execute
     BE->>BE: 创建 TestExecution(status=queued)
-    BE->>R: 任务入队(XADD)，立即返回 execution_id
+    BE->>R: 任务入队(XADD，附带 LLM 配置与超时)，立即返回 execution_id
     FE->>BE: 轮询执行状态
 
     loop Worker 主循环
         W->>R: 心跳，声明在线+空闲设备
         W->>R: 消费任务(XREADGROUP)
-        W->>W: 校验/占用所需设备
+        W->>W: 校验/占用所需设备，依据 app_launch_policy 初始化设备环境
         W->>D: Midscene 驱动执行第 N 步
         D-->>W: 截图 + 执行结果
-        W->>BE: 回调上报该步骤结果(截图/AI推理/成败)
+        alt 步骤绑定了 design_frame_id
+            W->>BE: 触发后端确定性 UI 比对引擎校验
+        end
+        W->>BE: 回调上报该步骤结果(截图/AI推理/成败/比对率)
         BE->>BE: 写入 TestStep 执行结果
     end
 
     W->>BE: 上报 TestExecution 终态，释放设备
     FE->>BE: 轮询获取最终结果
-    BE-->>FE: 返回完整执行记录(逐步截图+推理过程)
+    BE-->>FE: 返回完整执行记录(逐步截图+推理过程+UI比对率)
 ```
 
 ---
@@ -250,19 +257,62 @@ sequenceDiagram
 
 Worker 是 Node.js 进程，后端是 Python，两者只通过 HTTP（Worker 主动回调）+ Redis（心跳/队列）通信，任何一方都可以独立升级、独立扩容，不需要跨语言共享代码或数据库连接。
 
-### 7.5 任务可靠性
+### 7.5 任务可靠性与超时回收机制 (Timeout & Claiming Sweeper)
 
-用 Redis Stream 而不是简单队列，是因为它自带"消费确认（ack）"机制——Worker 处理到一半崩溃，任务不会丢失，会被重新投递给其他在线的 Worker，保证一次提交的执行请求最终会被执行或明确报错，不会"石沉大海"。
+- **Redis Stream 消费确认 (ACK)**：Worker 处理任务时使用 `XREADGROUP`，成功执行完毕后向 Redis 发送 `XACK`。
+- **步骤级超时 (`step_timeout`)**：每个 UI 步骤默认配置 60s 超时时间，超时的步骤被 Worker 标记为 Error 并放弃后续步骤，立即终结本次执行，防止因为 AI 循环重试导致无限挂起。
+- **场景级超时 (`execution_timeout`)**：单次场景全局超时限制（默认 10 分钟），后端调度器超过该时间强制收回任务。
+- **孤儿任务超时回收 (Sweeping)**：后端启动守护协程，定期扫描 Redis Stream 挂起的 `PEL` (Pending Entries List) 任务。如果某个任务分配给 Worker 后，Worker 超过心跳 TTL 未 ACK 且未上报进度，Sweeper 自动通过 `XCLAIM` 将任务重新投递给其他在线 Worker，避免任务“石沉大海”。
+
+### 7.6 移动端 App 生命周期与初始状态策略 (App Lifetime & Reset Policy)
+
+为解决原生 App 测试中首次启动、引导页、权限拦截及缓存清理等问题，在 `TestScenario` / `UIDevice` 级别支持配置 `app_launch_policy`：
+- `no_reset`：保持 App 现有登录态与应用缓存（适合跨场景连续测试）。
+- `full_reset`：每次执行前先调用 `adb shell pm clear <package>` 或 WDA 清空命令，重置为全新安装初始状态。
+- `app_install_url`：可选。若配置了包体下载 URL，Worker 在跑用例前会自动 `adb install -r` 覆盖安装最新版本。
+
+### 7.7 系统权限与弹窗自动处理机制 (System Alert & Permission Auto-Handling)
+
+系统权限弹窗（如“允许访问位置”、“允许发送通知”、“信任此设备”）会打断 Midscene 的视觉判断，Worker 增加防干扰机制：
+- **Android 端**：在 Worker 绑定设备初始化时，预先通过 `adb shell pm grant <package> <permission>` 自动授予常用权限；同时 Worker 启动轻量守护协程，捕获常见的系统弹窗（含有“允许”、“同意”、“Skip”字样的按钮）并自动点击。
+- **iOS 端**：启动 WebDriverAgent (WDA) 时传入 `autoAcceptAlerts: true`，由 XCUITest 原生防打扰机制自动接受权限弹窗。
+
+### 7.8 API + UI 混合编排与变量流转 (Hybrid API & UI Test Orchestration)
+
+纯 UI 操作准备测试数据极耗时间（如靠 UI 点击 10 步注册新用户）。平台支持在 UI 场景中植入 `step_type = http` 步骤：
+- 在 UI 步骤前，可以先运行 1~N 个 HTTP 接口步骤，调后端接口创建测试账号、生成测试订单或刷新数据库。
+- 接口步骤提取的变量（如 `{{token}}`、`{{order_no}}`）自动流入全局变量池，后续 UI 步骤可在自然语言指令或 `value` 字段中用 `{{token}}` 自由插值引用。
+
+### 7.9 截图与产物存储生命周期管理 (Screenshot Lifecycle & Retention Policy)
+
+避免 UI 测试产生的海量截图填满服务器磁盘：
+- **存储路径规则**：截图统一存储于 `storage/ui_artifacts/{execution_id}/{step_id}_before.png` 和 `_after.png`。
+- **静态资源 Endpoint**：FastAPI 提供 `/storage/ui_artifacts/` 静态路由，配合前端以图片 Carousel 方式逐帧播放执行过程。
+- **定时清理策略 (Retention Policy)**：支持在后台配置“截图保留天数”（默认 30 天）。后端后台任务每天轮询清理超出保留期的图片文件，只保留数据库中的文本日志与比对结果。
+
+### 7.10 与现有 UI 比对测试（Design Frame Comparison）的确定性打通方案
+
+为兼顾“流程操作能否走通（Midscene AI 概率性判断）”与“关键页面视觉是否符合设计规范（确定性阈值判断）”：
+- 用户在编排 UI 自动化步骤时，可以在关键视觉断言步骤（如“个人中心页”、“首页”）中，显式绑定已有的设计稿帧 `design_frame_id` (`UIDesignFrame`)。
+- 当 Worker 执行到该步骤并捕获截图后，在将截图交给 Midscene 校验的同时，**自动触发后端已有的 `ui_comparison` 比对引擎**，计算与设计稿的像素/布局差异率及预警/失败阈值。
+- 执行报告中不仅显示“AI 操作通过/失败”，还附带“设计稿视觉符合度比对分值”，实现确定性与 AI 灵活性的完美结合。
+
+### 7.11 AI 模型配置与 Key 动态透传 (Dynamic LLM Config & Key Injection)
+
+Worker 镜像内部**不硬编码**任何 OpenAI / Qwen 等大模型的 API Key：
+- 后端从现有的 `AIModelConfig`（平台 AI 模型配置）中提取当前激活的视觉大模型配置（含 `provider`、`model`、`api_key`、`base_url`）。
+- 后端将任务投递至 Redis Stream 时，将模型配置动态加密打包在任务 Payload 中。
+- Worker 领到任务后，使用 Payload 中透传的模型配置初始化 Midscene 的 LLM 实例，支持全平台 AI 大模型的动态切换与集中控权。
 
 ---
 
 ## 8. 前端方案
 
-- **场景编排页**：新建场景时选择平台（Web/Android/iOS）和设备（指定或自动分配）；步骤编辑改成"自然语言指令"为主的输入框，附加动作类型提示下拉，不再需要用户理解 CSS/XPath。
+- **场景编排页**：新建场景时选择平台（Web/Android/iOS）和设备（指定或自动分配）；步骤编辑改成"自然语言指令"为主的输入框，附加动作类型提示下拉，不再需要用户理解 CSS/XPath。支持插入 HTTP 接口步骤与绑定确定性 UI 比对设计稿。
 - **AI 生成步骤模式**：输入一句测试目标（如"测试用户登录后修改头像"），AI 自动拆解生成分步指令，用户可以在生成结果上继续编辑微调。
 - **设备管理页**：查看/登记设备（Android 序列号、iOS UDID/WDA 地址等），查看设备在线状态和当前占用者。
 - **Agent 监控面板**（管理员）：查看当前在线的 Worker、各自负载和绑定的设备。
-- **执行记录页**：逐步展示截图 + AI 推理过程，失败步骤高亮，方便快速定位问题。
+- **执行记录页**：逐步展示截图 + AI 推理过程 + 确定性 UI 比对率分值，失败步骤高亮，方便快速定位问题。
 
 ---
 
@@ -272,21 +322,19 @@ Worker 是 Node.js 进程，后端是 Python，两者只通过 HTTP（Worker 主
 2. **大幅降低维护成本**：视觉驱动摆脱了"选择器一变就挂"的传统痛点，尤其对没有 DOM 的原生 App 场景是刚需能力，而不是锦上添花。
 3. **业务人员也能写用例**：自然语言描述操作步骤，不需要懂前端选择器或 Appium 定位语法，测试用例的编写门槛显著降低。
 4. **支持多用户并发、设备自动排队**：Agent + 队列的架构保证移动端这种稀缺资源不会被抢占冲突，同时 Web 端可以弹性扩容支撑高并发。
-5. **可观测性强**：每步都有截图和 AI 推理依据留痕，排查问题效率高，也能区分"真 Bug"和"AI 误判"两类失败。
+5. **可观测性与精准归因**：每步都有截图、AI 推理依据留痕及确定性 UI 比对分值，排查问题效率高，能精准区分"真 Bug"、"视觉偏离"和"AI 误判"。
 6. **架构解耦、易扩展**：后端只做编排，执行层独立成 Worker，未来接入更多平台（如 HarmonyOS，Midscene 已支持）或云真机，只需要扩展 Worker，不需要动后端核心逻辑。
-7. **复用现有基础设施**：执行记录、测试计划、通知等能力沿用平台已有能力，用户操作范式和接口自动化测试保持一致，学习成本低。
+7. **复用现有基础设施**：执行记录、测试计划、通知及 UI 比对引擎沿用平台已有能力，用户操作范式和接口自动化测试保持一致，学习成本低。
 
 ---
 
-## 10. 待评审 / 风险点
+## 10. 待评审 / 风险点与已确认解决方案
 
-- **视觉定位准确率**：Midscene 纯视觉方案在界面元素密集、样式相似度高的场景下，识别准确率需要实测评估，必要时要有失败重试/降级机制。
+- **视觉定位准确率**：Midscene 纯视觉方案在界面元素密集、样式相似度高的场景下，识别准确率需要实测评估。通过 `step_timeout` (60s) 和失败重试/降级机制兜底。
 - **iOS 环境搭建成本**：WebDriverAgent 依赖 Xcode 编译签名，环境搭建比 Android（adb 免驱动即插即用）复杂，需要提前规划好由谁维护证书和 WDA 服务。
-- **设备的物理管理**：谁负责给 Android/iOS 设备接线、保持在线、处理系统弹窗（权限请求、系统更新提示等）会干扰自动化执行，这是运维层面需要配套的工作，不是纯软件问题。
-- **AI 判断的成本和延迟**：每一步都要调用 AI 视觉理解，相比传统选择器定位会慢、有 Token 成本，需要评估在大量用例场景下的整体执行耗时和成本是否可接受。
-- **断言的置信度**：AI 视觉断言存在一定误判概率，是否需要引入"低置信度时人工复核"这类兜底机制，需要讨论。
-- **判断范式和"UI 比对测试"模块的本质区别**：本方案里 Midscene 的断言（`.aiAssert()` 这类）是把截图+自然语言期望交给模型自己判断，本质是 **AI/概率性判断**；而现有"UI 比对测试"（Figma 设计稿 vs 实际截图）走的是**确定性阈值判断**（位置/颜色/文字差值和配置的 warn/fail 阈值比较，AI 只负责事后生成语义解读，不参与 pass/fail 本身）。两者要解决的问题不同（"流程走通了没有" vs "和设计稿差多少"），不是谁取代谁，但评审时要明确讲清楚这个区别，避免有人误以为"接了 Midscene 之后所有 UI 判断都是一样的可信度"。
-- **待确定：是否要把 Midscene 自动化流程和 UI 比对引擎接起来**：如果某个 UI 自动化场景里有"关键页面视觉是否符合设计稿"这类高确定性要求的断言，可以考虑让 Midscene 走到某一步时截图，转交给现有 UI 比对引擎做一次确定性校验，而不是完全依赖 Midscene 自己的 AI 断言——"操作能不能走通"用 AI 判断，"视觉是否精确达标"用确定性比对判断，各司其职。**如果要做，"截图对应哪张设计稿"不能靠自动匹配去猜**：现有 UI 比对模块里这个对应关系一直是用户在工作台手动选出来的，系统没有"拿到一张图自动判断是哪个设计稿"的能力；靠 URL 匹配只对 Web 有效，靠图像向量检索又要重新建一套目前完全没有的 embedding 基础设施，而且猜错了产出的结论是彻头彻尾的误导、还没有任何报错提示。更合理的做法是：**在编排 UI 自动化步骤时，需要"视觉比对断言"的那一步就显式绑定好对应的 `UIDesignFrame`**（存进该 `TestStep.step_config` 里），执行到这一步直接用绑定好的设计稿去跑确定性比对，不在运行时做任何自动判断。这条是否要做、做到什么程度，留到评审时讨论。
+- **系统弹窗与物理设备干扰**：通过 Android `adb pm grant` / 守护协程与 iOS WDA `autoAcceptAlerts: true` 自动化拦截处理系统弹窗。
+- **判断范式和"UI 比对测试"模块的结合**：已明确采取“显式绑定 `design_frame_id`”方案，在步骤中绑定设计稿，由 `ui_comparison` 引擎完成确定性阈值校验，各司其职。
+- **AI 成本与 Key 管理**：后端的 `AIModelConfig` 集中管控 Key 并动态下发至 Worker，Worker 镜像无敏感信息硬编码。
 
 ---
 
@@ -294,8 +342,8 @@ Worker 是 Node.js 进程，后端是 Python，两者只通过 HTTP（Worker 主
 
 | 阶段 | 内容 |
 |---|---|
-| 一期 | 打地基：Agent 注册表 + 任务队列 + Worker 骨架，先只支持 Web，验证整条链路（含前端场景编排、执行、结果展示）能跑通 |
-| 二期 | 移动端接入：Android（adb + Midscene）、iOS（WebDriverAgent + Midscene）分别在 Worker 内扩展执行分支 |
-| 三期 | 体验完善：设备管理页、Agent 监控面板、AI 自动生成步骤模式、失败自愈/重跑机制 |
+| 一期 | 打地基：Agent 注册表 + 任务队列 + Worker 骨架，先只支持 Web，对接平台已有 `AIModelConfig`（动态透传 LLM 节点与 Key），验证整条链路（含前端场景编排、HTTP+UI 步骤混合执行、截图与结果展示）能跑通 |
+| 二期 | 移动端接入：Android（adb + Midscene）、iOS（WebDriverAgent + Midscene）分别在 Worker 内扩展执行分支，增加 App 生命周期与系统弹窗自动拦截 |
+| 三期 | 体验与集成完善：设备管理页、Agent 监控面板、AI 自动生成步骤模式、显式绑定设计稿的确定性 UI 比对判定、超时回收与截图生命周期自动清理 |
 
 一期是最小可行版本，优先级最高：验证"自然语言指令 + Midscene 视觉驱动 + Agent 调度"这套核心架构是否成立，比一上来就三端并进风险更可控。
