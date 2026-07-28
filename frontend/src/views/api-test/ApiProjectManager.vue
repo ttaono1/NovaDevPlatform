@@ -38,6 +38,7 @@ import { projectApi } from '@/api'
 import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import LogViewer from '@/components/console/LogViewer.vue'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
 // 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
@@ -117,6 +118,7 @@ async function handleUploadBodyFile(row: { key: string; fileId?: string; filenam
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
+const selectedEnvName = ref<string>('')
 const envVariables = ref<Record<string, string>>({})
 const regenerateTokenBeforeRun = ref(false)
 
@@ -141,6 +143,7 @@ async function ensureFreshToken(): Promise<boolean> {
   try {
     await environmentApi.generateToken(selectedEnvId.value)
     const env: any = await environmentApi.get(selectedEnvId.value)
+    selectedEnvName.value = env.name || ''
     const variables: Record<string, string> = {}
     ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
     envVariables.value = variables
@@ -153,6 +156,7 @@ async function ensureFreshToken(): Promise<boolean> {
 
 function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
   envVariables.value = env?.variables || {}
+  selectedEnvName.value = env?.name || ''
 }
 
 // 记住上次选的环境,切换页面再回来不用重新选。只恢复 selectedEnvId 是不够的——
@@ -164,6 +168,7 @@ try {
   if (cachedEnvId) {
     selectedEnvId.value = cachedEnvId
     environmentApi.get(cachedEnvId).then((env: any) => {
+      selectedEnvName.value = env.name || ''
       const variables: Record<string, string> = {}
       ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
       envVariables.value = variables
@@ -1083,6 +1088,110 @@ async function handleSendDebug() {
       }
     }
 
+function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMessage?: string): string[] {
+  const logs: string[] = []
+  const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19)
+  const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
+
+  const reqObj = data?.request || {}
+  const sentMethod = reqObj.method || config?.method || 'GET'
+  const sentUrl = reqObj.url || config?.url || config?.broker || ''
+  const sentHeaders = reqObj.headers || config?.headers || {}
+  const sentParams = reqObj.params || config?.params || {}
+  const sentBody = reqObj.body ?? config?.body ?? config?.payload
+
+  logs.push(`================ [ ${isMqtt ? 'MQTT' : 'HTTP Request'} ] ${sentMethod} ${sentUrl} ================`)
+  logs.push(`[Time]: ${timestamp}`)
+  if (selectedEnvId.value) {
+    const envDisp = selectedEnvName.value ? `${selectedEnvName.value} (${selectedEnvId.value})` : selectedEnvId.value
+    logs.push(`[Environment]: ${envDisp}`)
+  }
+
+  // 1. 前置脚本与日志
+  const scriptLogs = data?.logs || []
+  logs.push(`▶ 1. Pre-Script Logs (前置处理与脚本日志: ${scriptLogs.length} 条)`)
+  if (scriptLogs.length > 0) {
+    scriptLogs.forEach((l: string) => logs.push(`   ${l}`))
+  } else {
+    logs.push(`   (无前置脚本输出)`)
+  }
+
+  // 2. 完整请求参数
+  logs.push(`▶ 2. Request Details (完整请求参数)`)
+  logs.push(`   Method: ${sentMethod}`)
+  logs.push(`   URL/Broker: ${sentUrl}`)
+
+  if (Object.keys(sentParams).length > 0) {
+    logs.push(`   Query Params: ${JSON.stringify(sentParams)}`)
+  }
+  if (Object.keys(sentHeaders).length > 0) {
+    logs.push(`   Headers:`)
+    Object.entries(sentHeaders).forEach(([k, v]) => {
+      logs.push(`     ${k}: ${v}`)
+    })
+  }
+
+  if (sentBody !== undefined && sentBody !== null && sentBody !== '') {
+    const bodyStr = typeof sentBody === 'object' ? JSON.stringify(sentBody, null, 2) : String(sentBody)
+    logs.push(`   Body / Payload:`)
+    bodyStr.split('\n').forEach(line => logs.push(`     ${line}`))
+  } else {
+    logs.push(`   Body: (Empty / 无请求体)`)
+  }
+
+  // 3. 完整响应详情
+  const respObj = data?.response || {}
+  const statusCode = respObj.status_code || data?.status_code || 0
+  const statusText = statusCode === 200 ? 'OK' : statusCode ? `HTTP ${statusCode}` : (data?.status === 'success' ? 'SUCCESS' : 'Error')
+  const durationMs = data?.duration_ms || 0
+  const sizeBytes = respObj.text ? respObj.text.length : 0
+
+  logs.push(`▶ 3. Response Details (完整响应详情)`)
+  if (errMessage && !statusCode && data?.status !== 'success') {
+    logs.push(`   Status: ❌ 系统/网络故障`)
+    logs.push(`   Error Detail: ${errMessage}`)
+  } else {
+    const statusIcon = (data?.status === 'success' || (statusCode >= 200 && statusCode < 300)) ? '✅' : '❌'
+    logs.push(`   Status: ${statusIcon} ${statusCode || 200} ${statusText}  |  Time: ${durationMs}ms  |  Size: ${sizeBytes} B`)
+
+    const respHeaders = respObj.headers || {}
+    if (Object.keys(respHeaders).length > 0) {
+      logs.push(`   Response Headers:`)
+      Object.entries(respHeaders).forEach(([k, v]) => {
+        logs.push(`     ${k}: ${v}`)
+      })
+    }
+  }
+
+  // 4. 断言结果
+  const assertions = data?.assertion_results || []
+  logs.push(`▶ 4. Assertion Results (断言校验结果: ${assertions.length})`)
+  if (assertions.length > 0) {
+    assertions.forEach((ar: any) => {
+      const icon = ar.passed ? '✅ [PASS]' : '❌ [FAIL]'
+      const op = operatorLabel(ar.operator)
+      logs.push(`   ${icon} ${ar.field} ${op} "${ar.expected}"${!ar.passed ? ` (实际提取值: "${ar.actual}")` : ''}`)
+    })
+  } else {
+    logs.push(`   (无生效断言)`)
+  }
+
+  // 5. 变量提取与后置处理
+  const extracted = data?.extracted_variables || {}
+  const extractedKeys = Object.keys(extracted)
+  logs.push(`▶ 5. Post-Script & Variable Extraction (变量提取与后置处理: ${extractedKeys.length})`)
+  if (extractedKeys.length > 0) {
+    extractedKeys.forEach(k => {
+      logs.push(`   [Extract] ${k} = ${JSON.stringify(extracted[k])}`)
+    })
+  } else {
+    logs.push(`   (无变量被提取)`)
+  }
+
+  logs.push(`================================================================================`)
+  return logs
+}
+
     const res: any = await debugApi.execute(execPayload)
     const data = res.data ?? res
     const success = data.status === 'success'
@@ -1111,7 +1220,17 @@ async function handleSendDebug() {
     debugResponse.body = bodyText || data.error || ''
     debugResponse.assertionResults = data.assertion_results || []
     debugResponse.extractedVariables = data.extracted_variables || {}
-    debugResponse.scriptLogs = data.logs || []
+    
+    // 生成全面的结构化控制台日志
+    debugResponse.scriptLogs = buildDetailedConsoleLogs(execPayload.config, execPayload, data, data.error)
+
+    try {
+      console.groupCollapsed(`[API TestOps Asset Debug] ${execPayload.config?.method || 'POST'} ${execPayload.config?.url || ''}`)
+      console.log('Request Payload:', execPayload)
+      console.log('Execution Result Data:', data)
+      console.groupEnd()
+    } catch {}
+
     const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
     if (debugAsset.value?.id) {
       assetDebugStatus.value[debugAsset.value.id] = {
@@ -2435,13 +2554,15 @@ async function handleConfirmBatchTag() {
           </a-tab-pane>
 
           <a-tab-pane key="console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
-            <div v-if="debugResponse.scriptLogs.length" class="console-log-container">
-              <div v-for="(log, i) in debugResponse.scriptLogs" :key="i" class="console-log-line" :class="{ error: log.startsWith('[ERROR]') }">
-                <span class="line-num">{{ i + 1 }}</span>
-                <span class="line-content">{{ log }}</span>
-              </div>
+            <div class="resizable-console-wrapper">
+              <LogViewer
+                v-if="debugResponse.scriptLogs.length"
+                :logs="debugResponse.scriptLogs"
+                :height="360"
+                title="调试控制台日志"
+              />
+              <a-empty v-else description="无脚本输出 (尝试在脚本中使用 print())" />
             </div>
-            <a-empty v-else description="无脚本输出 (尝试在脚本中使用 print())" />
           </a-tab-pane>
         </a-tabs>
       </div>
@@ -2700,43 +2821,28 @@ async function handleConfirmBatchTag() {
   }
 } // end .api-asset-page
 
-// Console Log Styles
-.console-log-container {
-  background: #0d0d0d;
-  border-radius: 6px;
-  padding: 12px;
-  max-height: 400px;
-  overflow-y: auto;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
+// 可拖拽拉伸的高亮控制台容器
+.resizable-console-wrapper {
+  resize: vertical;
+  overflow: hidden;
+  min-height: 250px;
+  max-height: 80vh;
+  height: 380px;
+  border-radius: 8px;
+  position: relative;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 
-.console-log-line {
-  font-family: 'Fira Code', 'Monaco', 'Consolas', monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  display: flex;
-  gap: 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-  padding: 2px 0;
-  color: #a6e22e; // Python style green
-
-  &.error {
-    color: #ff4d4f;
-    background: rgba(255, 77, 79, 0.05);
+  :deep(.log-viewer) {
+    height: 100% !important;
+    display: flex;
+    flex-direction: column;
+    border: none;
+    border-radius: 0;
   }
 
-  .line-num {
-    color: #555;
-    user-select: none;
-    min-width: 24px;
-    text-align: right;
-  }
-
-  .line-content {
+  :deep(.log-container) {
     flex: 1;
-    min-width: 0;
-    white-space: pre-wrap;
-    word-break: break-all;
+    overflow-x: auto;
   }
 }
 

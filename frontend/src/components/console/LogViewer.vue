@@ -11,12 +11,9 @@
 <script setup lang="ts">
 import { ref, watch, nextTick, onMounted, computed } from 'vue'
 import {
-  ClearOutlined,
   DownloadOutlined,
   FullscreenOutlined,
   FullscreenExitOutlined,
-  PauseCircleOutlined,
-  PlayCircleOutlined,
 } from '@ant-design/icons-vue'
 
 // ============== Props ==============
@@ -42,7 +39,6 @@ const emit = defineEmits<{
 // ============== Refs ==============
 const logContainerRef = ref<HTMLDivElement>()
 const isFullscreen = ref(false)
-const isPaused = ref(false)
 
 // ============== Computed ==============
 const containerHeight = computed(() => {
@@ -52,8 +48,6 @@ const containerHeight = computed(() => {
 
 // ============== Methods ==============
 function scrollToBottom() {
-  if (isPaused.value) return
-  
   nextTick(() => {
     if (logContainerRef.value) {
       logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight
@@ -61,20 +55,16 @@ function scrollToBottom() {
   })
 }
 
-function handleClear() {
-  emit('clear')
-}
-
 function handleDownload() {
   const content = props.logs.join('\n')
   const blob = new Blob([content], { type: 'text/plain' })
   const url = URL.createObjectURL(blob)
-  
+
   const a = document.createElement('a')
   a.href = url
   a.download = `execution-log-${Date.now()}.txt`
   a.click()
-  
+
   URL.revokeObjectURL(url)
   emit('download')
 }
@@ -83,20 +73,15 @@ function toggleFullscreen() {
   isFullscreen.value = !isFullscreen.value
 }
 
-function togglePause() {
-  isPaused.value = !isPaused.value
-  if (!isPaused.value) {
-    scrollToBottom()
-  }
-}
-
-// 根据日志级别返回颜色
+// 根据日志内容与级别返回高亮颜色
 function getLogColor(log: string): string {
-  if (log.includes('[ERROR]')) return '#ff4d4f'
+  if (log.includes('[ERROR]') || log.includes('❌') || log.includes('FAILED')) return '#ff4d4f'
   if (log.includes('[WARN]')) return '#faad14'
   if (log.includes('[DEBUG]')) return '#8c8c8c'
-  if (log.includes('成功') || log.includes('passed') || log.includes('PASSED')) return '#52c41a'
-  if (log.includes('失败') || log.includes('failed') || log.includes('FAILED')) return '#ff4d4f'
+  if (log.includes('PASSED') || log.includes('✅') || log.includes('200 OK') || log.includes('成功')) return '#52c41a'
+  if (log.includes('▶ 1.') || log.includes('▶ 2.') || log.includes('▶ 3.') || log.includes('▶ 4.') || log.includes('▶ 5.')) return '#1890ff'
+  if (log.startsWith('======')) return '#722ed1'
+  if (log.includes('[Extract]') || log.includes('Headers:') || log.includes('Body:')) return '#13c2c2'
   return '#d9d9d9'
 }
 
@@ -128,19 +113,6 @@ defineExpose({
       <span class="log-count">{{ logs.length }} 条日志</span>
       
       <div class="toolbar-actions">
-        <a-tooltip :title="isPaused ? '继续滚动' : '暂停滚动'">
-          <a-button type="text" size="small" @click="togglePause">
-            <PlayCircleOutlined v-if="isPaused" />
-            <PauseCircleOutlined v-else />
-          </a-button>
-        </a-tooltip>
-        
-        <a-tooltip title="清空日志">
-          <a-button type="text" size="small" @click="handleClear">
-            <ClearOutlined />
-          </a-button>
-        </a-tooltip>
-        
         <a-tooltip title="下载日志">
           <a-button type="text" size="small" @click="handleDownload">
             <DownloadOutlined />

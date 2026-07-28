@@ -105,6 +105,7 @@ class DebuggerResponse(BaseModel):
     """调试响应"""
     status: str
     duration_ms: int
+    request: Optional[Dict[str, Any]] = Field(None, description="实际发送的请求参数(已完成变量替换)")
     response: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     assertion_results: List[Dict[str, Any]] = Field(default_factory=list, description="断言结果")
@@ -845,6 +846,7 @@ async def debug_execute(request_data: DebuggerRequest):
         return DebuggerResponse(
             status="success" if is_passed else "failed",
             duration_ms=duration_ms,
+            request=step_result.request_data or None,
             response=step_result.response_data or None,
             assertion_results=step_result.assertions_result,
             extracted_variables=context.extracted_vars,

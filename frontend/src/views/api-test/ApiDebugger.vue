@@ -30,6 +30,7 @@ import { debugApi, apiAssetApi, scenarioApi, stepApi, environmentApi, testFileAp
 import { projectApi } from '@/api'
 import { useProjectStore } from '@/stores/project'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import LogViewer from '@/components/console/LogViewer.vue'
 
 const projectStore = useProjectStore()
 
@@ -45,11 +46,13 @@ function operatorLabel(op: string) {
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
+const selectedEnvName = ref<string>('')
 const envVariables = ref<Record<string, string>>({})
 const regenerateTokenBeforeRun = ref(false)
 
 function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
   envVariables.value = env?.variables || {}
+  selectedEnvName.value = env?.name || ''
 }
 
 // 勾选了「执行前重新生成Token」时,先跑一遍该环境认证配置里的登录请求,把新 token 写回
@@ -172,6 +175,107 @@ const httpResponse = reactive({
   scriptLogs: [] as string[],
 })
 
+function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMessage?: string): string[] {
+  const logs: string[] = []
+  const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19)
+
+  const reqObj = data?.request || {}
+  const sentMethod = reqObj.method || config.method
+  const sentUrl = reqObj.url || config.url
+  const sentHeaders = reqObj.headers || config.headers || {}
+  const sentParams = reqObj.params || config.params || {}
+  const sentBody = reqObj.body ?? config.body
+
+  logs.push(`================ [ HTTP Request ] ${sentMethod} ${sentUrl} ================`)
+  logs.push(`[Time]: ${timestamp}`)
+  if (selectedEnvId.value) {
+    const envDisp = selectedEnvName.value ? `${selectedEnvName.value} (${selectedEnvId.value})` : selectedEnvId.value
+    logs.push(`[Environment]: ${envDisp}`)
+  }
+
+  // 1. 前置脚本与日志
+  const scriptLogs = data?.logs || []
+  logs.push(`▶ 1. Pre-Script Logs (前置处理与脚本日志: ${scriptLogs.length} 条)`)
+  if (scriptLogs.length > 0) {
+    scriptLogs.forEach((l: string) => logs.push(`   ${l}`))
+  } else {
+    logs.push(`   (无前置脚本输出)`)
+  }
+
+  // 2. 完整请求参数
+  logs.push(`▶ 2. Request Details (完整请求参数)`)
+  logs.push(`   Method: ${sentMethod}`)
+  logs.push(`   URL: ${sentUrl}`)
+
+  if (Object.keys(sentParams).length > 0) {
+    logs.push(`   Query Params: ${JSON.stringify(sentParams)}`)
+  }
+  logs.push(`   Headers:`)
+  Object.entries(sentHeaders).forEach(([k, v]) => {
+    logs.push(`     ${k}: ${v}`)
+  })
+
+  if (sentBody !== undefined && sentBody !== null && sentBody !== '') {
+    const bodyStr = typeof sentBody === 'object' ? JSON.stringify(sentBody, null, 2) : String(sentBody)
+    logs.push(`   Body:`)
+    bodyStr.split('\n').forEach(line => logs.push(`     ${line}`))
+  } else {
+    logs.push(`   Body: (Empty / 无请求体)`)
+  }
+
+  // 3. 完整响应详情
+  const respObj = data?.response || {}
+  const statusCode = respObj.status_code || data?.status_code || 0
+  const statusText = statusCode === 200 ? 'OK' : statusCode ? `HTTP ${statusCode}` : 'Error'
+  const durationMs = data?.duration_ms || 0
+  const sizeBytes = respObj.text ? respObj.text.length : 0
+
+  logs.push(`▶ 3. Response Details (完整响应详情)`)
+  if (errMessage && !statusCode) {
+    logs.push(`   Status: ❌ 系统/网络故障`)
+    logs.push(`   Error Detail: ${errMessage}`)
+  } else {
+    const statusIcon = statusCode >= 200 && statusCode < 300 ? '✅' : '❌'
+    logs.push(`   Status: ${statusIcon} ${statusCode} ${statusText}  |  Time: ${durationMs}ms  |  Size: ${sizeBytes} B`)
+
+    const respHeaders = respObj.headers || {}
+    if (Object.keys(respHeaders).length > 0) {
+      logs.push(`   Response Headers:`)
+      Object.entries(respHeaders).forEach(([k, v]) => {
+        logs.push(`     ${k}: ${v}`)
+      })
+    }
+  }
+
+  // 4. 断言结果
+  const assertions = data?.assertion_results || []
+  logs.push(`▶ 4. Assertion Results (断言校验结果: ${assertions.length})`)
+  if (assertions.length > 0) {
+    assertions.forEach((ar: any) => {
+      const icon = ar.passed ? '✅ [PASS]' : '❌ [FAIL]'
+      const op = operatorLabel(ar.operator)
+      logs.push(`   ${icon} ${ar.field} ${op} "${ar.expected}"${!ar.passed ? ` (实际提取值: "${ar.actual}")` : ''}`)
+    })
+  } else {
+    logs.push(`   (无生效断言)`)
+  }
+
+  // 5. 变量提取与后置处理
+  const extracted = data?.extracted_variables || {}
+  const extractedKeys = Object.keys(extracted)
+  logs.push(`▶ 5. Post-Script & Variable Extraction (变量提取与后置处理: ${extractedKeys.length})`)
+  if (extractedKeys.length > 0) {
+    extractedKeys.forEach(k => {
+      logs.push(`   [Extract] ${k} = ${JSON.stringify(extracted[k])}`)
+    })
+  } else {
+    logs.push(`   (无变量被提取)`)
+  }
+
+  logs.push(`================================================================================`)
+  return logs
+}
+
 async function handleSendHttp() {
   if (!(await ensureFreshToken())) return
 
@@ -180,7 +284,7 @@ async function handleSendHttp() {
   // 转换 Params 和 Headers 为对象
   const params: Record<string, any> = {}
   httpParams.value.forEach(p => { if (p.enabled && p.key) params[p.key] = p.value })
-  
+
   const headers: Record<string, any> = {}
   httpHeaders.value.forEach(h => { if (h.enabled && h.key) headers[h.key] = h.value })
 
@@ -216,11 +320,11 @@ async function handleSendHttp() {
       httpResponse.status = data.response.status_code || 200
       httpResponse.statusText = 'OK'
       httpResponse.time = data.duration_ms
-      httpResponse.size = 'N/A'
-      
+      httpResponse.size = (data.response.text?.length || 0) + ' B'
+
       const respHeaders = data.response.headers || {}
       httpResponse.headers = Object.keys(respHeaders).map(k => ({ key: k, value: respHeaders[k] }))
-      
+
       let bodyText = data.response.text || ''
       if (typeof data.response.json === 'object') {
         bodyText = JSON.stringify(data.response.json, null, 2)
@@ -228,31 +332,56 @@ async function handleSendHttp() {
       httpResponse.body = bodyText
       httpResponse.assertionResults = data.assertion_results || []
       httpResponse.extractedVariables = data.extracted_variables || {}
-      httpResponse.scriptLogs = data.logs || []
+
+      // 生成全面的结构化控制台日志
+      httpResponse.scriptLogs = buildDetailedConsoleLogs(config, payload, data)
+
+      // 同时也在浏览器开发者工具 Console 打印结构化数据
+      try {
+        console.groupCollapsed(`[API TestOps Debug] ${config.method} ${config.url}`)
+        console.log('Request Config:', config)
+        console.log('Backend Payload:', payload)
+        console.log('Execution Result Data:', data)
+        console.groupEnd()
+      } catch {}
+
       message.success('请求成功')
     } else {
       const resp = data.response || {}
       httpResponse.status = resp.status_code || 500
       httpResponse.statusText = resp.status_code ? 'Error' : 'Execution Failed'
-      httpResponse.time = data.duration_ms
-      
+      httpResponse.time = data.duration_ms || 0
+      httpResponse.size = (resp.text?.length || 0) + ' B'
+
       // 优先显示响应体里的错误详情 (针对 404/422 等)
       let errorBody = data.error || ''
       if (resp.text) {
-          errorBody = resp.text
+        errorBody = resp.text
       } else if (resp.json) {
-          errorBody = JSON.stringify(resp.json, null, 2)
+        errorBody = JSON.stringify(resp.json, null, 2)
       }
-      
+
       httpResponse.body = errorBody || 'Unknown Error'
-      httpResponse.headers = []
+      const respHeaders = resp.headers || {}
+      httpResponse.headers = Object.keys(respHeaders).map(k => ({ key: k, value: respHeaders[k] }))
       httpResponse.assertionResults = data.assertion_results || []
       httpResponse.extractedVariables = {}
-      httpResponse.scriptLogs = data.logs || []
+
+      httpResponse.scriptLogs = buildDetailedConsoleLogs(config, payload, data, data.error)
+
+      try {
+        console.groupCollapsed(`[API TestOps Debug Error] ${config.method} ${config.url}`)
+        console.error('Error Detail:', data.error)
+        console.log('Backend Data:', data)
+        console.groupEnd()
+      } catch {}
+
       message.error('请求执行失败: ' + (data.error || ''))
     }
   } catch (e: any) {
-    message.error('请求系统错误: ' + e.message)
+    const errText = e.message || '系统内部异常'
+    httpResponse.scriptLogs = buildDetailedConsoleLogs(config, payload, null, errText)
+    message.error('请求系统错误: ' + errText)
   } finally {
     httpSending.value = false
   }
@@ -1595,13 +1724,15 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
               </a-tab-pane>
 
               <a-tab-pane key="console" :tab="'Console (' + httpResponse.scriptLogs.length + ')'">
-                <div v-if="httpResponse.scriptLogs.length" style="background: #0d0d0d; border-radius: 6px; padding: 12px; max-height: 280px; overflow-y: auto;">
-                  <div v-for="(log, i) in httpResponse.scriptLogs" :key="i"
-                    :style="{ fontFamily: 'monospace', fontSize: '12px', lineHeight: '1.7', color: log.startsWith('[ERROR]') ? '#ff4d4f' : '#a6e22e', borderBottom: '1px solid #1a1a1a', paddingBottom: '2px', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }">
-                    <span style="color: #555; margin-right: 8px; user-select: none;">{{ (i + 1).toString().padStart(2, '0') }}</span>{{ log }}
-                  </div>
+                <div class="resizable-console-wrapper">
+                  <LogViewer
+                    v-if="httpResponse.scriptLogs.length"
+                    :logs="httpResponse.scriptLogs"
+                    :height="360"
+                    title="调试控制台日志"
+                  />
+                  <a-empty v-else description="无脚本输出 (尝试在脚本中使用 print())" />
                 </div>
-                <a-empty v-else description="无脚本日志（使用 print() 输出）" />
               </a-tab-pane>
             </a-tabs>
           </a-card>
@@ -2199,5 +2330,29 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
 
   .mqtt-sub-bar { display: flex; gap: 8px; margin-bottom: 8px; }
   .sub-list { margin-top: 4px; }
+
+  .resizable-console-wrapper {
+    resize: vertical;
+    overflow: hidden;
+    min-height: 250px;
+    max-height: 80vh;
+    height: 380px;
+    border-radius: 8px;
+    position: relative;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+
+    :deep(.log-viewer) {
+      height: 100% !important;
+      display: flex;
+      flex-direction: column;
+      border: none;
+      border-radius: 0;
+    }
+
+    :deep(.log-container) {
+      flex: 1;
+      overflow-x: auto;
+    }
+  }
 }
 </style>
