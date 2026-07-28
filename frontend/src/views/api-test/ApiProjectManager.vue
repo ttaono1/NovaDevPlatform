@@ -1037,7 +1037,6 @@ async function handleSendDebug() {
       execPayload = {
         protocol_type: 'mqtt',
         config,
-        env_id: selectedEnvId.value || undefined,
         variables: { ...envVariables.value },
         pre_script: debugConfig.pre_script || undefined,
         post_script: debugConfig.post_script || undefined,
@@ -1077,7 +1076,6 @@ async function handleSendDebug() {
           body_files: bodyFilesPayload,
           verify_ssl: debugConfig.verify_ssl,
         },
-        env_id: selectedEnvId.value || undefined,
         variables: { ...envVariables.value },
         pre_script: debugConfig.pre_script || undefined,
         post_script: debugConfig.post_script || undefined,
