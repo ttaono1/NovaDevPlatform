@@ -300,6 +300,7 @@ async function handleSendHttp() {
   const payload = {
     protocol_type: 'http',
     config,
+    env_id: selectedEnvId.value || undefined,
     variables: { ...envVariables.value }, // 注入环境变量
     pre_script: preScript.value || undefined,
     post_script: postScript.value || undefined,

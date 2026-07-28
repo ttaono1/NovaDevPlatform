@@ -713,7 +713,10 @@ def _get_runner(step_type: str):
 # ============== REST API ==============
 
 @router.post("/debugger/execute", response_model=DebuggerResponse)
-async def debug_execute(request_data: DebuggerRequest):
+async def debug_execute(
+    request_data: DebuggerRequest,
+    db: AsyncSession = Depends(get_async_session),
+):
     """
     单接口调试执行
     
@@ -739,7 +742,22 @@ async def debug_execute(request_data: DebuggerRequest):
         # 同时输出到 stdout 方便服务端调试
         print(*args, **kwargs)
     
-    # 注入变量
+    # 1. 优先根据 env_id 或已激活环境加载环境变量到 context
+    env_vars = {}
+    if request_data.env_id:
+        from app.models.environment import Environment
+        stmt = select(Environment).where(Environment.id == safe_uuid(request_data.env_id)).options(selectinload(Environment.variables))
+        res = await db.execute(stmt)
+        env_obj = res.scalar_one_or_none()
+        if env_obj:
+            env_vars = {v.key: v.value for v in env_obj.variables if v.key}
+    if not env_vars:
+        env_vars = await get_active_env_variables(db)
+
+    for k, v in env_vars.items():
+        context.set(k, v, scope="global")
+
+    # 2. 手动传入的 variables 覆盖写入 context
     if request_data.variables:
         for k, v in request_data.variables.items():
             context.set(k, v, scope="global")
