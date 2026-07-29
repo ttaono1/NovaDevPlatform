@@ -70,10 +70,11 @@ const activeKey = ref('sse')
 }
 .header-title h2 {
   margin: 0;
+  color: rgba(255, 255, 255, 0.9);
 }
 .subtitle {
   margin: 0;
-  color: rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.65);
   font-size: 13px;
 }
 
