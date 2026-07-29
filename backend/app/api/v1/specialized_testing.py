@@ -947,3 +947,80 @@ async def get_run_report_html(run_id: str, db: AsyncSession = Depends(get_async_
     if not md_text:
         raise HTTPException(404, "该记录还没有可用的报告内容（可能还在跑，或已跑失败未生成报告）")
     return HTMLResponse(_render_report_html(run, md_text))
+
+
+class SpecUpdatePayload(BaseModel):
+    filename: str
+    content: str
+
+
+@router.get("/specs")
+async def list_or_get_specs(
+    filename: Optional[str] = None,
+    current_user: User = Depends(get_current_active_user),
+):
+    """获取专项测试接口配置 (specs) 列表或指定 JSON 内容。"""
+    from app.services.specialized_testing.signing import _SPECS_DIR
+    import json
+
+    if not _SPECS_DIR.exists():
+        _SPECS_DIR.mkdir(parents=True, exist_ok=True)
+
+    if filename:
+        target_path = (_SPECS_DIR / filename).resolve()
+        if not target_path.is_relative_to(_SPECS_DIR) or not target_path.is_file() or not filename.endswith(".json"):
+            raise HTTPException(status_code=400, detail="非法的配置文件名")
+        try:
+            with open(target_path, "r", encoding="utf-8") as f:
+                content_str = f.read()
+            return {"filename": filename, "content": content_str}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"读取文件失败: {str(e)}")
+
+    result = []
+    for p in sorted(_SPECS_DIR.glob("*.json")):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            name = data.get("name", p.stem)
+        except Exception:
+            name = p.stem
+        result.append({
+            "filename": p.name,
+            "name": name,
+            "stem": p.stem,
+            "updated_at": datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()
+        })
+    return result
+
+
+@router.put("/specs")
+async def update_spec(
+    payload: SpecUpdatePayload,
+    current_user: User = Depends(get_current_active_user),
+):
+    """更新专项测试接口 JSON 配置文件。"""
+    from app.services.specialized_testing.signing import _SPECS_DIR
+    import json
+
+    if not payload.filename or not payload.filename.endswith(".json"):
+        raise HTTPException(status_code=400, detail="文件名必须以 .json 结尾")
+
+    target_path = (_SPECS_DIR / payload.filename).resolve()
+    if not target_path.is_relative_to(_SPECS_DIR):
+        raise HTTPException(status_code=400, detail="非法的目标路径")
+
+    try:
+        parsed_data = json.loads(payload.content)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"JSON 格式无效: {str(e)}")
+
+    formatted_content = json.dumps(parsed_data, ensure_ascii=False, indent=2)
+
+    try:
+        with open(target_path, "w", encoding="utf-8") as f:
+            f.write(formatted_content)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存配置文件失败: {str(e)}")
+
+    return {"message": "配置文件更新成功", "filename": payload.filename}

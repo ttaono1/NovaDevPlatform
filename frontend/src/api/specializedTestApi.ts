@@ -29,4 +29,14 @@ export const specializedTestApi = {
 
     getRun: (runId: string): Promise<any> =>
         http.get(`/specialized-testing/runs/${runId}`),
+
+    // 获取接口 JSON 规范列表或单个内容
+    listSpecs: (): Promise<Array<{ filename: string; name: string; stem: string; updated_at: string }>> =>
+        http.get('/specialized-testing/specs'),
+
+    getSpecContent: (filename: string): Promise<{ filename: string; content: string }> =>
+        http.get('/specialized-testing/specs', { params: { filename } }),
+
+    updateSpecContent: (filename: string, content: string): Promise<{ message: string; filename: string }> =>
+        http.put('/specialized-testing/specs', { filename, content }),
 }
