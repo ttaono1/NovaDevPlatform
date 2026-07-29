@@ -360,7 +360,7 @@ async function loadAssetCounts() {
 // 保证新标签立刻进入候选池。
 const presetTags = ref<string[]>([])
 const presetTagOptions = computed(() => [
-  { value: '__none__', label: '无标签' },
+  { value: '__none__', label: '【无标签】' },
   ...presetTags.value.filter(t => t !== '__none__').map(t => ({ value: t, label: t }))
 ])
 async function loadPresetTags() {
