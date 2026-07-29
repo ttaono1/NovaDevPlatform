@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -350,7 +350,23 @@ async def list_assets(
     if tags:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         if tag_list:
-            query = query.where(ApiAsset.tags.op("@>")(tag_list))
+            if "__none__" in tag_list or "none" in tag_list:
+                real_tags = [t for t in tag_list if t not in ("__none__", "none")]
+                no_tags_cond = or_(
+                    ApiAsset.tags.is_(None),
+                    func.jsonb_array_length(ApiAsset.tags) == 0
+                )
+                if real_tags:
+                    query = query.where(
+                        or_(
+                            no_tags_cond,
+                            ApiAsset.tags.op("@>")(real_tags)
+                        )
+                    )
+                else:
+                    query = query.where(no_tags_cond)
+            else:
+                query = query.where(ApiAsset.tags.op("@>")(tag_list))
 
     if case_type:
         query = query.where(ApiAsset.case_type == case_type)

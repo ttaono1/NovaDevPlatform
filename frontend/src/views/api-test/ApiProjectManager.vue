@@ -359,7 +359,10 @@ async function loadAssetCounts() {
 // 打字筛选时常用标签排前面,减少用户重复造近义词标签;标签保存成功后会重新拉一次
 // 保证新标签立刻进入候选池。
 const presetTags = ref<string[]>([])
-const presetTagOptions = computed(() => presetTags.value.map(t => ({ value: t, label: t })))
+const presetTagOptions = computed(() => [
+  { value: '__none__', label: '无标签' },
+  ...presetTags.value.filter(t => t !== '__none__').map(t => ({ value: t, label: t }))
+])
 async function loadPresetTags() {
   try {
     const data: any = await apiAssetApi.getTags()
