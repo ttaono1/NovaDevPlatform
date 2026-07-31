@@ -35,7 +35,7 @@ from app.api.v1.settings_api import get_default_prompt_by_type, get_prompt
 from app.api.v1.ui_comparison import get_user_for_image
 from app.core.config import settings
 from app.core.database import get_async_session
-from app.modules.ui_automation.runner import push_ui_task_result
+from app.modules.ui_automation.runner import push_ui_task_result, open_debug_session
 from app.models.config import AIModelConfig
 from app.models.ui_design_comparison import UIDesignFrame
 from app.models.user import User
@@ -127,9 +127,14 @@ class AgentHistoryItem(BaseModel):
     current_tasks: int
     is_online: bool
     last_heartbeat_at: Optional[datetime] = None
+    alias: Optional[str] = None
 
     class Config:
         from_attributes = True
+
+
+class AgentAliasUpdate(BaseModel):
+    alias: Optional[str] = Field(None, max_length=200, description="留空/传 null 表示清空别名，展示重新回退到 name")
 
 
 class ModelFamilyRuleItem(BaseModel):
@@ -185,6 +190,10 @@ class CallbackRequest(BaseModel):
     design_frame_id: Optional[str] = Field(None, description="该步骤 step_config 里绑定的设计稿画板 ID，非空则触发确定性比对")
     comparison_profile_id: Optional[str] = Field(None, description="比对容差规则，不传则用默认规则")
     screenshot_path: Optional[str] = Field(None, description="Worker 落盘的截图路径，design_frame_id 非空时用于比对")
+
+
+class DebugPageOpenRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, description="要导航过去的调试页面 URL")
 
 
 class GenerateStepsRequest(BaseModel):
@@ -267,6 +276,70 @@ async def list_agent_history(
         .limit(page_size)
     )
     return result.scalars().all()
+
+
+@router.put("/agents/{instance_id}", response_model=AgentHistoryItem)
+async def update_agent_alias(
+    instance_id: uuid.UUID,
+    data: AgentAliasUpdate,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """改 Agent 别名——目前唯一能从管理页编辑的字段，其余字段都是心跳自动同步的，
+    改了也会被下一次心跳覆盖掉，不开放编辑"""
+    instance = await db.get(UIAgentInstance, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Agent 记录不存在")
+    instance.alias = data.alias
+    await db.commit()
+    await db.refresh(instance)
+    return instance
+
+
+@router.delete("/agents/{instance_id}")
+async def delete_agent_instance(
+    instance_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """删掉 Agent 的持久化注册记录——主要给 Worker 重启后（AGENT_ID 留空导致每次生成
+    新 agent_id）产生的、永久离线的旧记录做清理用。顺手调一次 unregister_agent 清掉
+    Redis 里可能残留的实时状态（正常离线的 Agent 这一步是空操作，Redis key 早就过期了；
+    真删一个还在线的也不会出错，只是防御性清理）"""
+    instance = await db.get(UIAgentInstance, instance_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Agent 记录不存在")
+
+    agent_id = instance.agent_id
+    await db.delete(instance)
+    await db.commit()
+
+    try:
+        await AgentService().unregister_agent(agent_id)
+    except Exception as e:
+        logger.warning(f"删除 Agent {agent_id} 时清理 Redis 实时状态失败（不影响记录已删除）: {e}")
+
+    return {"message": "删除成功"}
+
+
+@router.post("/scenarios/{scenario_id}/debug-page")
+async def open_scenario_debug_page(
+    scenario_id: str,
+    data: DebugPageOpenRequest,
+    user: User = Depends(get_current_active_user),
+):
+    """
+    「自动化用例管理」页面"打开调试页面"按钮用——手动打开一个可见浏览器窗口并导航到
+    指定 URL，不是场景步骤，不落库、不生成执行记录。调用前端应该已经把这个场景的
+    device_requirement.debug_visible 持久化成 true 了（跟"调试模式"勾选框保持一致，
+    否则下次"执行"会因为 debug_visible 不一致导致 Worker 把这个会话关掉重开）——
+    见 runner.open_debug_session() 内的详细说明。
+    """
+    try:
+        response_data = await open_debug_session(scenario_id, data.target_url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "response_data": response_data}
 
 
 async def _upsert_agent_instance(agent: AgentInfo) -> None:

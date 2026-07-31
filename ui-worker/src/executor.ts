@@ -509,28 +509,15 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
           );
         }
 
-        // 策略一（优先，最可靠）：直接在页面 DOM 里找 <input type="file">，找到就
-        // 直接 setInputFiles，完全不用点击、不用等任何弹窗事件。支持拖拽的上传组件
-        // （react-dropzone/Ant Design 拖拽上传等主流实现）几乎都是这么做的——拖拽区域
-        // 只是加了拖放手势，背后还留着一个隐藏的 <input type="file"> 作为"点击选择"的
-        // 兜底路径，Playwright 对隐藏的 file input 也能正常 setInputFiles（官方文档
-        // 确认过），不需要它可见。
-        const fileInputLocator = page.locator('input[type="file"]');
-        const fileInputCount = await fileInputLocator.count().catch(() => 0);
-        if (fileInputCount > 0) {
-          logs.push(`页面上找到 ${fileInputCount} 个 <input type="file">，直接注入文件，不点击/不等原生弹窗`);
-          await fileInputLocator.first().setInputFiles(value);
-          break;
-        }
-
-        // 策略二（兜底）：页面上确实没有 file input（真的是纯拖拽实现，或者 input 在
-        // 一个我们没搜到的地方，比如 iframe 里），退回"点击 + 拦截 filechooser 事件"
-        // 这条路——万一点击真的会触发原生对话框，还能兜住。常驻监听（page.on 不是
-        // 一次性的 waitForEvent）是因为 agent.aiTap() 可能会"点完看一眼有没有效果，
-        // 没效果就重试"，原生弹窗不出现在网页截图里，AI 视觉判断不出"其实已经弹出来了"，
-        // 可能重复点击——只监听一次的话，第一次点击触发的弹窗能拦下来，后续重试点击
-        // 触发的弹窗就会真的弹出来（此前的真实故障就是这样）。
-        logs.push('页面上没找到 <input type="file">，退回点击 + 拦截 filechooser 事件的兜底策略');
+        // 策略一（优先）：点击 instruction 描述的目标控件 + 拦截 filechooser 事件。
+        // 这一步天然"点哪个位置就是哪个位置的 input"，不会跟页面上其他上传控件的
+        // <input type="file"> 混淆——一个页面同时有多处上传位置（比如模型文件/封面/
+        // 实物图三个连续的上传区域）时，这是唯一能保证"这次 upload 步骤对应的就是
+        // instruction 描述的那一个"的办法。常驻监听（page.on 不是一次性的
+        // waitForEvent）是因为 agent.aiTap() 可能会"点完看一眼有没有效果，没效果就
+        // 重试"，原生弹窗不出现在网页截图里，AI 视觉判断不出"其实已经弹出来了"，可能
+        // 重复点击——只监听一次的话，第一次点击触发的弹窗能拦下来，后续重试点击触发
+        // 的弹窗就会真的弹出来（此前的真实故障就是这样）。
         let uploadHandled = false;
         const onFileChooser = (fileChooser: any) => {
           uploadHandled = true;
@@ -545,14 +532,38 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
         } finally {
           page.off("filechooser", onFileChooser);
         }
-        if (!uploadHandled) {
+        if (uploadHandled) {
+          logs.push("点击目标控件触发了 filechooser 事件，已注入文件（这种方式天然只影响被点击的这一个上传位置）");
+          break;
+        }
+
+        // 策略二（兜底，仅在点击完全没有触发任何文件选择弹窗时才用）：直接在页面
+        // DOM 里找 <input type="file">，setInputFiles 不用弹窗。但只有页面上"唯一
+        // 存在一个"该元素时才安全这么做——如果同一个页面有多处上传位置（每处各有
+        // 自己的 <input type="file">），没法确定这次 upload 步骤该对应哪一个，
+        // 盲选 .first() 只会把文件反复灌进第一个上传位置，后面几个位置"看起来"
+        // 上传失败（真实故障：三个连续上传步骤，全部文件都进了第一个位置）——
+        // 所以这种情况直接报错，不猜。
+        const fileInputLocator = page.locator('input[type="file"]');
+        const fileInputCount = await fileInputLocator.count().catch(() => 0);
+        if (fileInputCount === 1) {
+          logs.push('点击没有触发 filechooser，退回策略二：页面上只有唯一一个 <input type="file">，直接注入文件');
+          await fileInputLocator.first().setInputFiles(value);
+          break;
+        }
+        if (fileInputCount > 1) {
           throw new Error(
-            "既没在页面上找到 <input type=\"file\">，点击后也没触发文件选择弹窗——大概率" +
-            "是纯拖拽实现（不支持点击选择，只能真的拖文件进去），或者 input 藏在 iframe" +
-            "里搜不到。这两种情况目前都不支持，需要单独针对这个页面的实现方式再处理"
+            `点击目标控件没有触发文件选择弹窗，页面上同时存在 ${fileInputCount} 个 <input type="file">，` +
+            `没法确定这次 upload 步骤该对应哪一个（页面上可能有多处上传位置）——检查 instruction 描述` +
+            `是否精确指向了这一处上传控件本身（不是模糊的"上传区域"），或者这个控件的点击没有正确` +
+            `关联到它自己的 <input type="file">，需要单独针对这个页面结构再处理`
           );
         }
-        break;
+        throw new Error(
+          "既没找到唯一可定位的 <input type=\"file\">，点击后也没触发文件选择弹窗——大概率" +
+          "是纯拖拽实现（不支持点击选择，只能真的拖文件进去），或者 input 藏在 iframe" +
+          "里搜不到。这两种情况目前都不支持，需要单独针对这个页面的实现方式再处理"
+        );
       }
       case "auto":
         // "复合动作"——跟 tap/input 特意走即时动作接口（单步精确定位、省 token）相反，

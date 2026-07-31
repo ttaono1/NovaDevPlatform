@@ -24,7 +24,8 @@ class TestScenarioBase(BaseSchema):
     # 导致 platform/device_requirement 一直存不进去、也读不出来，这里补上
     platform: str = Field("web", description="UI 场景执行平台: web/android/ios，仅 category=ui 时有意义")
     device_requirement: dict | None = Field(
-        None, description="设备需求: 留空=自动分配任意空闲 Agent；也用于存放 debug_visible 等场景级执行选项"
+        None, description="设备需求: 留空=自动分配任意空闲 Agent；也用于存放 debug_visible/"
+                          "auto_grant_permissions/device_id(预选具体设备)等场景级执行选项"
     )
     app_launch_policy: dict | None = Field(
         None, description="移动端 App 初始化策略，一期(Web-only)不使用，为二期移动端接入预留"

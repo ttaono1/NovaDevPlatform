@@ -7,9 +7,24 @@ Playwright 执行，把结果回调给后端。详见
 
 一期只支持 Web（Chromium）；Android/iOS 是二期范围。
 
-## 快速开始
+## 快速开始（从零到跑起来，按顺序）
 
-### 前置条件：Node.js 运行时
+### 第 0 步：确认 backend 已经跑起来，且已经配好一个真实可用的 AI 模型
+
+`ui-worker` 是纯粹的执行端，自己不存储任何业务配置——**backend 没跑、或者 backend 没配
+好 AI 视觉模型，Worker 起来了也执行不了任何实际操作**（能注册成功、能收到任务，但每一步
+都会报错）。开始之前确认：
+
+1. `backend/` 已经启动，且能访问到（比如浏览器能打开前端页面、或者
+   `curl http://127.0.0.1:8986/api/v1/health`（端口按实际 backend 监听的改）有响应）。
+2. Postgres / Redis 都已经起来，backend 能正常连上（这两个不是 `ui-worker` 自己起的，
+   是 backend 的依赖，backend 启动失败一般就是这两个没起来）。
+3. 登录前端，去「系统设置 → AI 模型配置」确认有一个能正常用的视觉模型（比如
+   qwen-vl-max、GLM-V 系列、豆包视觉模型等），并且在「UI 自动化」相关设置里把它设为
+   默认模型——这是 Worker 真正执行 `aiTap`/`aiAction` 时依赖的大脑，不是 `ui-worker/.env`
+   里配的东西。
+
+### 第 1 步：Node.js 运行时
 
 这是独立于 `backend/`（Python）的新服务，目标机器需要单独装 Node.js（`package.json` 里的
 依赖包不含运行时本身）。仓库其他地方目前没有统一的 Node 版本约定（`frontend/` 也是
@@ -21,21 +36,86 @@ node --version   # 先确认版本，没装或版本太低（<18）参考 https:
                   # 或用 nvm：nvm install 20 && nvm use 20
 ```
 
+### 第 2 步：安装依赖 + 浏览器二进制
+
 ```bash
+cd ui-worker
 npm install
 npx playwright install chromium   # 首次运行需要下载浏览器二进制，npm install 不会自动下载
+```
 
+### 第 3 步：配置 `.env`
+
+```bash
 cp .env.example .env
-# 编辑 .env：
-# - BACKEND_BASE_URL 指向本地/目标 backend
-# - REDIS_HOST/REDIS_PORT/REDIS_PASSWORD 必须跟 backend/.env 是同一个 Redis 实例
-# - ARTIFACTS_DIR 必须跟 backend/.env 的 UI_ARTIFACTS_DIR 指向同一个绝对路径
-#   （截图是 Worker 写、backend 做设计稿比对时读，两边必须看到同一份文件）
+```
 
+按下面这几类分别处理，不是每一项都要改：
+
+**必须跟 backend 对齐（backend 那边配了什么，这里就填一样的，backend 没配就都留空）：**
+
+| Worker 的 `.env` | backend 的 `.env` | 说明 |
+|---|---|---|
+| `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD` | `REDIS_HOST`/`REDIS_PORT` | **必须是同一个 Redis 实例**，任务队列靠它传递，两边不对会导致 Worker 收不到任何任务 |
+| `AGENT_SHARED_SECRET` | `UI_AGENT_SHARED_SECRET` | backend 留空则这里也留空（默认就是都留空，不校验，方便本地联调）；生产环境两边都配成同一个随机值 |
+| `UI_TASK_PAYLOAD_ENCRYPTION_KEY` | `UI_TASK_PAYLOAD_ENCRYPTION_KEY` | backend 留空则这里也留空（明文兜底）；生产环境两边都配成同一个 `openssl rand -hex 32` 生成的值 |
+| `ARTIFACTS_DIR` | `UI_ARTIFACTS_DIR` | 必须指向同一个绝对路径。**单机部署、按标准目录结构（`ui-worker/` 和 `backend/` 同级）跑的话，两边默认值本来就会解析到同一个物理路径，通常不用改**；跨机器/改过目录结构才需要手动对齐 |
+
+**必填，不管什么部署方式都要填：**
+
+```bash
+MIDSCENE_MODEL_FAMILY=   # 按第 0 步选的模型填，取值见本文件下方 .env.example 里的对照表；
+                          # 不填会在第一次执行 UI 步骤时报错，见文末「排障」一节
+```
+
+**按需修改，默认值可以先不动：**
+
+```bash
+BACKEND_BASE_URL=http://127.0.0.1:8986   # 指向本地/目标 backend，默认值一般不用改
+AGENT_NAME=ui-worker-local                # 展示名，随便起
+MAX_TASKS=3                               # 同时能跑几个 UI 步骤
+```
+
+### 第 4 步：启动
+
+```bash
 npm run dev    # 开发模式，改代码自动重启
 # 或
 npm start      # 直接运行
 ```
+
+### 第 5 步：确认真的连上了
+
+- 看控制台日志，应该有类似 `[ui-worker] 启动，agent_id=... name=...` 和注册成功的输出，
+  没有连不上 Redis / 注册失败的报错。
+- 打开前端「UI 自动化测试 → Agent 管理」页面，应该能看到这个 Worker 显示为在线。
+- 找一个已有的 UI 用例（或新建一个最简单的，比如"打开某个网址"一步）点执行，确认能
+  跑完并且能在执行结果里看到截图——这一步能跑通说明 Worker、backend、AI 模型三者都连
+  通了，不只是"进程起来了"。
+
+### 第 6 步：让它常驻，不受终端关闭影响
+
+`npm run dev`/`npm start` 都是**前台进程**，直接挂在当前终端会话上——关掉终端（或者
+SSH 断线）进程就会被杀掉，Worker 随之停止，不会自己变成后台服务。真正部署（不只是
+临时联调）需要用下面某种方式常驻：
+
+**最简单——扔到后台，退出终端不受影响：**
+```bash
+nohup npm start > worker.log 2>&1 &
+```
+日志写到 `worker.log`；想停掉就 `ps aux | grep tsx` 找到进程 `kill`。
+
+**推荐——用 pm2 管理（能自动重启、看日志方便）：**
+```bash
+npm install -g pm2
+pm2 start npm --name ui-worker -- start
+pm2 logs ui-worker      # 看日志
+pm2 restart ui-worker   # 改完代码/改完 .env 之后重启生效
+pm2 save && pm2 startup # 配置开机自启
+```
+
+**更"生产"——写成 systemd 服务**：开机自启、进程崩了自动拉起、日志跟 `journalctl`
+集成，长期跑在固定机器上建议配这个（要现成的 unit 文件模板可以另外要）。
 
 ### 调试：拉起可见的浏览器窗口
 

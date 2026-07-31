@@ -77,7 +77,9 @@ async function loadAgentOptions() {
     // 历史记录（含离线）比只查在线更适合这里——登记设备时 Agent 不一定正好在线，
     // 不应该因为 Worker 这会儿没开着就没法选它
     const agents: any[] = await uiAgentApi.listHistory({ page: 1, page_size: 100 })
-    agentOptions.value = agents.map((a: any) => ({ label: `${a.name} (${a.agent_id.slice(0, 8)}...)`, value: a.agent_id }))
+    // 优先显示管理员设置的别名（alias）——Worker 自报的 name 很多时候是机器名/默认值，
+    // 多台设备摆一起分不清哪个是哪个；没设置别名的才回退显示 name
+    agentOptions.value = agents.map((a: any) => ({ label: `${a.alias || a.name} (${a.agent_id.slice(0, 8)}...)`, value: a.agent_id }))
   } catch {
     // Agent 列表加载失败不影响设备列表主流程，静默即可，下拉框会是空的
   }

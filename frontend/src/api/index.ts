@@ -475,6 +475,10 @@ export const uiScenarioApi = {
         http.post('/executions/execute', { scenario_id: scenarioId, ...params }),
     generateSteps: (data: { description: string; target_url?: string; model_id?: string; prompt_id?: string }): Promise<any> =>
         http.post('/ui-automation/generate-steps', data, { timeout: 120000 }),
+    // 手动打开一个调试页面（不是场景步骤，不落库）——路径不在 /test-scenarios 下，
+    // 是 ui_automation 模块自己的路由，见 backend/app/modules/ui_automation/api.py
+    openDebugPage: (scenarioId: string, targetUrl: string): Promise<any> =>
+        http.post(`/ui-automation/scenarios/${scenarioId}/debug-page`, { target_url: targetUrl }, { timeout: 35000 }),
 }
 
 // UI 自动化 Agent（Worker）管理/监控——在线数据来自 Redis(实时)，历史数据来自 DB(含离线)，
@@ -483,6 +487,11 @@ export const uiAgentApi = {
     listOnline: (): Promise<any[]> => http.get('/ui-automation/agents'),
     listHistory: (params?: { page?: number; page_size?: number }): Promise<any[]> =>
         http.get('/ui-automation/agents/history', { params }),
+    // instanceId 是 ui_agent_instances 表的主键 id（历史记录接口返回的 id 字段），
+    // 不是 agent_id——name/host 这些字段都是心跳自动同步的，唯一能编辑的就是 alias
+    updateAlias: (instanceId: string, alias: string | null): Promise<any> =>
+        http.put(`/ui-automation/agents/${instanceId}`, { alias }),
+    delete: (instanceId: string): Promise<void> => http.delete(`/ui-automation/agents/${instanceId}`),
 }
 
 // 移动端物理设备注册表（审计缺口补充：之前设备连接信息只能写死在 Worker .env 里，

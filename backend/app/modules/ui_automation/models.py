@@ -30,6 +30,9 @@ class UIAgentInstance(BaseModel):
         current_tasks: 当前执行中的任务数（最近一次心跳快照，非实时）
         is_online: 最近一次心跳是否判定在线（供列表页快速筛选，实时状态仍以 Redis 为准）
         last_heartbeat_at: 最后一次心跳时间
+        alias: 管理员自定义别名，只在「Agent 管理」页手动改，_upsert_agent_instance()
+            心跳同步时不会碰这个字段——name 是 Worker 自报的（很多时候是机器名/默认值，
+            分不清具体是哪台机器），alias 分开存，才不会被下一次心跳覆盖掉
     """
 
     __tablename__ = "ui_agent_instances"
@@ -95,6 +98,12 @@ class UIAgentInstance(BaseModel):
         DateTime(timezone=True),
         nullable=True,
         comment="最后一次心跳时间",
+    )
+
+    alias: Mapped[str | None] = mapped_column(
+        String(200),
+        nullable=True,
+        comment="管理员自定义别名，展示优先于 name；只能从管理页手动改，不受心跳同步覆盖",
     )
 
     def __repr__(self) -> str:

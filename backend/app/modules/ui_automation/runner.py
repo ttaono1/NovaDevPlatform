@@ -102,7 +102,13 @@ async def _resolve_scenario_context(scenario_id: str | None) -> dict[str, Any]:
         }
 
 
-async def _find_and_claim_device(agent_service: AgentService, platform: str, agent_id: str, execution_id: str) -> Any | None:
+async def _find_and_claim_device(
+    agent_service: AgentService,
+    platform: str,
+    agent_id: str,
+    execution_id: str,
+    pinned_device_id: str | None = None,
+) -> Any | None:
     """
     审计缺口补充：按 platform + agent_id 从 UIDevice 表挑一台"这个 Agent 能连到、
     还没被占用"的设备并原子 claim。挑不到（没登记过设备，或者候选都在被占用）
@@ -110,17 +116,29 @@ async def _find_and_claim_device(agent_service: AgentService, platform: str, age
     Worker 收不到 device_config 就不知道连哪台设备。
 
     只在 platform != web 时调用；Web 场景不需要设备概念，浏览器随开随用。
+
+    pinned_device_id：场景在 device_requirement.device_id 里预选了具体设备时传入——
+    候选列表收窄成这一台，claim 不到（正被占用）就直接失败，不会静默换成别的设备
+    （预选设备的语义就是"必须是这一台"，悄悄换一台会让这个功能失去意义）。
     """
     from app.modules.ui_automation.models import UIDevice
 
     async with async_session_factory() as db:
-        res = await db.execute(
-            select(UIDevice)
-            .where(UIDevice.platform == platform)
-            .where(UIDevice.agent_id == agent_id)
-            .where(UIDevice.is_enabled == True)
-        )
-        candidates = res.scalars().all()
+        if pinned_device_id:
+            device = await db.get(UIDevice, uuid.UUID(pinned_device_id))
+            candidates = (
+                [device]
+                if device and device.is_enabled and device.platform == platform and device.agent_id == agent_id
+                else []
+            )
+        else:
+            res = await db.execute(
+                select(UIDevice)
+                .where(UIDevice.platform == platform)
+                .where(UIDevice.agent_id == agent_id)
+                .where(UIDevice.is_enabled == True)
+            )
+            candidates = res.scalars().all()
 
     for device in candidates:
         if await agent_service.claim_device(str(device.id), execution_id, device.concurrency_limit):
@@ -221,23 +239,48 @@ class UIActionRunner(BaseRunner):
                 result.error_message = "没有可用的 AI 模型配置（未指定 model_id，且没有默认 UI 自动化/生成模型）"
                 return result
 
-            # 3. 找一个在线且空闲的 UI Agent（同场景内 sticky，按平台过滤——见
-            # AgentService.find_agent_for_step 说明，platform=android/ios 时严格要求
-            # Agent 声明了对应 capabilities，不会把移动端步骤错发给 Web-only Worker）
+            # 3. 找一个在线且空闲的 UI Agent。两条路径：
+            #    - 场景在 device_requirement.device_id 里预选了具体设备（"设备管理"页
+            #      登记过的某一台）：直接定向到这台设备归属的 Agent，不走负载均衡挑选——
+            #      选定了就该精确执行在这台设备上，静默换一台会让"预选设备"这个操作失去
+            #      意义，所以这条路径下 Agent 不在线/无空闲槽位/设备被占用都直接失败，
+            #      不回退到自动分配。
+            #    - 否则走原有的按平台自动挑一个空闲 Agent（同场景内 sticky，见
+            #      AgentService.find_agent_for_step 说明，platform=android/ios 时严格
+            #      要求 Agent 声明了对应 capabilities，不会把移动端步骤错发给 Web-only
+            #      Worker）。
             scenario_context = await _resolve_scenario_context(context.scenario_id)
             platform = scenario_context["platform"]
-            agent = await agent_service.find_agent_for_step(
-                step_type="ui_action",
-                scenario_id=context.scenario_id,
-                platform=platform,
-            )
-            if not agent:
-                result.status = StepStatus.ERROR
-                result.error_message = (
-                    f"没有在线的 UI Agent（Worker 未注册或已离线，平台要求：{platform}）"
-                    if platform != "web" else "没有在线的 UI Agent（Worker 未注册或已离线）"
+            pinned_device_id = (scenario_context["device_requirement"] or {}).get("device_id") if platform != "web" else None
+            pinned_agent_id: str | None = None
+
+            if pinned_device_id:
+                from app.modules.ui_automation.models import UIDevice
+                async with async_session_factory() as db:
+                    pinned_device_row = await db.get(UIDevice, uuid.UUID(pinned_device_id))
+                if not pinned_device_row or not pinned_device_row.is_enabled or pinned_device_row.platform != platform:
+                    result.status = StepStatus.ERROR
+                    result.error_message = "预选的设备不存在、已被禁用或平台不匹配，去「设备管理」页面确认"
+                    return result
+                pinned_agent_id = pinned_device_row.agent_id
+                agent = await agent_service.get_agent(pinned_agent_id)
+                if not agent:
+                    result.status = StepStatus.ERROR
+                    result.error_message = f"预选设备「{pinned_device_row.name}」归属的 Agent 当前不在线"
+                    return result
+            else:
+                agent = await agent_service.find_agent_for_step(
+                    step_type="ui_action",
+                    scenario_id=context.scenario_id,
+                    platform=platform,
                 )
-                return result
+                if not agent:
+                    result.status = StepStatus.ERROR
+                    result.error_message = (
+                        f"没有在线的 UI Agent（Worker 未注册或已离线，平台要求：{platform}）"
+                        if platform != "web" else "没有在线的 UI Agent（Worker 未注册或已离线）"
+                    )
+                    return result
 
             if not await agent_service.acquire_task(agent.agent_id):
                 result.status = StepStatus.ERROR
@@ -247,13 +290,18 @@ class UIActionRunner(BaseRunner):
 
             # 3.5 移动端还要占用一台具体设备（审计缺口补充：之前 Worker 靠自己 .env
             # 里配一个固定 UDID/WDA 地址连设备，没有统一管理、也没法多设备动态分配；
-            # 现在从 UIDevice 表按 platform+agent_id 挑一台没被占用的设备，原子 claim）
+            # 现在从 UIDevice 表按 platform+agent_id 挑一台没被占用的设备，原子 claim；
+            # 预选了具体设备时候选收窄成那一台，见 _find_and_claim_device 的 pinned_device_id 说明）
             device_config: dict[str, Any] | None = None
             if platform != "web":
-                device = await _find_and_claim_device(agent_service, platform, agent.agent_id, ui_task_id)
+                device = await _find_and_claim_device(
+                    agent_service, platform, agent.agent_id, ui_task_id, pinned_device_id=pinned_device_id,
+                )
                 if not device:
                     result.status = StepStatus.ERROR
                     result.error_message = (
+                        f"预选设备正被占用中，请稍后重试或换一台设备"
+                        if pinned_device_id else
                         f"没有可用设备（Agent {agent.name} 名下没有登记 {platform} 设备，"
                         f"或者都被占用中——去「设备管理」页面登记/确认设备状态）"
                     )
@@ -311,3 +359,70 @@ class UIActionRunner(BaseRunner):
             result.duration_ms = int((time.perf_counter() - start_time) * 1000)
 
         return result
+
+
+async def open_debug_session(scenario_id: str, target_url: str) -> dict[str, Any]:
+    """
+    手动打开一个调试用的浏览器页面，给「自动化用例管理」页面的"打开调试页面"按钮用——
+    不是场景的一个步骤，不经过 execute_scenario/TestExecution 那整套落库流程，只是单独
+    派发一个轻量任务给 Worker，让它把这个 scenario_id 对应的调试会话打开并导航过去。
+
+    之所以能这么轻：action_hint="navigate" 在 Worker 那边就是纯 page.goto()，不需要
+    Midscene AI 推理，所以这里 model_config 直接给空字典——即使这套安装还没配置任何
+    AI 模型，这个纯导航功能也能正常用，不依赖 AI 配置。
+
+    Worker 侧的会话缓存（executor.ts::getSession）按 scenario_id 复用，只要这次和之后
+    的执行都用同一个 debug_visible=true，就会一直是同一个浏览器窗口/页面，不会重新开关——
+    这也是为什么调用方（api.py 的路由）必须在调这个函数前，先把
+    TestScenario.device_requirement.debug_visible 持久化成 true，不然下一次"执行"读到
+    的还是旧值，会因为 debug_visible 不一致导致 Worker 把这个会话关掉重开。
+
+    只支持 Web 平台——Android/iOS 没有"调试页面"这个概念（设备状态在设备本身上，不是
+    靠打开一个网页）。
+    """
+    import json
+
+    scenario_context = await _resolve_scenario_context(scenario_id)
+    platform = scenario_context["platform"]
+    if platform != "web":
+        raise ValueError("打开调试页面目前只支持 Web 平台")
+
+    ui_task_id = str(uuid.uuid4())
+    agent_service = AgentService()
+    agent = await agent_service.find_agent_for_step(
+        step_type="ui_action", scenario_id=scenario_id, platform=platform,
+    )
+    if not agent:
+        raise ValueError("没有在线的 UI Agent（Worker 未注册或已离线）")
+
+    if not await agent_service.acquire_task(agent.agent_id):
+        raise ValueError(f"UI Agent {agent.name} 当前无空闲任务槽位")
+
+    try:
+        await enqueue_task(agent.agent_id, {
+            "ui_task_id": ui_task_id,
+            "step_config": {
+                "action_hint": "navigate",
+                "instruction": "打开调试页面",
+                "value": target_url,
+            },
+            "model_config": {},
+            "scenario_id": scenario_id,
+            "debug_visible": True,
+            "platform": "web",
+            "app_launch_policy": scenario_context["app_launch_policy"],
+            "device_config": None,
+        })
+
+        # 纯导航+截图，不需要正常步骤那么长的超时兜底
+        popped = await redis_client.blpop([result_key(ui_task_id)], timeout=30)
+        if popped is None:
+            raise ValueError("打开调试页面超时（30s），确认 Worker 进程是否还在正常处理任务")
+
+        _key, raw_payload = popped
+        callback_payload = json.loads(raw_payload)
+        if not callback_payload.get("success"):
+            raise ValueError(callback_payload.get("error_message") or "打开调试页面失败")
+        return callback_payload.get("response_data", {})
+    finally:
+        await agent_service.release_task(agent.agent_id)

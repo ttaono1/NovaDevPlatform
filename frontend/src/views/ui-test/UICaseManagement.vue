@@ -21,7 +21,7 @@ import {
   CheckCircleOutlined, CloseCircleOutlined, ClockCircleOutlined, LoadingOutlined,
   SettingOutlined, InfoCircleOutlined, CopyOutlined,
 } from '@ant-design/icons-vue'
-import { uiScenarioApi, settingsApi, uiModelFamilyRuleApi } from '@/api'
+import { uiScenarioApi, settingsApi, uiModelFamilyRuleApi, uiDeviceApi } from '@/api'
 import { executionDrillApi } from '@/api/apiTestApi'
 import { designFrameApi } from '@/api/uiComparisonApi'
 import { useProjectStore } from '@/stores/project'
@@ -34,7 +34,7 @@ interface Scenario {
   description?: string
   project_id?: string
   platform?: string
-  device_requirement?: { debug_visible?: boolean; auto_grant_permissions?: string[] } | null
+  device_requirement?: { debug_visible?: boolean; auto_grant_permissions?: string[]; device_id?: string } | null
   app_launch_policy?: { reset_mode?: 'no_reset' | 'full_reset'; app_install_url?: string } | null
   created_at: string
   updated_at: string
@@ -69,6 +69,29 @@ const filteredScenarios = computed(() => {
   if (!searchText.value.trim()) return scenarios.value
   const q = searchText.value.trim().toLowerCase()
   return scenarios.value.filter(s => s.name.toLowerCase().includes(q))
+})
+
+// ============ 预选设备（移动端场景可以指定在哪台已登记设备上执行，不指定则按平台自动分配）============
+const devices = ref<any[]>([])
+async function loadDevices() {
+  try {
+    devices.value = await uiDeviceApi.list()
+  } catch {
+    // 加载失败不影响用例维护主流程，静默即可，下拉框会是空的
+  }
+}
+const deviceOptionsForSelectedScenario = computed(() => {
+  const platform = selectedScenario.value?.platform
+  if (!platform || platform === 'web') return []
+  // 设备本身在「设备管理」页登记时就填了 name（比如"测试机-Pixel7"），不像 Agent
+  // 那样需要额外的 alias 兜底——这里直接用 name 展示即可
+  return devices.value
+    .filter(d => d.platform === platform)
+    .map(d => ({
+      label: `${d.name}${d.is_enabled ? '' : '（已禁用）'}`,
+      value: d.id,
+      disabled: !d.is_enabled,
+    }))
 })
 
 const selectedScenario = computed(() => scenarios.value.find(s => s.id === selectedScenarioId.value) || null)
@@ -215,6 +238,7 @@ watch(selectedProjectId, () => {
 onMounted(async () => {
   if (!projectStore.projects.length) await projectStore.fetchProjects()
   loadDefaultUiModel()
+  loadDevices()
   await loadScenarios()
 })
 
@@ -309,6 +333,36 @@ function handleDebugVisibleChange(e: any) {
 function handleAutoGrantPermissionsChange(permissions: string[]) {
   const current = selectedScenario.value?.device_requirement || {}
   const next = { ...current, auto_grant_permissions: permissions.length ? permissions : undefined }
+  patchSelectedScenario({ device_requirement: Object.values(next).some(v => v) ? next : null })
+}
+// ============ 打开调试页面（手动开一个可见浏览器窗口，不是场景步骤，不落库）============
+const debugUrl = ref('')
+const openingDebugPage = ref(false)
+
+async function handleOpenDebugPage(s: Scenario) {
+  if (!debugUrl.value.trim()) { message.warning('先填一下要打开的调试页面 URL'); return }
+  openingDebugPage.value = true
+  try {
+    // 打开调试页面用的是 debug_visible=true 的会话；场景本身保存的 device_requirement
+    // 如果还不是 true，下次点"执行"会因为 debug_visible 不一致导致 Worker 把这个会话
+    // 关掉重开，所以这里要顺带把它持久化成 true，跟"调试模式"勾选框保持一致
+    if (!s.device_requirement?.debug_visible) {
+      await patchSelectedScenario({ device_requirement: { ...s.device_requirement, debug_visible: true } })
+    }
+    await uiScenarioApi.openDebugPage(s.id, debugUrl.value.trim())
+    message.success('调试页面已打开，去 Worker 所在机器上查看浏览器窗口')
+  } catch (e: any) {
+    message.error('打开调试页面失败: ' + (e?.response?.data?.detail || e?.message || ''))
+  } finally {
+    openingDebugPage.value = false
+  }
+}
+
+function handleDeviceIdChange(deviceId: string | undefined) {
+  // 预选一台具体设备后，执行会严格定向到这台设备归属的 Agent，不再走负载均衡自动分配
+  // （见 backend/app/modules/ui_automation/runner.py::execute() 的 pinned_device_id 分支）
+  const current = selectedScenario.value?.device_requirement || {}
+  const next = { ...current, device_id: deviceId || undefined }
   patchSelectedScenario({ device_requirement: Object.values(next).some(v => v) ? next : null })
 }
 function handleResetModeChange(val: string) {
@@ -420,10 +474,26 @@ async function handleExecute(s: Scenario) {
     let attempts = 0
     pollTimer = setInterval(async () => {
       attempts++
-      if (selectedScenarioId.value === s.id) await loadExecutionResult(s.id)
+      // 终止条件必须查这次执行的 s.id 本身的状态，不能只在"当前选中的场景恰好还是
+      // s"时才查——之前这里跟 loadExecutionResult(s.id) 共用同一个判断条件，用户如果
+      // 点的是列表里非当前选中行的"执行"按钮（或者轮询过程中切换了选中项），
+      // latestExecution 就永远不会为这次执行更新，终止条件永远达不成，轮询会空转到
+      // 200 次(10分钟)才停——页面看起来"一直在刷新、跑完了也不停"，其实是没查对场景
+      let status: string | undefined
+      if (selectedScenarioId.value === s.id) {
+        await loadExecutionResult(s.id)
+        status = latestExecution.value?.status
+      } else {
+        try {
+          const res: any = await executionDrillApi.list({ scenario_id: s.id, limit: 1 })
+          status = (res.items || [])[0]?.status
+        } catch {
+          // 查询失败不影响轮询本身，等下一个 3 秒 tick 再试
+        }
+      }
       loadRecentExecutions()
       const terminal = ['passed', 'failed', 'error', 'cancelled', 'timeout']
-      if (terminal.includes(latestExecution.value?.status) || attempts >= 200) {
+      if ((status && terminal.includes(status)) || attempts >= 200) {
         stopExecutionPoll()
       }
     }, 3000)
@@ -569,6 +639,21 @@ function stepTableSaved() {
               >
                 调试模式
               </a-checkbox>
+              <template v-if="(selectedScenario.platform || 'web') === 'web'">
+                <a-input
+                  v-model:value="debugUrl"
+                  placeholder="调试页面 URL"
+                  size="small"
+                  style="width: 220px; font-family: monospace"
+                />
+                <a-tooltip title="手动打开一个可见浏览器窗口并导航到上面填的 URL——不是场景步骤，跑一次场景/再打开一次调试页面都会复用这同一个窗口，不会重新开关">
+                  <a-button
+                    size="small"
+                    :loading="openingDebugPage"
+                    @click="handleOpenDebugPage(selectedScenario)"
+                  >打开调试页面</a-button>
+                </a-tooltip>
+              </template>
               <a-button
                 type="primary"
                 :loading="executingIds.has(selectedScenario.id)"
@@ -584,6 +669,15 @@ function stepTableSaved() {
           reset_mode=full_reset/app_install_url 对 iOS 暂不生效，下面给了提示 -->
           <div v-if="(selectedScenario.platform || 'web') !== 'web'" class="app-launch-policy">
             <span class="app-launch-policy-label">App 初始化策略</span>
+            <a-select
+              :value="selectedScenario.device_requirement?.device_id"
+              :options="deviceOptionsForSelectedScenario"
+              placeholder="执行设备（不选则按平台自动分配空闲设备）"
+              allow-clear
+              size="small"
+              style="width: 220px"
+              @change="handleDeviceIdChange"
+            />
             <a-select
               :value="selectedScenario.app_launch_policy?.reset_mode || 'no_reset'"
               :options="appLaunchResetModeOptions"

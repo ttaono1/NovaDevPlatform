@@ -161,7 +161,10 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     device_requirement: Mapped[dict | None] = mapped_column(
         JSONB,
         nullable=True,
-        comment="设备需求: 留空=自动分配任意空闲 Agent，非空则指定设备/Agent 特征",
+        comment="设备需求: 留空=自动分配任意空闲 Agent，非空则指定设备/Agent 特征。"
+                "目前用到的 key：debug_visible(调试模式)、auto_grant_permissions(移动端"
+                "权限预授权列表)、device_id(预选具体设备，对应 UIDevice.id，指定后严格"
+                "定向到这台设备+它归属的 Agent，不做负载均衡/静默换设备)",
     )
 
     app_launch_policy: Mapped[dict | None] = mapped_column(
