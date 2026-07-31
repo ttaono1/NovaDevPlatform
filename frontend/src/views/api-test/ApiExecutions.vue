@@ -746,7 +746,7 @@ const getStepTypeInfo = (stepType?: string) => {
                   <!-- multipart文件上传型步骤:回显这次实际上传的文件名(不含二进制内容) -->
                   <div v-if="getStepNode(record).request_data?.body_files?.length" style="margin-bottom: 8px; font-size: 12px; color: #8c8c8c">
                     上传文件:
-                    <a-tag v-for="f in getStepNode(record).request_data.body_files" :key="f.field_name" size="small">
+                    <a-tag v-for="f in getStepNode(record).request_data?.body_files || []" :key="f.field_name" size="small">
                       {{ f.field_name }}={{ f.filename }}
                     </a-tag>
                   </div>
@@ -761,7 +761,7 @@ const getStepTypeInfo = (stepType?: string) => {
                       v-if="getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path"
                     >
                       <img
-                        :src="uiArtifactUrl(getStepNode(record).response_data.screenshot_path)"
+                        :src="uiArtifactUrl(getStepNode(record).response_data?.screenshot_path || '')"
                         alt="UI 自动化步骤截图"
                         style="max-width: 100%; border-radius: 4px; border: 1px solid #333"
                       />
@@ -769,7 +769,7 @@ const getStepTypeInfo = (stepType?: string) => {
                         v-if="getStepNode(record).response_data?.design_comparison"
                         style="margin-top: 8px; font-size: 12px; color: #8c8c8c"
                       >
-                        设计稿比对结果：{{ getStepNode(record).response_data.design_comparison.overall_verdict || '-' }}
+                        设计稿比对结果：{{ getStepNode(record).response_data?.design_comparison?.overall_verdict || '-' }}
                       </div>
                     </a-tab-pane>
                     <a-tab-pane key="res" tab="接口快照" v-if="getStepNode(record).response_data">
