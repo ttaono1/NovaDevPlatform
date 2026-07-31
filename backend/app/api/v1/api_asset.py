@@ -371,7 +371,12 @@ async def list_assets(
     if case_type:
         query = query.where(ApiAsset.case_type == case_type)
 
-    query = query.order_by(ApiAsset.created_at.desc())
+    # 正序(先创建的排前面)——之前是 desc,AI 生成的接口是按生成顺序逐条 adopt 成资产的
+    # (见 ai_api_generate.py::adopt_generated_case),先生成的 created_at 更早，desc 一排
+    # 序就变成"最后生成的排最前面"，导入到场景/计划时顺序跟生成/审阅时看到的顺序倒过来，
+    # 不好对应着选。这个接口是"接口资产"主列表和场景/计划导入资产弹窗共用的同一个查询，
+    # 改成 asc 两边一起生效
+    query = query.order_by(ApiAsset.created_at.asc())
     
     result = await db.execute(query)
     assets = result.scalars().all()
