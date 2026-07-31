@@ -214,8 +214,8 @@ const routes: RouteRecordRaw[] = [
             {
                 path: 'ui-test/suites',
                 name: 'UISuites',
-                component: () => import('@/views/ui-test/UIScenarios.vue'),
-                meta: { title: '测试套件', permission: 'ui:suite:view' }
+                component: () => import('@/views/ui-test/UICaseManagement.vue'),
+                meta: { title: '自动化用例管理', permission: 'ui:suite:view' }
             },
             {
                 path: 'ui-test/executions',
@@ -234,6 +234,18 @@ const routes: RouteRecordRaw[] = [
                 name: 'UIComparisonProfile',
                 component: () => import('@/views/ui-test/UIComparisonProfile.vue'),
                 meta: { title: '比对容差规则', permission: 'ui:comparison:profile:manage' }
+            },
+            {
+                path: 'ui-test/agents',
+                name: 'UIAgents',
+                component: () => import('@/views/ui-test/UIAgents.vue'),
+                meta: { title: 'Agent 管理', permission: 'ui:agent:view' }
+            },
+            {
+                path: 'ui-test/devices',
+                name: 'UIDevices',
+                component: () => import('@/views/ui-test/UIDevices.vue'),
+                meta: { title: '设备管理', permission: 'ui:device:view' }
             },
 
             // ==================== 5. 其他工具 ====================

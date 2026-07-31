@@ -273,9 +273,13 @@ Worker 是 Node.js 进程，后端是 Python，两者只通过 HTTP（Worker 主
 
 ### 7.7 系统权限与弹窗自动处理机制 (System Alert & Permission Auto-Handling)
 
-系统权限弹窗（如“允许访问位置”、“允许发送通知”、“信任此设备”）会打断 Midscene 的视觉判断，Worker 增加防干扰机制：
-- **Android 端**：在 Worker 绑定设备初始化时，预先通过 `adb shell pm grant <package> <permission>` 自动授予常用权限；同时 Worker 启动轻量守护协程，捕获常见的系统弹窗（含有“允许”、“同意”、“Skip”字样的按钮）并自动点击。
-- **iOS 端**：启动 WebDriverAgent (WDA) 时传入 `autoAcceptAlerts: true`，由 XCUITest 原生防打扰机制自动接受权限弹窗。
+系统权限弹窗（如"允许访问位置"、"允许发送通知"、"信任此设备"）会打断 Midscene 的视觉判断，Worker 增加防干扰机制：
+- **Android 端**：在 Worker 绑定设备初始化时，预先通过 `adb shell pm grant <package> <permission>` 自动授予常用权限。
+- **iOS 端**：~~启动 WebDriverAgent (WDA) 时传入 `autoAcceptAlerts: true`，由 XCUITest 原生防打扰机制自动接受权限弹窗~~
+  **【二期实现时更正】这是一期设计阶段没有查实际 API 写的假设，跟 `@midscene/ios` 真实 API
+  对不上——真实机制是往 `agentFromWebDriverAgent({ aiActionContext })` 传一句自然语言提示
+  （如"遇到系统权限/通知弹窗自动点击允许"），让 AI 在规划阶段就把这个当成上下文认知去处理，
+  不是一个布尔开关。已按真实 API 实现，见 `ui-worker/src/executor.ts::buildIosAgent()`。
 
 ### 7.8 API + UI 混合编排与变量流转 (Hybrid API & UI Test Orchestration)
 
@@ -342,8 +346,277 @@ Worker 镜像内部**不硬编码**任何 OpenAI / Qwen 等大模型的 API Key�
 
 | 阶段 | 内容 |
 |---|---|
-| 一期 | 打地基：Agent 注册表 + 任务队列 + Worker 骨架，先只支持 Web，对接平台已有 `AIModelConfig`（动态透传 LLM 节点与 Key），验证整条链路（含前端场景编排、HTTP+UI 步骤混合执行、截图与结果展示）能跑通 |
-| 二期 | 移动端接入：Android（adb + Midscene）、iOS（WebDriverAgent + Midscene）分别在 Worker 内扩展执行分支，增加 App 生命周期与系统弹窗自动拦截 |
-| 三期 | 体验与集成完善：设备管理页、Agent 监控面板、AI 自动生成步骤模式、显式绑定设计稿的确定性 UI 比对判定、超时回收与截图生命周期自动清理 |
+| 一期 | 打地基：Agent 注册表 + 任务队列 + Worker 骨架，先只支持 Web，对接平台已有 `AIModelConfig`（动态透传 LLM 节点与 Key），验证整条链路（含前端场景编排、HTTP+UI 步骤混合执行、截图与结果展示）能跑通 【已实现】 |
+| 二期 | 移动端接入：Android（adb + Midscene）、iOS（WebDriverAgent + Midscene）分别在 Worker 内扩展执行分支，增加 App 生命周期与系统弹窗自动拦截 【已实现，见第 14 节】 |
+| 三期 | 体验与集成完善：设备管理页、Agent 监控面板、AI 自动生成步骤模式、显式绑定设计稿的确定性 UI 比对判定、超时回收与截图生命周期自动清理 【已实现，见第 13 节】 |
 
 一期是最小可行版本，优先级最高：验证"自然语言指令 + Midscene 视觉驱动 + Agent 调度"这套核心架构是否成立，比一上来就三端并进风险更可控。
+
+---
+
+## 12. 现状盘点、复用/放弃清单与一期工程拆解（评审后补充）
+
+> 本节是方案评审后、动工前的落地梳理：盘点代码库里已有什么、能复用什么、该放弃什么，并把一期拆到文件级任务。核心结论：**代码库里没有一条完整跑通的 UI 自动化链路**，但有相当一部分"调度大脑"和"确定性比对"层面的基础设施可以直接复用，不用从零建。
+
+### 12.1 现状盘点
+
+- `backend/app/core/ui_executor/`（`hybrid_engine.py`/`agent.py`/`engine.py`/`browser.py`）当年是一次未完成的自愈型 UI 执行引擎实验，`hybrid_engine.py` 引用了根本不存在的 `StepType.AI_EXPLORE` 枚举值、`engine.py::UIExecutorEngine` 全仓 grep 确认从未被实例化过——**已判定废弃并删除**（`browser.py`/`engine.py`/`hybrid_engine.py`；`agent.py` 因被 `ui_test_service.py`/`services/ui/runner.py` 实际引用而保留），删除时经过全仓依赖检查，零回归。
+- 主场景执行调度器 `backend/app/core/executor/runners.py::get_runner()` 对 `step_type="ui_action"`（`StepType.UI_ACTION` 的值）**没有任何处理分支**，落到 `else: raise ValueError`。也就是说前端 `frontend/src/views/ui-test/UIScenarios.vue`（已有场景 CRUD + "执行"按钮，调用 `/executions/execute`）今天点执行会直接报错——这是一期需要顺带修复的真实 bug，不是本方案引入的新问题。
+- `runners.py` 里已有 `elif step_type in ("ui", "ai_explore")` 分支，指向 `services/ui/runner.py::get_ui_runner()`，但这条服务的是 `AIUIAutomation.vue`（"AI 自动化"聊天式自由探索页，走独立的 `UITestTask` 模型体系），跟本方案 `TestScenario`/`TestStep` 体系下的 `ui_action` 步骤是两回事，**不合并**。
+
+### 12.2 复用清单（均已用源码核实）
+
+| 现有能力 | 位置 | 复用方式 |
+|---|---|---|
+| Redis 客户端 | `backend/app/core/redis.py`（`redis.asyncio`，已用于调度器分布式锁） | Agent 注册表 + 任务队列复用同一个 Redis 实例的连接配置 |
+| Agent 调度设计 | `backend/app/services/agent_service.py`（`AgentType/AgentInfo/AgentRegistry`，docstring 原话就是"生产环境用 Redis"） | 内存 dict 换成 Redis 实现，数据结构和调度规则（sticky→协议→类型→最小负载）原样保留，对外接口签名不变 |
+| 步骤执行器插件接口 | `backend/app/core/executor/runners.py`（`BaseRunner.execute()` 抽象方法 + `get_runner()` 工厂，约 1518-1540 行） | 新写 `UIActionRunner(BaseRunner)`，让 `ui_action` 步骤成为该调度器的正规插件 |
+| APScheduler 定时任务 | `backend/app/services/scheduler.py`（已注册"清理旧通知"等真实 cron job） | 截图保留期清理任务直接注册进这里，不新起进程 |
+| AI 模型配置 + LLM 抽象 | `backend/app/models/config.py::AIModelConfig`（已有 `is_default_ui_automation` 字段）+ `backend/app/services/ai/generator.py::BaseLLM` | 任务下发给 Worker 时直接序列化 provider/model/api_key/base_url，不另造配置体系 |
+| 执行结果存储层级 | `backend/app/models/execution_details.py`（`ScenarioExecution → IterationExecution → StepExecution`，`response_data` 为 JSONB） | Worker 回传的截图路径/AI 推理过程写进 `StepExecution.response_data`——这正是 `ui_comparison.py` 里悬置已久的 `_resolve_scenario_screenshot` TODO 一直在等的数据源，本方案顺带填上 |
+| 确定性 UI 比对引擎 | `backend/app/services/ui_comparison/engine.py::run_comparison()`（纯函数，非 HTTP-only） | 后端收到 Worker 回调、发现步骤绑定 `design_frame_id` 时直接 import 调用 |
+| 执行实时推送 | `backend/app/api/v1/execution.py::ConnectionManager`（WebSocket） | UI 步骤执行进度复用同一套推送 |
+| 自愈元素库的"钩子" | `backend/app/models/ui_element.py::LocatorType`（已有 `AI_PROMPT`/`VISUAL` 两个**定义了但从未被读写**的枚举值） | 可选：`instruction` 存成 `AI_PROMPT` 类型的 `UIElementLocator`，一期可不做 |
+| 前端入口 | `frontend/src/views/ui-test/UIScenarios.vue`（已有场景 CRUD） | 新功能挂在这个已有入口下扩展，**不新开顶级导航** |
+
+### 12.3 放弃/不碰清单
+
+- `backend/app/core/ui_executor/{browser,engine,hybrid_engine}.py` —— 已删除，不恢复
+- `runners.py` 里 `elif step_type in ("ui", "ai_explore")` 分支 —— 保留给 `AIUIAutomation.vue`，不复用给 `ui_action`
+- `services/ui/runner.py::_resolve_ai_semantic()` 里"暂时占位"的自愈兜底逻辑 —— 不修，不在本方案范围
+
+### 12.4 一期文件级任务拆解
+
+**数据库**（新增一份 Alembic 迁移，follow `v42_*`/`v43_*` 写法：revision id ≤32 字符、字段带 comment）
+- `test_scenarios` 新增 `platform`（str，默认 `'web'`）、`device_requirement`（JSONB，可空）、`app_launch_policy`（JSONB，可空，一期用不上但字段先建好）
+- 新表 `ui_agent_instances`（持久化 Agent 注册记录）：`agent_type`、`host`、`capabilities`、`max_tasks`/`current_tasks`、`last_heartbeat_at`
+
+**后端 Python**
+- `agent_service.py`：`AgentRegistry` 存储改 Redis，接口签名不变
+- 新增 `app/services/ui_agent_queue.py`：Redis Stream 封装（`enqueue_task`/`ack`/孤儿任务回收协程，回收挂 `scheduler.py`）
+- 新增 `app/core/executor/ui_action_runner.py`：`UIActionRunner(BaseRunner)`，入队后 `await` 按 `step_execution_id` 建的 event 等 Worker 回调，超时走现有 `ERROR` 状态处理（不会崩整个场景）
+- `runners.py::get_runner()` 加 `elif step_type == "ui_action": return UIActionRunner()`
+- 新增 `app/api/v1/ui_automation.py`：Agent 注册/心跳/列表路由 + Worker 结果回调路由（写 `StepExecution.response_data`，按需调 `run_comparison()`，唤醒等待中的 event）
+- `app/api/router.py` 按 `specialized_testing`/`ui_comparison` 同样写法 `include_router`
+- `scheduler.py` 新增截图保留期清理任务
+
+**Node.js Worker**（新目录，建议 `ai-testops-git` 仓库根下 `ui-worker/`，与 `backend/`/`frontend/` 同级；具体部署机器如与现有 `deploy.py`/`nginx_local.conf` 不一致需另行确认）
+- 依赖 `@midscene/web`、`playwright`、`ioredis`
+- 注册/心跳、`XREADGROUP` 消费、Midscene+Playwright 执行、截图落盘、HTTP 回调
+
+**前端**
+- `UIScenarios.vue` 加 `platform` 选择器
+- 新增 `UIStepEditor.vue`（现状只有场景 CRUD，完全没有步骤编辑器，需新写；参照 `views/api-test/ScenarioEditor.vue` 的步骤弹窗交互）
+- `UIExecutions.vue` 展示 `StepExecution.response_data` 里的逐步截图
+
+### 12.5 验证方式
+
+一期验收 = 一次真实端到端跑通，不是分项打勾：
+1. `alembic upgrade head` 成功
+2. 后端 + 本地 1 个 `ui-worker` 实例，`GET /ui-automation/agents` 能看到上线
+3. `UIScenarios.vue` 建 `platform=web` 场景，`UIStepEditor.vue` 加 2-3 个 `ui_action` 步骤
+4. 点"执行"不再抛 `ValueError`，Worker 领任务→Midscene 驱动 Playwright→回调写回 `StepExecution.response_data`
+5. 前端执行记录页能看到逐步截图和状态
+6. 绑定了 `design_frame_id` 的步骤，比对分值一并出现
+
+### 12.6 实现现状（一期代码已落地，与上面小节的两处更新）
+
+- **UI 自动化专属代码已按模块组织，不是扁平散在 `app/models`/`app/services`/`app/api/v1` 里**：
+  `app/modules/ui_automation/`（`models.py`/`agent_service.py`/`queue.py`/`artifacts.py`/`runner.py`/`api.py`）。
+  这是仓库里第一个按领域组织的模块，跟其余部分（按层扁平组织）风格不同——是有意的新约定，
+  后续其他领域再逐步跟进迁移，不是一次性重排（历史上试过一次全量物理拆分，影响面太大被回滚）。
+  跟接口测试共用的东西（`TestScenario`/`TestStep` 模型本体、`StepConfigUnion`、
+  `runners.py`/`engine.py` 调度器、`router.py`/`scheduler.py` 全局注册点）仍留在原处，模块只包住
+  UI 自动化专属的部分。
+- **截图执行报告实际落在 `views/api-test/ApiExecutions.vue`，不是 `UIExecutions.vue`**：
+  后者是另一个不相关功能（`AIUIAutomation.vue` 背后的自由探索任务系统）的执行记录页；
+  `TestScenario`/`TestExecution` 体系的执行报告两边共用 `ApiExecutions.vue`，已经在这里加了
+  "步骤截图"标签页。
+- 等待 Worker 回调那一步最终没有用内存态 `asyncio.Future`，改成了 Redis `BLPOP`——后端是
+  `gunicorn -w N` 多进程部署，进程内存不共享（`specialized_testing.py` 里有过一模一样的真实教训）。
+- `UIActionStepConfig`（`app/schemas/test_step.py`）当年是配套已删除的 `hybrid_engine.py` 设计的，
+  字段还是旧的 `action`/`selector` 结构，实现时一并换成了新的 `instruction`/`action_hint`/
+  `design_frame_id` 结构，否则新步骤保存时会被这个校验模型直接拒绝。
+- **"执行记录"导航项原来对不上"测试套件"的执行结果，已修复**：`views/ui-test/UIExecutions.vue`
+  原来只接 `AIUIAutomation.vue` 那套 `UITestTask` 数据，用户在"测试套件"执行完场景后点旁边的
+  "执行记录"看不到对应结果。现在改成两个 Tab：原有内容保留在"AI 自动化任务"，新增"测试套件
+  执行记录"读 `TestExecution`/`StepExecution`（`GET /executions/list` 新增 `category` 筛选参数，
+  按 `TestScenario.category` 过滤，只覆盖单场景直接触发的执行，不含通过测试计划触发的情形），
+  同样支持逐步截图展示，复用跟 `ApiExecutions.vue` 一致的鉴权取图方式。
+- **调试模式（可见浏览器窗口）做成了前端可勾选的场景级设置，不是只能改 Worker 的 `.env`**：
+  `UIScenarios.vue` 场景编辑表单加了"调试模式"勾选框，存进既有的 `TestScenario.
+  device_requirement.debug_visible` 字段（不需要新建列）。`UIActionRunner` 下发任务时读这个
+  字段一起塞进 Redis 任务 payload，`ui-worker` 收到后按场景决定：勾选了就单独拉起一个有头
+  （`headless:false`）浏览器，跟其他场景共用的无头浏览器分开管理，互不影响；`.env` 的
+  `HEADLESS`/`SLOW_MO_MS` 降级为"没勾选调试模式的场景"用的进程级默认值。
+- **页面重设计为单页面主从布局，改名"自动化用例管理"**：原来 `UIScenarios.vue`（列表+CRUD）
+  + `UIStepEditor.vue`（900px 步骤编辑抽屉）两层弹层的模式，改成一个页面
+  `UICaseManagement.vue`：顶部项目下拉筛选 + 新建按钮，左侧用例列表（含最近一次执行状态，
+  一次性批量拉取 `/executions/list?category=ui` 分组取每个用例最新一条，不逐条查），右侧
+  同屏完成用例名称/描述/平台/调试模式的内联编辑（失焦即保存）+ 执行按钮 + 步骤表格——步骤
+  编辑器从独立抽屉组件改造成内嵌组件 `UIStepTable.vue`（去掉 `a-drawer` 外壳，`props` 从
+  `{open, scenario}` 改成 `{scenarioId}`，`watch scenarioId` 自动联动加载，不需要外部手动
+  触发）。右侧"执行记录"按钮跳转到 `UIExecutions.vue` 时带 `scenario_id` 查询参数，
+  该页对应新增了按 `scenario_id` 精确过滤的能力（`/executions/list` 新增可选
+  `scenario_id` 参数，`items` 响应也补了 `scenario_id` 字段，之前只有 `scenario_name`）。
+  路由 `ui-test/suites` 的 `meta.title` 同步从"测试套件"改成"自动化用例管理"。
+- **首次真实联调暴露的问题：漏配 `MIDSCENE_MODEL_FAMILY`**：光配
+  `MIDSCENE_MODEL_NAME`/`OPENAI_API_KEY`/`OPENAI_BASE_URL` 不够，Midscene 执行 `aiAct`
+  时会报 "Default model family is required..."——已在 `ui-worker/.env.example` 补上这个
+  必填项和常见取值（qwen2.5-vl / doubao-vision / vlm-ui-tars-doubao-1.5 等），`config.ts`/
+  `executor.ts` 同步接入。一期做成 Worker 级别固定配置，不是按 `AIModelConfig` 逐个区分
+  （后端表目前没有 model_family 列，真要支持"一个 Worker 同时服务多种模型家族"需要先加列）。
+  另外 Midscene 1.0 起不支持 GPT-4o 做 planning 模型，`backend` 的默认 UI 自动化模型如果
+  配的是 GPT-4o 需要换掉。补充：智谱 GLM-V 系列取值是 `glm-v`（型号名要带 V，比如
+  `GLM-4.6V`/`GLM-5V-Turbo`，不带 V 的纯文本/推理模型不支持视觉定位）；另外官方不同模型
+  的配置示例里出现过 `OPENAI_*` 和 `MIDSCENE_MODEL_*` 两套环境变量前缀，`executor.ts`
+  已经改成两套都设，不确定当前装的版本认哪个时更保险。
+- **真实的 bug：`platform`/`device_requirement`/`app_launch_policy` 一直没生效**：
+  当初加数据库列（migration）时只改了 `app/models/test_scenario.py`（SQLAlchemy 模型），
+  漏了同步 `app/schemas/test_scenario.py` 的 `TestScenarioCreate`/`TestScenarioUpdate`/
+  `TestScenarioRead`——这三个字段在 Pydantic 层根本没声明，导致前端传的值被静默丢弃（没配
+  `extra="forbid"`），"调试模式"勾选框实际从来没存进数据库，前端看到的"已勾选"只是本地
+  乐观更新的假象。已在这三个 schema 类里补上对应字段；`test_scenarios.py` 的路由是
+  `model_dump()` 通用透传（`create_scenario`）/`setattr` 循环（`update_scenario`），
+  不需要额外改路由代码。
+- **顶部工具栏加了"当前默认 UI 自动化模型"提示 + 快捷入口**：不在本页重做一遍模型管理
+  （`AIModelConfig` 已有独立的全局设置页 `views/settings/AIModelConfig.vue`，路由名
+  `SettingsAI`），只在 `UICaseManagement.vue` 顶部显示当前 `is_default_ui_automation` 是
+  哪个模型、点击跳转过去改——提醒用户"这里执行依赖的是支持多模态(能读图)的模型，不是随便
+  哪个模型都行"，具体的多模态校验/筛选留给模型配置页自己做，不重复建设。
+- **执行结果内嵌展示 + token 消耗统计，"执行"后不再跳转页面**：`UICaseManagement.vue`
+  右侧从"只有步骤表格"改成 `a-tabs`(步骤编排/执行结果)，点"执行"直接切到"执行结果"页签
+  原地看结果(短轮询，每 3 秒一次最多 10 次，状态变终态提前停)，不再是"提交后去执行记录
+  页面看"。token 消耗数据来源：`ui-worker/src/executor.ts` 新增 `extractTokenUsage()`，用
+  Midscene 官方标了 `_unstable` 的 `agent._unstableLogContent()` API 防御式解析（官方自己
+  说结构未来可能变，读不到就返回 null 不阻断执行），存进 `response_data.token_usage`，
+  跟截图路径一样透传到 `StepExecution.response_data`（JSONB，无需改后端 schema）。前端按
+  执行结果里各步骤的 `token_usage.total_tokens` 求和展示，读不到数据时区分"无数据"和
+  "消耗为 0"。
+- **真实的 bug：设置页"测试连接"不管测没测通都弹成功**：后端 `test_ai_model()` 失败时是
+  `return {"status": "error", ...}`（HTTP 200），不是 `raise HTTPException`；前端
+  `AIModelConfig.vue::handleTest()` 之前没读返回体，只要请求本身没网络错误就弹"测试通过"。
+  已修成读 `res.status === 'connected'` 才弹成功。
+- **Worker 会话崩溃自动恢复**：`getSession()` 之前从缓存复用会话时不检查浏览器是否还活着，
+  浏览器崩溃/断开后会把已关闭的 `page` 交给 `page.goto()` 用，报
+  "Target page, context or browser has been closed"。已加 `browser.isConnected()` 检查，
+  失效就丢弃缓存重新拉起；共享无头浏览器同理。
+- **真实的 bug：3D/WebGL 页面截图是白屏**：`navigate` 只等 `domcontentloaded`，紧接着截图，
+  3D 场景这时候画布通常还没渲染。已加一次有 5 秒超时上限的 `networkidle` 等待，等不到就放行
+  不阻塞整个步骤。
+- **Token 用量改用官方正式 API**：`_unstableLogContent()` 字段名是猜的，实测读不到数据；
+  改成优先用官方文档记录的 `agent.metrics`（非 `_unstable`，专门给 Langfuse 之类的成本观测
+  设计），读不到才退回 `_unstableLogContent()` 兜底，两条路都失败会打印诊断日志。
+- **tap/input 改用 Instant Action 接口省 token**：`agent.aiAction()` 会先做一次"任务规划"
+  再定位，两次模型调用；`agent.aiTap()`/`agent.aiInput()` 跳过规划直接定位。`wait`(非数字)
+  也从 `aiAction` 换成官方专门设计的 `agent.aiWaitFor()`。scroll/swipe 缺少结构化方向参数，
+  暂时仍走 `aiAction` 兜底。
+- **真实的 bug：UI 步骤经常"卡住"其实是被 30 秒超时打断**：`TestStep.timeout_seconds` 默认
+  30 秒是给普通接口请求设计的，`engine.py` 外层 `asyncio.wait_for` 用的是这个值，跟
+  `UIActionRunner` 内部 BLPOP 默认的 120 秒不是一回事——AI 视觉调用经常超过 30 秒，外层提前
+  取消。已让 `UIStepTable.vue` 保存 ui_action 步骤时显式带 `timeout_seconds: 120`；前端执行
+  结果轮询上限也从 30 秒放宽到 10 分钟（之前轮询提前停掉，页面看起来像"卡住"其实是不刷新了）。
+- **真实的 bug：`assert_visual_precision` 不管比对结果多离谱都显示"通过"**：Worker 端这个
+  动作只负责截图不做判断，永远回 `success: true`，比对结果只是附加展示、从没反过来决定这一步
+  成败。已在 `ui_task_callback()` 里改成 `overall_verdict == "failed"` 时覆盖 `success = false`
+  （`warning` 仍算通过，跟"UI 比对"模块自己的判定口径一致）；同时前端执行结果并排展示设计稿
+  参考图和实际截图（复用 `designFrameApi.referenceImageUrl()`），不再只看得到实际截图。
+  另外补上了步骤编辑器里一直缺失的"容差规则"(`comparison_profile_id`)选择器。
+- **"自动化用例管理"支持改归属项目**：`patchSelectedScenario` 通用 PATCH helper 加一个项目
+  下拉选择器，`TestScenarioUpdate.project_id` 后端早就支持，只是前端没有编辑入口。
+
+## 13. 三期（不依赖设备的部分）：Agent 管理监控页 + AI 自动生成步骤
+
+三期原定范围（设备管理页/Agent 监控面板/AI 自动生成步骤/设计稿比对确定性判定/超时回收与
+截图清理）里，后两项已经在一期迭代中顺带做完（见上面第 12.6 节倒数第二条 bug 修复、更早的
+`_sweep_ui_automation_orphans`/`_cleanup_ui_artifacts` 定时任务）。二期（Android/iOS 移动端）
+需要真机/模拟器验证，用户暂时没有可用环境，往后放。本节只做三期剩下的两块。
+
+- **Agent 管理监控页**：设备管理页和 Agent 监控面板本质是同一份数据的不同视角，合并成一个
+  页面（`UIAgents.vue`），不做重复建设。数据来源两个：`GET /agents`（Redis 实时，只有在线）+
+  新增的 `GET /agents/history`（查 `UIAgentInstance` 表，含离线记录），按 `agent_id` 合并，
+  离线 Agent 不会因为 Redis key 过期就从页面上彻底消失。纯只读监控，不做 CRUD（Agent 是
+  Worker 自注册的）。轮询模式照抄 `UIExecutions.vue`（10 秒一次，页面卸载清理定时器）。
+  路由 `ui-test/agents`，权限码 `ui:agent:view`。
+- **AI 自动生成 UI 步骤**：新增 `POST /ui-automation/generate-steps`，不落库，只返回步骤数据，
+  前端（`UIStepTable.vue` 工具栏"AI 生成步骤"弹窗）直接把结果追加进本地可编辑表格当预览态，
+  复用现成的"保存全部"逻辑，没有另做一套预览确认 UI。刻意没有照抄 `ai_scenario_generate.py`
+  给 API 场景生成用的"资产目录约束"模式——UI 步骤本来就是自然语言驱动、不依赖预注册的元素
+  目录，照搬反而是过度设计，直接让 LLM 按目标描述产出步骤即可。模型解析优先找
+  `is_default_generate`（纯文本任务，不该退化到需要读图的 `is_default_ui_automation`）；
+  提示词新增 `ui_generate_steps` 类型，走这个仓库统一的"种子提示词"惯例落库
+  （`seed_all_prompts.py` + `init_db.py::_INIT_PROMPT_TYPES`，冷启动幂等 seed，不是 migration
+  塞数据）。生成结果里 `action_hint` 不合法的会被过滤掉并在 `warnings` 里提示，不整体报错；
+  不会生成 `assert_visual_precision` 类型（需要绑定具体设计稿 ID，AI 生成不出来）。
+
+## 14. 二期：移动端接入（Android adb + iOS WebDriverAgent）
+
+一期就已经在 `TestScenario` 上预留好了 `platform`/`device_requirement`/`app_launch_policy`
+三个字段（见第 4 节数据模型），这次直接填上，不需要加数据库列。
+
+- **真实的调度 bug（二期落地前修复）**：`AgentRegistry.find_agent()` 之前完全不按平台
+  过滤，只看 `agent_type`/协议/负载——如果不修，`platform=android` 的场景会被路由给任意
+  在线的 UI Agent，哪怕那个 Agent 实际上是个 Web-only 的 Worker，跑起来就是错的。已加
+  `required_capability` 过滤参数，`platform="web"` 时不强制（兼容还没声明 `capabilities`
+  的旧 Web Agent），`android`/`ios` 时严格过滤，包括 sticky 分支也要重新校验能力（不然二期
+  上线前建的旧 sticky 记录可能指向平台不对的 Agent）。
+- **Midscene 官方 Android/iOS API（这次专门查证）**：
+  - Android 用 `@midscene/android` 包，`AndroidDevice(udid)` + `AndroidAgent(device)`，
+    `getConnectedDevices()` 自动发现设备，`agent.runAdbShell()` 跑任意 adb shell 命令
+    （`app_launch_policy` 的 `pm clear`/`pm install`/`pm grant` 都靠这个）。
+  - iOS 用 `@midscene/ios` 包，基于 WebDriverAgent(WDA)。**WDA 服务进程需要提前手动/脚本
+    启动好，Midscene 不负责启动 WDA**，只负责连接（默认端口 8100）。推荐入口
+    `agentFromWebDriverAgent({wdaHost, wdaPort, aiActionContext})`。
+  - 三端（Web/Android/iOS）的 `aiTap`/`aiInput`/`aiAssert`/`aiWaitFor`/`aiAction` 动作接口
+    是同一套，`ui-worker/src/executor.ts` 的动作分发逻辑基本不用按平台重写，只有
+    `navigate`（Web 是 `page.goto()`，移动端是 `agent.launch(包名/bundle ID)`）和会话管理
+    需要分支。
+  - iOS 没有查到跟 Android `runAdbShell` 对等的能力，`app_launch_policy` 的
+    `reset_mode=full_reset`/`app_install_url` 对 iOS 暂不生效，只在执行日志里追加一条
+    warning，不假装支持、也不报错阻断执行。
+  - **移动端截图方法名没有实机验证**：`ui-worker/src/executor.ts::captureMobileScreenshot()`
+    按几个常见候选方法名依次尝试，第一次真机联调时需要重点核对，确认后应该改成直接调用
+    确认过的那一个，不用继续挨个试——见 `ui-worker/README.md` "移动端接入"一节。
+- **Worker 一个进程只服务一种平台**：`.env` 的 `PLATFORM=web|android|ios`，注册时
+  `capabilities: [config.platform]`，跟这个 Agent 声明的能力一一对应。
+- **Android/iOS 不缓存会话**：跟 Web 不一样，Web 的浏览器 context/page 是有状态且创建
+  成本不低的资源；Android/iOS 的应用状态保存在设备本身，重新 new 一个 `AndroidDevice`/
+  `IOSDevice` 连去同一台设备/同一个 WDA 端点，拿到的还是设备当下真实状态，所以每次任务
+  轻量现建，不需要一套跟 Web 一样的 `sessions` Map + reaper 清理机制。
+- **前端**：`UICaseManagement.vue` 的 `platformOptions` 加了 android/ios；`platform !== web`
+  时显示"App 初始化策略"面板（重置模式/安装包 URL/Android 权限预授权列表），iOS 选了不支持
+  的选项会有提示，不是静默无效。
+
+## 15. 审计缺口补充（用 Explore agent 逐项核实过实现代码，不是凭印象判断）
+
+二期完成后做了一次全面审计：把已实现代码跟本文档逐项对比，发现 6 个真实缺口，全部已补：
+
+- **`UIDevice` 表 + 统一管理入口（原来完全没有）**：之前设备（Android UDID / iOS WDA 地址）
+  只能写死在 Worker 自己 `.env` 里，没有统一管理入口，也没法支持"一个 Worker 管理多台设备、
+  按需分配"。新建 `UIDevice` 表（`app/modules/ui_automation/models.py`）+ CRUD 接口 + 前端
+  「设备管理」页（`UIDevices.vue`，路由 `ui-test/devices`，权限码 `ui:device:view`/
+  `ui:device:edit`）。跟 `UIAgentInstance`/`AgentInfo` 是同一套"DB 注册表 + Redis 实时状态"
+  配对模式。
+- **设备级原子占用（之前只有 Agent 进程级）**：`agent_service.py::AgentRegistry` 加
+  `claim_device()`/`release_device()`，Redis `HINCRBY` 原子占用，跟 `acquire_task()`/
+  `release_task()` 同样手法；`UIActionRunner.execute()` 找到 Agent 之后再按 platform+agent_id
+  从 `UIDevice` 表挑一台可用设备并占用，挑不到直接报错，不硬着头皮继续跑。
+- **AI 模型 API Key 加密透传（之前明文）**：新增 `app/modules/ui_automation/crypto.py`
+  （AES-256-GCM）+ `ui-worker/src/crypto.ts`（Node 内置 `crypto`，无新增依赖），共享密钥
+  `UI_TASK_PAYLOAD_ENCRYPTION_KEY`（后端+Worker 两边 `.env` 配同一个值，照抄
+  `UI_AGENT_SHARED_SECRET` 的"专用密钥不复用"设计）。没配密钥时明文兜底，只方便本地联调。
+- **孤儿任务重新派发（之前只回收不重投）**：`queue.py::sweep_orphans()` 发现孤儿消息后，
+  先尝试找一个排除掉死 Agent、平台匹配的其他在线 Agent，找到了用同一个 `ui_task_id`
+  重新入队（不能生成新 ID，不然发起方的 BLPOP 还在等旧 key）；找不到才退回纯清理。
+- **场景级整体超时（之前只有单步骤超时）**：`TestScenario.timeout_seconds` 字段一期就有，
+  只是没被读取/强制执行——`engine.py::execute_scenario()` 加 `execution_timeout_seconds`
+  参数，每次要启动新步骤/新迭代前检查是否超过 deadline，超过就不再启动新步骤（不打断
+  已经在跑的那一步，跨 async 边界强制取消风险更高）。`execution.py` 调用时传
+  `scenario.timeout_seconds`。
+- **`TestExecution` 补 `platform`/`device_id` 字段（之前执行记录追溯不到平台/设备）**：
+  `platform` 在建执行记录时直接从场景带过去；`device_id` 由 `UIActionRunner` 塞进
+  `response_data.device_id`，`execution.py` 的 `step_end` 事件处理里读出来顺手写一次
+  （第一次成功占用设备就记，后续步骤复用同一设备不用重复写）。
+
+审计过程中也顺带确认了"API+UI 混合编排变量流转"（7.8 节）已经正确实现，不是缺口——
+`ExecutionContext.substitute_dict()` 能正常读到前面 HTTP 步骤 `extractors` 提取的变量。

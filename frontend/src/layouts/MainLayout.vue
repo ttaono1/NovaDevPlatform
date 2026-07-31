@@ -18,6 +18,7 @@ import {
   MenuUnfoldOutlined,
   ApiOutlined,
   DesktopOutlined,
+  MobileOutlined,
   ThunderboltOutlined,
   AuditOutlined,
   ToolOutlined,
@@ -158,6 +159,8 @@ const selectedKeys = computed(() => {
   if (path === '/ui-test/executions') return ['ui-executions']
   if (path === '/ui-test/comparison') return ['ui-comparison']
   if (path === '/ui-test/comparison-profiles') return ['ui-comparison-profiles']
+  if (path === '/ui-test/agents') return ['ui-agents']
+  if (path === '/ui-test/devices') return ['ui-devices']
   // 其他工具
   if (path === '/tools/scripts') return ['tools-scripts']
   // 统一配置中心
@@ -211,6 +214,8 @@ function handleMenuClick({ key }: { key: string }) {
     'ui-executions': '/ui-test/executions',
     'ui-comparison': '/ui-test/comparison',
     'ui-comparison-profiles': '/ui-test/comparison-profiles',
+    'ui-agents': '/ui-test/agents',
+    'ui-devices': '/ui-test/devices',
     // 工具
     'tools-scripts': '/tools/scripts',
     // 配置
@@ -461,7 +466,7 @@ const handleUpdatePwd = async () => {
         </a-sub-menu>
 
         <!-- 4. UI 自动化测试 -->
-        <a-sub-menu key="ui-test" v-if="userStore.hasPermission('ui:ai:view') || userStore.hasPermission('ui:element:view') || userStore.hasPermission('ui:suite:view') || userStore.hasPermission('ui:execution:view') || userStore.hasPermission('ui:comparison:view') || userStore.hasPermission('ui:comparison:profile:manage')">
+        <a-sub-menu key="ui-test" v-if="userStore.hasPermission('ui:ai:view') || userStore.hasPermission('ui:element:view') || userStore.hasPermission('ui:suite:view') || userStore.hasPermission('ui:execution:view') || userStore.hasPermission('ui:comparison:view') || userStore.hasPermission('ui:comparison:profile:manage') || userStore.hasPermission('ui:agent:view') || userStore.hasPermission('ui:device:view')">
           <template #icon><DesktopOutlined /></template>
           <template #title>UI自动化测试</template>
           <a-menu-item key="ai-ui-automation" v-if="userStore.hasPermission('ui:ai:view')">
@@ -474,7 +479,7 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
           <a-menu-item key="ui-suites" v-if="userStore.hasPermission('ui:suite:view')">
             <ExperimentOutlined />
-            <span>测试套件</span>
+            <span>自动化用例管理</span>
           </a-menu-item>
           <a-menu-item key="ui-executions" v-if="userStore.hasPermission('ui:execution:view')">
             <PlayCircleOutlined />
@@ -487,6 +492,14 @@ const handleUpdatePwd = async () => {
           <a-menu-item key="ui-comparison-profiles" v-if="userStore.hasPermission('ui:comparison:profile:manage')">
             <SettingOutlined />
             <span>比对容差规则</span>
+          </a-menu-item>
+          <a-menu-item key="ui-agents" v-if="userStore.hasPermission('ui:agent:view')">
+            <DesktopOutlined />
+            <span>Agent 管理</span>
+          </a-menu-item>
+          <a-menu-item key="ui-devices" v-if="userStore.hasPermission('ui:device:view')">
+            <MobileOutlined />
+            <span>设备管理</span>
           </a-menu-item>
         </a-sub-menu>
         

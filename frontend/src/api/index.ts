@@ -464,6 +464,7 @@ export const uiScenarioApi = {
     create: (data: any): Promise<any> => http.post('/test-scenarios', data),
     update: (id: string, data: any): Promise<any> => http.put(`/test-scenarios/${id}`, data),
     delete: (id: string): Promise<void> => http.delete(`/test-scenarios/${id}`),
+    copy: (id: string): Promise<any> => http.post(`/test-scenarios/${id}/copy`),
     // 步骤管理
     getSteps: (scenarioId: string): Promise<any[]> => http.get('/test-steps', { params: { scenario_id: scenarioId } }),
     createStep: (data: any): Promise<any> => http.post('/test-steps', data),
@@ -472,6 +473,36 @@ export const uiScenarioApi = {
     // 执行
     execute: (scenarioId: string, params?: any): Promise<any> =>
         http.post('/executions/execute', { scenario_id: scenarioId, ...params }),
+    generateSteps: (data: { description: string; target_url?: string; model_id?: string; prompt_id?: string }): Promise<any> =>
+        http.post('/ui-automation/generate-steps', data, { timeout: 120000 }),
+}
+
+// UI 自动化 Agent（Worker）管理/监控——在线数据来自 Redis(实时)，历史数据来自 DB(含离线)，
+// 见 backend/app/modules/ui_automation/api.py::list_agents / list_agent_history
+export const uiAgentApi = {
+    listOnline: (): Promise<any[]> => http.get('/ui-automation/agents'),
+    listHistory: (params?: { page?: number; page_size?: number }): Promise<any[]> =>
+        http.get('/ui-automation/agents/history', { params }),
+}
+
+// 移动端物理设备注册表（审计缺口补充：之前设备连接信息只能写死在 Worker .env 里，
+// 没有统一管理入口），见 backend/app/modules/ui_automation/api.py 的设备 CRUD 路由
+export const uiDeviceApi = {
+    list: (): Promise<any[]> => http.get('/ui-automation/devices'),
+    create: (data: any): Promise<any> => http.post('/ui-automation/devices', data),
+    update: (id: string, data: any): Promise<any> => http.put(`/ui-automation/devices/${id}`, data),
+    delete: (id: string): Promise<void> => http.delete(`/ui-automation/devices/${id}`),
+}
+
+// 模型名 -> Midscene MIDSCENE_MODEL_FAMILY 匹配规则，"自动化用例管理"页面自行维护，
+// 新增/替换模型不需要改代码，见 backend/app/modules/ui_automation/models.py::UIModelFamilyRule
+export const uiModelFamilyRuleApi = {
+    list: (): Promise<any[]> => http.get('/ui-automation/model-family-rules'),
+    create: (data: { keyword: string; model_family: string; order_index?: number }): Promise<any> =>
+        http.post('/ui-automation/model-family-rules', data),
+    update: (id: string, data: { keyword: string; model_family: string; order_index?: number }): Promise<any> =>
+        http.put(`/ui-automation/model-family-rules/${id}`, data),
+    delete: (id: string): Promise<void> => http.delete(`/ui-automation/model-family-rules/${id}`),
 }
 
 export const authApi = {

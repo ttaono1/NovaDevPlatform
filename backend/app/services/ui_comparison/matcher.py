@@ -187,7 +187,7 @@ def _dominant_fill_color(node: dict) -> Optional[tuple]:
 
 def flatten_design_tree(
     node: dict, offset_x: float = 0, offset_y: float = 0, region: Optional[dict] = None,
-    frame_height: Optional[float] = None,
+    frame_height: Optional[float] = None, frame_width: Optional[float] = None,
 ) -> list[FlatNode]:
     """
     展平 Figma 图层树(client.extract_layer_tree 提取出的精简结构)。
@@ -212,6 +212,12 @@ def flatten_design_tree(
     P3：新增 hairline(分隔线/描边)豁免——一个维度达到 _MIN_HAIRLINE_LENGTH、另一个维度
     < 3px 的节点(比如输入框旁的竖线分隔符)，不当装饰碎片过滤掉，而是标记 is_hairline=True
     保留下来，交给 engine.py 用专门的存在性检测处理，而不是套用不适用的 size/color 数值比分。
+
+    修复：画板根节点自身、以及面积接近整个画板的背景/蒙层子节点，不再产出用于比对的
+    FlatNode——这类元素铺满/接近铺满全屏，没有可以框定的"边界特征"，不管是 Canny 边缘
+    检测还是颜色阈值搜索都无从判断"这一块"跟"背景"的分界在哪，强行当成独立可比对元素
+    只会被匹配到不相关的小碎片上，实测能产生偏差破1000的离谱结果。只跳过它们自己，
+    照常递归进子节点——背景容器内部真正的内容(图标/文字)该怎么比对还怎么比对。
     """
     result: list[FlatNode] = []
 
@@ -221,10 +227,21 @@ def flatten_design_tree(
     # 纯装饰的分割线/细边框类型（仍按尺寸单独过滤，见 is_thin_line）
     _DECORATIVE_TYPES = {"LINE", "VECTOR", "BOOLEAN_OPERATION"}
 
+    # 子节点面积占画板总面积超过这个比例，判定为整页背景/蒙层，不产出它自己的比对点
+    _FULL_PAGE_AREA_RATIO = 0.7
+    _frame_area = (frame_width * frame_height) if (frame_width and frame_height) else None
+
     def _walk(n: dict, depth: int = 0):
         # 隐藏图层(Figma visible=false)或透明度为0的图层,在真实截图里根本不会渲染出来,
         # 拿去跟截图比对必然配不上——这不是"识别误差"，是这个图层压根不该参与比对。
         if n.get("visible") is False or n.get("opacity", 1) == 0:
+            return
+
+        # 画板根节点(depth==0)就是整个页面本身，"拿整个页面去截图里找整个页面"没有意义，
+        # 只递归进子节点，不产出它自己的 FlatNode。
+        if depth == 0:
+            for child in n.get("children", []) or []:
+                _walk(child, depth + 1)
             return
 
         bbox = n.get("absoluteBoundingBox") or {}
@@ -250,6 +267,11 @@ def flatten_design_tree(
 
         node_type = n.get("type", "")
 
+        # 面积接近整个画板的背景/蒙层节点(比如半透明遮罩、页面背景矩形)——见函数文档字符串
+        # 的说明，这类元素不该被当成独立可比对元素，但它的子节点(容器内部真正的内容)
+        # 该怎么比对还怎么比对，所以这里只是标记、不 return，照常往下走到末尾的递归。
+        is_full_page_bg = bool(_frame_area) and w * h >= _frame_area * _FULL_PAGE_AREA_RATIO
+
         # P1-A: 整个子树都是纯矢量线稿(见 _is_pure_vector_subtree)时，收缩成一个 FlatNode，
         # 不再递归展开每个子路径。只在"有子节点"时触发——叶子 VECTOR 节点没有可收缩的
         # 子树，维持原有的逐节点过滤逻辑(面积/细线阈值)不变。
@@ -259,7 +281,7 @@ def flatten_design_tree(
         # 警告。子树完全没有fill时直接跳过整个构造(return，不产出任何FlatNode)，不只是
         # 不收缩——里面的VECTOR子节点单独展开一样没有fill，一样是不可见的，没必要留着。
         if n.get("children") and _is_pure_vector_subtree(n):
-            if _subtree_has_fill(n) and w * h >= _MIN_VISUAL_NODE_AREA:
+            if not is_full_page_bg and _subtree_has_fill(n) and w * h >= _MIN_VISUAL_NODE_AREA:
                 result.append(FlatNode(
                     node_id=n.get("id"), name=n.get("name", ""), text="",
                     x=lx, y=ly, width=w, height=h,
@@ -293,7 +315,7 @@ def flatten_design_tree(
         # S4: 纯装饰型节点（LINE/VECTOR 且无文字且高度/宽度 < 3px）跳过
         is_thin_line = (not is_hairline) and (not text) and node_type in _DECORATIVE_TYPES and (w < 3 or h < 3)
 
-        if (text or has_visual) and w > 0 and h > 0 and not is_tiny_decorative and not is_thin_line:
+        if (text or has_visual) and w > 0 and h > 0 and not is_tiny_decorative and not is_thin_line and not is_full_page_bg:
             result.append(FlatNode(
                 node_id=n.get("id"), name=n.get("name", ""), text=text,
                 x=lx, y=ly, width=w, height=h,

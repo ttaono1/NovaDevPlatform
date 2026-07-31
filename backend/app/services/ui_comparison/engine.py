@@ -80,9 +80,13 @@ def run_comparison(
     # 比对范围,不需要再猜)。design 侧的判断逻辑在 flatten_design_tree 内部(需要看树结构里
     # "顶层子节点"这个信息);actual 侧没有树结构,直接按同样的高度比例在展平结果里过滤。
     apply_status_bar_filter = is_visual_mode and not design_region and not actual_region
+    # 整页背景/蒙层跳过那条(见 flatten_design_tree 文档)也用同一个"没有手动框选区域"的
+    # 判断门槛——用户手动框选局部区域时，"是不是接近整页"这个概念本身就不成立了，
+    # 沿用跟状态栏过滤一样的开关，不需要再单独判断一次。
     design_nodes = matcher.flatten_design_tree(
         design_layer_tree, offset_x=ox, offset_y=oy, region=design_region,
         frame_height=fh if apply_status_bar_filter else None,
+        frame_width=fw if apply_status_bar_filter else None,
     )
     actual_nodes = matcher.flatten_actual_elements(actual_elements, region=actual_region, scale=scale, scale_y=scale_y)
     if apply_status_bar_filter:

@@ -289,7 +289,6 @@ class UIRunner(BaseRunner):
         agent = await self._get_agent()
         # 捕获当前页面状态
         screenshot_path = f"storage/temp/ai_sem_{uuid.uuid4()}.png"
-        from app.core.ui_executor.browser import PlaywrightBrowser
         # 这里 PageHelper 还是有点薄弱，我们尝试获取原始 page
         page = self._current_page
         

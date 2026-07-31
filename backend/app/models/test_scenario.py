@@ -149,6 +149,28 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="场景类别: api/ui",
     )
 
+    # ============== UI 自动化多端配置（category=ui 时生效） ==============
+    platform: Mapped[str] = mapped_column(
+        String(20),
+        default="web",
+        server_default="web",
+        nullable=False,
+        comment="UI 场景执行平台: web/android/ios，仅 category=ui 时有意义",
+    )
+
+    device_requirement: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="设备需求: 留空=自动分配任意空闲 Agent，非空则指定设备/Agent 特征",
+    )
+
+    app_launch_policy: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="移动端 App 初始化策略(reset_mode: no_reset/full_reset, app_install_url 等)，"
+                "一期(Web-only)不使用，为二期移动端接入预留字段",
+    )
+
     # ============== 性能测试配置 ==============
     is_perf_test: Mapped[bool] = mapped_column(
         Boolean,
