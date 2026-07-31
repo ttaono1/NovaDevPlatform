@@ -447,7 +447,7 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
           // App 初始化策略（重置数据/远程安装/权限预授权）在真正启动前跑一次，
           // 不是每步都跑——只有这个"启动"步骤才是语义上合适的时机
           const target = value ?? instruction;
-          if (task.app_launch_policy) {
+          if (task.app_launch_policy && (platform === "android" || platform === "ios")) {
             await applyAppLaunchPolicy(platform, agent, target, task.app_launch_policy, logs);
           }
           await agent.launch(target);
