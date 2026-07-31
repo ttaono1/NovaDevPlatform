@@ -76,6 +76,7 @@ from app.models.defect import (
 )
 from app.models.notification import InAppNotification, UserNotificationSetting
 from app.models.specialized_test import SpecializedTestRun
+from app.modules.ui_automation.models import UIAgentInstance, UIModelFamilyRule, UIDevice
 from app.models.ui_design_comparison import (
     UIFigmaConfig,
     UIDesignSource,
@@ -185,4 +186,7 @@ __all__ = [
     "UIComparisonTest",
     "UIComparisonExecution",
     "UIComparisonPoint",
+    "UIAgentInstance",
+    "UIModelFamilyRule",
+    "UIDevice",
 ]

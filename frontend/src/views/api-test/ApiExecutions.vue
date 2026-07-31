@@ -424,6 +424,14 @@ const toggleRow = (record: any, event?: Event) => {
 
 const getStepNode = (r: any) => r.is_step_proxy ? (r.step_data || r) : r
 
+// UI 自动化步骤(step_type=ui_action)的截图路径是相对路径(如 {ui_task_id}/after.png)，
+// <img> 标签发不出 Authorization 请求头，同 uiComparisonApi 的图片接口一样在 URL 上带 token
+function uiArtifactUrl(relativePath: string): string {
+  const token = localStorage.getItem('token')
+  const base = `/api/v1/ui-automation/artifacts/${relativePath}`
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+}
+
 const itDataStr = (r: any) => {
   const d = r.data_row || r.iteration_data || r.data
   if (d && typeof d === 'object' && Object.keys(d).length > 0) {
@@ -471,6 +479,7 @@ async function fetchMainData(silent = false) {
     const d: any = await executionDrillApi.list({
       skip: (currentPage.value - 1) * pageSize.value,
       limit: pageSize.value,
+      category: 'api',
     })
     executions.value = d?.items || []
     executionsTotal.value = d?.total || 0
@@ -742,9 +751,26 @@ const getStepTypeInfo = (stepType?: string) => {
                     </a-tag>
                   </div>
 
-                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getStepNode(record).error_message ? 'err' : (getStepNode(record).response_data ? 'res' : 'asrt')">
+                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getStepNode(record).error_message ? 'err' : (getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path ? 'shot' : (getStepNode(record).response_data ? 'res' : 'asrt'))">
                     <a-tab-pane key="err" tab="控制台异常" v-if="getStepNode(record).error_message">
                       <div class="error-detail-box">{{ getStepNode(record).error_message }}</div>
+                    </a-tab-pane>
+                    <a-tab-pane
+                      key="shot"
+                      tab="步骤截图"
+                      v-if="getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path"
+                    >
+                      <img
+                        :src="uiArtifactUrl(getStepNode(record).response_data.screenshot_path)"
+                        alt="UI 自动化步骤截图"
+                        style="max-width: 100%; border-radius: 4px; border: 1px solid #333"
+                      />
+                      <div
+                        v-if="getStepNode(record).response_data?.design_comparison"
+                        style="margin-top: 8px; font-size: 12px; color: #8c8c8c"
+                      >
+                        设计稿比对结果：{{ getStepNode(record).response_data.design_comparison.overall_verdict || '-' }}
+                      </div>
                     </a-tab-pane>
                     <a-tab-pane key="res" tab="接口快照" v-if="getStepNode(record).response_data">
                       <pre class="json-code-box">{{ JSON.stringify(getStepNode(record).response_data, null, 2) }}</pre>

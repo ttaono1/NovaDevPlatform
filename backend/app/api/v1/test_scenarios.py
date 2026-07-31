@@ -123,6 +123,45 @@ async def create_scenario(
     return scenario
 
 
+@router.post("/{scenario_id}/copy", response_model=TestScenarioRead, status_code=201)
+async def copy_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """复制测试场景（连同全部步骤一起复制为一个新场景）"""
+    result = await db.execute(
+        select(TestScenario)
+        .options(selectinload(TestScenario.steps))
+        .where(TestScenario.id == scenario_id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+
+    # 主键/时间戳/软删除状态/创建人不能照抄，其余列（含 tenant_id）原样复制
+    scenario_exclude = {"id", "created_at", "updated_at", "created_by_id", "updated_by_id", "is_deleted", "deleted_at"}
+    scenario_fields = {c.name for c in TestScenario.__table__.columns if c.name not in scenario_exclude}
+    new_scenario = TestScenario(**{f: getattr(source, f) for f in scenario_fields})
+    new_scenario.name = f"{source.name} (副本)"
+    new_scenario.created_by_id = current_user.id
+    new_scenario.updated_by_id = current_user.id
+    db.add(new_scenario)
+    await db.flush()
+
+    step_exclude = {"id", "created_at", "updated_at", "scenario_id", "is_deleted", "deleted_at"}
+    step_fields = {c.name for c in TestStep.__table__.columns if c.name not in step_exclude}
+    for step in source.steps:
+        new_step = TestStep(**{f: getattr(step, f) for f in step_fields}, scenario_id=new_scenario.id)
+        db.add(new_step)
+    if source.steps:
+        await db.flush()
+
+    await db.refresh(new_scenario, ["steps", "created_by", "updated_by"])
+    asset_ids = [step.asset_id for step in new_scenario.steps]
+    return _attach_stats(new_scenario, asset_ids)
+
+
 @router.put("/{scenario_id}", response_model=TestScenarioRead)
 async def update_scenario(
     scenario_id: UUID,

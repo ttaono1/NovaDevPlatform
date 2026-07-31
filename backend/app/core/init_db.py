@@ -9,6 +9,7 @@ from app.core.security import get_password_hash
 from app.models.user import User
 from app.models.sys_admin import Group, Permission
 from app.models.prompt import PromptTemplate
+from app.modules.ui_automation.models import UIModelFamilyRule
 from seed_all_prompts import PROMPTS as SEED_PROMPTS
 
 # 提示词正文只在 seed_all_prompts.py 里维护一份（"唯一权威来源"），这里按 type 查表取用，
@@ -103,6 +104,9 @@ DEFAULT_PERMISSIONS = [
     {"module": "UI自动化测试", "name": "UI比对:执行比对", "code": "ui:comparison:run"},
     {"module": "UI自动化测试", "name": "UI比对:容差规则管理", "code": "ui:comparison:profile:manage"},
     {"module": "UI自动化测试", "name": "UI比对:Figma同步", "code": "ui:design:sync"},
+    {"module": "UI自动化测试", "name": "Agent管理:查看", "code": "ui:agent:view"},
+    {"module": "UI自动化测试", "name": "设备管理:查看", "code": "ui:device:view"},
+    {"module": "UI自动化测试", "name": "设备管理:新建/编辑", "code": "ui:device:edit"},
 
     # ==================== 8. 其他工具 ====================
     {"module": "其他工具", "name": "扩展脚本:查看", "code": "tools:script:view"},
@@ -124,6 +128,20 @@ DEFAULT_PERMISSIONS = [
     {"module": "统一配置中心", "name": "职能团队:新建/编辑", "code": "sys:group:edit"},
     {"module": "统一配置中心", "name": "职能团队:删除", "code": "sys:group:delete"},
 ]
+
+# 模型名 -> Midscene MIDSCENE_MODEL_FAMILY 匹配规则的默认值（keyword, model_family,
+# order_index）。keyword 更具体的排前面（order_index 更小），避免 'qwen' 提前吃掉
+# 'qwen3' 的匹配。用户可以在"自动化用例管理"页面自己改/删/加新的，见
+# app/modules/ui_automation/models.py::UIModelFamilyRule；这里只是给个可编辑的起点。
+DEFAULT_UI_MODEL_FAMILY_RULES = [
+    ("qwen3", "qwen3-vl", 10),
+    ("qwen", "qwen2.5-vl", 20),
+    ("autoglm", "autoglm", 25),
+    ("glm", "glm-v", 30),
+    ("doubao", "doubao-vision", 40),
+    ("ui-tars", "vlm-ui-tars-doubao-1.5", 50),
+]
+
 
 async def init_data(db: AsyncSession) -> None:
     """
@@ -187,6 +205,13 @@ async def init_data(db: AsyncSession) -> None:
         "specialized_asr_advice": "专项测试 - 离线 ASR 压测完成后，AI 分析统计数据给出的性能建议，用什么提示词分析",
         "ui_comparison_analysis": "UI视觉比对结果的AI二次复核（工作台「发起AI复核」/勾选自动复核用），"
                                     "没有这条种子数据时 app/api/v1/ui_comparison.py 会退化用代码里硬编码的兜底版本",
+        "ui_generate_steps": "「自动化用例管理」页面的「AI 生成步骤」功能用，把自然语言测试目标"
+                              "转成一组 TestStep（ui_action）建议，没有这条种子数据时"
+                              "app/modules/ui_automation/api.py 会退化用代码里硬编码的兜底版本",
+        "api_generate_scenario_from_intent": "接口测试「AI快速新建场景」用，把自然语言意图转成"
+                              "一组绑定真实 ApiAsset 的场景步骤，之前漏了同步进这个自动 seed 列表——"
+                              "seed_all_prompts.py 里一直有这条种子内容，但没在这里注册就不会在"
+                              "冷启动时自动落库，只能手动跑脚本或在设置页手动建",
     }
     for prompt_type, description in _INIT_PROMPT_TYPES.items():
         result = await db.execute(select(PromptTemplate).where(PromptTemplate.type == prompt_type))
@@ -202,6 +227,14 @@ async def init_data(db: AsyncSession) -> None:
             is_system=True,
             is_default=seed["is_default"],
         ))
+
+    # 7. 初始化 UI 自动化"模型家族匹配规则"默认值——按 keyword 判断是否已存在，
+    # 已存在就跳过（不覆盖用户在页面上已经改过/删过的规则，冷启动幂等）
+    for keyword, model_family, order_index in DEFAULT_UI_MODEL_FAMILY_RULES:
+        result = await db.execute(select(UIModelFamilyRule).where(UIModelFamilyRule.keyword == keyword))
+        if result.scalars().first():
+            continue
+        db.add(UIModelFamilyRule(keyword=keyword, model_family=model_family, order_index=order_index))
 
     await db.commit()
     print("✅ Initial data seeded successfully.")

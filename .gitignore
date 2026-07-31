@@ -19,6 +19,11 @@ frontend/dist/
 frontend/tsconfig.node.tsbuildinfo
 *.tsbuildinfo
 
+# Node / ui-worker
+ui-worker/node_modules/
+ui-worker/dist/
+ui-worker/midscene_run/
+
 # Application Storage & Logs
 backend/storage/
 backend/backend_output.log

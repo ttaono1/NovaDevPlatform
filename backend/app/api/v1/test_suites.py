@@ -19,7 +19,8 @@ from app.schemas.test_suite import TestSuiteCreate, TestSuiteRead, TestSuiteUpda
 router = APIRouter()
 
 
-@router.get("/", response_model=list[TestSuiteRead])
+@router.get("", response_model=list[TestSuiteRead])
+@router.get("/", response_model=list[TestSuiteRead], include_in_schema=False)
 async def list_suites(
     project_id: UUID | None = None,
     skip: int = Query(0, ge=0),
@@ -63,7 +64,8 @@ async def get_suite(
     return suite
 
 
-@router.post("/", response_model=TestSuiteRead, status_code=201)
+@router.post("", response_model=TestSuiteRead, status_code=201)
+@router.post("/", response_model=TestSuiteRead, status_code=201, include_in_schema=False)
 async def create_suite(
     data: TestSuiteCreate,
     current_user: User = Depends(get_current_user),

@@ -126,6 +126,33 @@ class Settings(BaseSettings):
                      "管理模块下）；这个值在 Go 源码里也是硬编码字面量，不是需要另外分配的白名单值"
     )
 
+    # ============== UI 自动化 Agent 对接配置 ==============
+    # /api/v1/ui-automation/* 这组接口是给 ui-worker/（Node.js Midscene Worker）用的
+    # 服务间调用，不走用户 JWT。留空则跳过校验，方便一期本地起 Worker 联调；
+    # 生产环境建议配置，Worker 侧对应设置同一个值（见 ui-worker/.env.example）。
+    ui_agent_shared_secret: str = Field(
+        default="",
+        description="ui-worker 调用 /api/v1/ui-automation/* 时用的共享密钥（Header: X-Agent-Secret），"
+                     "留空则不校验"
+    )
+    ui_artifacts_dir: str = Field(
+        default="storage/ui_artifacts",
+        description="UI 自动化截图落盘目录。ui-worker 是独立进程（可能有自己的工作目录），"
+                     "它的 ARTIFACTS_DIR 配置必须指向同一个绝对路径，否则后端这边用相对路径"
+                     "读到的截图跟 Worker 实际写入的不是同一个文件——本项默认值是相对 backend/ "
+                     "进程工作目录的路径，跨进程部署时请两边都改成同一个绝对路径"
+    )
+    ui_task_payload_encryption_key: str = Field(
+        default="",
+        description="下发给 ui-worker 的任务 payload 里 AI 模型 api_key 字段的加密密钥"
+                     "（AES-256-GCM，32 字节，建议 `openssl rand -hex 32` 生成十六进制串）。"
+                     "跟 ui-worker/.env 的 UI_TASK_PAYLOAD_ENCRYPTION_KEY 必须配成同一个值——"
+                     "审计发现 api_key 之前在 Redis 任务队列里是明文传输，任何能访问这个 "
+                     "Redis 实例的人都能看到，补这个专用密钥单独加密这一条传输链路，"
+                     "不复用范围更大的 secret_key/证书加密密钥，减小泄露后的影响面。"
+                     "留空则不加密（明文兜底，仅方便本地联调，生产环境必须配置）"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -82,9 +82,9 @@ function handleCreate() {
     provider: 'openai', 
     model: '', 
     api_key: '', 
-    base_url: 'https://api.openai.com/v1', 
-    temperature: 0.7, 
-    max_tokens: 4096 
+    base_url: 'https://api.openai.com/v1',
+    temperature: 0.7,
+    max_tokens: 4096,
   })
   modalVisible.value = true
 }
@@ -133,11 +133,17 @@ function handleDelete(model: AIModel) {
 async function handleTest(model: AIModel) {
   testing.value = true
   try {
-    await settingsApi.testAiModel(model.id)
-    message.success(`模型「${model.name}」连通性测试通过`)
+    // 后端测试失败时也是 HTTP 200（返回体里 status: "error"），不是非 2xx，
+    // 之前这里没读 response 直接弹成功，导致不管实际测没测通都显示"测试通过"
+    const res: any = await settingsApi.testAiModel(model.id)
+    if (res?.status === 'connected') {
+      message.success(`模型「${model.name}」连通性测试通过`)
+    } else {
+      message.error(res?.message || `模型「${model.name}」连通性测试失败`)
+    }
     await fetchModels()
-  } catch (err) {
-    message.error('连通性测试失败')
+  } catch (err: any) {
+    message.error(err?.response?.data?.detail || '连通性测试失败（请求异常）')
   } finally {
     testing.value = false
   }
@@ -180,6 +186,27 @@ async function setDefaultUI(model: AIModel) {
       </div>
       <a-button type="primary" @click="handleCreate" v-if="userStore.hasPermission('config:ai:edit')"><PlusOutlined /> 添加模型</a-button>
     </div>
+
+    <a-alert
+      type="info"
+      show-icon
+      closable
+      style="margin-bottom: 20px"
+    >
+      <template #message>
+        <span style="font-weight: 600">💡 UI 自动化模型配置与兼容推荐</span>
+      </template>
+      <template #description>
+        <div style="font-size: 13px; line-height: 1.6; color: #595959">
+          UI 自动化执行引擎 (Midscene) 规划与定位需要使用<strong>支持屏幕识图定位的多模态视觉模型 (VLM)</strong>。系统已内置自动坐标转换解析（Auto Family）：
+          <div style="margin-top: 4px; display: flex; gap: 8px; flex-wrap: wrap">
+            <a-tag color="blue">通义千问视觉系列 (推荐): Qwen/Qwen3.6-35B-A3B, Qwen2.5-VL-72B, qwen-vl-max</a-tag>
+            <a-tag color="purple">智谱 GLM-V 视觉系列: GLM-4V, GLM-4.6V (注: 纯文本 GLM-5.2 不可用于UI定位)</a-tag>
+            <a-tag color="orange">火山/豆包视觉系列: doubao-vision, vlm-ui-tars-doubao-1.5</a-tag>
+          </div>
+        </div>
+      </template>
+    </a-alert>
 
     <a-spin :spinning="loading">
       <a-empty v-if="models.length === 0" description="暂无模型配置" style="margin-top: 60px" />
@@ -239,7 +266,7 @@ async function setDefaultUI(model: AIModel) {
                   评审
                 </a-tag>
               </a-tooltip>
-              <a-tooltip :title="model.is_default_ui_automation ? '当前默认UI自动化模型' : '设为默认UI自动化模型'">
+              <a-tooltip :title="model.is_default_ui_automation ? '当前默认UI自动化模型（必须为视觉VLM模型）' : '设为默认UI自动化模型（推荐 Qwen3.6-35B-A3B / Qwen2.5-VL / GLM-4V / 豆包视觉）'">
                 <a-tag
                   :color="model.is_default_ui_automation ? 'processing' : 'default'"
                   style="cursor: pointer"

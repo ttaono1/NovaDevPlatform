@@ -17,7 +17,8 @@ from app.schemas.test_step import StepCreate, StepRead, StepUpdate
 router = APIRouter()
 
 
-@router.get("/", response_model=list[StepRead])
+@router.get("", response_model=list[StepRead])
+@router.get("/", response_model=list[StepRead], include_in_schema=False)
 async def list_steps(
     scenario_id: UUID | None = None,
     db: AsyncSession = Depends(get_async_session),
@@ -44,7 +45,8 @@ async def get_step(
     return step
 
 
-@router.post("/", response_model=StepRead, status_code=201)
+@router.post("", response_model=StepRead, status_code=201)
+@router.post("/", response_model=StepRead, status_code=201, include_in_schema=False)
 async def create_step(
     data: StepCreate,
     db: AsyncSession = Depends(get_async_session),

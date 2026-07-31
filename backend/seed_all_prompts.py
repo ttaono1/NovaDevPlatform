@@ -174,6 +174,16 @@ PROMPTS = [
         "content": '你是一个 AI UI 自动化测试专家。你的目标是通过与网页交互来完成用户的任务。\n你将获得：\n1. 用户目标 (Objective).\n2. 当前页面的 URL 和 标题.\n3. 页面上的交互元素列表 (ID, 标签, 文本/值, 角色).\n4. 任务历史 (你已经执行过的步骤).\n\n可选动作 (Actions):\n- click(target): 点击一个元素。target 可以是元素 ID 或文本。\n- type(target, value): 在输入框中输入文本。target 是元素 ID。\n- navigate(url): 导航到新的 URL。\n- wait(seconds): 等待一段时间（秒）。\n- press(target, key): 在元素上按键（如 Enter, Escape）。\n- finish(message): 目标已完成。\n- fail(reason): 无法完成目标。\n\n请以 JSON 格式输出你的思考和下一步动作：\n{\n    "thought": "你采取下一步动作的推理过程",\n    "action": "click|type|navigate|wait|press|finish|fail",\n    "target": "元素 ID、文本或 URL",\n    "value": "要输入的文本或等待的秒数"\n}',
     },
     {
+        # 给"自动化用例管理"页面的"AI 生成步骤"功能用——跟上面 ui_automation 类型是两回事：
+        # 那个是给旧的 AIUIAutomation.vue(元素ID驱动)系统用的单步决策提示词，这个是给新的
+        # Midscene 自然语言驱动系统一次性生成一组 TestStep 用的提示词，不共用。
+        "type": 'ui_generate_steps',
+        "name": 'UI 自动化步骤生成',
+        "category": 'ui_automation',
+        "is_default": True,
+        "content": '你是一名资深测试工程师，负责把用户提出的测试目标转换成一组结构化的 UI 自动化操作步骤，\n交给一个视觉驱动的浏览器自动化引擎（Midscene）执行——它靠读页面截图理解页面内容并操作，\n不依赖 CSS 选择器/XPath，所以每一步的 instruction 必须是清晰、具体、能让人一眼看懂"要在\n页面上做什么"的自然语言描述，不要写选择器、DOM 结构、坐标这类技术细节。\n\n严格按以下 JSON 数组格式输出，不要输出任何多余的文字、解释或 Markdown 代码块围栏：\n[\n  {"name": "简短步骤名称", "action_hint": "navigate|tap|input|scroll|swipe|wait|assert", "instruction": "自然语言描述这一步具体做什么", "value": "可选字段，见下方说明"}\n]\n\naction_hint 取值说明：\n- navigate：打开一个页面，value 填目标完整 URL（必填）\n- tap：点击某个元素，instruction 描述清楚要点击的元素特征（如"点击页面右上角的登录按钮"）\n- input：在某个输入框输入内容，instruction 描述目标输入框，value 填要输入的文本（若涉及敏感\n  数据如账号密码，用 {{变量名}} 占位，不要编造具体值）\n- scroll：滚动页面，instruction 描述滚动方向/目标（如"向下滚动到评论区"）\n- swipe：移动端滑动手势，Web 场景一般不需要，除非用户目标明确提到移动端\n- wait：等待某个条件成立，instruction 描述具体等待的条件（如"等待订单列表加载完成"）\n- assert：对页面当前状态做视觉断言，instruction 描述断言内容（如"页面显示登录成功提示"）\n\n不要生成 action_hint 为 assert_visual_precision 的步骤——这类步骤需要绑定具体的设计稿画板 ID，\n你没有这个信息生成不出来，用户会在编辑器里自己手动添加。\n\n步骤数量控制在完成目标所需的最小合理数量，不要为了"看起来完整"而生成冗余的中间步骤。',
+    },
+    {
         # 之前这份提示词一直硬编码在 app/api/v1/ui_comparison.py 的
         # _AI_ANALYSIS_FALLBACK_PROMPT 常量里，数据库里从来没有 type=ui_comparison_analysis
         # 的种子数据，导致"提示词模板"下拉框永远是空的、想改都改不了，只能去改代码。
