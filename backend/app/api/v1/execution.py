@@ -3508,18 +3508,30 @@ async def get_iteration_steps(
     """获取迭代执行的步骤列表 (第 4 级下钻)"""
     from sqlalchemy import select
     from app.models.execution_details import StepExecution
+    from app.models.test_step import TestStep
+    from app.models.api_asset import ApiAsset
 
+    # 顺带 outer join 一下步骤当前关联的接口资产名——级联全景报告之前只显示
+    # step_name(用例名称)，同一个接口被多条用例反复调用时看不出这条数据是哪个
+    # 接口打的，前端拼成"用例名称（接口名称）"。outer join 是因为手动录入的步骤
+    # 没有 asset_id，或者关联的资产/步骤后来被删了，都要能正常返回（asset_name
+    # 为空即可，不能整条记录查不出来）；显示的是资产"当前"名称，不是执行那一刻
+    # 的名称快照——接口改名后旧报告会跟着变，这里只是给人看好定位是哪条用例，
+    # 不是审计用途，可以接受
     result = await db.execute(
-        select(StepExecution)
+        select(StepExecution, ApiAsset.name)
+        .outerjoin(TestStep, TestStep.id == StepExecution.step_id)
+        .outerjoin(ApiAsset, ApiAsset.id == TestStep.asset_id)
         .where(StepExecution.iteration_execution_id == iteration_exec_id)
         .order_by(StepExecution.created_at.asc())
     )
-    steps = result.scalars().all()
+    rows = result.all()
     return [
         {
             "id": str(s.id),
             "step_id": str(s.step_id) if s.step_id else None,
             "step_name": s.step_name,
+            "asset_name": asset_name,
             "step_type": s.step_type,
             "status": s.status.value if hasattr(s.status, 'value') else s.status,
             "duration_ms": s.duration_ms,
@@ -3529,6 +3541,6 @@ async def get_iteration_steps(
             "assertions_result": s.assertions_result,
             "error_message": s.error_message,
         }
-        for s in steps
+        for s, asset_name in rows
     ]
 

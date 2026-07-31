@@ -96,6 +96,10 @@ async function handleJumpToDebug(stepId: string) {
     // 拼成资产 config 的扁平形状(接口资产调试面板认这个形状,不是嵌套的)
     const debugHandoff = {
       assetId: step.asset_id,
+      // 用例名称(TestStep.name)——接口资产调试抽屉之前标题只显示资产名(接口名称)，
+      // 同一个接口资产被多个用例复用时分不清当前调试的是哪一个，这里带过去给
+      // ApiProjectManager.vue 的调试抽屉标题用
+      stepName: step.name,
       config: {
         ...(step.step_config || {}),
         pre_script: step.pre_script,
@@ -369,6 +373,18 @@ async function handleViewDetail(exec: Execution) {
   } catch (e) { message.error('加载结果详情失败') } finally { drillLoading.value = false }
 }
 
+// 级联全景报告的步骤节点显示名——同一个接口资产被多条用例反复调用时，光看
+// step_name(用例名称)分不清这条数据是打的哪个接口，拼成"用例名称（接口名称）"；
+// 后端 GET .../steps 现在顺带 outer join 出了 asset_name，手动录入的步骤/关联资产
+// 被删的步骤都可能没有，没有就退回只显示用例名称。用例是从资产直接生成的场景下，
+// 两个名字本来就存的是同一个字符串，asset_name 跟 step_name 相同时不重复拼，
+// 不然会显示成"1.1.3 密码登录（1.1.3 密码登录）"这种没意义的重复
+function stepDisplayName(st: any): string {
+  const caseName = st.step_name || '未命名'
+  if (!st.asset_name || st.asset_name === caseName) return caseName
+  return `${caseName}（${st.asset_name}）`
+}
+
 async function load_tree_nodes(record: any, silent = false) {
   if (!record || record.loading) return
   if (!silent && (!record.children || record.children.length === 0) && !record.is_leaf) {
@@ -393,7 +409,7 @@ async function load_tree_nodes(record: any, silent = false) {
       })
       if (record.is_single_api && its.length === 1) {
         const sD = await executionDrillApi.getSteps(drillExecution.value!.id, its[0].id)
-        const ss = (sD as unknown as any[] || []).map((st, i, a) => ({ ...st, key: `st_${st.id}`, name: st.step_name||'未命名', _type: 'step', level: 1, iteration_id: its[0].id, _parent_scenario_id: record.scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
+        const ss = (sD as unknown as any[] || []).map((st, i, a) => ({ ...st, key: `st_${st.id}`, name: stepDisplayName(st), _type: 'step', level: 1, iteration_id: its[0].id, _parent_scenario_id: record.scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
         if (ss.length === 1) { 
           record.step_data = ss[0]; record.is_step_proxy = true; 
           record.children = [];
@@ -403,7 +419,7 @@ async function load_tree_nodes(record: any, silent = false) {
       } else { record.children = its }
     } else if (record._type === 'iteration') {
       const d = await executionDrillApi.getSteps(drillExecution.value!.id, record.id)
-      record.children = (d as unknown as any[] || []).map((s, i, a) => ({ ...s, key: `st_${s.id}`, name: s.step_name||'未命名', _type: 'step', level: 2, iteration_id: record.id, _parent_scenario_id: record._parent_scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
+      record.children = (d as unknown as any[] || []).map((s, i, a) => ({ ...s, key: `st_${s.id}`, name: stepDisplayName(s), _type: 'step', level: 2, iteration_id: record.id, _parent_scenario_id: record._parent_scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
     }
   } catch (e) {
     console.error('Failed to load tree nodes', e)

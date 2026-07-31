@@ -444,7 +444,7 @@ async function consumeDebugHandoff() {
     const asset: any = await apiAssetApi.getAsset(handoff.assetId)
     // 用失败步骤的实际配置覆盖资产当前config,而不是资产自己存的(可能已经跟当时不一样了)——
     // 目的是精确复现那次失败,handleDebugAsset 只认这个扁平config形状
-    handleDebugAsset({ ...asset, config: handoff.config })
+    handleDebugAsset({ ...asset, config: handoff.config, __debugStepName: handoff.stepName })
     if (handoff.environmentId) {
       selectedEnvId.value = handoff.environmentId
       try {
@@ -897,6 +897,14 @@ async function handleDoSync() {
 // ============ 资产调试 ============
 const debugDrawerVisible = ref(false)
 const debugAsset = ref<any>(null)
+// 调试抽屉标题的"用例名称"优先取 debugStepName，取不到再退回 debugAsset.case_name：
+// - debugStepName：从"执行记录"跳转过来调试某个失败用例时才有值（TestStep.name，
+//   见 consumeDebugHandoff），代表的是"这次失败当时那个具体步骤叫什么"
+// - debugAsset.case_name：ApiAsset 自己的字段（同一个接口 name 下可以有多条 case_name
+//   不同的资产记录，见 api_asset.py 的字段说明），直接从资产表格行点"调试"进来时
+//   （最常见的入口，没有执行记录上下文）也有值，不依赖执行记录跳转
+// 两者都没有（纯手动创建、没填 case_name 的资产）才回退成只显示接口名称
+const debugStepName = ref('')
 const debugSending = ref(false)
 const debugConfig = reactive({
   // HTTP
@@ -945,6 +953,7 @@ const debugResponse = reactive({
 
 function handleDebugAsset(record: any) {
   debugAsset.value = record
+  debugStepName.value = record.__debugStepName || ''
   const cfg = record.config || {}
   const isMqtt = record.protocol_type === 'mqtt'
 
@@ -2213,7 +2222,7 @@ async function handleConfirmBatchTag() {
     <!-- 资产调试抽屉 -->
     <a-drawer
       v-model:open="debugDrawerVisible"
-      :title="'调试: ' + (debugAsset?.name || '') + (debugAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
+      :title="'调试: ' + ((debugStepName || debugAsset?.case_name) ? (debugStepName || debugAsset?.case_name) + ' (' + (debugAsset?.name || '') + ')' : (debugAsset?.name || '')) + (debugAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
       :width="720"
       :destroyOnClose="true"
