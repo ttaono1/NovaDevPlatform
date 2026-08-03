@@ -10,7 +10,8 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
-    "install-browser": "playwright install chromium"
+    "install-browser": "playwright install chromium",
+    "setup": "node scripts/setup.mjs"
   },
   "dependencies": {
     "@midscene/web": "latest",
@@ -20,7 +21,7 @@
     "playwright": "^1.47.0"
   },
   "optionalDependencies": {
-    "@midscene/android": "latest",
+    "@midscene/android": "^1.10.8",
     "@midscene/ios": "latest"
   },
   "devDependencies": {

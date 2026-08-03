@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import Any, Literal, Optional
 
 import cv2
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -655,6 +655,38 @@ async def ui_task_callback(
         "logs": payload.logs,
     })
     return {"ok": True}
+
+
+MAX_ARTIFACT_UPLOAD_BYTES = 20 * 1024 * 1024  # 20MB，异常上传兜底，正常截图远小于这个
+
+
+@router.post("/artifacts/upload", dependencies=[Depends(verify_agent_secret)])
+async def upload_artifact(
+    ui_task_id: str = Form(...),
+    file: UploadFile = File(...),
+):
+    """
+    审计缺口补充：Worker 上传截图字节用，不再假设 Worker 和 backend 共享文件系统。
+    之前 Worker 直接把截图写本地磁盘、只回传相对路径，backend 按自己配置的
+    ui_artifacts_dir 拼出"同一个"绝对路径去读——这只在两者同机部署、或者手动挂载了
+    共享目录时成立。Worker 真实场景是装在用户自己电脑上（比如连了安卓设备的那台
+    机器），跟 backend 不是一台机器，这个假设不成立。现在改成 Worker 把截图字节
+    通过这个接口直接传给 backend，backend 落到自己的 ui_artifacts_dir——落盘的
+    最终位置和相对路径约定跟以前一模一样，下游 resolve_artifact_path/
+    _run_design_comparison/get_artifact 都不用改。
+    """
+    content = await file.read()
+    if len(content) > MAX_ARTIFACT_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"截图文件过大（>{MAX_ARTIFACT_UPLOAD_BYTES // 1024 // 1024}MB）")
+
+    safe_filename = os.path.basename(file.filename or "after.png")
+    relative_path = f"{ui_task_id}/{safe_filename}"
+    absolute_path = resolve_artifact_path(relative_path)
+    os.makedirs(os.path.dirname(absolute_path), exist_ok=True)
+    with open(absolute_path, "wb") as f:
+        f.write(content)
+
+    return {"screenshot_path": relative_path}
 
 
 @router.get("/artifacts/{ui_task_id}/{filename}")

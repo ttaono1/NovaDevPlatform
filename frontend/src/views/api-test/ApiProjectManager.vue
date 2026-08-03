@@ -897,14 +897,20 @@ async function handleDoSync() {
 // ============ 资产调试 ============
 const debugDrawerVisible = ref(false)
 const debugAsset = ref<any>(null)
-// 调试抽屉标题的"用例名称"优先取 debugStepName，取不到再退回 debugAsset.case_name：
-// - debugStepName：从"执行记录"跳转过来调试某个失败用例时才有值（TestStep.name，
-//   见 consumeDebugHandoff），代表的是"这次失败当时那个具体步骤叫什么"
-// - debugAsset.case_name：ApiAsset 自己的字段（同一个接口 name 下可以有多条 case_name
-//   不同的资产记录，见 api_asset.py 的字段说明），直接从资产表格行点"调试"进来时
-//   （最常见的入口，没有执行记录上下文）也有值，不依赖执行记录跳转
-// 两者都没有（纯手动创建、没填 case_name 的资产）才回退成只显示接口名称
+// 调试抽屉标题的"用例名称"——真实bug复盘：之前优先取 debugStepName(TestStep.name)，
+// 但场景编辑器从资产库导入步骤时(ScenarioEditor.vue::handleConfirmAssetImport)直接把
+// asset.name(接口名称)拿来当步骤名，没手动改过名字的步骤 debugStepName 跟接口名称是
+// 同一个字符串——优先用它会拼出"接口名称（接口名称）"这种重复，就是这次要修的问题。
+// 改成优先取 debugAsset.case_name(ApiAsset 自己的字段，真正区分同一接口下不同用例，
+// 见 api_asset.py 的字段说明，不管从资产表格行直接点"调试"还是从执行记录跳转过来都有
+// 值，不依赖执行记录跳转)；debugStepName 只在 case_name 为空、且步骤名确实跟接口名称
+//不一样时才用(说明用户手动改过步骤名，是有信息量的)，避免重复
 const debugStepName = ref('')
+const debugDrawerCaseLabel = computed(() => {
+  if (debugAsset.value?.case_name) return debugAsset.value.case_name
+  if (debugStepName.value && debugStepName.value !== debugAsset.value?.name) return debugStepName.value
+  return ''
+})
 const debugSending = ref(false)
 const debugConfig = reactive({
   // HTTP
@@ -2222,7 +2228,7 @@ async function handleConfirmBatchTag() {
     <!-- 资产调试抽屉 -->
     <a-drawer
       v-model:open="debugDrawerVisible"
-      :title="'调试: ' + ((debugStepName || debugAsset?.case_name) ? (debugStepName || debugAsset?.case_name) + ' (' + (debugAsset?.name || '') + ')' : (debugAsset?.name || '')) + (debugAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
+      :title="'调试: ' + (debugDrawerCaseLabel ? debugDrawerCaseLabel + ' (' + (debugAsset?.name || '') + ')' : (debugAsset?.name || '')) + (debugAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
       :width="720"
       :destroyOnClose="true"

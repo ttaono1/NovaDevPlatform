@@ -16,7 +16,6 @@ export const config = {
   maxTasks: Number(process.env.MAX_TASKS ?? "3"),
   // 留空则每次启动生成一个新的 Agent 身份；固定值可以在重启后复用同一个身份重新注册
   agentId: process.env.AGENT_ID && process.env.AGENT_ID.length > 0 ? process.env.AGENT_ID : randomUUID(),
-  artifactsDir: required("ARTIFACTS_DIR", "../backend/storage/ui_artifacts"),
   // Midscene 除了 MIDSCENE_MODEL_NAME/OPENAI_API_KEY/OPENAI_BASE_URL 之外，还要求显式指定
   // MIDSCENE_MODEL_FAMILY 才知道怎么解析视觉模型返回的定位坐标格式，不同模型家族返回格式
   // 不一样（qwen2.5-vl / doubao-vision / vlm-ui-tars-doubao 等），漏配会在实际执行 aiAct

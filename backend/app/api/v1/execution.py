@@ -3512,14 +3512,19 @@ async def get_iteration_steps(
     from app.models.api_asset import ApiAsset
 
     # 顺带 outer join 一下步骤当前关联的接口资产名——级联全景报告之前只显示
-    # step_name(用例名称)，同一个接口被多条用例反复调用时看不出这条数据是哪个
-    # 接口打的，前端拼成"用例名称（接口名称）"。outer join 是因为手动录入的步骤
-    # 没有 asset_id，或者关联的资产/步骤后来被删了，都要能正常返回（asset_name
-    # 为空即可，不能整条记录查不出来）；显示的是资产"当前"名称，不是执行那一刻
+    # step_name，同一个接口被多条用例反复调用时看不出这条数据是哪个接口打的。
+    # 注意 step_name(TestStep.name) 不是真正的"用例名称"：场景编辑器从资产库导入
+    # 步骤时(ScenarioEditor.vue::handleConfirmAssetImport)直接把 asset.name(接口
+    # 名称)拿来当步骤名，没手动改过名字的步骤 step_name 跟接口名称是同一个字符串——
+    # 真正的"用例名称"是 ApiAsset.case_name(区分同一接口下不同用例，见
+    # api_asset.py 的字段说明)，前端要用这个字段而不是 step_name 来拼"用例名称
+    # （接口名称）"，不然会拼出"接口名称（接口名称）"这种重复。outer join 是因为
+    # 手动录入的步骤没有 asset_id，或者关联的资产/步骤后来被删了，都要能正常返回
+    # （为空即可，不能整条记录查不出来）；显示的是资产"当前"名称，不是执行那一刻
     # 的名称快照——接口改名后旧报告会跟着变，这里只是给人看好定位是哪条用例，
     # 不是审计用途，可以接受
     result = await db.execute(
-        select(StepExecution, ApiAsset.name)
+        select(StepExecution, ApiAsset.name, ApiAsset.case_name)
         .outerjoin(TestStep, TestStep.id == StepExecution.step_id)
         .outerjoin(ApiAsset, ApiAsset.id == TestStep.asset_id)
         .where(StepExecution.iteration_execution_id == iteration_exec_id)
@@ -3532,6 +3537,7 @@ async def get_iteration_steps(
             "step_id": str(s.step_id) if s.step_id else None,
             "step_name": s.step_name,
             "asset_name": asset_name,
+            "asset_case_name": asset_case_name,
             "step_type": s.step_type,
             "status": s.status.value if hasattr(s.status, 'value') else s.status,
             "duration_ms": s.duration_ms,
@@ -3541,6 +3547,6 @@ async def get_iteration_steps(
             "assertions_result": s.assertions_result,
             "error_message": s.error_message,
         }
-        for s, asset_name in rows
+        for s, asset_name, asset_case_name in rows
     ]
 

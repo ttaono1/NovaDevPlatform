@@ -373,14 +373,16 @@ async function handleViewDetail(exec: Execution) {
   } catch (e) { message.error('加载结果详情失败') } finally { drillLoading.value = false }
 }
 
-// 级联全景报告的步骤节点显示名——同一个接口资产被多条用例反复调用时，光看
-// step_name(用例名称)分不清这条数据是打的哪个接口，拼成"用例名称（接口名称）"；
-// 后端 GET .../steps 现在顺带 outer join 出了 asset_name，手动录入的步骤/关联资产
-// 被删的步骤都可能没有，没有就退回只显示用例名称。用例是从资产直接生成的场景下，
-// 两个名字本来就存的是同一个字符串，asset_name 跟 step_name 相同时不重复拼，
-// 不然会显示成"1.1.3 密码登录（1.1.3 密码登录）"这种没意义的重复
+// 级联全景报告的步骤节点显示名——真实bug复盘：之前优先用 step_name 当"用例名称"，
+// 但 step_name(TestStep.name) 不可靠：场景编辑器从资产库导入步骤时
+// (ScenarioEditor.vue::handleConfirmAssetImport)直接把 asset.name(接口名称)拿来
+// 当步骤名，没手动改过名字的步骤 step_name 跟接口名称是同一个字符串——优先用它会拼出
+// "1.1.3 密码登录（1.1.3 密码登录）"这种重复。真正的"用例名称"是 ApiAsset.case_name
+// (区分同一接口下不同用例，见 api_asset.py 的字段说明)，后端 GET .../steps 现在顺带
+// outer join 出了 asset_case_name/asset_name，优先取它；取不到才退回 step_name。
+// 最后跟 asset_name 相同就不重复拼——覆盖了"step_name 本来就等于接口名称"这种情况
 function stepDisplayName(st: any): string {
-  const caseName = st.step_name || '未命名'
+  const caseName = st.asset_case_name || st.step_name || '未命名'
   if (!st.asset_name || st.asset_name === caseName) return caseName
   return `${caseName}（${st.asset_name}）`
 }

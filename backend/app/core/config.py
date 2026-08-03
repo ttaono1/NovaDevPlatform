@@ -137,10 +137,12 @@ class Settings(BaseSettings):
     )
     ui_artifacts_dir: str = Field(
         default="storage/ui_artifacts",
-        description="UI 自动化截图落盘目录。ui-worker 是独立进程（可能有自己的工作目录），"
-                     "它的 ARTIFACTS_DIR 配置必须指向同一个绝对路径，否则后端这边用相对路径"
-                     "读到的截图跟 Worker 实际写入的不是同一个文件——本项默认值是相对 backend/ "
-                     "进程工作目录的路径，跨进程部署时请两边都改成同一个绝对路径"
+        description="UI 自动化截图落盘目录，仅 backend 自己用。ui-worker 是独立进程，"
+                     "现在通过 POST /ui-automation/artifacts/upload 把截图字节直接上传给"
+                     "backend 落盘，不再要求 Worker 跟 backend 共享同一个绝对路径——"
+                     "Worker 装在用户自己电脑上（比如连了安卓设备的那台机器，跟 backend"
+                     "不是同一台机器）也能正常工作。本项默认值是相对 backend/ 进程工作"
+                     "目录的路径，只影响 backend 自己把截图存到哪，不需要跟 Worker 对齐"
     )
     ui_task_payload_encryption_key: str = Field(
         default="",

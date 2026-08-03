@@ -8,6 +8,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { PlaywrightAgent } from "@midscene/web/playwright";
 import { config } from "./config.js";
 import { decryptFromBackend } from "./crypto.js";
+import { uploadScreenshot } from "./artifacts.js";
 import type { UiTask } from "./consumer.js";
 
 interface ExecResult {
@@ -155,28 +156,29 @@ export function startSessionReaper(idleMs = 15 * 60_000, checkIntervalMs = 60_00
   }, checkIntervalMs);
 }
 
-function applyModelConfigEnv(modelConfig: UiTask["model_config"]): void {
-  // Midscene 官方配置方式是环境变量，不是构造函数参数——这里每次任务执行前动态设置，
-  // 因为不同场景可能配置了不同的 AIModelConfig。本 Worker 按顺序处理任务
-  // （同一时刻一个任务一个 Agent 实例），所以直接改 process.env 不会有竞态；
-  // 如果以后要做真正的任务级并发（同一进程内多个任务同时跑），这里必须换成
-  // PlaywrightAgent 构造函数自带的 modelConfig 选项，不能再共享 process.env。
-  //
-  // 审计缺口补充：后端下发的 api_key 是 AES-256-GCM 加密过的（见
-  // backend/app/modules/ui_automation/crypto.py），先解密再用；没配
-  // UI_TASK_PAYLOAD_ENCRYPTION_KEY 时 decryptFromBackend 会原样返回（明文兜底）
-  const apiKey = decryptFromBackend(modelConfig.api_key);
+interface MidsceneModelConfig {
+  MIDSCENE_MODEL_NAME: string;
+  MIDSCENE_MODEL_API_KEY: string;
+  MIDSCENE_MODEL_BASE_URL?: string;
+  MIDSCENE_MODEL_FAMILY?: string;
+}
 
-  // 官方文档里两套变量名都出现过（旧的 OPENAI_* 前缀，和新的 MIDSCENE_MODEL_* 前缀，
-  // 比如 GLM-V 的配置示例用的是后者），不确定当前装的版本实际认哪一套，两套都设，
-  // 保证兼容——多设不认的那一套不会有副作用。
-  process.env.OPENAI_API_KEY = apiKey;
-  process.env.MIDSCENE_MODEL_API_KEY = apiKey;
-  if (modelConfig.base_url) {
-    process.env.OPENAI_BASE_URL = modelConfig.base_url;
-    process.env.MIDSCENE_MODEL_BASE_URL = modelConfig.base_url;
-  }
-  process.env.MIDSCENE_MODEL_NAME = modelConfig.model;
+/**
+ * 之前这里改的是 process.env（Midscene 早期文档给的配置方式）——进程内同一时刻
+ * 只有一个任务在跑时没问题，但现在 Worker 改成真并发（见 index.ts 的调度器），
+ * 多个任务同时跑会共享同一份 process.env，互相覆盖对方的模型配置。改成返回一个
+ * 纯对象，每个任务各自构造 Agent 时把这个对象传给构造函数的 modelConfig 选项——
+ * 官方文档确认 PlaywrightAgent/AndroidAgent/agentFromWebDriverAgent 都支持这个
+ * 参数，字段名沿用跟环境变量一样的大写命名（MIDSCENE_MODEL_NAME 等）。第一次真
+ * 并发实机联调时要重点核对这个参数名/结构是否跟实际装的 @midscene/web 版本一致
+ * ——这份代码里一贯的做法：官方 API 不确定时先按文档实现，实机验证后再确认。
+ *
+ * 审计缺口补充：后端下发的 api_key 是 AES-256-GCM 加密过的（见
+ * backend/app/modules/ui_automation/crypto.py），先解密再用；没配
+ * UI_TASK_PAYLOAD_ENCRYPTION_KEY 时 decryptFromBackend 会原样返回（明文兜底）
+ */
+function buildModelConfig(modelConfig: UiTask["model_config"]): MidsceneModelConfig {
+  const apiKey = decryptFromBackend(modelConfig.api_key);
 
   // 优先用后端按模型名匹配 UIModelFamilyRule 规则表算出来的 model_family（随任务
   // 下发，换模型不用手动同步）；规则表也没匹配到时才退回本 Worker .env 的静态值。
@@ -184,14 +186,19 @@ function applyModelConfigEnv(modelConfig: UiTask["model_config"]): void {
   // 家族（猜错比报错更难排查：报错至少能立刻定位问题，猜错会表现成坐标定位不准/
   // 断言乱判这种更隐蔽的故障）
   const family = modelConfig.model_family || config.midsceneModelFamily;
-  if (family) {
-    process.env.MIDSCENE_MODEL_FAMILY = family;
-  } else {
+  if (!family) {
     console.warn(
       `[executor] 模型 "${modelConfig.model}" 没有匹配到 MIDSCENE_MODEL_FAMILY——` +
       `去"自动化用例管理"页面加一条匹配规则，或在 .env 里配 MIDSCENE_MODEL_FAMILY 兜底`
     );
   }
+
+  return {
+    MIDSCENE_MODEL_NAME: modelConfig.model,
+    MIDSCENE_MODEL_API_KEY: apiKey,
+    ...(modelConfig.base_url ? { MIDSCENE_MODEL_BASE_URL: modelConfig.base_url } : {}),
+    ...(family ? { MIDSCENE_MODEL_FAMILY: family } : {}),
+  };
 }
 
 /**
@@ -277,7 +284,11 @@ function extractTokenUsage(agent: any): Record<string, unknown> | null {
  * 占用逻辑有问题（理论上不该发生，因为后端占用不到设备就不会派发任务），这里报错
  * 而不是静默退化猜一个，避免用错设备。
  */
-async function buildAndroidAgent(deviceConfig: UiTask["device_config"], logs: string[]): Promise<any> {
+async function buildAndroidAgent(
+  deviceConfig: UiTask["device_config"],
+  logs: string[],
+  modelConfig: MidsceneModelConfig,
+): Promise<any> {
   const { AndroidDevice, AndroidAgent } = await loadAndroidModule();
   const udid = deviceConfig?.udid;
   if (!udid) {
@@ -285,7 +296,7 @@ async function buildAndroidAgent(deviceConfig: UiTask["device_config"], logs: st
   }
   logs.push(`使用设备: ${udid}`);
   const device = new AndroidDevice(udid, config.androidAdbPath ? { androidAdbPath: config.androidAdbPath } : undefined);
-  return new AndroidAgent(device);
+  return new AndroidAgent(device, { modelConfig });
 }
 
 /**
@@ -296,7 +307,11 @@ async function buildAndroidAgent(deviceConfig: UiTask["device_config"], logs: st
  *
  * 审计缺口补充：wda_host/wda_port 同样不再从 .env 读固定值，随任务下发，理由同上。
  */
-async function buildIosAgent(deviceConfig: UiTask["device_config"], autoGrantPermissions: boolean): Promise<any> {
+async function buildIosAgent(
+  deviceConfig: UiTask["device_config"],
+  autoGrantPermissions: boolean,
+  modelConfig: MidsceneModelConfig,
+): Promise<any> {
   const { agentFromWebDriverAgent } = await loadIosModule();
   if (!deviceConfig?.wda_host || !deviceConfig?.wda_port) {
     throw new Error("任务没有携带 iOS 设备连接信息（device_config.wda_host/wda_port 为空）——检查后端「设备管理」页面是否登记了设备");
@@ -304,6 +319,7 @@ async function buildIosAgent(deviceConfig: UiTask["device_config"], autoGrantPer
   return await agentFromWebDriverAgent({
     wdaHost: deviceConfig.wda_host,
     wdaPort: deviceConfig.wda_port,
+    modelConfig,
     ...(autoGrantPermissions ? { aiActionContext: "遇到系统权限、通知或信任设备弹窗时，自动点击允许/同意" } : {}),
   });
 }
@@ -363,7 +379,7 @@ async function applyAppLaunchPolicy(
  * 遇到官方 API 不确定时的处理方式是同一个原则：宁可读不到告警提示，不要猜错方法名
  * 让整个步骤直接崩溃。实机跑通后应该把这里改成确认过的那一个方法名，不用继续都试一遍。
  */
-async function captureMobileScreenshot(agent: any, absolutePath: string): Promise<boolean> {
+async function captureMobileScreenshot(agent: any): Promise<Buffer | null> {
   const candidates = [
     () => agent.device?.screenshotBase64?.(),
     () => agent.device?.takeScreenshot?.(),
@@ -374,16 +390,14 @@ async function captureMobileScreenshot(agent: any, absolutePath: string): Promis
     try {
       const base64 = await candidate();
       if (typeof base64 === "string" && base64.length > 0) {
-        const fs = await import("node:fs/promises");
-        await fs.writeFile(absolutePath, Buffer.from(base64, "base64"));
-        return true;
+        return Buffer.from(base64, "base64");
       }
     } catch {
       // 试下一个候选方法名
     }
   }
   console.warn("[executor] 没能找到可用的移动端截图方法，跳过截图——需要对照实际装的 @midscene/android|ios 版本确认正确方法名");
-  return false;
+  return null;
 }
 
 export async function executeUiAction(task: UiTask): Promise<ExecResult> {
@@ -394,7 +408,7 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
   const value = stepConfig.value as string | undefined;
   const platform = task.platform ?? "web";
 
-  applyModelConfigEnv(task.model_config);
+  const modelConfig = buildModelConfig(task.model_config);
 
   // Web 走缓存的 session（浏览器 page 是有状态资源，同场景要复用）；Android/iOS
   // 轻量现建，见文件顶部关于 Session 接口的说明
@@ -403,30 +417,32 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
   if (platform === "web") {
     const session = await getSession(task.scenario_id ?? task.ui_task_id, !!task.debug_visible);
     page = session.page;
-    agent = new PlaywrightAgent(page);
+    agent = new PlaywrightAgent(page, { modelConfig });
   } else if (platform === "android") {
-    agent = await buildAndroidAgent(task.device_config, logs);
+    agent = await buildAndroidAgent(task.device_config, logs, modelConfig);
   } else {
-    agent = await buildIosAgent(task.device_config, !!task.app_launch_policy?.auto_grant_permissions?.length);
+    agent = await buildIosAgent(task.device_config, !!task.app_launch_policy?.auto_grant_permissions?.length, modelConfig);
   }
 
-  // relativeScreenshotPath 是要交回后端 response_data 里的值——只带
-  // {ui_task_id}/after.png 这段相对路径，不带 config.artifactsDir 前缀。
-  // 后端自己按它本地的 settings.ui_artifacts_dir 拼出真实路径去读文件，
-  // 不直接信任 Worker 传来的完整路径字符串——两边的工作目录/挂载点未必一致，
-  // 只约定"同一个共享目录下的相对路径"更稳妥，见 backend/.env.example 的说明。
-  const relativeScreenshotPath = `${task.ui_task_id}/after.png`;
-  const absoluteDir = `${config.artifactsDir}/${task.ui_task_id}`;
-  const absoluteScreenshotPath = `${config.artifactsDir}/${relativeScreenshotPath}`;
-  const fs = await import("node:fs/promises");
-  await fs.mkdir(absoluteDir, { recursive: true });
-
-  const takeScreenshot = async () => {
+  // 截图不再落 Worker 本地磁盘——直接拿 Buffer，成功执行完再统一调
+  // uploadScreenshot() 传给 backend（见下方成功/失败两个分支）。不依赖
+  // Worker/backend 共享文件系统，Worker 装在用户自己电脑上也能正常工作。
+  const takeScreenshot = async (): Promise<Buffer | null> => {
     if (page) {
-      await page.screenshot({ path: absoluteScreenshotPath });
-      return true;
+      return await page.screenshot();
     }
-    return captureMobileScreenshot(agent, absoluteScreenshotPath);
+    return captureMobileScreenshot(agent);
+  };
+
+  const uploadScreenshotSafely = async (): Promise<string | null> => {
+    const buffer = await takeScreenshot().catch(() => null);
+    if (!buffer) return null;
+    try {
+      return await uploadScreenshot(task.ui_task_id, "after.png", buffer);
+    } catch (err) {
+      logs.push(`截图已生成但上传到 backend 失败，报告里将看不到这张图: ${err}`);
+      return null;
+    }
   };
 
   try {
@@ -580,27 +596,25 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
         break;
     }
 
-    await takeScreenshot();
+    const screenshotPath = await uploadScreenshotSafely();
     const tokenUsage = extractTokenUsage(agent);
 
     return {
       success: true,
       responseData: {
-        screenshot_path: relativeScreenshotPath,
+        screenshot_path: screenshotPath,
         ...(tokenUsage ? { token_usage: tokenUsage } : {}),
       },
       logs,
     };
   } catch (err: any) {
     // 出错也尽量截一张图，方便排查是页面/设备本身有问题还是 AI 判断错了
-    await takeScreenshot().catch(() => {
-      // 截图失败不影响主错误上报
-    });
+    const screenshotPath = await uploadScreenshotSafely();
     const tokenUsage = extractTokenUsage(agent);
     return {
       success: false,
       responseData: {
-        screenshot_path: relativeScreenshotPath,
+        screenshot_path: screenshotPath,
         ...(tokenUsage ? { token_usage: tokenUsage } : {}),
       },
       errorMessage: err?.message ?? String(err),
