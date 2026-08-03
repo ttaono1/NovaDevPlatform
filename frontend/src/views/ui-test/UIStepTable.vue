@@ -17,7 +17,12 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import { PlusOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, SaveOutlined, RobotOutlined, EyeOutlined } from '@ant-design/icons-vue'
+import draggable from 'vuedraggable'
+import {
+  PlusOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, SaveOutlined,
+  RobotOutlined, EyeOutlined, PlayCircleOutlined, CheckCircleOutlined, CloseCircleOutlined,
+  LoadingOutlined, HolderOutlined,
+} from '@ant-design/icons-vue'
 import { uiScenarioApi, settingsApi } from '@/api'
 import { designFrameApi, comparisonProfileApi } from '@/api/uiComparisonApi'
 
@@ -37,7 +42,8 @@ const stepTypeOptions = [
 // action_hint 决定这一步具体是什么动作，跟自然语言 instruction 配合使用，
 // 不是取代 instruction——见实施方案 7.2 节
 const actionHintOptions = [
-  { label: 'navigate 打开页面', value: 'navigate' },
+  { label: 'navigate 打开页面（保持登录态）', value: 'navigate' },
+  { label: 'clear_storage 打开页面（重置/清空登录态）', value: 'clear_storage' },
   { label: 'tap 点击', value: 'tap' },
   { label: 'input 输入', value: 'input' },
   { label: 'scroll 滚动', value: 'scroll' },
@@ -51,7 +57,7 @@ const actionHintOptions = [
 
 const httpMethodOptions = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].map(m => ({ label: m, value: m }))
 
-const needsValue = (hint: string) => ['navigate', 'input', 'wait', 'upload'].includes(hint)
+const needsValue = (hint: string) => ['navigate', 'clear_storage', 'input', 'wait', 'upload'].includes(hint)
 const valuePlaceholder = (hint: string) => hint === 'upload'
   ? 'Worker 机器上的本地文件绝对路径，如 /home/xxx/test.stl（不是你自己电脑上的路径）'
   : 'URL / 输入内容 / 秒数'
@@ -59,6 +65,7 @@ const valuePlaceholder = (hint: string) => hint === 'upload'
 // 表格里一行的本地编辑态形状（跟后端 TestStep 字段解耦，保存时再拼装成
 // 各 step_type 对应的 step_config），id 为空表示这是本地新增、还没落库的行
 interface StepRow {
+  _key: string
   id: string | null
   name: string
   step_type: 'http' | 'ui_action'
@@ -76,6 +83,7 @@ interface StepRow {
 
 function emptyRow(step_type: StepRow['step_type'] = 'ui_action'): StepRow {
   return {
+    _key: 'row_' + Math.random().toString(36).substring(2, 9),
     id: null,
     name: '',
     step_type,
@@ -93,6 +101,7 @@ function emptyRow(step_type: StepRow['step_type'] = 'ui_action'): StepRow {
 function rowFromStep(step: any): StepRow {
   const cfg = step.step_config || {}
   return {
+    _key: step.id || ('row_' + Math.random().toString(36).substring(2, 9)),
     id: step.id,
     name: step.name || '',
     step_type: step.step_type,
@@ -312,6 +321,37 @@ function buildStepName(row: StepRow): string {
 }
 
 // ============ 保存全部（新增/更新/删除一次性提交）============
+const runningStepId = ref<string | null>(null)
+const stepExecutionResults = ref<Record<string, any>>({})
+
+async function handleRunSingleStep(row: StepRow, index: number) {
+  if (!props.scenarioId) {
+    message.warning('请先保存场景基本信息后再进行单步调试')
+    return
+  }
+  // 单步调试前自动落库保存表格中编辑的最新步骤，确保调试执行的是输入框里最新填写的文本指令
+  await handleSaveAll()
+  if (!row.id) {
+    message.warning('该步骤未保存成功，无法调试')
+    return
+  }
+  runningStepId.value = row.id
+  try {
+    message.info(`正在执行第 ${index + 1} 步调试...`)
+    const res: any = await uiScenarioApi.executeSingleStep(props.scenarioId, row.id)
+    stepExecutionResults.value[row.id] = res
+    if (res.success) {
+      message.success(`步骤 ${index + 1}「${row.name || row.instruction || row.url}」调试通过！`)
+    } else {
+      message.error(`步骤 ${index + 1} 调试失败: ${res.error_message || '未知错误'}`)
+    }
+  } catch (err: any) {
+    message.error('单步调试执行出错: ' + (err?.response?.data?.detail || err?.message || ''))
+  } finally {
+    runningStepId.value = null
+  }
+}
+
 async function handleSaveAll() {
   if (!props.scenarioId) return
   const err = validateRows()
@@ -386,6 +426,7 @@ async function handleSaveAll() {
       <table v-else class="step-table">
         <thead>
           <tr>
+            <th style="width: 32px"></th>
             <th style="width: 32px">#</th>
             <th style="width: 130px">step_type</th>
             <th>instruction / URL</th>
@@ -394,96 +435,122 @@ async function handleSaveAll() {
             <th style="width: 90px">操作</th>
           </tr>
         </thead>
-        <tbody>
-          <tr v-for="(row, index) in rows" :key="row.id ?? `new-${index}`">
-            <td class="row-index">{{ index + 1 }}</td>
+        <draggable
+          v-model="rows"
+          item-key="_key"
+          tag="tbody"
+          handle=".drag-handle"
+          ghost-class="drag-ghost"
+        >
+          <template #item="{ element: row, index }">
+            <tr :key="row._key">
+              <td class="drag-handle" title="按住拖拽快速调整步骤顺序">
+                <HolderOutlined style="cursor: grab; color: #8c8c8c; font-size: 14px;" />
+              </td>
+              <td class="row-index">
+                <span>{{ index + 1 }}</span>
+                <span v-if="row.id && stepExecutionResults[row.id]">
+                  <CheckCircleOutlined v-if="stepExecutionResults[row.id].success" style="color: #52c41a; margin-left: 4px;" title="单步调试成功" />
+                  <CloseCircleOutlined v-else style="color: #ff4d4f; margin-left: 4px;" :title="`单步调试失败: ${stepExecutionResults[row.id].error_message || ''}`" />
+                </span>
+              </td>
 
-            <td>
-              <a-select v-model:value="row.step_type" :options="stepTypeOptions" size="small" style="width: 100%" />
-            </td>
+              <td>
+                <a-select v-model:value="row.step_type" :options="stepTypeOptions" size="small" style="width: 100%" />
+              </td>
 
-            <!-- ui_action: 自然语言指令 / http: URL -->
-            <td>
-              <a-input
-                v-if="row.step_type === 'ui_action'"
-                v-model:value="row.instruction"
-                size="small"
-                placeholder="例：点击登录按钮 / 在用户名输入框填入 {{test_username}}"
-              />
-              <a-input
-                v-else
-                v-model:value="row.url"
-                size="small"
-                placeholder="https://api.example.com/xxx（支持 {{变量}}）"
-              />
-            </td>
-
-            <!-- ui_action: action_hint / http: method -->
-            <td>
-              <a-select
-                v-if="row.step_type === 'ui_action'"
-                v-model:value="row.action_hint"
-                :options="actionHintOptions"
-                size="small"
-                style="width: 100%"
-              />
-              <a-select
-                v-else
-                v-model:value="row.method"
-                :options="httpMethodOptions"
-                size="small"
-                style="width: 100%"
-              />
-            </td>
-
-            <!-- ui_action: value（含设计稿绑定）/ http: body -->
-            <td>
-              <template v-if="row.step_type === 'ui_action'">
-                <div v-if="row.action_hint === 'assert_visual_precision'" class="visual-precision-fields">
-                  <a-select
-                    v-model:value="row.design_frame_id"
-                    :options="designFrameOptions"
-                    size="small"
-                    style="width: 100%"
-                    placeholder="绑定设计稿画板"
-                    show-search
-                    :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
-                  />
-                  <a-select
-                    v-model:value="row.comparison_profile_id"
-                    :options="comparisonProfileOptions"
-                    size="small"
-                    style="width: 100%"
-                    placeholder="容差规则（不选用默认）"
-                    allow-clear
-                    show-search
-                    :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
-                  />
-                </div>
+              <!-- ui_action: 自然语言指令 / http: URL -->
+              <td>
                 <a-input
-                  v-else-if="needsValue(row.action_hint)"
-                  v-model:value="row.value"
+                  v-if="row.step_type === 'ui_action'"
+                  v-model:value="row.instruction"
                   size="small"
-                  :placeholder="valuePlaceholder(row.action_hint)"
+                  placeholder="例：点击登录按钮 / 在用户名输入框填入 {{test_username}}"
                 />
-                <span v-else class="cell-placeholder">—</span>
-              </template>
-              <a-textarea
-                v-else
-                v-model:value="row.body"
-                size="small"
-                :auto-size="{ minRows: 1, maxRows: 3 }"
-                placeholder='可选，JSON，如 {"username":"{{test_username}}"}'
-              />
-            </td>
+                <a-input
+                  v-else
+                  v-model:value="row.url"
+                  size="small"
+                  placeholder="https://api.example.com/xxx（支持 {{变量}}）"
+                />
+              </td>
 
-            <td class="row-actions">
-              <a @click="moveRow(index, -1)"><ArrowUpOutlined /></a>
-              <a @click="moveRow(index, 1)"><ArrowDownOutlined /></a>
-              <a class="danger" @click="removeRow(index)"><DeleteOutlined /></a>
-            </td>
-          </tr>
-        </tbody>
+              <!-- ui_action: action_hint / http: method -->
+              <td>
+                <a-select
+                  v-if="row.step_type === 'ui_action'"
+                  v-model:value="row.action_hint"
+                  :options="actionHintOptions"
+                  size="small"
+                  style="width: 100%"
+                />
+                <a-select
+                  v-else
+                  v-model:value="row.method"
+                  :options="httpMethodOptions"
+                  size="small"
+                  style="width: 100%"
+                />
+              </td>
+
+              <!-- ui_action: value（含设计稿绑定）/ http: body -->
+              <td>
+                <template v-if="row.step_type === 'ui_action'">
+                  <div v-if="row.action_hint === 'assert_visual_precision'" class="visual-precision-fields">
+                    <a-select
+                      v-model:value="row.design_frame_id"
+                      :options="designFrameOptions"
+                      size="small"
+                      style="width: 100%"
+                      placeholder="绑定设计稿画板"
+                      show-search
+                      :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
+                    />
+                    <a-select
+                      v-model:value="row.comparison_profile_id"
+                      :options="comparisonProfileOptions"
+                      size="small"
+                      style="width: 100%"
+                      placeholder="容差规则（不选用默认）"
+                      allow-clear
+                      show-search
+                      :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
+                    />
+                  </div>
+                  <a-input
+                    v-else-if="needsValue(row.action_hint)"
+                    v-model:value="row.value"
+                    size="small"
+                    :placeholder="valuePlaceholder(row.action_hint)"
+                  />
+                  <span v-else class="cell-placeholder">—</span>
+                </template>
+                <a-textarea
+                  v-else
+                  v-model:value="row.body"
+                  size="small"
+                  :auto-size="{ minRows: 1, maxRows: 3 }"
+                  placeholder='可选，JSON，如 {"username":"{{test_username}}"}'
+                />
+              </td>
+
+              <td class="row-actions">
+                <a
+                  class="run-step"
+                  :title="runningStepId === row.id ? '调试执行中...' : '单步调试此步骤'"
+                  :style="{ color: runningStepId === row.id ? '#1890ff' : '#52c41a' }"
+                  @click="handleRunSingleStep(row, index)"
+                >
+                  <LoadingOutlined v-if="runningStepId === row.id" />
+                  <PlayCircleOutlined v-else />
+                </a>
+                <a @click="moveRow(index, -1)" title="上移"><ArrowUpOutlined /></a>
+                <a @click="moveRow(index, 1)" title="下移"><ArrowDownOutlined /></a>
+                <a class="danger" @click="removeRow(index)" title="删除"><DeleteOutlined /></a>
+              </td>
+            </tr>
+          </template>
+        </draggable>
       </table>
 
       <p v-if="rows.length" class="hint">
@@ -598,6 +665,19 @@ async function handleSaveAll() {
   color: #595959;
   display: inline-block;
   padding-top: 4px;
+}
+
+.drag-handle {
+  text-align: center;
+  user-select: none;
+  &:hover {
+    color: #1890ff !important;
+  }
+}
+
+.drag-ghost {
+  opacity: 0.45;
+  background: #2b2d33 !important;
 }
 
 .row-actions {

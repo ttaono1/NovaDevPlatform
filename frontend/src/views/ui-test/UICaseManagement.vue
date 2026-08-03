@@ -16,7 +16,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
-  AppstoreOutlined, PlusOutlined, DeleteOutlined, PlayCircleOutlined,
+  AppstoreOutlined, PlusOutlined, DeleteOutlined, PlayCircleOutlined, StopOutlined,
   ReloadOutlined, SearchOutlined, RobotOutlined, ThunderboltOutlined,
   CheckCircleOutlined, CloseCircleOutlined, ClockCircleOutlined, LoadingOutlined,
   SettingOutlined, InfoCircleOutlined, CopyOutlined,
@@ -358,6 +358,23 @@ async function handleOpenDebugPage(s: Scenario) {
   }
 }
 
+const savingStorageState = ref(false)
+async function handleSaveStorageState(s: Scenario) {
+  savingStorageState.value = true
+  try {
+    const res = await uiScenarioApi.saveStorageState(s.id)
+    if (res?.success !== false) {
+      message.success('当前调试浏览器的登录凭证 (Cookie/Token) 已成功保存为 storage_state.json！下次打开页面免登录')
+    } else {
+      message.error('保存登录态失败: ' + (res?.message || ''))
+    }
+  } catch (e: any) {
+    message.error('保存登录态失败: ' + (e?.message || ''))
+  } finally {
+    savingStorageState.value = false
+  }
+}
+
 function handleDeviceIdChange(deviceId: string | undefined) {
   // 预选一台具体设备后，执行会严格定向到这台设备归属的 Agent，不再走负载均衡自动分配
   // （见 backend/app/modules/ui_automation/runner.py::execute() 的 pinned_device_id 分支）
@@ -504,6 +521,22 @@ async function handleExecute(s: Scenario) {
   }
 }
 
+async function handleStopExecution(s: Scenario) {
+  try {
+    await uiScenarioApi.stopExecution(s.id)
+    message.warning(`已发送停止信号，用例「${s.name}」停止执行`)
+  } catch (e: any) {
+    message.error('停止执行失败: ' + (e?.response?.data?.detail || e?.message || ''))
+  } finally {
+    stopExecutionPoll()
+    executingIds.value.delete(s.id)
+    if (selectedScenarioId.value === s.id) {
+      await loadExecutionResult(s.id)
+    }
+    await loadRecentExecutions()
+  }
+}
+
 function stepTableSaved() {
   // 步骤保存完之后左侧列表暂时不需要联动刷新（步骤数没在左侧列表展示），
   // 预留这个回调是为了以后要展示步骤数时不用改调用方
@@ -580,12 +613,19 @@ function stepTableSaved() {
               </div>
               <div class="scenario-item-actions">
                 <a
-                  :class="{ loading: executingIds.has(s.id) }"
+                  v-if="executingIds.has(s.id) || recentExecutions[s.id]?.status === 'running' || recentExecutions[s.id]?.status === 'pending'"
+                  class="danger"
+                  @click.stop="handleStopExecution(s)"
+                  title="停止执行"
+                >
+                  <StopOutlined />
+                </a>
+                <a
+                  v-else
                   @click.stop="handleExecute(s)"
                   title="执行"
                 >
-                  <LoadingOutlined v-if="executingIds.has(s.id)" spin />
-                  <PlayCircleOutlined v-else />
+                  <PlayCircleOutlined />
                 </a>
                 <a @click.stop="handleCopy(s)" title="复制用例">
                   <LoadingOutlined v-if="copyingIds.has(s.id)" spin />
@@ -653,10 +693,25 @@ function stepTableSaved() {
                     @click="handleOpenDebugPage(selectedScenario)"
                   >打开调试页面</a-button>
                 </a-tooltip>
+                <a-tooltip title="手动在调试浏览器里登录成功后，点击此按钮将当前浏览器的 Cookie 与 LocalStorage 保存为免登录凭证">
+                  <a-button
+                    size="small"
+                    :loading="savingStorageState"
+                    @click="handleSaveStorageState(selectedScenario)"
+                  >💾 保存登录态</a-button>
+                </a-tooltip>
               </template>
               <a-button
+                v-if="executingIds.has(selectedScenario.id) || latestExecution?.status === 'running' || latestExecution?.status === 'pending'"
                 type="primary"
-                :loading="executingIds.has(selectedScenario.id)"
+                danger
+                @click="handleStopExecution(selectedScenario)"
+              >
+                <StopOutlined /> 停止执行
+              </a-button>
+              <a-button
+                v-else
+                type="primary"
                 @click="handleExecute(selectedScenario)"
               >
                 <PlayCircleOutlined /> 执行

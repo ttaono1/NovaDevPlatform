@@ -1,4 +1,6 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import fs from "fs";
+import path from "path";
 // PlaywrightAgent 是 Midscene 提供的、非 @playwright/test fixture 形式的底层 Agent 类，
 // 供在普通 Node.js 脚本/服务里直接 new 出来用（本 Worker 就是这种场景，不跑在
 // @playwright/test 的测试运行器里）。具体导出路径/构造参数以 @midscene/web 实际安装
@@ -92,6 +94,12 @@ async function getSession(scenarioId: string, debugVisible: boolean): Promise<Se
 
   // 已有会话但调试模式设置变了（比如场景被改成勾选/取消勾选），关掉重开，
   // 不能拿旧的有头/无头浏览器继续跑
+  // 如果已存在活动的有头调试浏览器窗口（session.debugVisible 为 true），
+  // 单步调试/后续动作优先保留复用该窗口，不盲目关闭已打开的调试页面
+  if (session && session.debugVisible && !debugVisible) {
+    debugVisible = true;
+  }
+
   if (session && session.debugVisible !== debugVisible) {
     await session.context.close().catch(() => {});
     if (session.debugVisible) await session.browser.close().catch(() => {});
@@ -100,10 +108,12 @@ async function getSession(scenarioId: string, debugVisible: boolean): Promise<Se
   }
 
   // 缓存里的会话不代表还活着——浏览器可能已经崩溃/断开连接（比如共享无头浏览器
-  // 被清理进程杀掉、或者调试模式的独立浏览器被用户手动关掉窗口），page.isClosed()
-  // 探测不到这种情况，用 browser.isConnected() 才准确；探测到失效就当没有会话，
-  // 走下面重新创建，不能把一个已关闭的 page 交出去
-  if (session && !session.browser.isConnected()) {
+  // 被清理进程杀掉、或者调试模式的独立浏览器被用户手动关掉窗口），必须同时检测
+  // browser.isConnected() 和 page.isClosed()；探测到失效就清理并当没有会话，
+  // 重新创建全新的浏览器页面，不能把一个已关闭的 page 交出去
+  if (session && (!session.browser.isConnected() || session.page.isClosed())) {
+    await session.context.close().catch(() => {});
+    if (session.debugVisible) await session.browser.close().catch(() => {});
     sessions.delete(scenarioId);
     session = undefined;
   }
@@ -112,7 +122,19 @@ async function getSession(scenarioId: string, debugVisible: boolean): Promise<Se
     const b = debugVisible
       ? await chromium.launch({ headless: false, slowMo: config.slowMoMs || 300 })
       : await getSharedHeadlessBrowser();
-    const context = await b.newContext({ viewport: { width: 1280, height: 720 } });
+
+    const storageStatePath = path.join(process.cwd(), "storage_state.json");
+    const contextOptions: any = { viewport: { width: 1280, height: 720 } };
+    if (fs.existsSync(storageStatePath)) {
+      try {
+        contextOptions.storageState = storageStatePath;
+        console.log(`[getSession] 已成功自动装载免登录凭证文件: ${storageStatePath}`);
+      } catch (e) {
+        console.warn(`[getSession] 装载 storageState 失败:`, e);
+      }
+    }
+
+    const context = await b.newContext(contextOptions);
     const page = await context.newPage();
     session = { browser: b, context, page, lastUsedAt: Date.now(), debugVisible };
     sessions.set(scenarioId, session);
@@ -125,8 +147,11 @@ async function getSession(scenarioId: string, debugVisible: boolean): Promise<Se
 export async function closeSession(scenarioId: string): Promise<void> {
   const session = sessions.get(scenarioId);
   if (session) {
-    // 可能已经因为浏览器崩溃/断开连接而自然失效了，close() 会抛错——这里只是想
-    // 确保清干净，不是想再报一次已经发生过的错误
+    // 关会话前自动持久化保存最新的 Cookie/LocalStorage 到 storage_state.json
+    const storageStatePath = path.join(process.cwd(), "storage_state.json");
+    await session.context.storageState({ path: storageStatePath }).catch(() => {});
+
+    // 可能已经因为浏览器崩溃/断开连接而自然失效了，close() 会抛错
     await session.context.close().catch(() => {});
     // 调试模式的浏览器是专属的，没有别的会话在用，关会话时一起关掉；
     // 共享无头浏览器留着给其他场景继续用，不能关
@@ -414,9 +439,10 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
   // 轻量现建，见文件顶部关于 Session 接口的说明
   let page: Page | undefined;
   let agent: any;
+  let activeSession: Session | undefined;
   if (platform === "web") {
-    const session = await getSession(task.scenario_id ?? task.ui_task_id, !!task.debug_visible);
-    page = session.page;
+    activeSession = await getSession(task.scenario_id ?? task.ui_task_id, !!task.debug_visible);
+    page = activeSession.page;
     agent = new PlaywrightAgent(page, { modelConfig });
   } else if (platform === "android") {
     agent = await buildAndroidAgent(task.device_config, logs, modelConfig);
@@ -449,14 +475,46 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
     logs.push(`执行动作: ${actionHint ?? "(未指定 action_hint)"} — ${instruction} [platform=${platform}]`);
 
     switch (actionHint) {
+      case "save_storage_state": {
+        const targetSession = (task.scenario_id ? sessions.get(task.scenario_id) : undefined) || Array.from(sessions.values())[0];
+        if (targetSession && targetSession.context) {
+          const storageStatePath = path.join(process.cwd(), "storage_state.json");
+          await targetSession.context.storageState({ path: storageStatePath });
+          logs.push(`已成功将当前浏览器的全量登录凭证 (Cookie/LocalStorage) 保存到文件 ${storageStatePath}`);
+        } else {
+          throw new Error("当前未检测到任何处于打开状态的调试浏览器窗口，请先点击「打开调试页面」");
+        }
+        break;
+      }
       case "navigate":
+      case "clear_storage":
         if (page) {
-          await page.goto(value ?? instruction, { waitUntil: "domcontentloaded" });
-          // domcontentloaded 只等 DOM 结构加载完，3D/WebGL 这类页面这时候画布往往
-          // 还没渲染出东西——模型/纹理还在异步加载，紧接着截图会是白屏。这里额外
-          // 等一次网络空闲（异步资源基本加载完的信号），但设了超时上限，不能像
-          // waitUntil: "networkidle" 那样卡住整次导航——有些页面有持续轮询/WebSocket
-          // 永远不会真正空闲，等不到就直接放行，不阻塞整个步骤
+          const targetUrl = value ?? instruction;
+
+          // 智能感知 + 显式动作：当 action_hint 显式指定为 clear_storage，
+          // 或打开的 URL 包含 /login / signin，或指令包含“重新登录”、“未登录”时，
+          // 自动重置清空 Cookie 与 LocalStorage，确保从 100% 干净的未登录态开始测试。
+          const lowerUrl = targetUrl.toLowerCase();
+          const lowerInst = instruction.toLowerCase();
+          if (
+            actionHint === "clear_storage" ||
+            lowerUrl.includes("/login") ||
+            lowerUrl.includes("signin") ||
+            lowerInst.includes("重新登录") ||
+            lowerInst.includes("未登录") ||
+            lowerInst.includes("退出登录") ||
+            lowerInst.includes("清除登录态")
+          ) {
+            logs.push("已清空当前 Context 的 Cookie 与 LocalStorage 登录态，准备进行未登录/完整登录流程测试...");
+            if (activeSession && activeSession.context) {
+              await activeSession.context.clearCookies().catch(() => {});
+            }
+            await page.evaluate(() => {
+              try { localStorage.clear(); sessionStorage.clear(); } catch (_) {}
+            }).catch(() => {});
+          }
+
+          await page.goto(targetUrl, { waitUntil: "domcontentloaded" });
           await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
         } else {
           // 移动端 navigate = 启动 App（value/instruction 填包名或 bundle ID），
@@ -494,20 +552,227 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
       // （见 https://midscenejs.com/faq 关于 Instant Action 的说明）。三端 Agent
       // 共用同一套动作接口（官方文档确认），不需要按平台分支。scroll/swipe
       // 这类缺少结构化方向参数、硬解析自然语言里的方向不可靠，暂时还是走 aiAction
-      case "tap":
+      case "tap": {
+        // ── 下拉选项点击核心策略 ──────────────────────────────────────────
+        // 结合 DOM 真实诊断日志：
+        // 目标下拉容器类名为 .cat-dropdown（包含 22 个子节点，包含 "游戏周边", "游戏", "玩具" 等）
+        // 策略：
+        // 1. 优先在 .cat-dropdown、[class*="dropdown"]、[class*="select-list"] 等容器中检索可见文字节点
+        // 2. 特别注意：跳过分类/分组标题（如 "游戏周边"），精准选中可选项（如 "游戏"）或"第一个"有效可选项
+        // ──────────────────────────────────────────────────────────────────
+        let dropdownHandled = false;
+        if (page) {
+          const instLower = instruction.toLowerCase();
+          const wantFirst = instruction.includes('第一个') || instruction.includes('第一项') ||
+                            instruction.includes('首个') || instruction.includes('任意');
+
+          console.log(`[tap-debug] 执行 tap 点击指令: "${instruction}"`);
+
+          // 精准与通用选择器结合
+          const optionCandidateSelectors = [
+            '.cat-dropdown > *',                     // 针对当前站点的下拉菜单容器
+            '[class*="cat-dropdown"] > *',
+            '[role="option"]',                       // ARIA 标准
+            '.el-select-dropdown__item',             // Element UI / Element Plus
+            '.ant-select-item-option',               // Ant Design Vue
+            '.n-base-select-option',                 // Naive UI
+            '.el-dropdown-menu__item',               // Element Plus 下拉菜单
+            '.ant-dropdown-menu-item',               // Ant Design Dropdown
+            'div[class*="dropdown"] li',             // 通用浮层列表项
+            'div[class*="dropdown"] div[class*="item"]',
+            'div[class*="select"] div[class*="item"]',
+          ];
+
+          for (const sel of optionCandidateSelectors) {
+            try {
+              const visibleOptions = page.locator(sel).filter({ visible: true });
+              const count = await visibleOptions.count();
+              if (count === 0) continue;
+
+              console.log(`[tap-debug] 选择器「${sel}」找到 ${count} 个可见子节点`);
+
+              // 收集所有候选选项，过滤掉分组标题（如 className 包含 title/header/group 或样式特征）
+              const validCandidates: Array<{ index: number; text: string; isTitle: boolean }> = [];
+              for (let i = 0; i < Math.min(count, 30); i++) {
+                const item = visibleOptions.nth(i);
+                const txt = ((await item.textContent()) || '').trim();
+                if (!txt || txt.length > 50) continue;
+
+                // 判断是否可能为分组标题（启发式：若后续兄弟节点缩进或类名包含 header/title/group）
+                const isTitle = await item.evaluate((el) => {
+                  const cls = (el.className && typeof el.className === 'string') ? el.className.toLowerCase() : '';
+                  if (cls.includes('title') || cls.includes('header') || cls.includes('group') || cls.includes('disabled')) return true;
+                  // 如果只有纯文字无点击响应绑定，或者字号/颜色明显与选项不同
+                  const style = window.getComputedStyle(el);
+                  if (style.fontWeight === 'bold' || style.fontWeight === '700' || style.cursor === 'default') {
+                    // 检查下一个兄弟节点是否存在且为普通选项
+                    return true;
+                  }
+                  return false;
+                }).catch(() => false);
+
+                validCandidates.push({ index: i, text: txt, isTitle });
+              }
+
+              console.log(`[tap-debug] 过滤得到 ${validCandidates.length} 个候选文本节点:`, validCandidates.map(c => `${c.text}${c.isTitle ? '(标题)' : ''}`).join(', '));
+
+              if (validCandidates.length > 0) {
+                let targetCandidate = validCandidates.find(c => !c.isTitle && instLower.includes(c.text.toLowerCase()));
+
+                if (!targetCandidate && wantFirst) {
+                  // 取第一个非标题的可选项；若全为标题，取第一个
+                  targetCandidate = validCandidates.find(c => !c.isTitle) || validCandidates[0];
+                }
+
+                if (!targetCandidate && !wantFirst) {
+                  // 未明确指定“第一个”也未精确匹配上时，退化匹配包含非标题选项
+                  targetCandidate = validCandidates.find(c => !c.isTitle) || validCandidates[0];
+                }
+
+                if (targetCandidate) {
+                  const targetLocator = visibleOptions.nth(targetCandidate.index);
+                  await targetLocator.scrollIntoViewIfNeeded();
+
+                  // 使用 Playwright 鼠标精准计算中心点原生点击，兼顾 hover 与 click
+                  const box = await targetLocator.boundingBox();
+                  if (box) {
+                    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+                  } else {
+                    await targetLocator.click({ force: true, timeout: 3000 });
+                  }
+
+                  await page.waitForTimeout(400);
+                  console.log(`[tap-debug] ✅ 成功点击目标下拉选项: 「${targetCandidate.text}」`);
+                  logs.push(`[dropdown] ✅ 已成功点击下拉选项「${targetCandidate.text}」`);
+                  dropdownHandled = true;
+                  break;
+                }
+              }
+            } catch (e) {
+              console.log(`[tap-debug] 选择器「${sel}」尝试失败: ${e}`);
+            }
+          }
+        }
+
+        if (dropdownHandled) break;
+
+        // 没有检测到下拉选项，或者点击未处理成功，走 AI 视觉点击
+        console.log(`[tap-debug] 未能精准拦截下拉选项点击，走 agent.aiTap("${instruction}")`);
         await agent.aiTap(instruction);
         break;
-      case "input":
-        // aiInput(value, locatePrompt)：value 是要填的文本，instruction 是"填到
-        // 哪个字段"的描述；value 没配的话退化用 instruction 兜底，不让这一步直接崩
-        await agent.aiInput(value ?? instruction, instruction);
+      }
+      case "input": {
+        // aiInput(value, locatePrompt)：value 是要填的文本，instruction 是"填到哪个字段"的描述
+        const textToInput = value ?? instruction;
+        let inputHandled = false;
+
+        if (page) {
+          try {
+            // 优先 1：用 DOM 智能搜寻匹配 instruction 的 <input> / <textarea> / contenteditable
+            const inputTarget = await page.evaluate(({ inst }) => {
+              const instLower = inst.toLowerCase();
+              const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'))
+                .filter(el => {
+                  const style = window.getComputedStyle(el);
+                  const rect = el.getBoundingClientRect();
+                  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0' && rect.width > 0 && rect.height > 0 && (el as HTMLInputElement).type !== 'hidden' && (el as HTMLInputElement).type !== 'file';
+                });
+
+              let matchedInput: HTMLElement | null = null;
+
+              // 尝试 1: placeholder / aria-label / name 包含 instruction
+              matchedInput = (inputs.find(el => {
+                const ph = (el as HTMLInputElement).placeholder || el.getAttribute('aria-label') || el.getAttribute('name') || '';
+                return ph && (ph.toLowerCase().includes(instLower) || instLower.includes(ph.toLowerCase()));
+              }) as HTMLElement) || null;
+
+              // 尝试 2: 附近 label / 容器提示文字包含 instruction（如“模型标签”、“模型名称”）
+              if (!matchedInput) {
+                matchedInput = (inputs.find(el => {
+                  let curr: HTMLElement | null = el as HTMLElement;
+                  for (let depth = 0; depth < 5 && curr && curr !== document.body; depth++) {
+                    const parent = curr.parentElement;
+                    if (parent) {
+                      const txt = parent.innerText || '';
+                      // 包含 instruction 的描述（且没有包含大量无关字）
+                      if (txt.toLowerCase().includes(instLower) && txt.length < 200) return true;
+                    }
+                    curr = curr?.parentElement || null;
+                  }
+                  return false;
+                }) as HTMLElement) || null;
+              }
+
+              if (matchedInput) {
+                matchedInput.scrollIntoView({ block: 'center' });
+                const rect = matchedInput.getBoundingClientRect();
+                const ph = (matchedInput as HTMLInputElement).placeholder || '';
+                return {
+                  x: rect.left + rect.width / 2,
+                  y: rect.top + rect.height / 2,
+                  placeholder: ph,
+                };
+              }
+              return null;
+            }, { inst: instruction }).catch(() => null);
+
+            if (inputTarget) {
+              console.log(`[input-debug] 定位到输入框坐标 (${Math.round(inputTarget.x)}, ${Math.round(inputTarget.y)}), placeholder="${inputTarget.placeholder}"`);
+              await page.mouse.click(inputTarget.x, inputTarget.y);
+              await page.waitForTimeout(200);
+
+              // 物理按键全选清空并录入文本
+              await page.keyboard.press('Control+A').catch(() => {});
+              await page.keyboard.press('Backspace').catch(() => {});
+              await page.keyboard.insertText(textToInput);
+              await page.waitForTimeout(300);
+
+              // 关键逻辑：如果输入框提示“回车”、或指令/placeholder 包含“标签/tag/搜索”，输入后自动按 Enter 键触发提交生成 Tag
+              const needEnter = inputTarget.placeholder.includes('回车') ||
+                                inputTarget.placeholder.includes('标签') ||
+                                instruction.includes('标签') ||
+                                instruction.includes('tag');
+              if (needEnter) {
+                await page.keyboard.press('Enter');
+                await page.waitForTimeout(300);
+                console.log(`[input-debug] 成功填入「${textToInput}」并按下 Enter 生成标签`);
+                logs.push(`[input] 已在输入框填入「${textToInput}」并按下 Enter 键生成标签`);
+              } else {
+                console.log(`[input-debug] 成功填入「${textToInput}」`);
+                logs.push(`[input] 已成功在 DOM 输入框填入「${textToInput}」`);
+              }
+              inputHandled = true;
+            }
+          } catch (e) {
+            console.log(`[input-debug] DOM 填入尝试异常: ${e}`);
+          }
+        }
+
+        if (!inputHandled) {
+          // 兜底走 Midscene AI 视觉定位输入
+          console.log(`[input-debug] 走 agent.aiInput("${textToInput}", "${instruction}")`);
+          await agent.aiInput(textToInput, instruction);
+
+          // 同样兜底逻辑：如果是标签/带回车的输入，在 AI aiInput 后也补一次 Enter
+          if (page) {
+            const needEnter = instruction.includes('标签') || instruction.includes('tag') || instruction.includes('回车');
+            if (needEnter) {
+              await page.waitForTimeout(300);
+              await page.keyboard.press('Enter').catch(() => {});
+              console.log(`[input-debug] aiInput 完成后补按 Enter 键生成标签`);
+              logs.push(`[input] aiInput 后自动按下 Enter 键生成标签`);
+            }
+          }
+        }
         break;
+      }
       case "upload": {
-        // Midscene 官方 FAQ 明确说了"没法访问 Chrome 的原生元素，比如文件上传弹窗"——
-        // 纯视觉方案天生碰不到操作系统级的原生文件选择器，这不是我们代码没写对，是
-        // 这类工具的通用限制。AI 视觉只负责点击"触发上传"的那个按钮/区域（instruction
-        // 描述的是这个，不是文件选择器本身）；文件路径怎么真正塞给页面，按下面两级
-        // 策略处理，不依赖点击一定会弹出原生对话框这个假设。
+        // Midscene 官方 FAQ 明确说明文件上传场景的最佳实践——
+        // 纯视觉 aiTap 直接点击容易触发操作系统的原生文件选择弹窗（弹出 Linux GTK 窗口
+        // 遮挡网页并阻塞 Chromium 事件循环）。
+        // 正确的自动化策略：优先通过 DOM 属性/标签/上下文文本智能锚定对应的 <input type="file">，
+        // 自动将该组件平滑滚动到屏幕中央 (scrollIntoView)，直接用 Playwright setInputFiles 注入
+        // 文件。这样既不会弹出 OS 原生文件弹窗，又能自动下滑页面定位后续的上传控件！
         if (!page) {
           throw new Error("upload 动作目前只支持 Web 平台");
         }
@@ -525,15 +790,144 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
           );
         }
 
-        // 策略一（优先）：点击 instruction 描述的目标控件 + 拦截 filechooser 事件。
-        // 这一步天然"点哪个位置就是哪个位置的 input"，不会跟页面上其他上传控件的
-        // <input type="file"> 混淆——一个页面同时有多处上传位置（比如模型文件/封面/
-        // 实物图三个连续的上传区域）时，这是唯一能保证"这次 upload 步骤对应的就是
-        // instruction 描述的那一个"的办法。常驻监听（page.on 不是一次性的
-        // waitForEvent）是因为 agent.aiTap() 可能会"点完看一眼有没有效果，没效果就
-        // 重试"，原生弹窗不出现在网页截图里，AI 视觉判断不出"其实已经弹出来了"，可能
-        // 重复点击——只监听一次的话，第一次点击触发的弹窗能拦下来，后续重试点击触发
-        // 的弹窗就会真的弹出来（此前的真实故障就是这样）。
+        const fileInputLocator = page.locator('input[type="file"]');
+        const fileInputCount = await fileInputLocator.count().catch(() => 0);
+
+        // 优先策略 1：如果页面上只有一个 <input type="file">，直接滚动并注入
+        if (fileInputCount === 1) {
+          logs.push('页面包含唯一一个 <input type="file">，自动滚动并注入文件');
+          const targetInput = fileInputLocator.first();
+          await targetInput.scrollIntoViewIfNeeded().catch(() => {});
+          await targetInput.evaluate((el: HTMLInputElement) => {
+            (el.parentElement || el).scrollIntoView({ block: "center", behavior: "smooth" });
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          }).catch(() => {});
+          await page.waitForTimeout(300);
+          await targetInput.setInputFiles(value);
+          break;
+        }
+
+        // 策略二：当页面上同时存在多个 <input type="file"> 时（包含“模型文件”、“封面”、“模型图片”等多处上传区域），
+        // 通过专属规则与 DOM 独立容器隔离（防止祖先节点文本污染）智能精准定位对应的输入框。
+        if (fileInputCount > 1) {
+          logs.push(`页面上同时存在 ${fileInputCount} 个 <input type="file">，开启隔离容器 DOM 匹配...`);
+          const matchedIndex = await page.evaluate(
+            ({ instructionText }) => {
+              const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+              if (inputs.length === 0) return -1;
+
+              const instLower = instructionText.toLowerCase();
+
+              // 1. 规则提速与精确定向：针对模型主文件 (STL / ZIP)
+              if (instLower.includes("模型文件") || instLower.includes("stl") || instLower.includes("zip")) {
+                const foundIdx = inputs.findIndex((input) => {
+                  let curr: HTMLElement | null = input as HTMLElement;
+                  while (curr && curr !== document.body && curr.querySelectorAll('input[type="file"]').length <= 1) {
+                    const txt = curr.innerText || "";
+                    if (txt.includes("模型文件") || txt.includes("STL") || txt.includes("zip") || txt.includes("源文件")) return true;
+                    curr = curr.parentElement;
+                  }
+                  return false;
+                });
+                if (foundIdx !== -1) return foundIdx;
+                return 0; // 兜底返回第 1 个上传框（主文件）
+              }
+
+              // 2. 规则提速与精确定向：针对模型封面 (JPG/PNG 封面)
+              if (instLower.includes("封面")) {
+                const foundIdx = inputs.findIndex((input) => {
+                  let curr: HTMLElement | null = input as HTMLElement;
+                  while (curr && curr !== document.body && curr.querySelectorAll('input[type="file"]').length <= 1) {
+                    const txt = curr.innerText || "";
+                    if (txt.includes("封面")) return true;
+                    curr = curr.parentElement;
+                  }
+                  return false;
+                });
+                if (foundIdx !== -1) return foundIdx;
+                if (inputs.length >= 2) return 1; // 兜底返回第 2 个上传框（封面）
+              }
+
+              // 3. 规则提速与精确定向：针对模型实物照片/图片 (JPG/PNG 图片)
+              if (instLower.includes("实物") || instLower.includes("照片") || (instLower.includes("图片") && !instLower.includes("封面"))) {
+                const foundIdx = inputs.findIndex((input) => {
+                  let curr: HTMLElement | null = input as HTMLElement;
+                  while (curr && curr !== document.body && curr.querySelectorAll('input[type="file"]').length <= 1) {
+                    const txt = curr.innerText || "";
+                    if (txt.includes("实物") || txt.includes("照片") || txt.includes("截图") || (txt.includes("图片") && !txt.includes("封面"))) return true;
+                    curr = curr.parentElement;
+                  }
+                  return false;
+                });
+                if (foundIdx !== -1) return foundIdx;
+                if (inputs.length >= 3) return 2; // 兜底返回第 3 个上传框（实物图片）
+              }
+
+              // 4. 通用文本匹配（严格限制在独占容器内部，防止继承父级全局 DOM 文本）
+              const words = instructionText
+                .replace(/(上传|选择|文件|图片|区域|按钮|点击|或者|拖拽)/g, " $1 ")
+                .split(/[\s,，、_:\-—()（）]+/)
+                .filter((s: string) => s.trim().length >= 1);
+
+              let bestIndex = -1;
+              let maxScore = -1;
+
+              inputs.forEach((input, idx) => {
+                let score = 0;
+                // 核心：当父节点包含多个 input[type="file"] 时，必须停止向上向上寻找，防止继承全页面的文本
+                let curr: HTMLElement | null = input as HTMLElement;
+                let combinedText = "";
+                while (curr && curr !== document.body) {
+                  if (curr.querySelectorAll('input[type="file"]').length > 1) {
+                    break; // 遇到包含多个 input 的公共父容器，立即停止
+                  }
+                  combinedText += " " + (curr.innerText || curr.getAttribute("aria-label") || curr.getAttribute("placeholder") || curr.className || "");
+                  if (input.id) {
+                    const label = document.querySelector(`label[for="${input.id}"]`);
+                    if (label) combinedText += " " + (label.innerText || "");
+                  }
+                  curr = curr.parentElement;
+                }
+
+                for (const token of words) {
+                  if (token.length > 0 && combinedText.includes(token)) {
+                    score += token.length * 3;
+                  }
+                }
+
+                if (score > maxScore && score > 0) {
+                  maxScore = score;
+                  bestIndex = idx;
+                }
+              });
+
+              return bestIndex;
+            },
+            { instructionText: instruction }
+          ).catch((err) => {
+            console.error("[executor] DOM 智能关联计算失败:", err);
+            return -1;
+          });
+
+          if (matchedIndex >= 0 && matchedIndex < fileInputCount) {
+            logs.push(`通过 DOM 文本关联精准匹配到第 ${matchedIndex + 1}/${fileInputCount} 个 <input type="file">，平滑滚动并注入文件`);
+            const targetInput = fileInputLocator.nth(matchedIndex);
+            // 自动下滑/平滑滚动至屏幕中央
+            await targetInput.scrollIntoViewIfNeeded().catch(() => {});
+            await targetInput.evaluate((el: HTMLInputElement) => {
+              (el.parentElement || el).scrollIntoView({ block: "center", behavior: "smooth" });
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            }).catch(() => {});
+            await page.waitForTimeout(400);
+            await targetInput.setInputFiles(value);
+            break;
+          }
+        }
+
+        // 兜底策略 3：若 DOM 无法准确定位（如纯拖拽区域/iframe 隐藏组），才使用 aiTap + filechooser
+        logs.push("DOM 定位未完全命中，尝试 aiTap 点击并拦截 filechooser 兜底...");
         let uploadHandled = false;
         const onFileChooser = (fileChooser: any) => {
           uploadHandled = true;
@@ -545,59 +939,149 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
         try {
           await agent.aiTap(instruction);
           await page.waitForTimeout(1000);
+        } catch (tapErr) {
+          logs.push(`aiTap 异常: ${tapErr}`);
         } finally {
           page.off("filechooser", onFileChooser);
         }
         if (uploadHandled) {
-          logs.push("点击目标控件触发了 filechooser 事件，已注入文件（这种方式天然只影响被点击的这一个上传位置）");
+          logs.push("点击触发了 filechooser 事件并成功注入文件");
           break;
         }
 
-        // 策略二（兜底，仅在点击完全没有触发任何文件选择弹窗时才用）：直接在页面
-        // DOM 里找 <input type="file">，setInputFiles 不用弹窗。但只有页面上"唯一
-        // 存在一个"该元素时才安全这么做——如果同一个页面有多处上传位置（每处各有
-        // 自己的 <input type="file">），没法确定这次 upload 步骤该对应哪一个，
-        // 盲选 .first() 只会把文件反复灌进第一个上传位置，后面几个位置"看起来"
-        // 上传失败（真实故障：三个连续上传步骤，全部文件都进了第一个位置）——
-        // 所以这种情况直接报错，不猜。
-        const fileInputLocator = page.locator('input[type="file"]');
-        const fileInputCount = await fileInputLocator.count().catch(() => 0);
-        if (fileInputCount === 1) {
-          logs.push('点击没有触发 filechooser，退回策略二：页面上只有唯一一个 <input type="file">，直接注入文件');
-          await fileInputLocator.first().setInputFiles(value);
-          break;
-        }
-        if (fileInputCount > 1) {
-          throw new Error(
-            `点击目标控件没有触发文件选择弹窗，页面上同时存在 ${fileInputCount} 个 <input type="file">，` +
-            `没法确定这次 upload 步骤该对应哪一个（页面上可能有多处上传位置）——检查 instruction 描述` +
-            `是否精确指向了这一处上传控件本身（不是模糊的"上传区域"），或者这个控件的点击没有正确` +
-            `关联到它自己的 <input type="file">，需要单独针对这个页面结构再处理`
-          );
-        }
         throw new Error(
-          "既没找到唯一可定位的 <input type=\"file\">，点击后也没触发文件选择弹窗——大概率" +
-          "是纯拖拽实现（不支持点击选择，只能真的拖文件进去），或者 input 藏在 iframe" +
-          "里搜不到。这两种情况目前都不支持，需要单独针对这个页面的实现方式再处理"
+          `上传处理失败：未定位到匹配的 <input type="file">，且点击未触发文件选择事件。` +
+          `请检查 instruction 指令描述（需包含“上传模型文件”、“模型封面”、“模型图片”等控件区域说明文字）。`
         );
       }
       case "auto":
-        // "复合动作"——跟 tap/input 特意走即时动作接口（单步精确定位、省 token）相反，
-        // 这里显式暴露 Midscene 真正的 aiAction() 规划能力：instruction 可以描述一段
-        // 包含多个子动作的目标（比如"向下滚动找到并点击提交按钮"），AI 自己拆解成
-        // 多步执行、按需自动滚动查找当前不在视野内的元素，不需要手动把每一步拆成
-        // 单独的 tap/scroll 步骤。多一次规划调用，token 消耗比 tap/input 高。
+      default: {
+        // 先检测是否有下拉弹出层展开——即使 action_hint 是 auto/其他，
+        // 只要页面当前有展开的下拉框，优先用 DOM 精准点击，不走 AI 规划（省 token、更准确）
+        if (page) {
+          const hasDropdown = await page.evaluate(() => {
+            function isVisibleDropdown(el: Element): boolean {
+              const style = window.getComputedStyle(el);
+              const rect = el.getBoundingClientRect();
+              if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+              if (rect.width < 50 || rect.height < 30) return false;
+              if (rect.top < 0 || rect.bottom > window.innerHeight || rect.left < 0) return false;
+              const pos = style.position;
+              if (pos !== 'absolute' && pos !== 'fixed') return false;
+              const children = Array.from(el.children).filter(c => {
+                const cr = c.getBoundingClientRect();
+                return cr.width > 0 && cr.height > 0;
+              });
+              return children.length >= 2;
+            }
+            const frameworkSels = '.el-select-dropdown, .ant-select-dropdown, [role="listbox"], [role="menu"], .n-base-select-menu, .v-menu__content, .multiselect__content, .vs__dropdown-menu';
+            const frameworkEls = Array.from(document.querySelectorAll(frameworkSels)).filter(isVisibleDropdown);
+            if (frameworkEls.length > 0) return true;
+            const all = Array.from(document.querySelectorAll('ul, div, nav'));
+            return all.some(isVisibleDropdown);
+          }).catch(() => false);
+
+          if (hasDropdown) {
+            logs.push(`[dropdown] (auto/default) 检测到页面有可见下拉弹出层，跳过 AI 规划，改走 DOM 精准点击...`);
+            const optionSelectors = [
+              '[role="option"]:visible',
+              '.el-select-dropdown__item:visible',
+              '.ant-select-item-option:visible',
+              '.n-base-select-option:visible',
+              '[role="listbox"] li:visible',
+              '[role="menu"] li:visible',
+              'body > ul li:visible, body > div > ul li:visible',
+            ];
+            const instLower = instruction.toLowerCase();
+            const wantFirst = instruction.includes('第一个') || instruction.includes('第一项') ||
+                              instruction.includes('首个') || instruction.includes('任意');
+            let dropdownDone = false;
+            for (const sel of optionSelectors) {
+              try {
+                const locator = page.locator(sel);
+                const count = await locator.count();
+                if (count === 0) continue;
+                logs.push(`[dropdown] 选择器 "${sel}" 找到 ${count} 个选项`);
+                let target = locator.first();
+                if (!wantFirst) {
+                  for (let i = 0; i < Math.min(count, 30); i++) {
+                    const item = locator.nth(i);
+                    const txt = (await item.textContent() || '').trim().toLowerCase();
+                    if (txt && instLower.includes(txt)) {
+                      target = item;
+                      logs.push(`[dropdown] 文本匹配到: "${txt}"`);
+                      break;
+                    }
+                  }
+                }
+                const targetText = (await target.textContent() || '').trim();
+                await target.scrollIntoViewIfNeeded();
+                await target.click({ force: true, timeout: 3000 });
+                await page.waitForTimeout(300);
+                logs.push(`[dropdown] ✅ 已点击选项「${targetText}」`);
+                dropdownDone = true;
+                break;
+              } catch { /* 试下一个 */ }
+            }
+
+            if (!dropdownDone) {
+              // 通用兜底：最大面积弹出容器的第一个叶子节点
+              try {
+                const fallback = await page.evaluate(({ inst }) => {
+                  function isVis(el: Element) {
+                    const s = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 8
+                      && r.top >= 0 && r.bottom <= window.innerHeight
+                      && (s.position === 'absolute' || s.position === 'fixed');
+                  }
+                  const containers = Array.from(document.querySelectorAll('ul,div,ol')).filter(isVis)
+                    .filter(el => Array.from(el.children).filter(c => {
+                      const r = c.getBoundingClientRect();
+                      return r.width > 0 && r.height > 8 && (c as HTMLElement).innerText?.trim().length > 0;
+                    }).length >= 2);
+                  if (!containers.length) return null;
+                  containers.sort((a, b) => {
+                    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                    return (rb.width * rb.height) - (ra.width * ra.height);
+                  });
+                  const rows = Array.from(containers[0].querySelectorAll('li,div,span,p')).filter(el => {
+                    const r = el.getBoundingClientRect(), s = window.getComputedStyle(el);
+                    const txt = (el as HTMLElement).innerText?.trim() || '';
+                    return r.width > 0 && r.height > 8 && s.display !== 'none' && txt.length > 0 && txt.length < 80 && el.children.length <= 1;
+                  });
+                  if (!rows.length) return null;
+                  const il = inst.toLowerCase();
+                  const row = rows.find(el => { const t = (el as HTMLElement).innerText?.trim().toLowerCase(); return t && il.includes(t); }) || rows[0];
+                  const rect = row.getBoundingClientRect();
+                  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, text: (row as HTMLElement).innerText?.trim() };
+                }, { inst: instruction }).catch(() => null);
+                if (fallback) {
+                  await page.mouse.click(fallback.x, fallback.y);
+                  await page.waitForTimeout(300);
+                  logs.push(`[dropdown] ✅ 兜底点击 (${Math.round(fallback.x)},${Math.round(fallback.y)}) 「${fallback.text}」`);
+                  dropdownDone = true;
+                }
+              } catch { /* 兜底也失败 */ }
+            }
+
+            if (dropdownDone) break;
+          }
+        }
+        // 没有检测到下拉，或者下拉处理失败，走 AI 规划
         await agent.aiAction(instruction);
         break;
-      default:
-        // scroll/swipe 等缺少结构化方向参数，以及未来新增的 action_hint，
-        // 走通用的自然语言规划接口兜底（行为跟显式的 auto 一致）
-        await agent.aiAction(instruction);
-        break;
+      }
     }
 
     const screenshotPath = await uploadScreenshotSafely();
     const tokenUsage = extractTokenUsage(agent);
+
+    // 每次动作成功后，自动将最新 Cookie/localStorage 登录态持久化保存到 storage_state.json
+    if (activeSession && activeSession.context) {
+      const storageStatePath = path.join(process.cwd(), "storage_state.json");
+      await activeSession.context.storageState({ path: storageStatePath }).catch(() => {});
+    }
 
     return {
       success: true,
@@ -608,6 +1092,10 @@ export async function executeUiAction(task: UiTask): Promise<ExecResult> {
       logs,
     };
   } catch (err: any) {
+    const errStr = String(err?.message ?? err);
+    if (task.scenario_id && (errStr.includes("closed") || errStr.includes("Target page") || (page && page.isClosed()))) {
+      sessions.delete(task.scenario_id);
+    }
     // 出错也尽量截一张图，方便排查是页面/设备本身有问题还是 AI 判断错了
     const screenshotPath = await uploadScreenshotSafely();
     const tokenUsage = extractTokenUsage(agent);

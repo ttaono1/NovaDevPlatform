@@ -479,6 +479,12 @@ export const uiScenarioApi = {
     // 是 ui_automation 模块自己的路由，见 backend/app/modules/ui_automation/api.py
     openDebugPage: (scenarioId: string, targetUrl: string): Promise<any> =>
         http.post(`/ui-automation/scenarios/${scenarioId}/debug-page`, { target_url: targetUrl }, { timeout: 35000 }),
+    executeSingleStep: (scenarioId: string, stepId: string): Promise<any> =>
+        http.post(`/test-scenarios/${scenarioId}/steps/${stepId}/execute`),
+    saveStorageState: (scenarioId: string): Promise<any> =>
+        http.post(`/test-scenarios/${scenarioId}/save-storage-state`),
+    stopExecution: (scenarioId: string): Promise<any> =>
+        http.post(`/executions/stop-scenario/${scenarioId}`),
 }
 
 // UI 自动化 Agent（Worker）管理/监控——在线数据来自 Redis(实时)，历史数据来自 DB(含离线)，

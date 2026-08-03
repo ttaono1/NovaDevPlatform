@@ -2804,6 +2804,36 @@ async def stop_execution(
     return {"message": "执行已取消"}
 
 
+@router.post("/stop-scenario/{scenario_id}")
+async def stop_scenario_execution(
+    scenario_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """按场景 ID 停止运行中/等待中的执行记录"""
+    from sqlalchemy import select
+    result = await db.execute(
+        select(TestExecution).where(
+            TestExecution.scenario_id == scenario_id,
+            TestExecution.status.in_(["running", "pending"]),
+        )
+    )
+    executions = result.scalars().all()
+    now = datetime.utcnow()
+    for execution in executions:
+        execution.status = "cancelled"
+        execution.finished_at = now
+        cancel_msg = LogMessage(
+            type="complete",
+            data={"status": "cancelled"},
+            timestamp=now.isoformat()
+        )
+        await manager.broadcast(str(execution.id), cancel_msg)
+
+    await db.commit()
+    return {"message": f"已停止 {len(executions)} 个相关执行任务", "count": len(executions)}
+
+
 # ============== WebSocket API ==============
 
 @router.websocket("/ws/{execution_id}")
