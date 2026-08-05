@@ -1,10 +1,14 @@
 """
-webtmux 主服务客户端
+ai-work-testing 内部接口客户端
 
-接口测试页面搬进 ai-work-testing 后，浏览器带的是 webtmux 签发的 widget-token，
-这里封装向 webtmux 校验 token、拉取 project/user 列表的调用——协议细节照抄
-ai-work-testing 的 Go mainclient（~/remote-mounts/ai-work-testing/mainclient/client.go），
-双方缓存策略也保持一致（introspect 60s、projects 30s），方便两边行为对得上。
+接口测试页面搬进 ai-work-testing 后，浏览器带的是 webtmux 签发的 widget-token。AI-TestOps
+不直接连 webtmux 主服务——webtmux 部署在另一台不可访问的服务器上，拿不到真实凭证。改成完全
+信任 ai-work-testing：身份校验由它的 requireAuth 中间件做完，通过请求 header 透传（见
+app/api/deps.py::get_current_user）；project/user 列表则改成调 ai-work-testing 新增的
+/api/internal/webtmux/* 接口，而不是直连 webtmux 的 /api/projects、/api/users。
+
+协议细节照抄 ai-work-testing 的 Go mainclient（~/remote-mounts/ai-work-testing/mainclient/client.go）
+对应改造后的版本，缓存策略保持一致（projects 30s）。
 
 不引入新依赖：TTL 缓存是手写的一个极简内存字典，跟 Go 版 cacheEntry 结构对应。
 """
@@ -38,9 +42,9 @@ class WebtmuxProjectListItem:
 class WebtmuxProjectInfo:
     id: str
     name: str
-    # GET /api/projects/{id} 的响应本身不带 code 字段（对齐 Go 版 mainclient.ProjectInfo），
-    # 只有 list_projects() 的结果才有 code；upsert_shadow_project 对付不到 code 的情况见
-    # app/services/webtmux_sync.py 的处理。
+    # GET /api/internal/webtmux/projects/{id} 的响应本身不带 code 字段（对齐 Go 版
+    # mainclient.ProjectInfo），只有列表接口的结果才有 code；upsert_shadow_project 对付不到
+    # code 的情况见 app/services/webtmux_sync.py 的处理。
     code: Optional[str] = None
 
 
@@ -66,60 +70,22 @@ class _TTLCache:
 
 
 class WebtmuxClient:
-    """向 webtmux 主服务发起只读调用。base_url/widget_secret 留空时 enabled=False，
-    所有方法直接返回空结果——widget-token 鉴权分支据此跳过，退化为只认 JWT，
-    不影响 AI-TestOps 独立部署时的登录鉴权。"""
+    """向 ai-work-testing 的内部接口发起只读调用（project/user 影子同步数据源）。
+    base_url/internal_secret 留空时 enabled=False，所有方法直接返回空结果——不影响
+    AI-TestOps 独立部署时的登录鉴权。"""
 
-    def __init__(self, base_url: str, widget_secret: str, service_token: str, client_id: str):
+    def __init__(self, base_url: str, internal_secret: str):
         self.base_url = base_url.rstrip("/")
-        self.widget_secret = widget_secret
-        self.service_token = service_token
-        self.client_id = client_id
+        self.internal_secret = internal_secret
         self._cache = _TTLCache()
 
     @property
     def enabled(self) -> bool:
-        return bool(self.base_url and self.widget_secret)
-
-    async def introspect_widget_token(self, token: str) -> WebtmuxUserInfo | None:
-        """POST /api/widget/introspect，60s 缓存（按 token 做 key，跟 Go mainclient 一致）。"""
-        if not self.enabled or not token:
-            return None
-
-        cache_key = f"introspect:{token}"
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    f"{self.base_url}/api/widget/introspect",
-                    json={"token": token, "client_id": self.client_id},
-                    headers={"X-Widget-Secret": self.widget_secret},
-                )
-        except httpx.HTTPError as e:
-            logger.warning(f"webtmux introspect 请求失败: {type(e).__name__}: {e}")
-            return None
-
-        if resp.status_code != 200:
-            return None
-
-        data = resp.json()
-        username = data.get("username") or ""
-        if not username:
-            return None
-        info = WebtmuxUserInfo(
-            username=username,
-            full_name=data.get("full_name") or "",
-            role=data.get("role") or "",
-        )
-        self._cache.set(cache_key, info, 60)
-        return info
+        return bool(self.base_url and self.internal_secret)
 
     async def list_projects(self) -> list[WebtmuxProjectListItem]:
-        """GET /api/projects，30s 缓存。"""
-        if not self.enabled or not self.service_token:
+        """GET /api/internal/webtmux/projects，30s 缓存。"""
+        if not self.enabled:
             return []
 
         cached = self._cache.get("projects:list")
@@ -129,14 +95,15 @@ class WebtmuxClient:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
-                    f"{self.base_url}/api/projects",
-                    headers={"Authorization": f"Bearer {self.service_token}"},
+                    f"{self.base_url}/api/internal/webtmux/projects",
+                    headers={"X-Internal-Secret": self.internal_secret},
                 )
         except httpx.HTTPError as e:
-            logger.warning(f"webtmux 拉取项目列表失败: {type(e).__name__}: {e}")
+            logger.warning(f"ai-work-testing 拉取项目列表失败: {type(e).__name__}: {e}")
             return []
 
         if resp.status_code != 200:
+            logger.warning(f"ai-work-testing 拉取项目列表失败: HTTP {resp.status_code}")
             return []
 
         data = resp.json()
@@ -149,8 +116,8 @@ class WebtmuxClient:
         return items
 
     async def get_project(self, webtmux_id: str) -> WebtmuxProjectInfo | None:
-        """GET /api/projects/{id}，30s 缓存（按 id 做 key）。"""
-        if not self.enabled or not self.service_token or not webtmux_id:
+        """GET /api/internal/webtmux/projects/{id}，30s 缓存（按 id 做 key）。"""
+        if not self.enabled or not webtmux_id:
             return None
 
         cache_key = f"project:{webtmux_id}"
@@ -161,11 +128,11 @@ class WebtmuxClient:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
-                    f"{self.base_url}/api/projects/{webtmux_id}",
-                    headers={"Authorization": f"Bearer {self.service_token}"},
+                    f"{self.base_url}/api/internal/webtmux/projects/{webtmux_id}",
+                    headers={"X-Internal-Secret": self.internal_secret},
                 )
         except httpx.HTTPError as e:
-            logger.warning(f"webtmux 拉取项目详情失败 ({webtmux_id}): {type(e).__name__}: {e}")
+            logger.warning(f"ai-work-testing 拉取项目详情失败 ({webtmux_id}): {type(e).__name__}: {e}")
             return None
 
         if resp.status_code != 200:
@@ -181,8 +148,6 @@ class WebtmuxClient:
 
 
 webtmux_client = WebtmuxClient(
-    base_url=settings.webtmux_base_url,
-    widget_secret=settings.webtmux_widget_secret,
-    service_token=settings.webtmux_service_token,
-    client_id=settings.webtmux_client_id,
+    base_url=settings.testing_service_base_url,
+    internal_secret=settings.internal_proxy_secret,
 )

@@ -1,8 +1,9 @@
 import secrets
+import time
 import uuid
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from jose import JWTError, jwt
 from pydantic import ValidationError
@@ -22,7 +23,47 @@ oauth2_scheme = OAuth2PasswordBearer(
 )
 
 
+# ============== ai-work-testing 内部密钥校验的失败次数限制 ==============
+#
+# 照抄 ai-work-testing/server.go 里 extTokenLimiter 的思路（固定阈值 + 固定锁定时长的
+# 内存字典，不用严格并发安全）——那边的注释是"挡对着公网服务猜 token 的人"，这里是同样
+# 的威胁形状换了个端口：X-Internal-Secret 是静态密钥，AI-TestOps 的 8986 端口目前对局域网
+# 开放，值得挡一下碰运气式的猜测。
+
+_INTERNAL_SECRET_LOCK_THRESHOLD = 10
+_INTERNAL_SECRET_LOCK_SECONDS = 300.0
+
+
+class _InternalSecretLimiter:
+    def __init__(self) -> None:
+        self._failures: dict[str, tuple[int, float]] = {}  # ip -> (count, locked_until_monotonic)
+
+    def check_locked(self, ip: str) -> float:
+        """返回剩余锁定秒数，0 表示未锁定。"""
+        count, locked_until = self._failures.get(ip, (0, 0.0))
+        if locked_until and time.monotonic() < locked_until:
+            return locked_until - time.monotonic()
+        return 0.0
+
+    def record_failure(self, ip: str) -> None:
+        count, _ = self._failures.get(ip, (0, 0.0))
+        count += 1
+        locked_until = (
+            time.monotonic() + _INTERNAL_SECRET_LOCK_SECONDS
+            if count >= _INTERNAL_SECRET_LOCK_THRESHOLD
+            else 0.0
+        )
+        self._failures[ip] = (count, locked_until)
+
+    def record_success(self, ip: str) -> None:
+        self._failures.pop(ip, None)
+
+
+_internal_secret_limiter = _InternalSecretLimiter()
+
+
 async def get_current_user(
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_async_session)],
     token: str | None = Depends(oauth2_scheme),
 ) -> User:
@@ -30,12 +71,16 @@ async def get_current_user(
     获取当前登录用户
 
     先按本地 JWT 校验（AI-TestOps 自己登录态的原有逻辑，完全不动）；JWT 解码失败或
-    没有 sub 字段时，兜底当作 webtmux 的 widget-token 处理——接口测试搬进
-    ai-work-testing 后，浏览器带的就是这种 token（见 app/services/webtmux_client.py）。
-    校验通过就在本地 upsert 一条影子 User 记录再返回（app/services/webtmux_sync.py），
-    两条路径最终都返回同一个 User 模型，下游代码（权限检查、created_by_id 等）不用
-    区分来源。webtmux_client 未配置（webtmux_base_url 为空）时直接跳过这条分支，
-    不影响 JWT 用户。
+    没有 sub 字段时，兜底信任 ai-work-testing 转发过来的已验证身份——接口测试搬进
+    ai-work-testing 后，浏览器带的是 webtmux 签发的 widget-token，但 AI-TestOps 不再自己
+    连 webtmux 校验它（webtmux 在另一台不可访问的服务器上），改成完全信任
+    ai-work-testing：它自己已经在 requireAuth 中间件里校验过 widget-token 了，转发请求时
+    会把已验证身份放进 X-Webtmux-Username/X-Webtmux-Full-Name/X-Webtmux-Role 三个 header，
+    同时带 X-Internal-Secret 证明这是从 ai-work-testing 转发过来的（见
+    app/services/webtmux_client.py 顶部注释）。校验通过就在本地 upsert 一条影子 User
+    记录再返回（app/services/webtmux_sync.py），两条路径最终都返回同一个 User 模型，
+    下游代码（权限检查、created_by_id 等）不用区分来源。internal_proxy_secret 未配置时
+    直接跳过这条分支，不影响 JWT 用户——AI-TestOps 独立部署走 JWT 登录时本来就该留空。
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -96,13 +141,44 @@ async def get_current_user(
             print(f"DEBUG AUTH: Unexpected DB error: {e}")
             raise credentials_exception
 
-    # JWT 解码失败/无 sub —— 兜底尝试 widget-token
-    from app.services.webtmux_client import webtmux_client
-    from app.services.webtmux_sync import upsert_shadow_user
+    # JWT 解码失败/无 sub —— 兜底信任 ai-work-testing 转发过来的已验证身份。
+    # 只有请求真的带了 X-Internal-Secret 头才走这条"权威"分支（要么校验通过返回用户，要么
+    # 硬拒绝 + 计入失败次数）。头完全没带——大概率是独立部署场景下 JWT 单纯过期/失效的正常
+    # 浏览器请求，跟内部密钥机制毫无关系——直接落到下面的 credentials_exception，不能碰
+    # _internal_secret_limiter：这里曾经不分青红皂白地把"没带头"也当一次失败记，结果独立
+    # 部署的用户 token 一过期，页面并发打出去的好几个请求瞬间攒够失败阈值，把自己的 IP
+    # 锁 5 分钟，导致前端"登录状态已失效，正在尝试恢复中"卡住起不来——真实事故，不是假设。
+    if settings.internal_proxy_secret:
+        internal_secret = request.headers.get("X-Internal-Secret")
+        if internal_secret:
+            client_ip = request.client.host if request.client else "unknown"
+            locked_remaining = _internal_secret_limiter.check_locked(client_ip)
+            if locked_remaining > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="内部密钥校验失败次数过多，请稍后重试",
+                    headers={"Retry-After": str(int(locked_remaining))},
+                )
 
-    info = await webtmux_client.introspect_widget_token(token)
-    if info is not None:
-        return await upsert_shadow_user(db, info)
+            if not secrets.compare_digest(internal_secret, settings.internal_proxy_secret):
+                _internal_secret_limiter.record_failure(client_ip)
+                print(f"DEBUG AUTH: X-Internal-Secret mismatch from {client_ip}")
+                raise credentials_exception
+            _internal_secret_limiter.record_success(client_ip)
+
+            username = request.headers.get("X-Webtmux-Username") or ""
+            if not username:
+                raise credentials_exception
+
+            from app.services.webtmux_client import WebtmuxUserInfo
+            from app.services.webtmux_sync import upsert_shadow_user
+
+            info = WebtmuxUserInfo(
+                username=username,
+                full_name=request.headers.get("X-Webtmux-Full-Name") or "",
+                role=request.headers.get("X-Webtmux-Role") or "",
+            )
+            return await upsert_shadow_user(db, info)
 
     print(f"DEBUG AUTH: payload is None for token prefix: {(token or '')[:10]}...")
     raise credentials_exception

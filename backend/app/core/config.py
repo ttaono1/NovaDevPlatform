@@ -102,28 +102,25 @@ class Settings(BaseSettings):
                      "实际人人都知道的弱默认值，宁可明确报错也不要形同虚设的默认密钥"
     )
 
-    # ============== webtmux 对接配置（接口测试迁移进 ai-work-testing 后的双认证） ==============
+    # ============== ai-work-testing 对接配置（接口测试迁移进 ai-work-testing 后的双认证） ==============
     # 接口测试页面搬进 ai-work-testing 后，浏览器带的是 webtmux 签发的 widget-token（不是本地
-    # JWT），这里的配置用于向 webtmux 主服务校验该 token、以及按需拉取 project/user 列表做
-    # "影子同步"（本地表不删，见 app/services/webtmux_sync.py）。留空则 widget-token 分支
-    # 直接跳过，退化为只认 JWT——不影响 AI-TestOps 自己独立部署时的登录鉴权。
-    webtmux_base_url: str = Field(
+    # JWT）。AI-TestOps 不直接连 webtmux 主服务校验它——webtmux 部署在另一台不可访问的服务器上，
+    # 没法拿到真实的 widget-secret/service-token。改成完全信任 ai-work-testing：它自己已经在
+    # requireAuth 中间件里校验过 widget-token 了，转发请求时会把已验证的身份放进
+    # X-Webtmux-Username/X-Webtmux-Full-Name/X-Webtmux-Role 三个 header，同时带上
+    # X-Internal-Secret 证明这是从 ai-work-testing 转发过来的、不是外部客户端直接伪造的。
+    # project/user 列表的"影子同步"（本地表不删，见 app/services/webtmux_sync.py）也改成调
+    # ai-work-testing 新增的 /api/internal/webtmux/* 接口，而不是直连 webtmux。
+    # 留空则这条分支直接跳过，退化为只认 JWT——不影响 AI-TestOps 自己独立部署时的登录鉴权。
+    testing_service_base_url: str = Field(
         default="",
-        description="webtmux 主服务 base url，例如 http://127.0.0.1:8721（留空则不启用 widget-token 鉴权分支）"
+        description="ai-work-testing 的 base url，例如 http://127.0.0.1:8722（留空则不启用 widget-token 鉴权分支）"
     )
-    webtmux_widget_secret: str = Field(
+    internal_proxy_secret: str = Field(
         default="",
-        description="webtmux /api/widget/introspect 校验用的共享密钥，须跟 webtmux 主服务配置的一致"
-    )
-    webtmux_service_token: str = Field(
-        default="",
-        description="调 webtmux /api/projects、/api/users 等只读接口用的服务账号 Bearer token"
-    )
-    webtmux_client_id: str = Field(
-        default="testing",
-        description="传给 webtmux /api/widget/introspect 的 client_id——固定用 \"testing\"，"
-                     "跟 ai-work-testing 的 Go mainclient 用同一个值（接口测试本来就挂在测试"
-                     "管理模块下）；这个值在 Go 源码里也是硬编码字面量，不是需要另外分配的白名单值"
+        description="ai-work-testing 和 AI-TestOps 两边共享的内部密钥，用于校验 "
+                     "X-Internal-Secret 请求头——证明请求确实经由 ai-work-testing 的反代转发，"
+                     "跟真实 webtmux 的 widget-secret 无关，本地生成一次即可（如 openssl rand -hex 32）"
     )
 
     # ============== UI 自动化 Agent 对接配置 ==============

@@ -1,4 +1,9 @@
 """
+【已废弃，不再被调用】AI-TestOps 不再直连 webtmux 主服务了（改成完全信任 ai-work-testing 转发过来
+的身份 + 通过它的 /api/internal/webtmux/* 取 project/user 列表，见 app/services/webtmux_client.py
+顶部注释），这个桩模拟的 introspect/projects/users 三个接口已经没有代码路径会打过来。留着仅作历史
+参考，不要再基于它验证新的鉴权分支。
+
 本地模拟 webtmux 主服务 —— 只实现 introspect + projects + users 这几个只读接口，
 协议照抄 ai-work-testing/mainclient/client.go 的真实调用方式，用于在没有真实 webtmux
 环境时，端到端跑通 AI-TestOps 这边新加的 widget-token 鉴权分支
