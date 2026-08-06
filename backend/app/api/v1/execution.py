@@ -29,6 +29,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_async_session, async_session_factory
 from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
 from app.core.executor.script_utils import install_script_dependencies
@@ -2052,6 +2053,19 @@ async def trigger_ai_report(
     return {"status": "pending"}
 
 
+def _ai_report_share_url(share_token: str) -> str:
+    """拼绝对地址,不能只返回 /api/v1/public/ai-reports/{token} 这种相对路径——
+    真实事故复盘：这个链接是"免登录分享链接"(见 app/api/v1/public.py),前端原来拿
+    window.location.origin 去拼它，接口测试页面搬进 ai-work-testing 之后是嵌在
+    webtmux 里跑的，window.location.origin 变成了 webtmux 自己的地址（比如
+    172.16.14.202:8721），跟这个域名压根没有 AI-TestOps 的路由，分享链接直接失效。
+    分享链接指向哪里跟"这个按钮是从哪个页面点的"无关，只取决于 AI-TestOps 自己真实
+    对外可达的地址，所以改成后端用 settings.frontend_url（本来就是"生成跳转到前端
+    的点击链接"用的配置）拼好绝对地址下发，前端不用也不该再自己拼一遍。"""
+    base = settings.frontend_url.rstrip("/") if settings.frontend_url else ""
+    return f"{base}/api/v1/public/ai-reports/{share_token}"
+
+
 @router.get("/{execution_id}/ai-report")
 async def get_ai_report_status(
     execution_id: str,
@@ -2071,7 +2085,7 @@ async def get_ai_report_status(
         "status": ai_report.status,
         "error_message": ai_report.error_message,
         "share_token": ai_report.share_token,
-        "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}" if ai_report.share_token else None,
+        "share_url": _ai_report_share_url(ai_report.share_token) if ai_report.share_token else None,
         "display_name": display_name,
     }
 
@@ -2103,7 +2117,7 @@ async def share_ai_report(
     if not ai_report.share_token:
         ai_report.share_token = secrets.token_urlsafe(32)
         await db.commit()
-    return {"share_token": ai_report.share_token, "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}"}
+    return {"share_token": ai_report.share_token, "share_url": _ai_report_share_url(ai_report.share_token)}
 
 
 @router.post("/{execution_id}/ai-report/unshare")

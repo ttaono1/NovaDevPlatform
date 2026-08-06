@@ -315,7 +315,11 @@ async function handleShareAiReport() {
   try {
     const data: any = await aiReportApi.share(currentExecutionId.value)
     aiReportStatus.value = { ...aiReportStatus.value, share_token: data.share_token, share_url: data.share_url }
-    copyToClipboard(`${window.location.origin}${data.share_url}`)
+    // share_url 现在后端直接下发绝对地址(见 execution.py::_ai_report_share_url)——
+    // 这个页面被复制进 ai-work-testing 后是嵌在 webtmux 里跑的，window.location.origin
+    // 会变成 webtmux 自己的地址而不是 AI-TestOps 的，分享链接会失效，所以改成后端统一
+    // 拼好绝对地址，两边前端都不再自己拼。
+    copyToClipboard(data.share_url)
   } catch (e: any) {
     message.error('生成分享链接失败: ' + (e.message || '未知错误'))
   }
