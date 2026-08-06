@@ -74,9 +74,12 @@ class WebtmuxClient:
     base_url/internal_secret 留空时 enabled=False，所有方法直接返回空结果——不影响
     AI-TestOps 独立部署时的登录鉴权。"""
 
-    def __init__(self, base_url: str, internal_secret: str):
+    def __init__(self, base_url: str, internal_secret: str, insecure_skip_verify: bool = False):
         self.base_url = base_url.rstrip("/")
         self.internal_secret = internal_secret
+        # base_url 实际打的通常是主 webtmux 的反代地址（生产环境 --tls 自签证书），见
+        # app/core/config.py 的 testing_service_insecure_skip_verify 说明。
+        self.insecure_skip_verify = insecure_skip_verify
         self._cache = _TTLCache()
 
     @property
@@ -93,7 +96,7 @@ class WebtmuxClient:
             return cached
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, verify=not self.insecure_skip_verify) as client:
                 resp = await client.get(
                     f"{self.base_url}/api/internal/webtmux/projects",
                     headers={"X-Internal-Secret": self.internal_secret},
@@ -126,7 +129,7 @@ class WebtmuxClient:
             return cached
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, verify=not self.insecure_skip_verify) as client:
                 resp = await client.get(
                     f"{self.base_url}/api/internal/webtmux/projects/{webtmux_id}",
                     headers={"X-Internal-Secret": self.internal_secret},
@@ -150,4 +153,5 @@ class WebtmuxClient:
 webtmux_client = WebtmuxClient(
     base_url=settings.testing_service_base_url,
     internal_secret=settings.internal_proxy_secret,
+    insecure_skip_verify=settings.testing_service_insecure_skip_verify,
 )

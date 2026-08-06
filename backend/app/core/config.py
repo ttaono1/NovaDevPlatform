@@ -122,6 +122,17 @@ class Settings(BaseSettings):
                      "X-Internal-Secret 请求头——证明请求确实经由 ai-work-testing 的反代转发，"
                      "跟真实 webtmux 的 widget-secret 无关，本地生成一次即可（如 openssl rand -hex 32）"
     )
+    # ai-work-testing 本身通常没有独立公网端口（回环监听，靠主 webtmux 反代到 /testing），
+    # 所以 testing_service_base_url 实际打的是主 webtmux 的地址（例如
+    # https://<webtmux-host>:8721/testing，注意要带 /testing 前缀）。生产 webtmux 跑
+    # --tls 自签证书，这里默认关闭校验——跟 Go 版 mainclient 的 --main-insecure-skip-verify
+    # 是同一个坑，只对这一个内部服务间调用生效，不影响 uvicorn/gunicorn 自己对外的 TLS。
+    testing_service_insecure_skip_verify: bool = Field(
+        default=False,
+        description="调用 testing_service_base_url 时是否跳过 TLS 证书校验——跟 Go 版 "
+                     "--main-insecure-skip-verify 一样默认关闭（fail closed），主 webtmux 生产"
+                     "环境用自签证书时需要在 .env 里显式打开"
+    )
 
     # ============== UI 自动化 Agent 对接配置 ==============
     # /api/v1/ui-automation/* 这组接口是给 ui-worker/（Node.js Midscene Worker）用的
