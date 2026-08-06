@@ -65,14 +65,17 @@ def main():
     client = create_ssh_client(IP, USER, PASSWORD)
 
     # 1. 拉取最新代码
-    # 只检查"已跟踪文件"有没有未提交改动（git diff，而非 git status --porcelain）——
-    # 未跟踪文件（ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore
-    # 覆盖到的文件）不会被 git pull 影响，不该拦；backend/.env 是已跟踪文件但每台服务器都有
-    # 专属改动（数据库密码等），属于正常漂移，也要排除，否则每次都会被误判成"工作区不干净"
+    # 只检查"已跟踪文件"有没有未提交改动：--untracked-files=no 排除未跟踪文件
+    # （ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore 覆盖到的
+    # 文件，不会被 git pull 影响，不该拦）；backend/.env 每台服务器都有专属改动（数据库密码
+    # 等），属于正常漂移，用 pathspec 排除掉。注意用 git status 而不是 git diff——仓库
+    # .gitattributes 配了 text=auto eol=lf，git diff 计算内容差异时会对每个文本文件做一次
+    # 行尾归一化检查，磁盘上只要不是纯 LF 就会打印一堆 "CRLF will be replaced" 警告刷屏
+    # （哪怕实际没有内容变化），git status 不会触发这个检查路径，效果一样但没有噪音。
     print("\n=== STEP 1: 拉取最新代码 ===")
     dirty_check = (
         f"cd {REMOTE_DIR} && "
-        "if ! git diff --quiet HEAD -- . ':!backend/.env'; then "
+        "if [ -n \"$(git status --porcelain --untracked-files=no -- . ':!backend/.env')\" ]; then "
         "echo 'ERROR: tracked files have uncommitted changes (除 backend/.env 外), abort'; exit 1; "
         "fi"
     )

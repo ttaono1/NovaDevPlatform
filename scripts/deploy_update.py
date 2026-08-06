@@ -14,7 +14,9 @@ BACKEND_PORT = 8986
 
 def run_cmd(command, cwd=None):
     print(f"\n[RUN] {command}")
-    result = subprocess.run(command, shell=True, cwd=cwd)
+    # shell=True 默认走 /bin/sh，Ubuntu/Debian 上 /bin/sh 是 dash，没有 source 这个 bash
+    # 内置命令（source venv/bin/activate 会报 "source: not found"），显式指定用 bash 执行
+    result = subprocess.run(command, shell=True, cwd=cwd, executable="/bin/bash")
     print(f"Exit code: {result.returncode}")
     return result.returncode
 
@@ -27,12 +29,15 @@ def must_run(step, command, cwd=None):
 
 def main():
     # 1. 拉取最新代码
-    # 只检查"已跟踪文件"有没有未提交改动（git diff，而非 git status --porcelain）——
-    # 未跟踪文件（ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore
-    # 覆盖到的文件）不会被 git pull 影响，不该拦；backend/.env 是已跟踪文件但每台服务器都有
-    # 专属改动（数据库密码等），属于正常漂移，也要排除，否则每次都会被误判成"工作区不干净"
+    # 只检查"已跟踪文件"有没有未提交改动：--untracked-files=no 排除未跟踪文件
+    # （ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore 覆盖到的
+    # 文件，不会被 git pull 影响，不该拦）；backend/.env 每台服务器都有专属改动（数据库密码
+    # 等），属于正常漂移，用 pathspec 排除掉。注意用 git status 而不是 git diff——仓库
+    # .gitattributes 配了 text=auto eol=lf，git diff 计算内容差异时会对每个文本文件做一次
+    # 行尾归一化检查，磁盘上只要不是纯 LF 就会打印一堆 "CRLF will be replaced" 警告刷屏
+    # （哪怕实际没有内容变化），git status 不会触发这个检查路径，效果一样但没有噪音。
     print("\n=== STEP 1: 拉取最新代码 ===")
-    dirty_check = "if ! git diff --quiet HEAD -- . ':!backend/.env'; then " \
+    dirty_check = "if [ -n \"$(git status --porcelain --untracked-files=no -- . ':!backend/.env')\" ]; then " \
                   "echo 'ERROR: tracked files have uncommitted changes (除 backend/.env 外), abort'; exit 1; fi"
     must_run("工作区检查", dirty_check, cwd=PROJECT_DIR)
     must_run("git pull", "git pull", cwd=PROJECT_DIR)
