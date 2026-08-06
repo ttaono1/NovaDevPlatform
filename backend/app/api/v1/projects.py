@@ -1,3 +1,4 @@
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -13,7 +14,25 @@ from app.schemas.project import ProjectCreate, ProjectRead, ProjectUpdate
 from app.services.webtmux_client import webtmux_client
 from app.services.webtmux_sync import upsert_shadow_project
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+
+async def _sync_shadow_project(db: AsyncSession, item) -> None:
+    """upsert_shadow_project 的容错包装——真实事故复盘：本地 projects.code 有唯一约束，
+    如果 webtmux 项目的 code 跟本地一条非影子记录（手工建的老项目）撞了，upsert 时
+    db.commit() 会抛 IntegrityError；这个函数本来没被 try 包住，异常直接冒泡到
+    list_projects/get_project 顶层，把 JWT 登录、widget-token 登录两条路的用户全部
+    连累 500——包括从来没碰过 webtmux 集成的独立部署用户。影子同步本来就该是"同步失败
+    不影响主功能"，这里补上：单条同步失败只记日志、回滚这条的事务，不影响其它项目
+    同步和后续的项目列表查询（asyncpg 的事务一旦某条语句失败就会整个 abort，不 rollback
+    的话后面随便一个 SELECT 都会跟着报错，所以这里必须显式 rollback）。"""
+    try:
+        await upsert_shadow_project(db, item)
+    except Exception:
+        logger.warning(f"影子同步项目失败，跳过 (webtmux_id={item.id})", exc_info=True)
+        await db.rollback()
 
 
 @router.get("", response_model=list[ProjectRead])
@@ -33,7 +52,7 @@ async def list_projects(
     """
     if webtmux_client.enabled:
         for item in await webtmux_client.list_projects():
-            await upsert_shadow_project(db, item)
+            await _sync_shadow_project(db, item)
 
     stmt = (
         select(Project)
@@ -147,7 +166,7 @@ async def get_project(
         if existing_project is not None and existing_project.webtmux_project_id:
             info = await webtmux_client.get_project(existing_project.webtmux_project_id)
             if info is not None:
-                await upsert_shadow_project(db, info)
+                await _sync_shadow_project(db, info)
 
     stmt = (
         select(Project)
