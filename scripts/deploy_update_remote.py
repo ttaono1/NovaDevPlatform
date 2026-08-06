@@ -65,13 +65,15 @@ def main():
     client = create_ssh_client(IP, USER, PASSWORD)
 
     # 1. 拉取最新代码
-    # backend/.env 是被 git 追踪的文件，每台服务器上都有本地专属改动（数据库密码等），
-    # 属于正常漂移，脏检查要排除它，否则每次都会被误判为"工作区不干净"而中止
+    # 只检查"已跟踪文件"有没有未提交改动（git diff，而非 git status --porcelain）——
+    # 未跟踪文件（ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore
+    # 覆盖到的文件）不会被 git pull 影响，不该拦；backend/.env 是已跟踪文件但每台服务器都有
+    # 专属改动（数据库密码等），属于正常漂移，也要排除，否则每次都会被误判成"工作区不干净"
     print("\n=== STEP 1: 拉取最新代码 ===")
     dirty_check = (
         f"cd {REMOTE_DIR} && "
-        "if [ -n \"$(git status --porcelain -- . ':!backend/.env')\" ]; then "
-        "echo 'ERROR: working tree not clean (除 backend/.env 外), abort'; exit 1; "
+        "if ! git diff --quiet HEAD -- . ':!backend/.env'; then "
+        "echo 'ERROR: tracked files have uncommitted changes (除 backend/.env 外), abort'; exit 1; "
         "fi"
     )
     must_run(client, "工作区检查", dirty_check)

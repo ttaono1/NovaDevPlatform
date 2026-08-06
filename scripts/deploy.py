@@ -224,6 +224,11 @@ WantedBy=multi-user.target
         root %s;
         index index.html;
         try_files $uri $uri/ /index.html;
+
+        # 禁用 HTML 缓存，保证版本更新后刷新立即生效
+        if ($request_uri ~* .*(?:htm|html)$) {
+            add_header Cache-Control "no-cache, no-store, must-revalidate, proxy-revalidate, max-age=0";
+        }
     }
 
     # 2. 后端 API 反向代理
