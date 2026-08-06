@@ -40,7 +40,10 @@
 """
 
 import asyncio
+import logging
 import time
+import math
+from datetime import datetime, timezone
 import hmac
 import hashlib
 import json
@@ -52,6 +55,8 @@ from uuid import UUID
 import uuid
 
 from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
+
+logger = logging.getLogger(__name__)
 from app.core.executor.script_utils import install_script_dependencies
 from app.core.executor.runners import (
     BaseRunner,
@@ -60,7 +65,7 @@ from app.core.executor.runners import (
     get_runner,
 )
 from app.models.test_step import StepType
-from app.services.agent_service import AgentService, get_agent_registry
+from app.modules.ui_automation.agent_service import AgentService, get_agent_registry
 
 
 # ============== 结果数据类 ==============
@@ -406,6 +411,7 @@ class ScenarioExecutor:
         setup_script: str | None = None,
         teardown_script: str | None = None,
         on_status_change: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
+        execution_timeout_seconds: int | None = None,
     ) -> ScenarioResult:
         """
         执行场景 (支持数据驱动)
@@ -423,6 +429,10 @@ class ScenarioExecutor:
             continue_on_failure: 失败是否继续
             setup_script: (兼容) 旧版 setup 脚本
             teardown_script: (兼容) 旧版 teardown 脚本
+            execution_timeout_seconds: 审计缺口补充——整个场景的墙钟时间上限，超过
+                之后不再启动新步骤（不打断已经在跑的那一步：跨 async 边界的强制取消
+                更容易引入新 bug，且现有 step 级 timeout_seconds 本身就会兜住单步不会
+                无限挂）。不传/None 表示不限制，保持原有行为不变。
 
         Returns:
             ScenarioResult: 场景执行结果 (含迭代结果)
@@ -433,6 +443,7 @@ class ScenarioExecutor:
             status=StepStatus.RUNNING,
         )
         start_time = time.perf_counter()
+        deadline = (start_time + execution_timeout_seconds) if execution_timeout_seconds else None
 
         # 发送起始状态回调
         if on_status_change:
@@ -523,6 +534,11 @@ class ScenarioExecutor:
                 for step in run_once_steps:
                     if not step.get("is_enabled", True):
                         continue
+                    if deadline and time.perf_counter() > deadline:
+                        logger.warning(f"场景 {scenario_id} 执行超时（{execution_timeout_seconds}s），停止启动新步骤")
+                        result.status = StepStatus.ERROR
+                        result.error_message = f"场景执行超时（超过 {execution_timeout_seconds} 秒），剩余步骤未执行"
+                        return result
                     step_result = await self._step_executor.execute_step(
                         step_type=step.get("step_type", ""),
                         step_config=step.get("step_config", {}),
@@ -553,6 +569,7 @@ class ScenarioExecutor:
                             "error_message": step_result.error_message,
                             "assertions_result": step_result.assertions_result,
                             "extracted_vars": step_result.extracted_vars,
+                            "completed_at": datetime.now(timezone.utc),
                         })
 
                     if step_result.status in (StepStatus.FAILED, StepStatus.ERROR):
@@ -618,6 +635,57 @@ class ScenarioExecutor:
                     in_flight_state = {"n": 0}  # 当前正在执行中(未完成)的迭代数,采样器读这个算并发数趋势
                     batch_start = time.perf_counter()
 
+                    # 状态回调(iteration_start/step_end/iteration_end)在 engine_status_callback
+                    # 里每次都要新开一个 DB session + commit,step_end 还要再等两次 WebSocket
+                    # 推送——这堆 I/O 如果像非压测路径那样同步 await 在 worker 循环里,concurrency_
+                    # count 个 worker 会被这堆记录开销拖慢,实际达成的并发远低于配置值(压测报告因此
+                    # 失真,配的并发越高失真越严重)。这里用一个生产者/消费者队列把"记录这件事"从
+                    # worker 的请求节奏里摘出来：worker 只管 await queue.put(...)(几乎不耗时,不等
+                    # 真正的 DB commit/WS 往返),由下面这个独立协程串行消费、按原样调真正的
+                    # on_status_change。有界(maxsize=2000)是极端场景下的背压安全阀，不是常态限流。
+                    #
+                    # 顺序安全性：同一个 worker 处理同一轮迭代时 iteration_start→step_end(×N)→
+                    # iteration_end 是同一个协程内严格顺序的 put 调用，不会被自己打断；Queue 严格
+                    # FIFO + 单一消费者串行处理，保证了同一迭代内部的顺序（engine_status_callback
+                    # 里 step_end 靠 iteration_start 建的 iteration_exec_ids[index] 关联记录，顺序
+                    # 反了就会关联不上）。不同迭代之间交叉到达没关系。scenario_start/scenario_end
+                    # 这两个事件在 _run_perf_batch 外部、仍然走原始 on_status_change 同步 await，不
+                    # 经过这个队列——_run_perf_batch 只会在 scenario_start 跑完之后才被调用，
+                    # scenario_end 也只会在这里的队列排空之后才触发，顺序天然是对的，不要把这个队列
+                    # 挪到 scenario_start 之前创建，否则这个前提会被破坏。
+                    status_queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
+                    queue_put_blocked_logged = False
+
+                    async def queued_on_status_change(event_type: str, data: dict[str, Any]):
+                        nonlocal queue_put_blocked_logged
+                        if status_queue.full() and not queue_put_blocked_logged:
+                            queue_put_blocked_logged = True
+                            logger.warning(
+                                f"场景 {context.scenario_id} 压测状态回调队列已满(2000)，"
+                                "消费速度跟不上产生速度，worker 会被短暂阻塞——检查数据库/WebSocket 是否异常缓慢"
+                            )
+                        await status_queue.put((event_type, data))
+
+                    async def status_consumer():
+                        while True:
+                            try:
+                                item = await status_queue.get()
+                                try:
+                                    if item is None:
+                                        return
+                                    event_type, data = item
+                                    if on_status_change:
+                                        await on_status_change(event_type, data)
+                                finally:
+                                    status_queue.task_done()
+                            except Exception as e:
+                                # 整个循环体都包在这里，不只是包 on_status_change 调用本身——
+                                # 避免消费者自己代码里的 bug 导致任务意外死掉、卡死后续所有
+                                # queue.join() 等待
+                                logger.warning(f"场景 {context.scenario_id} 压测状态回调消费失败: {e}")
+
+                    consumer_task = asyncio.create_task(status_consumer())
+
                     async def perf_worker(start_delay: float):
                         if start_delay > 0:
                             await asyncio.sleep(start_delay)
@@ -645,7 +713,7 @@ class ScenarioExecutor:
                                     steps=batch_steps,
                                     context=iter_context,
                                     continue_on_failure=continue_on_failure,
-                                    on_status_change=on_status_change,
+                                    on_status_change=queued_on_status_change,
                                     base_extracted_vars=base_extracted_vars,
                                 )
                             finally:
@@ -661,14 +729,23 @@ class ScenarioExecutor:
 
                     async def concurrency_sampler():
                         while not sampling_stop.is_set():
+                            now_perf = time.perf_counter()
+                            elapsed = now_perf - perf_test_start
                             batch_samples.append({
-                                "t": round(time.perf_counter() - perf_test_start, 1),
+                                "t": round(elapsed, 1),
                                 "concurrency": in_flight_state["n"],
                             })
                             try:
-                                await asyncio.wait_for(sampling_stop.wait(), timeout=1.0)
+                                next_tick = math.floor(elapsed) + 1.0
+                                wait_time = max(0.05, next_tick - elapsed)
+                                await asyncio.wait_for(sampling_stop.wait(), timeout=wait_time)
                             except asyncio.TimeoutError:
                                 pass
+                        # 采样终止时补充记录终点采样值，确保压测停止时刻有对齐采样点
+                        batch_samples.append({
+                            "t": round(time.perf_counter() - perf_test_start, 1),
+                            "concurrency": in_flight_state["n"],
+                        })
 
                     sampler_task = asyncio.create_task(concurrency_sampler())
 
@@ -679,6 +756,23 @@ class ScenarioExecutor:
 
                     sampling_stop.set()
                     await sampler_task
+
+                    # 排空状态回调队列，保证生成报告前所有 Step/Iteration 记录都已落库；
+                    # 超时(消费者卡死在某次 on_status_change 调用里等未知故障)只记 error 并
+                    # cancel 掉消费者协程，不阻塞返回——避免罕见故障导致整场压测挂死拿不到报告，
+                    # drill-down 记录缺失好过整场压测卡死。put(None) 和 await consumer_task
+                    # 都各自套超时，因为 join() 超时只说明消费者卡住了，它仍然可能卡在
+                    # get()/put(None) 或者 on_status_change 本身，两处都可能继续挂住
+                    try:
+                        await asyncio.wait_for(status_queue.join(), timeout=60.0)
+                        await asyncio.wait_for(status_queue.put(None), timeout=5.0)
+                        await asyncio.wait_for(consumer_task, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            f"场景 {context.scenario_id} 压测状态回调消费者 60 秒内未排空/未响应停止信号，"
+                            "放弃等待并强制取消——部分 Step/Iteration 记录可能缺失，报告统计数字不受影响"
+                        )
+                        consumer_task.cancel()
 
                     batch_wall_ms = int((time.perf_counter() - batch_start) * 1000)
                     return batch_results, batch_samples, batch_wall_ms
@@ -725,6 +819,7 @@ class ScenarioExecutor:
                         continue_on_failure=continue_on_failure,
                         on_status_change=on_status_change,
                         base_extracted_vars=base_extracted_vars,
+                        deadline=deadline,
                     )
                     result.iteration_results.append(iteration_result)
 
@@ -825,6 +920,7 @@ class ScenarioExecutor:
                     "error_message": step_result.error_message,
                     "assertions_result": step_result.assertions_result,
                     "extracted_vars": step_result.extracted_vars,
+                    "completed_at": datetime.now(timezone.utc),
                     "is_hook": True,
                     "phase": phase
                 })
@@ -846,6 +942,7 @@ class ScenarioExecutor:
         continue_on_failure: bool = False,
         on_status_change: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
         base_extracted_vars: dict[str, Any] | None = None,
+        deadline: float | None = None,
     ) -> IterationResult:
         """
         执行单次数据驱动迭代
@@ -891,6 +988,13 @@ class ScenarioExecutor:
                 if not step.get("is_enabled", True):
                     continue
 
+                if deadline and time.perf_counter() > deadline:
+                    logger.warning(f"场景 {context.scenario_id} 迭代 {iteration_index} 执行超时，停止启动新步骤")
+                    result.status = StepStatus.ERROR
+                    result.error_message = "场景执行超时，剩余步骤未执行"
+                    result.duration_ms = int((time.perf_counter() - start_time) * 1000)
+                    return result
+
                 step_result = await self._step_executor.execute_step(
                     step_type=step.get("step_type", ""),
                     step_config=step.get("step_config", {}),
@@ -920,6 +1024,7 @@ class ScenarioExecutor:
                         "error_message": step_result.error_message,
                         "assertions_result": step_result.assertions_result,
                         "extracted_vars": step_result.extracted_vars,
+                        "completed_at": datetime.now(timezone.utc),
                     })
 
                 if step_result.status not in (StepStatus.PASSED, StepStatus.SKIPPED):

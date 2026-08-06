@@ -29,6 +29,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_async_session, async_session_factory
 from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
 from app.core.executor.script_utils import install_script_dependencies
@@ -105,6 +106,7 @@ class DebuggerResponse(BaseModel):
     """调试响应"""
     status: str
     duration_ms: int
+    request: Optional[Dict[str, Any]] = Field(None, description="实际发送的请求参数(已完成变量替换)")
     response: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     assertion_results: List[Dict[str, Any]] = Field(default_factory=list, description="断言结果")
@@ -222,7 +224,9 @@ manager = ConnectionManager()
 @router.get("/list")
 async def list_executions(
     plan_id: Optional[str] = None,
+    scenario_id: Optional[str] = None,
     status: Optional[str] = None,
+    category: Optional[str] = None,
     skip: int = 0,
     limit: int = 20,
     user: User = Depends(get_current_active_user),
@@ -230,8 +234,17 @@ async def list_executions(
 ):
     """
     获取执行记录列表(分页)。返回 {items, total, status_counts}——status_counts 是
-    不受 status 筛选影响的全量分状态计数(仅受 plan_id 筛选影响),用于页面顶部统计卡片,
-    避免卡片数字随分页变化(卡片要看的是全部记录的总览,不是当前页这20条)。
+    不受 status 筛选影响的全量分状态计数(仅受 plan_id/scenario_id/category 筛选影响),
+    用于页面顶部统计卡片,避免卡片数字随分页变化(卡片要看的是全部记录的总览,不是当前页
+    这20条)。
+
+    scenario_id: 按单个场景筛选——只覆盖单场景直接触发的执行
+    (TestExecution.scenario_id 直接指向该场景)；给"自动化用例管理"页面左侧列表的
+    "最近执行状态"、右侧"查看执行记录"联动用。
+
+    category: 按场景类别筛选("api"/"ui")——给"UI 自动化测试"模块的执行记录页用,
+    同样只覆盖单场景直接触发的执行；通过测试计划(plan_id)触发、计划里混了 UI 场景的
+    情况不在这两个筛选范围内，一期还没有"把 UI 场景加进计划"这个功能，暂不需要处理。
     """
     from sqlalchemy import select, func
     from sqlalchemy.orm import selectinload
@@ -239,8 +252,21 @@ async def list_executions(
     filters = []
     if plan_id:
         filters.append(TestExecution.plan_id == plan_id)
+    if scenario_id:
+        filters.append(TestExecution.scenario_id == scenario_id)
     if status:
         filters.append(TestExecution.status == status)
+    if category:
+        from sqlalchemy import or_
+        # UI 类：只看 scenario.category == 'ui'
+        # api 类： scenario.category == 'api'，或者是计划级创建（scenario_id 为空，这类执行只连接 API 测试计划）
+        if category == 'api':
+            filters.append(or_(
+                TestExecution.scenario_id == None,  # 计划级执行，含混合场景的计划
+                TestExecution.scenario.has(TestScenario.category == 'api')
+            ))
+        else:
+            filters.append(TestExecution.scenario.has(TestScenario.category == category))
 
     query = select(TestExecution).options(
         selectinload(TestExecution.plan),
@@ -259,16 +285,45 @@ async def list_executions(
     status_counts_query = select(TestExecution.status, func.count()).group_by(TestExecution.status)
     if plan_id:
         status_counts_query = status_counts_query.where(TestExecution.plan_id == plan_id)
+    if scenario_id:
+        status_counts_query = status_counts_query.where(TestExecution.scenario_id == scenario_id)
+    if category:
+        from sqlalchemy import or_
+        if category == 'api':
+            status_counts_query = status_counts_query.where(or_(
+                TestExecution.scenario_id == None,
+                TestExecution.scenario.has(TestScenario.category == 'api')
+            ))
+        else:
+            status_counts_query = status_counts_query.where(
+                TestExecution.scenario.has(TestScenario.category == category)
+            )
     status_rows = (await db.execute(status_counts_query)).all()
     status_counts = {(s.value if hasattr(s, "value") else s): c for s, c in status_rows}
 
     result = await db.execute(query)
     executions = result.scalars().all()
+
+    # 列表页要显示"这条执行记录是否已经生成过 AI 报告"的标记，批量查一次
+    # ai_reports 表按 execution_id 建 map，不要在下面的循环里挨条查（每页最多 20 条
+    # 还好，但这是列表接口，N+1 是要避免的坏习惯）。
+    ai_report_status_map: dict[str, str] = {}
+    if executions:
+        ai_report_rows = (
+            await db.execute(
+                select(AiReport.execution_id, AiReport.status).where(
+                    AiReport.execution_id.in_([e.id for e in executions])
+                )
+            )
+        ).all()
+        ai_report_status_map = {str(eid): status for eid, status in ai_report_rows}
+
     items = [
         {
             "id": str(e.id),
             "plan_id": str(e.plan_id) if e.plan_id else None,
             "plan_name": e.plan.name if e.plan else None,
+            "scenario_id": str(e.scenario_id) if e.scenario_id else None,
             "scenario_name": e.scenario.name if e.scenario else None,
             "status": e.status.value if hasattr(e.status, 'value') else e.status,
             "started_at": e.started_at.isoformat() if e.started_at else None,
@@ -287,6 +342,8 @@ async def list_executions(
             "environment_name": e.environment.name if e.environment else None,
             "error_message": e.error_message,
             "scheduled_task_id": str(e.scheduled_task_id) if e.scheduled_task_id else None,
+            # None=从没生成过；pending/generating/completed/failed 见 AiReport.status
+            "ai_report_status": ai_report_status_map.get(str(e.id)),
         }
         for e in executions
     ]
@@ -388,6 +445,9 @@ async def run_scenario_async(
     # 别的迭代覆盖,导致断言记录/终态状态串到别的迭代头上,自己那条永远停在running)。
     # 按 iteration_index 分开记录,每个迭代读写自己的那一份。
     iteration_exec_ids: Dict[int, uuid.UUID] = {}
+    # 审计缺口补充：device_id 只记第一次成功占用的那台（sticky 逻辑保证同一场景内
+    # 后续步骤复用同一个 Agent/设备，不会变，记一次就够，避免每步都多写一次库）
+    device_id_recorded = False
 
     # 0. 立即更新 TestExecution 状态为 running
     async with async_session_factory() as session:
@@ -399,7 +459,7 @@ async def run_scenario_async(
         await session.commit()
 
     async def engine_status_callback(event_type: str, data: Dict[str, Any]):
-        nonlocal current_scenario_exec_id
+        nonlocal current_scenario_exec_id, device_id_recorded
         
         async with async_session_factory() as session:
             try:
@@ -451,11 +511,30 @@ async def run_scenario_async(
                         request_data=data.get("request_data"),
                         response_data=data.get("response_data"),
                         extracted_vars=data.get("extracted_vars"),
-                        assertions_result=data.get("assertions_result")
+                        assertions_result=data.get("assertions_result"),
+                        created_at=data.get("completed_at") or datetime.now(timezone.utc),
                     )
                     session.add(step_exec)
                     await session.commit()
-                    
+
+                    # 审计缺口补充：UI 步骤第一次成功占用设备后，把 device_id 顺手记到
+                    # TestExecution 上（UIActionRunner 把它塞进 response_data.device_id，
+                    # 见 app/modules/ui_automation/runner.py）——可观测性字段，不是业务
+                    # 关键路径，更新失败不影响执行本身
+                    if not device_id_recorded and data.get("step_type") == "ui_action":
+                        claimed_device_id = (data.get("response_data") or {}).get("device_id")
+                        if claimed_device_id:
+                            try:
+                                await session.execute(
+                                    update(TestExecution)
+                                    .where(TestExecution.id == uuid.UUID(execution_id))
+                                    .values(device_id=uuid.UUID(claimed_device_id))
+                                )
+                                await session.commit()
+                                device_id_recorded = True
+                            except Exception as device_id_err:
+                                print(f"WARN: 记录 TestExecution.device_id 失败 (execution_id={execution_id}): {device_id_err}，不影响执行本身")
+
                     # 发送 WebSocket 实时结果
                     await step_result_callback(
                         step_id=data["step_id"],
@@ -612,7 +691,10 @@ async def run_scenario_async(
                 ramp_up_seconds=scenario.ramp_up_seconds,
                 duration_seconds=scenario.duration_seconds,
                 perf_mode=scenario.perf_mode,
-                on_status_change=engine_status_callback
+                on_status_change=engine_status_callback,
+                # 审计缺口补充：场景整体超时（TestScenario.timeout_seconds 早就存在这个
+                # 字段，只是之前没被读取/强制执行），超过之后不再启动新步骤
+                execution_timeout_seconds=scenario.timeout_seconds,
             )
 
             # 场景执行完毕后，更新父执行级别 TestExecution 的汇总状态
@@ -845,6 +927,7 @@ async def debug_execute(request_data: DebuggerRequest):
         return DebuggerResponse(
             status="success" if is_passed else "failed",
             duration_ms=duration_ms,
+            request=step_result.request_data or None,
             response=step_result.response_data or None,
             assertion_results=step_result.assertions_result,
             extracted_variables=context.extracted_vars,
@@ -1643,6 +1726,13 @@ async def execute_scenario(
     exc_id = uuid.uuid4()
     test_mode = await determine_test_mode(db, scenario_id=request.scenario_id, plan_id=request.plan_id)
 
+    # 审计缺口补充：platform 快照只在单场景直接触发时取（plan_id 触发可能涉及多个
+    # 场景、platform 未必统一，取不到就留空，不强行拼一个可能误导的值）
+    execution_platform = None
+    if request.scenario_id:
+        scenario_for_platform = await db.get(TestScenario, request.scenario_id)
+        execution_platform = scenario_for_platform.platform if scenario_for_platform else None
+
     execution = TestExecution(
         id=exc_id,
         scenario_id=request.scenario_id,
@@ -1656,7 +1746,8 @@ async def execute_scenario(
         passed_steps=0,
         failed_steps=0,
         environment_snapshot=variables,
-        environment_id=request.environment_id
+        environment_id=request.environment_id,
+        platform=execution_platform,
     )
     
     db.add(execution)
@@ -1761,13 +1852,16 @@ async def build_execution_report_data(db: AsyncSession, execution_id: str) -> di
             int(round(s["t"])): s["concurrency"] for s in report_data.get("concurrency_samples", [])
         }
         max_t = max([*buckets.keys(), *concurrency_by_t.keys()], default=-1)
+        last_concurrency = 0
         for t in range(0, max_t + 1):
             b = buckets.get(t, {"count": 0, "total_ms": 0})
+            if t in concurrency_by_t:
+                last_concurrency = concurrency_by_t[t]
             trend.append({
                 "t": t,
                 "tps": b["count"],
                 "rt_avg_ms": round(b["total_ms"] / b["count"]) if b["count"] else 0,
-                "concurrency": concurrency_by_t.get(t, 0),
+                "concurrency": last_concurrency,
             })
 
     # 报告标题:场景执行 -> 场景名;计划执行 -> 计划名 + 场景数/单接口用例数
@@ -1976,6 +2070,19 @@ async def trigger_ai_report(
     return {"status": "pending"}
 
 
+def _ai_report_share_url(share_token: str) -> str:
+    """拼绝对地址,不能只返回 /api/v1/public/ai-reports/{token} 这种相对路径——
+    真实事故复盘：这个链接是"免登录分享链接"(见 app/api/v1/public.py),前端原来拿
+    window.location.origin 去拼它，接口测试页面搬进 ai-work-testing 之后是嵌在
+    webtmux 里跑的，window.location.origin 变成了 webtmux 自己的地址（比如
+    172.16.14.202:8721），跟这个域名压根没有 AI-TestOps 的路由，分享链接直接失效。
+    分享链接指向哪里跟"这个按钮是从哪个页面点的"无关，只取决于 AI-TestOps 自己真实
+    对外可达的地址，所以改成后端用 settings.frontend_url（本来就是"生成跳转到前端
+    的点击链接"用的配置）拼好绝对地址下发，前端不用也不该再自己拼一遍。"""
+    base = settings.frontend_url.rstrip("/") if settings.frontend_url else ""
+    return f"{base}/api/v1/public/ai-reports/{share_token}"
+
+
 @router.get("/{execution_id}/ai-report")
 async def get_ai_report_status(
     execution_id: str,
@@ -1995,7 +2102,7 @@ async def get_ai_report_status(
         "status": ai_report.status,
         "error_message": ai_report.error_message,
         "share_token": ai_report.share_token,
-        "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}" if ai_report.share_token else None,
+        "share_url": _ai_report_share_url(ai_report.share_token) if ai_report.share_token else None,
         "display_name": display_name,
     }
 
@@ -2027,7 +2134,7 @@ async def share_ai_report(
     if not ai_report.share_token:
         ai_report.share_token = secrets.token_urlsafe(32)
         await db.commit()
-    return {"share_token": ai_report.share_token, "share_url": f"/api/v1/public/ai-reports/{ai_report.share_token}"}
+    return {"share_token": ai_report.share_token, "share_url": _ai_report_share_url(ai_report.share_token)}
 
 
 @router.post("/{execution_id}/ai-report/unshare")
@@ -2726,6 +2833,36 @@ async def stop_execution(
     await manager.broadcast(execution_id, cancel_msg)
     
     return {"message": "执行已取消"}
+
+
+@router.post("/stop-scenario/{scenario_id}")
+async def stop_scenario_execution(
+    scenario_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """按场景 ID 停止运行中/等待中的执行记录"""
+    from sqlalchemy import select
+    result = await db.execute(
+        select(TestExecution).where(
+            TestExecution.scenario_id == scenario_id,
+            TestExecution.status.in_(["running", "pending"]),
+        )
+    )
+    executions = result.scalars().all()
+    now = datetime.utcnow()
+    for execution in executions:
+        execution.status = "cancelled"
+        execution.finished_at = now
+        cancel_msg = LogMessage(
+            type="complete",
+            data={"status": "cancelled"},
+            timestamp=now.isoformat()
+        )
+        await manager.broadcast(str(execution.id), cancel_msg)
+
+    await db.commit()
+    return {"message": f"已停止 {len(executions)} 个相关执行任务", "count": len(executions)}
 
 
 # ============== WebSocket API ==============
@@ -3432,18 +3569,36 @@ async def get_iteration_steps(
     """获取迭代执行的步骤列表 (第 4 级下钻)"""
     from sqlalchemy import select
     from app.models.execution_details import StepExecution
+    from app.models.test_step import TestStep
+    from app.models.api_asset import ApiAsset
 
+    # 顺带 outer join 一下步骤当前关联的接口资产名——级联全景报告之前只显示
+    # step_name，同一个接口被多条用例反复调用时看不出这条数据是哪个接口打的。
+    # 注意 step_name(TestStep.name) 不是真正的"用例名称"：场景编辑器从资产库导入
+    # 步骤时(ScenarioEditor.vue::handleConfirmAssetImport)直接把 asset.name(接口
+    # 名称)拿来当步骤名，没手动改过名字的步骤 step_name 跟接口名称是同一个字符串——
+    # 真正的"用例名称"是 ApiAsset.case_name(区分同一接口下不同用例，见
+    # api_asset.py 的字段说明)，前端要用这个字段而不是 step_name 来拼"用例名称
+    # （接口名称）"，不然会拼出"接口名称（接口名称）"这种重复。outer join 是因为
+    # 手动录入的步骤没有 asset_id，或者关联的资产/步骤后来被删了，都要能正常返回
+    # （为空即可，不能整条记录查不出来）；显示的是资产"当前"名称，不是执行那一刻
+    # 的名称快照——接口改名后旧报告会跟着变，这里只是给人看好定位是哪条用例，
+    # 不是审计用途，可以接受
     result = await db.execute(
-        select(StepExecution)
+        select(StepExecution, ApiAsset.name, ApiAsset.case_name)
+        .outerjoin(TestStep, TestStep.id == StepExecution.step_id)
+        .outerjoin(ApiAsset, ApiAsset.id == TestStep.asset_id)
         .where(StepExecution.iteration_execution_id == iteration_exec_id)
         .order_by(StepExecution.created_at.asc())
     )
-    steps = result.scalars().all()
+    rows = result.all()
     return [
         {
             "id": str(s.id),
             "step_id": str(s.step_id) if s.step_id else None,
             "step_name": s.step_name,
+            "asset_name": asset_name,
+            "asset_case_name": asset_case_name,
             "step_type": s.step_type,
             "status": s.status.value if hasattr(s.status, 'value') else s.status,
             "duration_ms": s.duration_ms,
@@ -3453,6 +3608,6 @@ async def get_iteration_steps(
             "assertions_result": s.assertions_result,
             "error_message": s.error_message,
         }
-        for s in steps
+        for s, asset_name, asset_case_name in rows
     ]
 

@@ -103,6 +103,14 @@ const routes: RouteRecordRaw[] = [
             },
 
             // ==================== 3. 接口测试 ====================
+            // /api-test 本身没有对应组件，只有 api-test/* 这些扁平子路由——之前没有这条
+            // redirect，直接访问 /api-test（或者权限守卫兜底跳转到这里时）会因为路由匹配不上
+            // 落到最后的 404 通配符路由。跳到 api-test/scenarios，跟下面 ORDERED_PERMISSION_ROUTES
+            // 里 '/api-test' 那条用的是同一个权限(api:scenario:view)，语义一致。
+            {
+                path: 'api-test',
+                redirect: 'api-test/scenarios',
+            },
             {
                 path: 'api-test/projects',
                 name: 'ApiProjects',
@@ -206,8 +214,8 @@ const routes: RouteRecordRaw[] = [
             {
                 path: 'ui-test/suites',
                 name: 'UISuites',
-                component: () => import('@/views/ui-test/UIScenarios.vue'),
-                meta: { title: '测试套件', permission: 'ui:suite:view' }
+                component: () => import('@/views/ui-test/UICaseManagement.vue'),
+                meta: { title: '自动化用例管理', permission: 'ui:suite:view' }
             },
             {
                 path: 'ui-test/executions',
@@ -226,6 +234,18 @@ const routes: RouteRecordRaw[] = [
                 name: 'UIComparisonProfile',
                 component: () => import('@/views/ui-test/UIComparisonProfile.vue'),
                 meta: { title: '比对容差规则', permission: 'ui:comparison:profile:manage' }
+            },
+            {
+                path: 'ui-test/agents',
+                name: 'UIAgents',
+                component: () => import('@/views/ui-test/UIAgents.vue'),
+                meta: { title: 'Agent 管理', permission: 'ui:agent:view' }
+            },
+            {
+                path: 'ui-test/devices',
+                name: 'UIDevices',
+                component: () => import('@/views/ui-test/UIDevices.vue'),
+                meta: { title: '设备管理', permission: 'ui:device:view' }
             },
 
             // ==================== 5. 其他工具 ====================

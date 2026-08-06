@@ -92,13 +92,16 @@ const TYPE_OPTIONS: Record<string, { value: string; label: string }[]> = {
     { value: 'api_classify_dependency', label: '接口场景依赖判断' },
     { value: 'api_suggest_chains', label: '场景链路变量推断' },
     { value: 'api_generate_scenario', label: '多接口场景生成' },
+    { value: 'api_generate_scenario_from_intent', label: '自然语言生成接口场景(AI快速新建场景)' },
   ],
   case_generation_review: [
     { value: 'generate', label: '测试用例生成(CoT,通用)' },
     { value: 'review', label: '测试用例评审(专家级,通用)' },
   ],
   ui_automation: [
-    { value: 'ui_automation', label: '驱动浏览器自动化' },
+    { value: 'ui_automation', label: '驱动浏览器自动化(旧版,元素ID驱动)' },
+    { value: 'ui_generate_steps', label: 'UI 自动化步骤生成(AI 生成 ui_action 步骤)' },
+    { value: 'ui_comparison_analysis', label: 'UI 视觉比对 AI 复核' },
   ],
   specialized_test: [
     { value: 'specialized_sse_prompt', label: '会议纪要摘要(SSE压测customPrompt参考默认模板)' },
@@ -116,9 +119,20 @@ const TYPE_OPTIONS: Record<string, { value: string; label: string }[]> = {
 
 const variables = [
   { name: '{{requirement_text}}', desc: '用户输入的需求文档内容（生成类提示词使用）' },
-  { name: '{{document_content}}', desc: '需求文档内容（与 requirement_text 等效的别名）' },
+  { name: '{{document_content}}', desc: '需求文档内容（与 requirement_text 等效 of 别名）' },
   { name: '{{test_cases}}', desc: '待评审的测试用例内容（评审类提示词使用）' },
 ]
+
+const selectOptions = computed(() => {
+  return Object.entries(TYPE_OPTIONS).map(([cat, opts]) => ({
+    label: categoryLabels[cat]?.text || cat,
+    options: opts.map(o => ({
+      value: o.value,
+      label: o.label,
+      title: o.label
+    }))
+  }))
+})
 
 async function fetchPrompts() {
   loading.value = true
@@ -347,7 +361,7 @@ function formatDate(dateStr: string) {
     <a-modal v-model:open="modalVisible" :title="isCreating ? '新建提示词' : '编辑提示词'" width="700px" @ok="handleSave">
       <a-form layout="vertical">
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :span="18">
             <a-form-item label="提示词名称" required>
               <a-input v-model:value="editForm.name" placeholder="输入名称" />
             </a-form-item>
@@ -359,22 +373,23 @@ function formatDate(dateStr: string) {
               </a-select>
             </a-form-item>
           </a-col>
-          <a-col :span="6">
-            <a-form-item label="类型标识">
-              <!-- 编辑已有系统提示词时type禁止改动:代码里各处按精确type字符串查询,
-              改了会让对应功能查不到、影响现有AI生成效果。只有新建时才能选。 -->
-              <a-select
-                v-model:value="editForm.type"
-                :disabled="!isCreating && !!selectedPrompt?.is_system"
-                show-search
-              >
-                <a-select-opt-group v-for="(opts, cat) in TYPE_OPTIONS" :key="cat" :label="categoryLabels[cat]?.text || cat">
-                  <a-select-option v-for="o in opts" :key="o.value" :value="o.value">{{ o.label }}</a-select-option>
-                </a-select-opt-group>
-              </a-select>
-            </a-form-item>
-          </a-col>
         </a-row>
+        <a-form-item label="类型标识">
+          <!-- 编辑已有系统提示词时type禁止改动:代码里各处按精确type字符串查询,
+          改了会让对应功能查不到、影响现有AI生成效果。只有新建时才能选。
+          之前这里跟"提示词名称"/"分类"挤在同一行只分到 span=6(700px 弹窗里不到
+          150px)，选项文字本来就长，窄宽度下全部被截断成看起来一样的省略号，
+          单独占一整行才放得下。 -->
+          <a-select
+            v-model:value="editForm.type"
+            :disabled="!isCreating && !!selectedPrompt?.is_system"
+            show-search
+            option-filter-prop="label"
+            :options="selectOptions"
+            style="width: 100%"
+            popup-class-name="prompt-type-select-dropdown"
+          />
+        </a-form-item>
         <a-form-item label="提示词内容">
           <a-textarea v-model:value="editForm.content" :rows="12" placeholder="输入提示词内容，支持 {{变量名}} 占位符" style="font-family: monospace; font-size: 13px;" />
         </a-form-item>
@@ -459,5 +474,19 @@ function formatDate(dateStr: string) {
   }
 
   .prompt-meta { margin-top: 12px; font-size: 12px; color: #595959; }
+}
+</style>
+
+<style lang="less">
+// a-select 下拉面板是 teleport 到 body 的，不在这个组件的 scoped 作用域内。
+// 选项文字比较长（完整描述这个类型是干什么用的），不让它换行挤成好几行，
+// 靠加宽面板本身让长文字能在一行内尽量展开
+.prompt-type-select-dropdown {
+  min-width: 420px !important;
+
+  .ant-select-item-option-content {
+    white-space: normal;
+    line-height: 1.4;
+  }
 }
 </style>

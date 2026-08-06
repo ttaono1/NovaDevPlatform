@@ -1,18 +1,31 @@
 <!--
   UI 执行记录页面
-  展示 AI-UI 自动化任务的历史执行记录，支持截图预览和状态过滤
+
+  两个 Tab，对应两套完全不同的数据源（背后是两个不相关的功能，别混着看）：
+  - "AI 自动化任务"：AIUIAutomation.vue 那套自由探索任务的历史（UITestTask/UIStep）
+  - "测试套件执行记录"：UICaseManagement.vue（platform=web 用例 + ui_action 步骤）跑出来的
+    TestExecution/StepExecution，跟接口测试共用同一套执行框架，按 category=ui 筛选
 -->
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   HistoryOutlined, EyeOutlined, CheckCircleOutlined, CloseCircleOutlined,
   LoadingOutlined, ClockCircleOutlined, ReloadOutlined,
-  RobotOutlined
+  RobotOutlined, AppstoreOutlined
 } from '@ant-design/icons-vue'
 import { uiTestApi } from '@/api'
+import { executionDrillApi } from '@/api/apiTestApi'
+import { designFrameApi } from '@/api/uiComparisonApi'
 import dayjs from 'dayjs'
 
-// ============ 类型 ============
+const route = useRoute()
+// 从"自动化用例管理"页面点"查看执行记录"跳过来时会带 scenario_id，直接定位到
+// 测试套件 Tab 并只看这一个用例的记录；没带就是正常浏览全部
+const scenarioIdFilter = ref<string | undefined>(route.query.scenario_id as string | undefined)
+const activeTab = ref<'ai' | 'suite'>(scenarioIdFilter.value ? 'suite' : 'ai')
+
+// ============ AI 自动化任务（原有内容，未改动逻辑）============
 interface UITask {
   id: string
   prompt: string
@@ -25,7 +38,6 @@ interface UITask {
   updated_at?: string
 }
 
-// ============ 状态 ============
 const loading = ref(false)
 const tasks = ref<UITask[]>([])
 const statusFilter = ref<string>('all')
@@ -33,7 +45,18 @@ const selectedTask = ref<UITask | null>(null)
 const detailDrawerVisible = ref(false)
 let pollTimer: any = null
 
-// ============ 计算 ============
+const designReferenceUrl = designFrameApi.referenceImageUrl
+const getDesignFrameId = (step: any) => {
+  if (!step) return null
+  return (
+    step.request_data?.design_frame_id ||
+    step.response_data?.design_comparison?.design_frame_id ||
+    step.step_config?.design_frame_id ||
+    step.design_frame_id ||
+    null
+  )
+}
+
 const filteredTasks = computed(() => {
   if (statusFilter.value === 'all') return tasks.value
   return tasks.value.filter(t => t.status === statusFilter.value)
@@ -48,11 +71,17 @@ const stats = computed(() => ({
 
 const hasRunning = computed(() => stats.value.running > 0)
 
-// ============ 状态工具 ============
+// completed/in_progress 是 AI 自动化任务(UITask)的状态词汇，passed/running/error/
+// cancelled/timeout 是测试套件(TestExecution)的状态词汇——两套 key 不冲突，共用一份映射
 const statusConfig: Record<string, { color: string; text: string; icon: any }> = {
   completed: { color: '#52c41a', text: '已完成', icon: CheckCircleOutlined },
+  passed: { color: '#52c41a', text: '已通过', icon: CheckCircleOutlined },
   failed: { color: '#ff4d4f', text: '已失败', icon: CloseCircleOutlined },
+  error: { color: '#ff4d4f', text: '错误', icon: CloseCircleOutlined },
+  cancelled: { color: '#8c8c8c', text: '已取消', icon: CloseCircleOutlined },
+  timeout: { color: '#ff4d4f', text: '超时', icon: CloseCircleOutlined },
   in_progress: { color: '#1890ff', text: '执行中', icon: LoadingOutlined },
+  running: { color: '#1890ff', text: '执行中', icon: LoadingOutlined },
   pending: { color: '#faad14', text: '等待中', icon: ClockCircleOutlined },
 }
 
@@ -60,7 +89,6 @@ function getStatusConfig(status: string) {
   return statusConfig[status] || { color: '#d9d9d9', text: status, icon: ClockCircleOutlined }
 }
 
-// ============ 数据加载 ============
 async function loadTasks() {
   loading.value = true
   try {
@@ -72,13 +100,11 @@ async function loadTasks() {
 async function openDetail(task: UITask) {
   selectedTask.value = task
   detailDrawerVisible.value = true
-  // 重新获取完整详情（含步骤）
   try {
     selectedTask.value = await uiTestApi.getTask(task.id)
   } catch { /* use cached */ }
 }
 
-// ============ 轮询（仅有运行中任务时启用）============
 watch(hasRunning, (val) => {
   if (val) startPoll()
   else stopPoll()
@@ -93,11 +119,6 @@ function stopPoll() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
 }
 
-// ============ 生命周期 ============
-onMounted(loadTasks)
-onUnmounted(stopPoll)
-
-// ============ 辅助 ============
 function formatDuration(task: UITask) {
   if (!task.updated_at || !task.created_at) return '-'
   const ms = dayjs(task.updated_at).diff(dayjs(task.created_at))
@@ -105,107 +126,274 @@ function formatDuration(task: UITask) {
   if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`
   return `${(ms / 60000).toFixed(1)}min`
 }
+
+// ============ 测试套件执行记录（TestExecution/StepExecution，category=ui）============
+const suiteLoading = ref(false)
+const suiteExecutions = ref<any[]>([])
+const suiteStatusCounts = ref<Record<string, number>>({})
+const suiteStatusFilter = ref<string>('all')
+
+const suiteStats = computed(() => {
+  const counts = suiteStatusCounts.value
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
+  return {
+    total,
+    passed: counts.passed || 0,
+    failed: (counts.failed || 0) + (counts.error || 0),
+    running: (counts.running || 0) + (counts.pending || 0),
+  }
+})
+
+async function loadSuiteExecutions() {
+  suiteLoading.value = true
+  try {
+    const params: any = { category: 'ui', limit: 50 }
+    if (suiteStatusFilter.value !== 'all') params.status = suiteStatusFilter.value
+    if (scenarioIdFilter.value) params.scenario_id = scenarioIdFilter.value
+    const res: any = await executionDrillApi.list(params)
+    suiteExecutions.value = res.items || []
+    suiteStatusCounts.value = res.status_counts || {}
+  } catch {
+    // 静默即可，跟 AI 自动化任务列表加载失败的处理保持一致
+  } finally {
+    suiteLoading.value = false
+  }
+}
+
+const suiteDetailVisible = ref(false)
+const suiteCurrentExecution = ref<any>(null)
+const suiteStepsLoading = ref(false)
+const suiteSteps = ref<any[]>([])
+
+async function openSuiteDetail(execution: any) {
+  suiteCurrentExecution.value = execution
+  suiteDetailVisible.value = true
+  suiteSteps.value = []
+  suiteStepsLoading.value = true
+  try {
+    // UI 场景一期是单场景直接执行、非数据驱动，正常只有 1 个 scenario + 1 个 iteration，
+    // 不需要像接口测试执行报告那样做多级树形下钻 UI，直接拍平取第一个即可
+    const scenarios: any[] = await executionDrillApi.getScenarios(execution.id) as any
+    if (!scenarios.length) return
+    const iterations: any[] = await executionDrillApi.getIterations(execution.id, scenarios[0].id) as any
+    if (!iterations.length) return
+    suiteSteps.value = await executionDrillApi.getSteps(execution.id, iterations[0].id) as any
+  } catch {
+    // 静默，抽屉里 a-empty 会自然展示"暂无步骤"
+  } finally {
+    suiteStepsLoading.value = false
+  }
+}
+
+// <img> 标签发不出 Authorization 请求头，同接口测试执行记录页一样在 URL 上带 token
+function uiArtifactUrl(relativePath: string): string {
+  const token = localStorage.getItem('token')
+  const base = `/api/v1/ui-automation/artifacts/${relativePath}`
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+}
+
+watch(activeTab, (val) => {
+  if (val === 'suite' && suiteExecutions.value.length === 0) loadSuiteExecutions()
+})
+watch(suiteStatusFilter, () => {
+  if (activeTab.value === 'suite') loadSuiteExecutions()
+})
+
+// ============ 生命周期 ============
+onMounted(() => {
+  if (activeTab.value === 'suite') loadSuiteExecutions()
+  else loadTasks()
+})
+onUnmounted(stopPoll)
 </script>
-
-
 
 <template>
   <div class="ui-executions">
-    <!-- 头部 -->
     <div class="page-header">
       <div class="header-left">
         <HistoryOutlined class="header-icon" />
         <div>
           <h2>执行记录</h2>
-          <p class="header-desc">AI-UI 自动化任务的完整执行历史</p>
+          <p class="header-desc">AI 自动化任务 / 测试套件（UI 场景）的完整执行历史</p>
         </div>
       </div>
-      <a-space>
-        <a-select v-model:value="statusFilter" style="width: 130px">
-          <a-select-option value="all">全部状态</a-select-option>
-          <a-select-option value="completed">已完成</a-select-option>
-          <a-select-option value="failed">已失败</a-select-option>
-          <a-select-option value="in_progress">执行中</a-select-option>
-          <a-select-option value="pending">等待中</a-select-option>
-        </a-select>
-        <a-button :loading="loading" @click="loadTasks"><ReloadOutlined /> 刷新</a-button>
-      </a-space>
     </div>
 
-    <!-- 统计卡片 -->
-    <a-row :gutter="12" class="stat-row">
-      <a-col :span="6">
-        <a-card size="small" class="stat-card">
-          <a-statistic title="总执行次数" :value="stats.total">
-            <template #prefix><HistoryOutlined style="color: #1890ff" /></template>
-          </a-statistic>
-        </a-card>
-      </a-col>
-      <a-col :span="6">
-        <a-card size="small" class="stat-card">
-          <a-statistic title="成功" :value="stats.completed" :value-style="{ color: '#52c41a' }">
-            <template #prefix><CheckCircleOutlined /></template>
-          </a-statistic>
-        </a-card>
-      </a-col>
-      <a-col :span="6">
-        <a-card size="small" class="stat-card">
-          <a-statistic title="失败" :value="stats.failed" :value-style="{ color: '#ff4d4f' }">
-            <template #prefix><CloseCircleOutlined /></template>
-          </a-statistic>
-        </a-card>
-      </a-col>
-      <a-col :span="6">
-        <a-card size="small" class="stat-card">
-          <a-statistic title="运行中" :value="stats.running" :value-style="{ color: '#faad14' }">
-            <template #prefix><LoadingOutlined :spin="hasRunning" /></template>
-          </a-statistic>
-        </a-card>
-      </a-col>
-    </a-row>
+    <a-tabs v-model:activeKey="activeTab">
+      <!-- ============ AI 自动化任务 ============ -->
+      <a-tab-pane key="ai">
+        <template #tab><RobotOutlined /> AI 自动化任务</template>
 
-    <!-- 执行列表 -->
-    <a-card :loading="loading" class="main-card">
-      <div v-if="filteredTasks.length === 0 && !loading" class="empty-state">
-        <RobotOutlined style="font-size: 64px; color: #d9d9d9" />
-        <p>暂无执行记录，前往「AI 智能驱动」发起测试任务</p>
-      </div>
+        <div class="tab-toolbar">
+          <a-select v-model:value="statusFilter" style="width: 130px">
+            <a-select-option value="all">全部状态</a-select-option>
+            <a-select-option value="completed">已完成</a-select-option>
+            <a-select-option value="failed">已失败</a-select-option>
+            <a-select-option value="in_progress">执行中</a-select-option>
+            <a-select-option value="pending">等待中</a-select-option>
+          </a-select>
+          <a-button :loading="loading" @click="loadTasks"><ReloadOutlined /> 刷新</a-button>
+        </div>
 
-      <div v-else class="task-list">
-        <div
-          v-for="task in filteredTasks"
-          :key="task.id"
-          class="task-card"
-          @click="openDetail(task)"
-        >
-          <div class="task-status-bar" :style="{ backgroundColor: getStatusConfig(task.status).color }" />
+        <a-row :gutter="12" class="stat-row">
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="总执行次数" :value="stats.total">
+                <template #prefix><HistoryOutlined style="color: #1890ff" /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="成功" :value="stats.completed" :value-style="{ color: '#52c41a' }">
+                <template #prefix><CheckCircleOutlined /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="失败" :value="stats.failed" :value-style="{ color: '#ff4d4f' }">
+                <template #prefix><CloseCircleOutlined /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="运行中" :value="stats.running" :value-style="{ color: '#faad14' }">
+                <template #prefix><LoadingOutlined :spin="hasRunning" /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+        </a-row>
 
-          <div class="task-body">
-            <div class="task-main">
-              <div class="task-prompt">{{ task.prompt }}</div>
-              <div class="task-meta">
-                <a-tag :color="getStatusConfig(task.status).color" class="status-tag">
-                  <component :is="getStatusConfig(task.status).icon" :spin="task.status === 'in_progress'" />
-                  {{ getStatusConfig(task.status).text }}
-                </a-tag>
-                <span class="meta-item">🌐 {{ task.start_url }}</span>
-                <span class="meta-item">⏱ {{ formatDuration(task) }}</span>
-                <span class="meta-item">📅 {{ dayjs(task.created_at).format('MM-DD HH:mm') }}</span>
-                <span v-if="task.steps?.length" class="meta-item">🔢 {{ task.steps.length }} 步骤</span>
+        <a-card :loading="loading" class="main-card">
+          <div v-if="filteredTasks.length === 0 && !loading" class="empty-state">
+            <RobotOutlined style="font-size: 64px; color: #d9d9d9" />
+            <p>暂无执行记录，前往「AI 自动化」发起测试任务</p>
+          </div>
+
+          <div v-else class="task-list">
+            <div
+              v-for="task in filteredTasks"
+              :key="task.id"
+              class="task-card"
+              @click="openDetail(task)"
+            >
+              <div class="task-status-bar" :style="{ backgroundColor: getStatusConfig(task.status).color }" />
+
+              <div class="task-body">
+                <div class="task-main">
+                  <div class="task-prompt">{{ task.prompt }}</div>
+                  <div class="task-meta">
+                    <a-tag :color="getStatusConfig(task.status).color" class="status-tag">
+                      <component :is="getStatusConfig(task.status).icon" :spin="task.status === 'in_progress'" />
+                      {{ getStatusConfig(task.status).text }}
+                    </a-tag>
+                    <span class="meta-item">🌐 {{ task.start_url }}</span>
+                    <span class="meta-item">⏱ {{ formatDuration(task) }}</span>
+                    <span class="meta-item">📅 {{ dayjs(task.created_at).format('MM-DD HH:mm') }}</span>
+                    <span v-if="task.steps?.length" class="meta-item">🔢 {{ task.steps.length }} 步骤</span>
+                  </div>
+                </div>
+
+                <div class="task-actions">
+                  <a-button type="text" size="small">
+                    <EyeOutlined /> 查看详情
+                  </a-button>
+                </div>
               </div>
             </div>
-
-            <div class="task-actions">
-              <a-button type="text" size="small">
-                <EyeOutlined /> 查看详情
-              </a-button>
-            </div>
           </div>
-        </div>
-      </div>
-    </a-card>
+        </a-card>
+      </a-tab-pane>
 
-    <!-- 详情抽屉 -->
+      <!-- ============ 测试套件执行记录 ============ -->
+      <a-tab-pane key="suite">
+        <template #tab><AppstoreOutlined /> 测试套件执行记录</template>
+
+        <div class="tab-toolbar">
+          <a-tag v-if="scenarioIdFilter" closable color="blue" @close="scenarioIdFilter = undefined; loadSuiteExecutions()">
+            仅看该用例的执行记录
+          </a-tag>
+          <div style="flex: 1"></div>
+          <a-select v-model:value="suiteStatusFilter" style="width: 130px">
+            <a-select-option value="all">全部状态</a-select-option>
+            <a-select-option value="passed">已通过</a-select-option>
+            <a-select-option value="failed">已失败</a-select-option>
+            <a-select-option value="running">执行中</a-select-option>
+            <a-select-option value="pending">等待中</a-select-option>
+          </a-select>
+          <a-button :loading="suiteLoading" @click="loadSuiteExecutions"><ReloadOutlined /> 刷新</a-button>
+        </div>
+
+        <a-row :gutter="12" class="stat-row">
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="总执行次数" :value="suiteStats.total">
+                <template #prefix><HistoryOutlined style="color: #1890ff" /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="通过" :value="suiteStats.passed" :value-style="{ color: '#52c41a' }">
+                <template #prefix><CheckCircleOutlined /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="失败" :value="suiteStats.failed" :value-style="{ color: '#ff4d4f' }">
+                <template #prefix><CloseCircleOutlined /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+          <a-col :span="6">
+            <a-card size="small" class="stat-card">
+              <a-statistic title="执行中" :value="suiteStats.running" :value-style="{ color: '#faad14' }">
+                <template #prefix><LoadingOutlined :spin="suiteStats.running > 0" /></template>
+              </a-statistic>
+            </a-card>
+          </a-col>
+        </a-row>
+
+        <a-card :loading="suiteLoading" class="main-card">
+          <div v-if="suiteExecutions.length === 0 && !suiteLoading" class="empty-state">
+            <AppstoreOutlined style="font-size: 64px; color: #d9d9d9" />
+            <p>暂无执行记录，前往「测试套件」建场景并执行</p>
+          </div>
+
+          <a-table
+            v-else
+            :data-source="suiteExecutions"
+            row-key="id"
+            size="middle"
+            :pagination="{ pageSize: 10 }"
+            :custom-row="(record: any) => ({ onClick: () => openSuiteDetail(record) })"
+          >
+            <a-table-column title="场景" data-index="scenario_name" />
+            <a-table-column title="状态" key="status">
+              <template #default="{ record }">
+                <a-tag :color="getStatusConfig(record.status).color">{{ getStatusConfig(record.status).text || record.status }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="步骤" key="steps">
+              <template #default="{ record }">{{ record.passed_steps }}/{{ record.total_steps }}</template>
+            </a-table-column>
+            <a-table-column title="开始时间" key="started_at">
+              <template #default="{ record }">{{ record.started_at ? dayjs(record.started_at).format('MM-DD HH:mm') : '-' }}</template>
+            </a-table-column>
+            <a-table-column title="操作" key="action">
+              <template #default="{ record }">
+                <a-button type="link" size="small" @click.stop="openSuiteDetail(record)"><EyeOutlined /> 查看详情</a-button>
+              </template>
+            </a-table-column>
+          </a-table>
+        </a-card>
+      </a-tab-pane>
+    </a-tabs>
+
+    <!-- AI 自动化任务详情抽屉 -->
     <a-drawer
       v-model:open="detailDrawerVisible"
       title="执行详情"
@@ -221,7 +409,6 @@ function formatDuration(task: UITask) {
           <div class="detail-url">🌐 {{ selectedTask.start_url }}</div>
         </div>
 
-        <!-- 错误信息 -->
         <a-alert
           v-if="selectedTask.error_message"
           type="error"
@@ -230,7 +417,6 @@ function formatDuration(task: UITask) {
           show-icon
         />
 
-        <!-- 步骤时间轴 -->
         <div class="steps-section">
           <h4>执行步骤</h4>
           <div v-if="!selectedTask.steps || selectedTask.steps.length === 0" class="no-steps">
@@ -254,12 +440,69 @@ function formatDuration(task: UITask) {
           </a-timeline>
         </div>
 
-        <!-- 视频 -->
         <div v-if="selectedTask.video_path" class="video-section">
           <h4>执行回放</h4>
           <video :src="selectedTask.video_path" controls style="width: 100%; border-radius: 6px" />
         </div>
       </template>
+    </a-drawer>
+
+    <!-- 测试套件执行详情抽屉 -->
+    <a-drawer
+      v-model:open="suiteDetailVisible"
+      :title="`「${suiteCurrentExecution?.scenario_name}」- 执行详情`"
+      width="560"
+      placement="right"
+    >
+      <a-spin :spinning="suiteStepsLoading">
+        <div v-if="!suiteSteps.length && !suiteStepsLoading" class="no-steps">
+          <a-empty description="暂无步骤记录" />
+        </div>
+        <a-timeline v-else>
+          <a-timeline-item
+            v-for="step in suiteSteps"
+            :key="step.id"
+            :color="step.status === 'passed' ? 'green' : step.status === 'failed' || step.status === 'error' ? 'red' : 'blue'"
+          >
+            <div class="step-item">
+              <a-tag color="blue" size="small">{{ step.step_type }}</a-tag>
+              <span class="step-target">{{ step.step_name }}</span>
+            </div>
+            <div v-if="step.request_data?.instruction" class="step-thought">
+              💭 {{ step.request_data.action_hint }} — {{ step.request_data.instruction }}
+            </div>
+            <div v-if="step.error_message" class="error-alert" style="margin: 6px 0">
+              <a-alert type="error" :message="step.error_message" show-icon size="small" />
+            </div>
+            <div v-if="step.step_type === 'ui_action' && step.response_data?.screenshot_path" class="step-screenshot">
+              <div style="display: flex; gap: 12px; margin-bottom: 4px">
+                <div v-if="getDesignFrameId(step)">
+                  <div style="font-size: 11px; color: #8c8c8c; margin-bottom: 4px">设计稿</div>
+                  <img :src="designReferenceUrl(getDesignFrameId(step))" alt="设计稿参考图" style="max-width: 280px; border-radius: 4px; border: 1px solid #303030" />
+                </div>
+                <div>
+                  <div v-if="getDesignFrameId(step)" style="font-size: 11px; color: #8c8c8c; margin-bottom: 4px">实际截图</div>
+                  <img :src="uiArtifactUrl(step.response_data.screenshot_path)" alt="UI 自动化步骤截图" style="max-width: 280px; border-radius: 4px; border: 1px solid #303030" />
+                </div>
+              </div>
+              <div
+                v-if="step.response_data?.design_comparison"
+                style="margin-top: 4px; font-size: 12px; color: #8c8c8c"
+              >
+                设计稿比对结果：{{ step.response_data.design_comparison.overall_verdict || '-' }}
+                <template v-if="step.response_data.design_comparison.summary">
+                  （{{ step.response_data.design_comparison.summary.passed ?? 0 }} 通过 /
+                  {{ step.response_data.design_comparison.summary.warning ?? 0 }} 警告 /
+                  {{ step.response_data.design_comparison.summary.failed ?? 0 }} 失败）
+                </template>
+                <span v-if="step.response_data.design_comparison.error" style="color: #ff4d4f">
+                  {{ step.response_data.design_comparison.error }}
+                </span>
+              </div>
+            </div>
+          </a-timeline-item>
+        </a-timeline>
+      </a-spin>
     </a-drawer>
   </div>
 </template>
@@ -270,7 +513,7 @@ function formatDuration(task: UITask) {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
-    margin-bottom: 20px;
+    margin-bottom: 12px;
 
     .header-left { display: flex; align-items: center; gap: 12px; }
 
@@ -284,6 +527,13 @@ function formatDuration(task: UITask) {
 
     h2 { margin: 0; font-size: 20px; font-weight: 600; }
     .header-desc { margin: 2px 0 0; color: #8c8c8c; font-size: 13px; }
+  }
+
+  .tab-toolbar {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-bottom: 16px;
   }
 
   .stat-row { margin-bottom: 16px; }

@@ -19,6 +19,17 @@ class TestScenarioBase(BaseSchema):
     retry_count: int = Field(default=0, ge=0, le=5, description="失败重试次数")
     continue_on_failure: bool = Field(default=False, description="失败是否继续执行")
     category: str = Field("api", description="场景类别: api/ui")
+    # UI 自动化多端配置（category=ui 时生效），对应模型层同名字段（见
+    # app/models/test_scenario.py）——当初加数据库列时漏了同步这几个 schema 类，
+    # 导致 platform/device_requirement 一直存不进去、也读不出来，这里补上
+    platform: str = Field("web", description="UI 场景执行平台: web/android/ios，仅 category=ui 时有意义")
+    device_requirement: dict | None = Field(
+        None, description="设备需求: 留空=自动分配任意空闲 Agent；也用于存放 debug_visible/"
+                          "auto_grant_permissions/device_id(预选具体设备)等场景级执行选项"
+    )
+    app_launch_policy: dict | None = Field(
+        None, description="移动端 App 初始化策略，一期(Web-only)不使用，为二期移动端接入预留"
+    )
 
 
 class TestScenarioCreate(TestScenarioBase):
@@ -67,6 +78,9 @@ class TestScenarioUpdate(BaseSchema):
     retry_count: int | None = Field(None, ge=0, le=5)
     continue_on_failure: bool | None = None
     category: str | None = None
+    platform: str | None = None
+    device_requirement: dict | None = None
+    app_launch_policy: dict | None = None
     variables: dict | None = None
     tags: list[str] | None = None
     # DDT 字段

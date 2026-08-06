@@ -109,8 +109,10 @@ export const comparisonExecutionApi = {
         http.get(`/ui-comparison/ui-comparison-executions/${id}/points`, { params }),
     overlayImageUrl: (id: string) => withAuthToken(`/api/v1/ui-comparison/ui-comparison-executions/${id}/overlay-image`),
     screenshotUrl: (id: string) => withAuthToken(`/api/v1/ui-comparison/ui-comparison-executions/${id}/screenshot`),
-    aiAnalyze: (id: string, model_id?: string, prompt_id?: string) =>
-        http.post(`/ui-comparison/ui-comparison-executions/${id}/ai-analyze`, { model_id, prompt_id }),
+    // roi_crop: true 时只裁剪每个可疑元素周边的小图发给大模型（勾选自动复核用，省 token）；
+    // 不传/false 时维持整图发送（手动按钮走这条，行为不变）。
+    aiAnalyze: (id: string, model_id?: string, prompt_id?: string, roiCrop?: boolean) =>
+        http.post(`/ui-comparison/ui-comparison-executions/${id}/ai-analyze`, { model_id, prompt_id, roi_crop: roiCrop }),
     applyAiCorrection: (id: string) =>
         http.post(`/ui-comparison/ui-comparison-executions/${id}/apply-ai-correction`),
 }

@@ -27,7 +27,8 @@ class RedisManager:
                 url, 
                 encoding="utf-8", 
                 decode_responses=True,
-                socket_timeout=5,
+                socket_connect_timeout=5.0,
+                socket_timeout=300.0,
                 retry_on_timeout=True
             )
         return self.client

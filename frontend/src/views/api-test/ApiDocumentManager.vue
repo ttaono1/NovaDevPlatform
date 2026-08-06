@@ -350,6 +350,25 @@ const aiParseModalVisible = ref(false)
 const aiParseErrorMessage = ref('')
 const aiParseTargetDocId = ref('')
 
+const reparseModalVisible = ref(false)
+const reparseRecord = ref<ApiDocRow | null>(null)
+
+function handleReparseRule() {
+  if (reparseRecord.value) {
+    doParseInterfaceList(reparseRecord.value)
+  }
+  reparseModalVisible.value = false
+}
+
+function handleReparseAi() {
+  if (reparseRecord.value) {
+    aiParseErrorMessage.value = reparseRecord.value.errorMessage || ''
+    aiParseTargetDocId.value = reparseRecord.value.id
+    aiParseModalVisible.value = true
+  }
+  reparseModalVisible.value = false
+}
+
 function handleParse(record: ApiDocRow) {
   if (record.docCategory === 'common_rule') {
     Modal.confirm({
@@ -363,7 +382,12 @@ function handleParse(record: ApiDocRow) {
     })
     return
   }
-  doParseInterfaceList(record)
+  if (record.status === 'parsed' || record.status === 'failed') {
+    reparseRecord.value = record
+    reparseModalVisible.value = true
+  } else {
+    doParseInterfaceList(record)
+  }
 }
 
 async function doParseInterfaceList(record: ApiDocRow) {
@@ -632,7 +656,25 @@ function handleRefresh() {
       </a-form>
     </a-modal>
 
-    <!-- 规则解析失败后的AI兜底解析弹窗 -->
+    <!-- 重新解析选择弹窗 -->
+    <a-modal
+      v-model:open="reparseModalVisible"
+      title="重新解析提示"
+      :footer="null"
+      width="450px"
+      centered
+    >
+      <div style="margin-bottom: 24px; font-size: 14px; line-height: 1.6;">
+        <p>该文档已进行过解析（当前状态：<b>{{ reparseRecord?.status === 'parsed' ? '已解析成功' : '解析失败' }}</b>）。</p>
+        <p>如果文档内容有更新，您可以选择使用<b>规则重新解析</b>，或者改用<b>AI 重新解析</b>以获得更好的识别效果。</p>
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 12px">
+        <a-button @click="reparseModalVisible = false">取消</a-button>
+        <a-button type="dashed" @click="handleReparseRule">规则重新解析</a-button>
+        <a-button type="primary" @click="handleReparseAi">AI 重新解析</a-button>
+      </div>
+    </a-modal>
+
     <AiParseFallbackModal
       v-model:open="aiParseModalVisible"
       :error-message="aiParseErrorMessage"

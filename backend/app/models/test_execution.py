@@ -125,7 +125,21 @@ class TestExecution(BaseModel):
         nullable=True,
         comment="执行 Agent 名称",
     )
-    
+
+    # ============== UI 自动化多端信息（审计缺口补充：之前执行记录追溯不到平台/设备）==============
+    platform: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="执行平台快照：web/android/ios，来自 TestScenario.platform，仅 UI 自动化场景有意义",
+    )
+
+    device_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="实际使用的设备 ID（对应 app.modules.ui_automation.models.UIDevice.id，不建外键，"
+                "跟 UIDevice.agent_id 同样理由——可观测性字段，不做级联约束）",
+    )
+
     # ============== 触发信息 ==============
     trigger_by: Mapped[str | None] = mapped_column(
         String(100),

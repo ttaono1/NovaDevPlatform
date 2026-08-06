@@ -1520,7 +1520,7 @@ def get_runner(step_type: str) -> BaseRunner:
     根据步骤类型获取对应的 Runner
     
     Args:
-        step_type: 步骤类型 ("http", "mqtt_publish", "mqtt_wait", "wait", "script", "ui", "ai_explore")
+        step_type: 步骤类型 ("http", "mqtt_publish", "mqtt_wait", "wait", "script", "ui", "ai_explore", "ui_action")
     
     Returns:
         对应的 Runner 实例
@@ -1536,5 +1536,8 @@ def get_runner(step_type: str) -> BaseRunner:
     elif step_type in ("ui", "ai_explore"):
         from app.services.ui.runner import get_ui_runner
         return get_ui_runner()
+    elif step_type == "ui_action":
+        from app.modules.ui_automation.runner import UIActionRunner
+        return UIActionRunner()
     else:
         raise ValueError(f"Unknown step type: {step_type}")

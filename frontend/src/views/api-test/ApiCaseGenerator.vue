@@ -7,7 +7,7 @@ AI用例生成触发页
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
-import { message } from 'ant-design-vue'
+import { message, Modal } from 'ant-design-vue'
 import { RobotOutlined } from '@ant-design/icons-vue'
 import { useRouter } from 'vue-router'
 import { apiDocumentApi, aiApiGenerateApi, settingsApi } from '@/api'
@@ -99,6 +99,22 @@ async function doParse() {
     message.info('已开始解析,完成后会自动刷新')
   } catch (e: any) {
     parseError.value = e.response?.data?.detail || e.message || '提交解析失败'
+  }
+}
+
+function handleAiParseClick() {
+  if (parsedInterfaces.value.length > 0) {
+    Modal.confirm({
+      title: 'AI 重新解析提示',
+      content: `该文档当前已成功解析出 ${parsedInterfaces.value.length} 个接口。是否确定要使用 AI 重新解析？`,
+      okText: '确定',
+      cancelText: '取消',
+      onOk() {
+        aiParseModalVisible.value = true
+      }
+    })
+  } else {
+    aiParseModalVisible.value = true
   }
 }
 
@@ -320,7 +336,7 @@ async function submitGeneration() {
         />
         <a-space>
           <a-button :loading="parsing" @click="doParse">{{ parsedInterfaces.length ? '重新解析' : '开始解析' }}</a-button>
-          <a-button v-if="parseError" @click="aiParseModalVisible = true">改用AI解析</a-button>
+          <a-button v-if="parsedInterfaces.length || parseError" @click="handleAiParseClick">AI解析</a-button>
         </a-space>
         <a-alert v-if="parseError" type="error" :message="parseError" show-icon style="margin-top: 16px" />
         <div v-if="parsedInterfaces.length" style="margin-top: 16px; margin-bottom: 8px; color: #595959">

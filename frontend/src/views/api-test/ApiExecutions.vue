@@ -26,6 +26,7 @@ import {
   BarChartOutlined,
   RightOutlined,
   DownOutlined,
+  RobotOutlined,
 } from '@ant-design/icons-vue'
 import { executionDrillApi, aiReportApi } from '@/api/apiTestApi'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
@@ -41,6 +42,9 @@ interface Execution {
   trigger_by?: string; trigger_source?: string;
   environment_name?: string | null; error_message?: string | null;
   scheduled_task_id?: string | null;
+  // null=从没生成过 AI 审查报告；pending/generating/completed/failed 见
+  // AiReport.status（后端 list_executions 现在批量带出来，不用逐条查）
+  ai_report_status?: string | null;
 }
 
 const testModeConfig: Record<string, { color: string; text: string }> = {
@@ -96,6 +100,10 @@ async function handleJumpToDebug(stepId: string) {
     // 拼成资产 config 的扁平形状(接口资产调试面板认这个形状,不是嵌套的)
     const debugHandoff = {
       assetId: step.asset_id,
+      // 用例名称(TestStep.name)——接口资产调试抽屉之前标题只显示资产名(接口名称)，
+      // 同一个接口资产被多个用例复用时分不清当前调试的是哪一个，这里带过去给
+      // ApiProjectManager.vue 的调试抽屉标题用
+      stepName: step.name,
       config: {
         ...(step.step_config || {}),
         pre_script: step.pre_script,
@@ -311,7 +319,11 @@ async function handleShareAiReport() {
   try {
     const data: any = await aiReportApi.share(currentExecutionId.value)
     aiReportStatus.value = { ...aiReportStatus.value, share_token: data.share_token, share_url: data.share_url }
-    copyToClipboard(`${window.location.origin}${data.share_url}`)
+    // share_url 现在后端直接下发绝对地址(见 execution.py::_ai_report_share_url)——
+    // 这个页面被复制进 ai-work-testing 后是嵌在 webtmux 里跑的，window.location.origin
+    // 会变成 webtmux 自己的地址而不是 AI-TestOps 的，分享链接会失效，所以改成后端统一
+    // 拼好绝对地址，两边前端都不再自己拼。
+    copyToClipboard(data.share_url)
   } catch (e: any) {
     message.error('生成分享链接失败: ' + (e.message || '未知错误'))
   }
@@ -369,6 +381,20 @@ async function handleViewDetail(exec: Execution) {
   } catch (e) { message.error('加载结果详情失败') } finally { drillLoading.value = false }
 }
 
+// 级联全景报告的步骤节点显示名——真实bug复盘：之前优先用 step_name 当"用例名称"，
+// 但 step_name(TestStep.name) 不可靠：场景编辑器从资产库导入步骤时
+// (ScenarioEditor.vue::handleConfirmAssetImport)直接把 asset.name(接口名称)拿来
+// 当步骤名，没手动改过名字的步骤 step_name 跟接口名称是同一个字符串——优先用它会拼出
+// "1.1.3 密码登录（1.1.3 密码登录）"这种重复。真正的"用例名称"是 ApiAsset.case_name
+// (区分同一接口下不同用例，见 api_asset.py 的字段说明)，后端 GET .../steps 现在顺带
+// outer join 出了 asset_case_name/asset_name，优先取它；取不到才退回 step_name。
+// 最后跟 asset_name 相同就不重复拼——覆盖了"step_name 本来就等于接口名称"这种情况
+function stepDisplayName(st: any): string {
+  const caseName = st.asset_case_name || st.step_name || '未命名'
+  if (!st.asset_name || st.asset_name === caseName) return caseName
+  return `${caseName}（${st.asset_name}）`
+}
+
 async function load_tree_nodes(record: any, silent = false) {
   if (!record || record.loading) return
   if (!silent && (!record.children || record.children.length === 0) && !record.is_leaf) {
@@ -393,7 +419,7 @@ async function load_tree_nodes(record: any, silent = false) {
       })
       if (record.is_single_api && its.length === 1) {
         const sD = await executionDrillApi.getSteps(drillExecution.value!.id, its[0].id)
-        const ss = (sD as unknown as any[] || []).map((st, i, a) => ({ ...st, key: `st_${st.id}`, name: st.step_name||'未命名', _type: 'step', level: 1, iteration_id: its[0].id, _parent_scenario_id: record.scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
+        const ss = (sD as unknown as any[] || []).map((st, i, a) => ({ ...st, key: `st_${st.id}`, name: stepDisplayName(st), _type: 'step', level: 1, iteration_id: its[0].id, _parent_scenario_id: record.scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
         if (ss.length === 1) { 
           record.step_data = ss[0]; record.is_step_proxy = true; 
           record.children = [];
@@ -403,7 +429,7 @@ async function load_tree_nodes(record: any, silent = false) {
       } else { record.children = its }
     } else if (record._type === 'iteration') {
       const d = await executionDrillApi.getSteps(drillExecution.value!.id, record.id)
-      record.children = (d as unknown as any[] || []).map((s, i, a) => ({ ...s, key: `st_${s.id}`, name: s.step_name||'未命名', _type: 'step', level: 2, iteration_id: record.id, _parent_scenario_id: record._parent_scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
+      record.children = (d as unknown as any[] || []).map((s, i, a) => ({ ...s, key: `st_${s.id}`, name: stepDisplayName(s), _type: 'step', level: 2, iteration_id: record.id, _parent_scenario_id: record._parent_scenario_id, isLast: i === a.length - 1, ancestorsLast: [...(record.ancestorsLast || []), i === a.length - 1] }))
     }
   } catch (e) {
     console.error('Failed to load tree nodes', e)
@@ -423,6 +449,14 @@ const toggleRow = (record: any, event?: Event) => {
 }
 
 const getStepNode = (r: any) => r.is_step_proxy ? (r.step_data || r) : r
+
+// UI 自动化步骤(step_type=ui_action)的截图路径是相对路径(如 {ui_task_id}/after.png)，
+// <img> 标签发不出 Authorization 请求头，同 uiComparisonApi 的图片接口一样在 URL 上带 token
+function uiArtifactUrl(relativePath: string): string {
+  const token = localStorage.getItem('token')
+  const base = `/api/v1/ui-automation/artifacts/${relativePath}`
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+}
 
 const itDataStr = (r: any) => {
   const d = r.data_row || r.iteration_data || r.data
@@ -471,6 +505,7 @@ async function fetchMainData(silent = false) {
     const d: any = await executionDrillApi.list({
       skip: (currentPage.value - 1) * pageSize.value,
       limit: pageSize.value,
+      category: 'api',
     })
     executions.value = d?.items || []
     executionsTotal.value = d?.total || 0
@@ -589,6 +624,15 @@ const getStepTypeInfo = (stepType?: string) => {
             <span v-if="record.trigger_source === 'scheduled' && record.scheduled_task_id" style="color: #8c8c8c; margin-left: 4px; font-size: 12px;">
               ({{ record.scheduled_task_id.substring(0, 8) }})
             </span>
+            <a-tooltip v-if="record.ai_report_status === 'completed'" title="已生成 AI 审查报告">
+              <RobotOutlined style="margin-left: 6px; color: #722ed1" />
+            </a-tooltip>
+            <a-tooltip v-else-if="record.ai_report_status === 'generating' || record.ai_report_status === 'pending'" title="AI 审查报告生成中">
+              <LoadingOutlined style="margin-left: 6px; color: #1890ff" />
+            </a-tooltip>
+            <a-tooltip v-else-if="record.ai_report_status === 'failed'" title="AI 审查报告生成失败">
+              <RobotOutlined style="margin-left: 6px; color: #ff4d4f" />
+            </a-tooltip>
           </template>
           <template v-if="column.key === 'type'"><a-tag :color="record.plan_id ? 'blue' : 'green'">{{ record.plan_id ? '计划' : '场景' }}</a-tag></template>
           <template v-if="column.key === 'environment'">
@@ -737,14 +781,31 @@ const getStepTypeInfo = (stepType?: string) => {
                   <!-- multipart文件上传型步骤:回显这次实际上传的文件名(不含二进制内容) -->
                   <div v-if="getStepNode(record).request_data?.body_files?.length" style="margin-bottom: 8px; font-size: 12px; color: #8c8c8c">
                     上传文件:
-                    <a-tag v-for="f in getStepNode(record).request_data.body_files" :key="f.field_name" size="small">
+                    <a-tag v-for="f in getStepNode(record).request_data?.body_files || []" :key="f.field_name" size="small">
                       {{ f.field_name }}={{ f.filename }}
                     </a-tag>
                   </div>
 
-                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getStepNode(record).error_message ? 'err' : (getStepNode(record).response_data ? 'res' : 'asrt')">
+                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getStepNode(record).error_message ? 'err' : (getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path ? 'shot' : (getStepNode(record).response_data ? 'res' : 'asrt'))">
                     <a-tab-pane key="err" tab="控制台异常" v-if="getStepNode(record).error_message">
                       <div class="error-detail-box">{{ getStepNode(record).error_message }}</div>
+                    </a-tab-pane>
+                    <a-tab-pane
+                      key="shot"
+                      tab="步骤截图"
+                      v-if="getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path"
+                    >
+                      <img
+                        :src="uiArtifactUrl(getStepNode(record).response_data?.screenshot_path || '')"
+                        alt="UI 自动化步骤截图"
+                        style="max-width: 100%; border-radius: 4px; border: 1px solid #333"
+                      />
+                      <div
+                        v-if="getStepNode(record).response_data?.design_comparison"
+                        style="margin-top: 8px; font-size: 12px; color: #8c8c8c"
+                      >
+                        设计稿比对结果：{{ getStepNode(record).response_data?.design_comparison?.overall_verdict || '-' }}
+                      </div>
                     </a-tab-pane>
                     <a-tab-pane key="res" tab="接口快照" v-if="getStepNode(record).response_data">
                       <pre class="json-code-box">{{ JSON.stringify(getStepNode(record).response_data, null, 2) }}</pre>

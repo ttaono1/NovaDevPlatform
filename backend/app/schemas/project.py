@@ -58,6 +58,15 @@ class ProjectUpdate(BaseSchema):
 
 class ProjectRead(ProjectBase, IDMixin, TimestampMixin):
     """项目读取"""
+    # webtmux 影子同步的项目 code 是从 webtmux 原样同步过来的（见
+    # app/services/webtmux_sync.py），可能包含 ProjectBase.code 那个
+    # pattern=^[a-zA-Z][a-zA-Z0-9_-]*$ 校验不允许的字符——真实事故复盘：webtmux 项目
+    # code 里带点号（notes-v2.2）、中文（AI-美育），数据已经正确落库，但 FastAPI 用
+    # ProjectRead（从 ProjectBase 继承来的这条本来是给"本地新建项目"输入校验用的
+    # 规则）序列化响应时重新校验了一遍，直接 ResponseValidationError 500——把
+    # list_projects 这个所有人共用的接口打挂了，包括完全没碰 widget-token 的独立
+    # 部署 JWT 用户。输出不应该因为已落库数据不满足输入校验规则就报错，这里放宽。
+    code: str = Field(..., description="项目编码")
     status: ProjectStatus | None = None
     owner_id: UUID | None = None  # 改为可空，支持无认证模式
     tenant_id: UUID | None = None

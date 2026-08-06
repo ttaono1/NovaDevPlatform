@@ -53,7 +53,25 @@ class SchedulerService:
             id='system_notification_cleanup',
             replace_existing=True
         )
-        
+
+        # 注册系统内部定时任务：UI 自动化任务队列孤儿消息回收 (每 5 分钟一次)
+        self.scheduler.add_job(
+            self._sweep_ui_automation_orphans,
+            trigger='cron',
+            minute='*/5',
+            id='system_ui_automation_orphan_sweep',
+            replace_existing=True
+        )
+
+        # 注册系统内部定时任务：清理超过保留期的 UI 自动化截图 (每天凌晨 4 点)
+        self.scheduler.add_job(
+            self._cleanup_ui_artifacts,
+            trigger='cron',
+            hour=4, minute=0,
+            id='system_ui_artifacts_cleanup',
+            replace_existing=True
+        )
+
         self._is_initialized = True
         logger.info("✅ Scheduler Service started and tasks loaded.")
 
@@ -243,6 +261,26 @@ class SchedulerService:
                     logger.info(f"🗑️ Cleaned up {count} old in-app notifications")
         except Exception as e:
             logger.error(f"❌ Notification cleanup failed: {e}")
+
+    async def _sweep_ui_automation_orphans(self):
+        """系统定时任务：回收 UI 自动化任务队列里长时间未 ACK 的孤儿消息"""
+        try:
+            from app.modules.ui_automation.queue import sweep_orphans
+            cleaned = await sweep_orphans()
+            if cleaned:
+                logger.warning(f"🧹 UI automation orphan sweep: cleaned {cleaned} stale message(s)")
+        except Exception as e:
+            logger.error(f"❌ UI automation orphan sweep failed: {e}")
+
+    async def _cleanup_ui_artifacts(self):
+        """系统定时任务：清理超过保留期（默认 30 天）的 UI 自动化截图目录"""
+        try:
+            from app.modules.ui_automation.artifacts import cleanup_ui_artifacts
+            removed = await cleanup_ui_artifacts(retention_days=30)
+            if removed:
+                logger.info(f"🗑️ UI artifacts cleanup: removed {removed} expired execution folder(s)")
+        except Exception as e:
+            logger.error(f"❌ UI artifacts cleanup failed: {e}")
 
 
 # 全局单例

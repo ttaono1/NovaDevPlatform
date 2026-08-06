@@ -3,7 +3,7 @@
 提供计划项的编排能力
 -->
 <script setup lang="ts">
-import { ref, onMounted, computed, watch } from 'vue'
+import { ref, reactive, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import { 
@@ -41,11 +41,30 @@ const modalColumns = computed(() => {
     ]
   } else {
     return [
-      { title: '名称', dataIndex: 'name', key: 'name' },
+      { title: '接口名称', dataIndex: 'name', key: 'name' },
+      // 同一个接口名称下常有多条 case_name 不同的资产记录(区分不同用例)，
+      // 光显示接口名称容易分不清是哪一条，加上用例名称一起显示
+      { title: '用例名称', dataIndex: 'case_name', key: 'case_name', ellipsis: true },
       { title: '协议', dataIndex: 'protocol_type', key: 'protocol_type', width: 120 }
     ]
   }
 })
+
+// 真实bug复盘(跟 ApiProjectManager.vue/ScenarioEditor.vue 资产表格同样的坑)：
+// :pagination 之前直接传字面量对象 { pageSize: 5 }，每次父组件重新渲染(比如勾选行
+// 触发 row-selection 的 onChange)都会生成一个全新对象，把用户刚选好的"每页条数"
+// 冲掉，表现为"选了没反应"。改成绑定这个稳定的响应式对象，配合 @change 写回即可保留选择
+const selectableListPagination = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50'],
+  showTotal: (total: number) => `共 ${total} 条`,
+})
+function handleSelectableListTableChange(pag: { current?: number; pageSize?: number }) {
+  if (pag.current) selectableListPagination.current = pag.current
+  if (pag.pageSize) selectableListPagination.pageSize = pag.pageSize
+}
 
 const getProtocolColor = (proto?: string) => {
   const p = (proto || 'http').toLowerCase()
@@ -297,7 +316,9 @@ const executePlan = async () => {
             row-key="id"
             size="small"
             :row-selection="{ selectedRowKeys: selectedRowKeys, onChange: (keys: any) => selectedRowKeys = keys }"
-            :pagination="{ pageSize: 5 }"
+            :pagination="selectableListPagination"
+            @change="handleSelectableListTableChange"
+            :scroll="{ y: 360 }"
         >
             <template #bodyCell="{ column, record }">
                 <template v-if="column.key === 'protocol_type'">

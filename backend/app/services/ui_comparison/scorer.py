@@ -7,6 +7,10 @@ from typing import Literal, Optional
 
 Verdict = Literal["passed", "warning", "failed"]
 
+# P2-B: 文本节点色差额外容错倍数——OCR/CV 采样文字颜色容易连带采到文字边缘的抗锯齿
+# 混合像素，比纯色块取色噪音更大
+_TEXT_COLOR_AA_MULTIPLIER = 1.5
+
 DEFAULT_PROFILES: dict[str, dict] = {
     "loose": {
         "position": {"warn": 4, "fail": 12},
@@ -17,6 +21,10 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "spacing": {"warn": 4, "fail": 12},
         "overall_similarity": {"warn": 90, "fail": 80},
         "visual_tolerance_multiplier": 2.5,
+        # P2-B: 超过这个边长（设计单位）算"大元素"（卡片/背景容器），位置尺寸容差改按
+        # 自身尺寸百分比算，而不是套用小图标那套绝对数值阈值
+        "large_element_min_side": 120,
+        "large_element_tolerance_pct": 0.10,
         # 未匹配设计节点占比超过此值时，追加一个整体 failed 测试点（宽松模式容忍度高）
         "unmatched_fail_ratio": 0.5,
         # 失败测试点占比不超过此值时，整体判定从 failed 降为 warning（宽松模式）
@@ -35,6 +43,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "spacing": {"warn": 2, "fail": 6},
         "overall_similarity": {"warn": 95, "fail": 90},
         "visual_tolerance_multiplier": 2.0,
+        "large_element_min_side": 100,
+        "large_element_tolerance_pct": 0.08,
         # 标准模式：未匹配超过 35% 才算整体失败
         "unmatched_fail_ratio": 0.35,
         # 标准模式：失败点占比不超过 30% 时整体降为 warning
@@ -51,6 +61,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "spacing": {"warn": 1, "fail": 3},
         "overall_similarity": {"warn": 99, "fail": 96},
         "visual_tolerance_multiplier": 1.5,
+        "large_element_min_side": 80,
+        "large_element_tolerance_pct": 0.06,
         # 严格模式：未匹配超过 20% 就算整体失败
         "unmatched_fail_ratio": 0.2,
         # 严格模式：失败点占比不超过 15% 时整体降为 warning
@@ -82,17 +94,40 @@ def _numeric_verdict(diff: float, warn: float, fail: float, rules: Optional[dict
     return "failed"
 
 
-def score_position(expected_xy: tuple[float, float], actual_xy: tuple[float, float], rules: dict, is_visual: bool = False) -> tuple[float, Verdict]:
+def _dynamic_tolerance(warn: float, fail: float, max_side: Optional[float], rules: dict) -> tuple[float, float]:
+    """
+    P2-B: 大元素（卡片/背景容器）位置尺寸容差按自身尺寸百分比放宽，小图标保持绝对数值
+    容差不变。只取更宽松的那个（max），保证小元素完全不受影响——百分比换算出来的值
+    在元素小于 large_element_min_side 时天然小于绝对阈值，取 max 后不生效。
+    """
+    if not max_side:
+        return warn, fail
+    min_side = rules.get("large_element_min_side")
+    pct = rules.get("large_element_tolerance_pct")
+    if not min_side or not pct or max_side < min_side:
+        return warn, fail
+    return max(warn, max_side * pct), max(fail, max_side * pct * 3)
+
+
+def score_position(
+    expected_xy: tuple[float, float], actual_xy: tuple[float, float], rules: dict, is_visual: bool = False,
+    expected_wh: Optional[tuple[float, float]] = None,
+) -> tuple[float, Verdict]:
     """
     expected_xy/actual_xy 传入包围盒中心点坐标(而不是左上角)。用中心点比对能有效降低
     OCR/CV识别出的包围盒跟Figma精确包围盒之间"包围盒本身大小不同但视觉位置其实一致"
     这类误差的干扰——左上角坐标对包围盒的padding/尺寸差异更敏感，中心点更稳健。
+
+    expected_wh: P2-B 动态容差用，传入设计侧宽高以判断是否是"大元素"，不传则维持原有
+    固定阈值行为。
     """
     ex, ey = expected_xy
     ax, ay = actual_xy
     diff = ((ex - ax) ** 2 + (ey - ay) ** 2) ** 0.5
     r = rules.get("position", DEFAULT_PROFILES["standard"]["position"])
-    return diff, _numeric_verdict(diff, r["warn"], r["fail"], rules, is_visual)
+    max_side = max(expected_wh) if expected_wh else None
+    warn, fail = _dynamic_tolerance(r["warn"], r["fail"], max_side, rules)
+    return diff, _numeric_verdict(diff, warn, fail, rules, is_visual)
 
 
 def score_size(expected_wh: tuple[float, float], actual_wh: tuple[float, float], rules: dict, is_visual: bool = False) -> tuple[float, Verdict]:
@@ -100,7 +135,8 @@ def score_size(expected_wh: tuple[float, float], actual_wh: tuple[float, float],
     aw, ah = actual_wh
     diff = max(abs(ew - aw), abs(eh - ah))
     r = rules.get("size", DEFAULT_PROFILES["standard"]["size"])
-    return diff, _numeric_verdict(diff, r["warn"], r["fail"], rules, is_visual)
+    warn, fail = _dynamic_tolerance(r["warn"], r["fail"], max(ew, eh), rules)
+    return diff, _numeric_verdict(diff, warn, fail, rules, is_visual)
 
 
 def score_font_size(expected_pt: float, actual_pt: float, rules: dict, is_visual: bool = False) -> tuple[float, Verdict]:
@@ -132,8 +168,15 @@ def is_dynamic_content(text: str) -> bool:
     return any(p.match(text) for p in _DYNAMIC_PATTERNS)
 
 
-def score_color(expected_rgb: tuple[int, int, int], actual_rgb: tuple[int, int, int], rules: dict, is_visual: bool = False) -> tuple[float, Verdict]:
-    """CIEDE2000 色差;colormath 装不上/算失败时退化成简单 RGB 欧式距离,不让整个比对因为这一项挂掉"""
+def score_color(
+    expected_rgb: tuple[int, int, int], actual_rgb: tuple[int, int, int], rules: dict, is_visual: bool = False,
+    is_text: bool = False,
+) -> tuple[float, Verdict]:
+    """CIEDE2000 色差;colormath 装不上/算失败时退化成简单 RGB 欧式距离,不让整个比对因为这一项挂掉
+
+    is_text: P2-B 文本节点色差额外容错——OCR/CV 采样文字颜色时容易连带采到文字边缘的
+    抗锯齿混合像素(文字色跟背景色的过渡带)，比纯色块的取色噪音更大，需要单独放宽。
+    """
     try:
         from colormath.color_objects import sRGBColor, LabColor
         from colormath.color_conversions import convert_color
@@ -151,20 +194,37 @@ def score_color(expected_rgb: tuple[int, int, int], actual_rgb: tuple[int, int, 
     # 因此，我们在原有倍数基础上，为视觉模式的色差再放宽 1.8 倍
     if is_visual:
         warn, fail = warn * 1.8, fail * 1.8
+    # P2-B: 文本节点再叠加一次抗锯齿容错倍数
+    if is_text:
+        warn, fail = warn * _TEXT_COLOR_AA_MULTIPLIER, fail * _TEXT_COLOR_AA_MULTIPLIER
     return diff, _numeric_verdict(diff, warn, fail, rules, is_visual)
+
+
+def _normalize_whitespace(text: str) -> str:
+    """连续空白折成一个空格 + 首尾去空白，处理"多识别/少识别一两个空格"这类噪音。"""
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
 def score_text(expected_text: str, actual_text: str, rules: dict) -> tuple[float, Verdict]:
     """字符串相似度(编辑距离归一化),100=完全一致"""
-    expected_text = (expected_text or "").strip()
-    actual_text = (actual_text or "").strip()
-    if expected_text == actual_text:
+    expected_norm = _normalize_whitespace(expected_text)
+    actual_norm = _normalize_whitespace(actual_text)
+    if expected_norm == actual_norm:
         return 100.0, "passed"
 
-    similarity = _string_similarity(expected_text, actual_text) * 100
-    
+    similarity = _string_similarity(expected_norm, actual_norm) * 100
+    # 实测发现 OCR 有时不是"空格数量识别有偏差"，而是整段词间空格全部漏识别(比如手机号
+    # "135 7028 2083" 识别成 "13570282083")——折叠空格救不了这种情况，因为两边压根没有
+    # 空格可折叠对齐。这里额外算一次"两边都去掉全部空格"的相似度，取更高的那个——只在
+    # 差异真的只是空格有无时才会显著拉高分数，如果是真的文案不一样，去掉空格后依然对
+    # 不上，不会把真问题误判掉。
+    stripped_similarity = _string_similarity(
+        expected_norm.replace(" ", ""), actual_norm.replace(" ", ""),
+    ) * 100
+    similarity = max(similarity, stripped_similarity)
+
     # P3: 如果属于动态内容（如时间、百分比、日期），文案差异只判为 warning 级别而非 failed
-    if is_dynamic_content(expected_text):
+    if is_dynamic_content(expected_norm):
         return similarity, "warning"
 
     warn_threshold = rules.get("text", DEFAULT_PROFILES["standard"]["text"]).get("warn", 90)
@@ -227,6 +287,29 @@ def compute_ssim(image_path_a: str, image_path_b: str, region_a: Optional[dict] 
     return round(max(0.0, min(1.0, score)) * 100, 2)
 
 
+def _letterbox_resize(img, size: tuple[int, int] = (64, 64)):
+    """
+    按原图宽高比缩放后居中贴到 size 画布上，不拉伸变形；空白处用图像自身的平均色填充
+    （而不是纯黑/纯白，纯色边框在窄高比裁剪块上占比不小，会引入一圈两边都不属于内容
+    本身的"假一致"或"假差异"，用各自的平均色至少让填充色贴近该裁剪块本身的背景基调）。
+    """
+    import cv2
+    import numpy as np
+
+    h, w = img.shape[:2]
+    if h == 0 or w == 0:
+        return np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    target_w, target_h = size
+    scale = min(target_w / w, target_h / h)
+    new_w, new_h = max(1, round(w * scale)), max(1, round(h * scale))
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+    pad_color = img.reshape(-1, img.shape[-1]).mean(axis=0)
+    canvas = np.full((target_h, target_w, img.shape[-1]), pad_color, dtype=np.uint8)
+    y0, x0 = (target_h - new_h) // 2, (target_w - new_w) // 2
+    canvas[y0:y0 + new_h, x0:x0 + new_w] = resized
+    return canvas
+
+
 def score_visual_content(design_crop, actual_crop, rules: dict) -> tuple[float, Verdict]:
     """
     视觉模式下，对匹配上的非文字节点做局部像素级相似度比对（SSIM），弥补 position/size/
@@ -237,6 +320,12 @@ def score_visual_content(design_crop, actual_crop, rules: dict) -> tuple[float, 
     不同——那边处理的是整张图/大范围裁剪，边长<7px 直接判0是合理的兜底；这里的输入本来就是
     图标级别的小裁剪块，不能照搬那套早退逻辑（否则绝大多数图标会被跳过），统一 resize 到
     固定尺寸后再比较。
+
+    修复：之前直接 cv2.resize 到 64x64，不管原始宽高比强行拉伸——如果设计侧和实际侧裁剪框
+    的宽高比不一样（比如尺寸判定本身有偏差，一个是9:1的窄条，另一个是4:1），拉伸量不同，
+    两张图里同一个图形会被拉成不同形状，SSIM 天然对不齐，即使内容其实是对的也会被拉低。
+    改成 _letterbox_resize：各自按自己的宽高比缩放、居中贴到 64x64 画布，不拉伸变形，
+    只有内容本身的差异会体现在 SSIM 分数里，不再被"形状被拉伸成不一样"这种几何噪音污染。
     """
     import cv2
     from skimage.metrics import structural_similarity as ssim
@@ -245,8 +334,8 @@ def score_visual_content(design_crop, actual_crop, rules: dict) -> tuple[float, 
         return 100.0, "failed"
 
     size = (64, 64)
-    a = cv2.resize(design_crop, size, interpolation=cv2.INTER_CUBIC)
-    b = cv2.resize(actual_crop, size, interpolation=cv2.INTER_CUBIC)
+    a = _letterbox_resize(design_crop, size)
+    b = _letterbox_resize(actual_crop, size)
     gray_a = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
     gray_b = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
     score, _ = ssim(gray_a, gray_b, full=True)

@@ -133,6 +133,18 @@
             <a-select v-model:value="selectedProfileId" style="width: 200px" placeholder="选择容差规则模板">
               <a-select-option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
             </a-select>
+            <a-tooltip :title="aiModels.length === 0 ? '未配置可用的AI视觉模型，请先在系统设置里添加一个模型' : ''">
+              <a-checkbox v-model:checked="autoAiRecheckEnabled" :disabled="aiModels.length === 0">完成后自动AI复核</a-checkbox>
+            </a-tooltip>
+            <!-- 默认模型不一定支持多模态(传图片)，这里必须让用户自己显式选，不能瞎猜一个兜底 -->
+            <a-select
+              v-if="autoAiRecheckEnabled"
+              v-model:value="aiAnalyzeModelId"
+              style="width: 180px"
+              placeholder="选择支持视觉的AI模型"
+            >
+              <a-select-option v-for="m in aiModels" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
+            </a-select>
             <a-button type="primary" :loading="running" :disabled="!canRun" @click="startCompare">开始比对</a-button>
           </a-space>
         </a-card>
@@ -189,7 +201,7 @@
                         <template #prefix><info-circle-outlined style="color: rgba(255,255,255,0.45)" /></template>
                         <a-select-option v-for="p in aiComparisonPrompts" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
                       </a-select>
-                      <a-button type="primary" @click="startAiAnalyze">
+                      <a-button type="primary" @click="startAiAnalyze()">
                         <template #icon><play-circle-outlined /></template>发起 AI 复核
                       </a-button>
                     </a-space>
@@ -219,7 +231,7 @@
                         <template #prefix><info-circle-outlined style="color: rgba(255,255,255,0.45)" /></template>
                         <a-select-option v-for="p in aiComparisonPrompts" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
                       </a-select>
-                      <a-button type="primary" size="small" @click="startAiAnalyze">
+                      <a-button type="primary" size="small" @click="startAiAnalyze()">
                         <template #icon><reload-outlined /></template>重新发起
                       </a-button>
                     </a-space>
@@ -247,7 +259,7 @@
                       <a-select v-model:value="aiAnalyzeModelId" placeholder="换个模型" size="small" style="width: 200px" allow-clear>
                         <a-select-option v-for="m in aiModels" :key="m.id" :value="m.id">{{ m.name }}（{{ m.provider }}）</a-select-option>
                       </a-select>
-                      <a-button size="small" type="link" @click="startAiAnalyze">
+                      <a-button size="small" type="link" @click="startAiAnalyze()">
                         <template #icon><reload-outlined /></template>重新复核
                       </a-button>
                     </a-space>
@@ -605,6 +617,7 @@ const points = ref<any[]>([])
 const resultViewMode = ref('overlay')
 const sliderPos = ref(50)
 const compareName = ref('')
+const autoAiRecheckEnabled = ref(false)
 
 const pointPagination = ref({
   current: 1,
@@ -631,7 +644,13 @@ const defaultCompareName = computed(() => {
 
 const overlayImageUrl = computed(() => execution.value ? comparisonExecutionApi.overlayImageUrl(execution.value.id) + `&t=${Date.now()}` : '')
 
+// 每次开始新比对/切换到历史记录都自增，poll 循环用它判断"我是不是已经过期了"——
+// 防止旧截图重跑一次比对后、上一轮的轮询(比对本身的轮询或AI复核的轮询)还没退出，
+// 新一轮的结果被旧轮询迟到的响应覆盖回去，页面显示的又是上一张截图的旧数据。
+let resultGeneration = 0
+
 async function startCompare() {
+  const myGeneration = ++resultGeneration
   running.value = true
   execution.value = null
   points.value = []
@@ -646,7 +665,7 @@ async function startCompare() {
       name: compareName.value.trim() || defaultCompareName.value,
       file: screenshotSource.value === 'upload' ? screenshotFile.value : undefined,
     })
-    await pollExecution(res.execution_id)
+    await pollExecution(res.execution_id, myGeneration)
   } catch (e: any) {
     message.error('发起比对失败: ' + (e?.response?.data?.detail || e.message))
   } finally {
@@ -654,15 +673,29 @@ async function startCompare() {
   }
 }
 
-async function pollExecution(id: string) {
+async function pollExecution(id: string, generation: number) {
   polling.value = true
   try {
     for (let i = 0; i < 60; i++) {
+      if (generation !== resultGeneration) return // 已经有更新的比对/历史记录切进来了，这轮轮询作废
       const res: any = await comparisonExecutionApi.get(id)
+      if (generation !== resultGeneration) return // 请求这段时间里又有新比对开始了，丢弃这次响应
       execution.value = res
       if (!['pending', 'running'].includes(res.status)) {
         points.value = (await comparisonExecutionApi.points(id)) as any
+        if (generation !== resultGeneration) return
         pointPagination.value.current = 1
+        // 勾选了"完成后自动AI复核"且这次结果里还有模糊(warning/failed)的点，自动发起
+        // 一次 ROI 裁剪版复核；全通过就不用叫大模型。手动"发起AI复核"按钮完全不受影响，
+        // 还是整图模式，两条路径互不覆盖。
+        const unresolvedCount = (res.summary?.warning || 0) + (res.summary?.failed || 0)
+        if (autoAiRecheckEnabled.value && unresolvedCount > 0) {
+          if (!aiAnalyzeModelId.value) {
+            message.warning('还没选择AI视觉模型，跳过本次自动复核。请在"完成后自动AI复核"旁边的下拉框里选一个模型')
+          } else {
+            await startAiAnalyze(true, generation)
+          }
+        }
         break
       }
       await new Promise(r => setTimeout(r, 2000))
@@ -678,20 +711,23 @@ const aiComparisonPrompts = ref<any[]>([])
 const aiAnalyzeModelId = ref<string>()
 const aiAnalyzePromptId = ref<string>()
 
-async function startAiAnalyze() {
+async function startAiAnalyze(roiCrop = false, generation: number = resultGeneration) {
   if (!execution.value) return
+  const targetId = execution.value.id
   try {
-    await comparisonExecutionApi.aiAnalyze(execution.value.id, aiAnalyzeModelId.value, aiAnalyzePromptId.value)
-    message.success('已发起 AI 复核，稍后自动刷新结果')
-    await pollAiAnalysis(execution.value.id)
+    await comparisonExecutionApi.aiAnalyze(targetId, aiAnalyzeModelId.value, aiAnalyzePromptId.value, roiCrop)
+    message.success(roiCrop ? '已自动发起 AI 复核（局部裁剪版），稍后自动刷新结果' : '已发起 AI 复核，稍后自动刷新结果')
+    await pollAiAnalysis(targetId, generation)
   } catch (e: any) {
     message.error('发起失败: ' + (e?.response?.data?.detail || e.message))
   }
 }
 
-async function pollAiAnalysis(id: string) {
+async function pollAiAnalysis(id: string, generation: number = resultGeneration) {
   for (let i = 0; i < 60; i++) {
+    if (generation !== resultGeneration) return
     const res: any = await comparisonExecutionApi.get(id)
+    if (generation !== resultGeneration) return
     execution.value = res
     if (!['running'].includes(res.ai_analysis_status)) {
       points.value = (await comparisonExecutionApi.points(id)) as any
@@ -714,6 +750,7 @@ async function applyAiCorrection() {
 }
 
 async function viewHistoryExecution(record: any) {
+  resultGeneration++ // 让还在跑的旧轮询(如果有)失效，避免它稍后把这条历史记录覆盖回去
   activeTab.value = 'compare'
   execution.value = record
   selectedFrameId.value = record.design_frame_id
@@ -947,8 +984,17 @@ onMounted(async () => {
   document.addEventListener('paste', handlePaste)
 
   aiModels.value = (await settingsApi.listAiModels()) as any
+  // 只信任 is_default_ui_automation 这个专门标记——不退化到"生成默认模型"或"随便选第一个"，
+  // 因为普通默认模型不一定支持多模态(传图片)，AI 视觉复核这个场景瞎选一个不支持视觉的模型
+  // 比直接报错更隐蔽（模型收到图片但看不懂，可能瞎编一个"复核结果"）。没有这个标记时
+  // aiAnalyzeModelId 保持不选，用户必须自己在下拉框里显式选一个支持视觉的模型。
+  const defaultModel = aiModels.value.find((m: any) => m.is_default_ui_automation)
+  if (defaultModel) aiAnalyzeModelId.value = defaultModel.id
+
   const allPrompts = (await settingsApi.listPrompts()) as any[]
   aiComparisonPrompts.value = allPrompts.filter(p => p.type === 'ui_comparison_analysis')
+  const defaultPrompt = aiComparisonPrompts.value.find((p: any) => p.is_default) ?? aiComparisonPrompts.value[0]
+  if (defaultPrompt) aiAnalyzePromptId.value = defaultPrompt.id
 })
 onUnmounted(() => {
   document.removeEventListener('paste', handlePaste)

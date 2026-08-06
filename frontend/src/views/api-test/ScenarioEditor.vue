@@ -9,7 +9,7 @@
 -->
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import draggable from 'vuedraggable'
 import dayjs from 'dayjs'
@@ -231,6 +231,14 @@ const filteredAssets = computed(() => {
   })
 })
 
+// "选择资产库"下拉框的展示文案——同一个接口名称下常有多条 case_name 不同的资产记录
+// (区分不同用例)，光显示接口名称在下拉列表里会出现一堆看起来一样的选项分不清。
+// 这个值同时也是 a-select-option 的 label，收起下拉框后选中项摘要显示的就是这个，
+// 顺带也会被搜索框(filter-option 比对的是 option.label)用来匹配，用例名称也能搜到
+function assetDisplayLabel(a: any): string {
+  return a.case_name ? `${a.case_name}（${a.name}）` : a.name
+}
+
 // 场景设置
 const settingsDrawerVisible = ref(false)
 const settingsSaving = ref(false)
@@ -325,8 +333,13 @@ async function loadScenario() {
   }
 }
 
-async function loadSteps() {
-  loadingSteps.value = true
+async function loadSteps(preserveScroll = false) {
+  const mainEl = (document.querySelector('.ant-layout-content') || document.documentElement || document.body) as HTMLElement
+  const savedTop = preserveScroll && mainEl ? (mainEl.scrollTop || window.scrollY || 0) : 0
+
+  if (!preserveScroll) {
+    loadingSteps.value = true
+  }
   try {
     const data: any = await stepApi.list(scenarioId.value)
     steps.value = data || []
@@ -334,6 +347,12 @@ async function loadSteps() {
     message.error('加载步骤失败')
   } finally {
     loadingSteps.value = false
+    if (preserveScroll && mainEl) {
+      nextTick(() => {
+        if (mainEl.scrollTop !== undefined) mainEl.scrollTop = savedTop
+        window.scrollTo(0, savedTop)
+      })
+    }
   }
 }
 
@@ -462,9 +481,26 @@ const assetImportLoading = ref(false)
 
 const assetColumns = [
   { title: '接口名称', dataIndex: 'name', key: 'name' },
+  { title: '用例名称', dataIndex: 'case_name', key: 'case_name', ellipsis: true },
   { title: '请求方式', key: 'method', width: 90 },
   { title: '路径', key: 'url', ellipsis: true },
 ]
+
+// 真实bug复盘(跟 ApiProjectManager.vue 资产表格同样的坑)::pagination 之前直接传
+// 字面量对象 { pageSize: 10 },每次父组件重新渲染(比如勾选行触发 row-selection 的
+// onChange)都会生成一个全新对象，把用户刚选好的"每页条数"冲掉，表现为"选了没反应"。
+// 改成绑定这个稳定的响应式对象，配合 @change 写回即可保留选择
+const assetImportPagination = reactive({
+  current: 1,
+  pageSize: 10,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50', '100'],
+  showTotal: (total: number) => `共 ${total} 条`,
+})
+function handleAssetImportTableChange(pag: { current?: number; pageSize?: number }) {
+  if (pag.current) assetImportPagination.current = pag.current
+  if (pag.pageSize) assetImportPagination.pageSize = pag.pageSize
+}
 
 function handleOpenAssetImport() {
   assetImportVisible.value = true
@@ -729,7 +765,14 @@ function handleEditStep(step: any) {
       : [{ key: 'file' }],
     pre_script: step.pre_script || cfg.pre_script || '',
     post_script: step.post_script || cfg.post_script || '',
-    extractors: (step.extractors || []).map((e: any) => ({ ...e, type: e.type || 'jsonpath' })),
+    extractors: (step.extractors || []).map((e: any) => ({
+      ...e,
+      name: e.name || '',
+      path: e.path || e.expression || '',
+      expression: e.expression || e.path || '',
+      source: e.source || 'body',
+      type: e.type || e.extractor_type || 'jsonpath',
+    })),
     assertions: (step.assertions || []).map((a: any) => normalizeAssertionToForm(a)),
     verify_ssl: cfg.verify_ssl !== false,
     is_stream: cfg.is_stream || false,
@@ -825,8 +868,9 @@ function handleAssetSelected(assetId: string) {
   stepForm.value.extractors = (cfg.extractors || asset.extractors || []).map((e: any) => ({
     name: e.name || '',
     path: e.path || e.expression || '',
+    expression: e.expression || e.path || '',
     source: e.source || 'body',
-    type: e.type || 'jsonpath',
+    type: e.type || e.extractor_type || 'jsonpath',
   }))
   stepForm.value.is_run_once = false
 }
@@ -959,10 +1003,12 @@ async function handleSaveStep() {
     enabled: true,
     step_config: stepConfigPayload,
     extractors: stepForm.value.extractors.map((e: any) => ({
-      name: e.name,
-      path: e.path,
-      source: e.source,
-      extractor_type: e.type || e.extractor_type || 'jsonpath'
+      name: e.name || '',
+      path: e.path || e.expression || '',
+      expression: e.path || e.expression || '',
+      source: e.source || 'body',
+      extractor_type: e.type || e.extractor_type || 'jsonpath',
+      type: e.type || e.extractor_type || 'jsonpath',
     })),
     assertions: stepForm.value.assertions.filter(a => a.enabled && a.field).map((a: any) => normalizeAssertionToPayload(a)),
     pre_script: stepForm.value.pre_script || undefined,
@@ -979,7 +1025,7 @@ async function handleSaveStep() {
       message.success('步骤已更新')
     }
     stepModalVisible.value = false
-    loadSteps()
+    loadSteps(true)
   } catch (e: any) {
     message.error(e.response?.data?.detail || '操作失败')
   }
@@ -994,7 +1040,7 @@ function handleDeleteStep(step: any) {
       try {
         await stepApi.delete(step.id)
         message.success('删除成功')
-        loadSteps()
+        loadSteps(true)
       } catch { message.error('删除失败') }
     },
   })
@@ -1189,14 +1235,14 @@ const methodColors: Record<string, string> = {
             @change="handleAssetSelected"
             allow-clear
           >
-            <a-select-option v-for="a in filteredAssets" :key="a.id" :value="a.id" :label="a.name">
+            <a-select-option v-for="a in filteredAssets" :key="a.id" :value="a.id" :label="assetDisplayLabel(a)">
               <a-tag v-if="a.protocol_type === 'mqtt'" color="cyan" style="font-size:10px;padding:0 4px">
                 MQTT
               </a-tag>
               <a-tag v-else :color="methodColors[a.config?.method] || '#8c8c8c'" style="font-size:10px;padding:0 4px">
                 {{ a.config?.method || 'HTTP' }}
               </a-tag>
-              {{ a.name }}
+              {{ assetDisplayLabel(a) }}
             </a-select-option>
           </a-select>
         </a-form-item>
@@ -1774,7 +1820,9 @@ const methodColors: Record<string, string> = {
         :row-key="(record: any) => record.id"
         :loading="assetsLoading"
         size="small"
-        :pagination="{ pageSize: 10 }"
+        :pagination="assetImportPagination"
+        @change="handleAssetImportTableChange"
+        :scroll="{ y: 360 }"
         :row-selection="{
           selectedRowKeys: assetImportSelectedRowKeys,
           onChange: (keys: string[]) => assetImportSelectedRowKeys = keys,

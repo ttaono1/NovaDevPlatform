@@ -15,6 +15,12 @@
           <p class="subtitle">SSE 流式压测 / 离线 ASR 压测，均支持 E2EE 端到端加解密</p>
         </div>
       </div>
+      <div class="header-actions">
+        <a-button type="primary" ghost @click="specModalOpen = true">
+          <template #icon><SettingOutlined /></template>
+          接口配置 (JSON)
+        </a-button>
+      </div>
     </div>
 
     <a-tabs v-model:activeKey="activeKey">
@@ -28,17 +34,21 @@
         <HistoryPanel />
       </a-tab-pane>
     </a-tabs>
+
+    <SpecConfigModal v-model:open="specModalOpen" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ThunderboltOutlined } from '@ant-design/icons-vue'
+import { ThunderboltOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import SseStressPanel from './SseStressPanel.vue'
 import AsrStressPanel from './AsrStressPanel.vue'
 import HistoryPanel from './HistoryPanel.vue'
+import SpecConfigModal from './SpecConfigModal.vue'
 
 const activeKey = ref('sse')
+const specModalOpen = ref(false)
 </script>
 
 <style scoped>
@@ -58,6 +68,9 @@ const activeKey = ref('sse')
 .page-header {
   flex-shrink: 0;
   margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 .header-title {
   display: flex;
@@ -70,10 +83,11 @@ const activeKey = ref('sse')
 }
 .header-title h2 {
   margin: 0;
+  color: rgba(255, 255, 255, 0.9);
 }
 .subtitle {
   margin: 0;
-  color: rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.65);
   font-size: 13px;
 }
 

@@ -189,6 +189,16 @@ class Project(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="是否已通过评审",
     )
 
+    # webtmux 侧项目 ID，接口测试搬进 ai-work-testing 后的"影子同步"匹配键（见
+    # app/services/webtmux_sync.py）。本地原生项目（不是从 webtmux 同步来的）此列为空。
+    webtmux_project_id: Mapped[str | None] = mapped_column(
+        String(64),
+        unique=True,
+        nullable=True,
+        index=True,
+        comment="webtmux 侧项目 ID，影子同步匹配键；本地原生项目此列为空",
+    )
+
     # ============== 多租户隔离 ==============
     
     # ============== 关联关系 ==============

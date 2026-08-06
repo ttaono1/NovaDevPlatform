@@ -1,0 +1,32 @@
+{
+  "name": "ui-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-TestOps UI 自动化多端测试 Worker：消费后端派发的 ui_action 任务，用 Midscene.js 驱动 Playwright(Web)/adb(Android)/WebDriverAgent(iOS) 执行，结果回调后端。",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "install-browser": "playwright install chromium",
+    "setup": "node scripts/setup.mjs"
+  },
+  "dependencies": {
+    "@midscene/web": "latest",
+    "@playwright/test": "^1.62.0",
+    "dotenv": "^16.4.5",
+    "ioredis": "^5.4.1",
+    "playwright": "^1.47.0"
+  },
+  "optionalDependencies": {
+    "@midscene/android": "^1.10.8",
+    "@midscene/ios": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.5.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}

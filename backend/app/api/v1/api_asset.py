@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -287,12 +287,30 @@ async def delete_asset(
     return {"message": "Asset deleted successfully"}
 
 
+async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -> list[uuid.UUID]:
+    """获取指定模块及其所有下级子孙模块的 ID 列表"""
+    module_ids = [root_module_id]
+    current_parents = [root_module_id]
+    
+    while current_parents:
+        stmt = select(ApiModule.id).where(ApiModule.parent_id.in_(current_parents), ApiModule.deleted_at.is_(None))
+        result = await db.execute(stmt)
+        children = result.scalars().all()
+        if not children:
+            break
+        module_ids.extend(children)
+        current_parents = children
+        
+    return module_ids
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
     module_id: str | None = Query(None, description="所属模块 ID, 支持 'none' 或 UUID"),
     keyword: str | None = Query(None, description="搜索关键词"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
+    case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -301,28 +319,28 @@ async def list_assets(
     """
     query = select(ApiAsset)
     
-    if project_id == "all":
-        # Do not filter by project_id, show everything
+    if project_id == "all" or project_id is None:
+        # 不限制 project_id
         pass
-    elif project_id is None or project_id == "none":
-        # Show global assets (project_id IS NULL)
+    elif project_id == "none":
+        # 仅展示全局/无项目资产 (project_id IS NULL)
         query = query.where(ApiAsset.project_id.is_(None))
     else:
-        # Try to parse as UUID and filter by specific project
+        # 尝试解析为 UUID 并按具体项目过滤
         try:
             project_uuid = uuid.UUID(project_id)
             query = query.where(ApiAsset.project_id == project_uuid)
         except ValueError:
-            # Invalid UUID string, treat as no filter
-            query = query.where(ApiAsset.project_id.is_(None))
+            pass
         
     if module_id == 'none':
-        # Filter for uncategorized assets (module_id IS NULL)
+        # 过滤未归类资产 (module_id IS NULL)
         query = query.where(ApiAsset.module_id.is_(None))
     elif module_id:
         try:
             mod_uuid = uuid.UUID(module_id)
-            query = query.where(ApiAsset.module_id == mod_uuid)
+            all_mod_ids = await _get_all_sub_module_ids(db, mod_uuid)
+            query = query.where(ApiAsset.module_id.in_(all_mod_ids))
         except ValueError:
             pass
         
@@ -332,9 +350,33 @@ async def list_assets(
     if tags:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         if tag_list:
-            query = query.where(ApiAsset.tags.op("@>")(tag_list))
+            if "__none__" in tag_list or "none" in tag_list:
+                real_tags = [t for t in tag_list if t not in ("__none__", "none")]
+                no_tags_cond = or_(
+                    ApiAsset.tags.is_(None),
+                    func.jsonb_array_length(ApiAsset.tags) == 0
+                )
+                if real_tags:
+                    query = query.where(
+                        or_(
+                            no_tags_cond,
+                            ApiAsset.tags.op("@>")(real_tags)
+                        )
+                    )
+                else:
+                    query = query.where(no_tags_cond)
+            else:
+                query = query.where(ApiAsset.tags.op("@>")(tag_list))
 
-    query = query.order_by(ApiAsset.created_at.desc())
+    if case_type:
+        query = query.where(ApiAsset.case_type == case_type)
+
+    # 正序(先创建的排前面)——之前是 desc,AI 生成的接口是按生成顺序逐条 adopt 成资产的
+    # (见 ai_api_generate.py::adopt_generated_case),先生成的 created_at 更早，desc 一排
+    # 序就变成"最后生成的排最前面"，导入到场景/计划时顺序跟生成/审阅时看到的顺序倒过来，
+    # 不好对应着选。这个接口是"接口资产"主列表和场景/计划导入资产弹窗共用的同一个查询，
+    # 改成 asc 两边一起生效
+    query = query.order_by(ApiAsset.created_at.asc())
     
     result = await db.execute(query)
     assets = result.scalars().all()
@@ -454,7 +496,20 @@ async def sync_asset_to_steps(
         # 7. 同步提取器
         if opts.sync_extractors:
             if "extractors" in new_config:
-                step.extractors = new_config["extractors"]
+                exts = []
+                for e in (new_config.get("extractors") or []):
+                    if isinstance(e, dict):
+                        expr = e.get("expression") or e.get("path") or ""
+                        exts.append({
+                            "name": e.get("name", ""),
+                            "path": expr,
+                            "expression": expr,
+                            "source": e.get("source", "body"),
+                            "type": e.get("type") or e.get("extractor_type") or "jsonpath",
+                            "extractor_type": e.get("type") or e.get("extractor_type") or "jsonpath",
+                            "enabled": e.get("enabled", True),
+                        })
+                step.extractors = exts
                 
         db.add(step)
         updated_count += 1

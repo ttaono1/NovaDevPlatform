@@ -15,6 +15,7 @@ from app.models.user import User
 from app.models.test_scenario import TestScenario
 from app.models.test_step import TestStep
 from app.schemas.test_scenario import TestScenarioCreate, TestScenarioRead, TestScenarioUpdate
+from app.core.executor.runners import get_runner, ExecutionContext, StepStatus
 
 router = APIRouter()
 
@@ -123,6 +124,45 @@ async def create_scenario(
     return scenario
 
 
+@router.post("/{scenario_id}/copy", response_model=TestScenarioRead, status_code=201)
+async def copy_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """复制测试场景（连同全部步骤一起复制为一个新场景）"""
+    result = await db.execute(
+        select(TestScenario)
+        .options(selectinload(TestScenario.steps))
+        .where(TestScenario.id == scenario_id)
+    )
+    source = result.scalar_one_or_none()
+    if not source:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+
+    # 主键/时间戳/软删除状态/创建人不能照抄，其余列（含 tenant_id）原样复制
+    scenario_exclude = {"id", "created_at", "updated_at", "created_by_id", "updated_by_id", "is_deleted", "deleted_at"}
+    scenario_fields = {c.name for c in TestScenario.__table__.columns if c.name not in scenario_exclude}
+    new_scenario = TestScenario(**{f: getattr(source, f) for f in scenario_fields})
+    new_scenario.name = f"{source.name} (副本)"
+    new_scenario.created_by_id = current_user.id
+    new_scenario.updated_by_id = current_user.id
+    db.add(new_scenario)
+    await db.flush()
+
+    step_exclude = {"id", "created_at", "updated_at", "scenario_id", "is_deleted", "deleted_at"}
+    step_fields = {c.name for c in TestStep.__table__.columns if c.name not in step_exclude}
+    for step in source.steps:
+        new_step = TestStep(**{f: getattr(step, f) for f in step_fields}, scenario_id=new_scenario.id)
+        db.add(new_step)
+    if source.steps:
+        await db.flush()
+
+    await db.refresh(new_scenario, ["steps", "created_by", "updated_by"])
+    asset_ids = [step.asset_id for step in new_scenario.steps]
+    return _attach_stats(new_scenario, asset_ids)
+
+
 @router.put("/{scenario_id}", response_model=TestScenarioRead)
 async def update_scenario(
     scenario_id: UUID,
@@ -172,3 +212,76 @@ async def delete_scenario(
     await db.delete(scenario)
     await db.flush()
     return {"message": "删除成功"}
+
+
+@router.post("/{scenario_id}/steps/{step_id}/execute")
+async def execute_single_step(
+    scenario_id: UUID,
+    step_id: UUID,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """单步调试执行指定的步骤"""
+    from app.core.executor.runners import get_runner, StepStatus
+    from app.core.executor.context import ExecutionContext
+
+    scenario_res = await db.execute(select(TestScenario).where(TestScenario.id == scenario_id))
+    scenario = scenario_res.scalar_one_or_none()
+    if not scenario:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+
+    step_res = await db.execute(select(TestStep).where(TestStep.id == step_id, TestStep.scenario_id == scenario_id))
+    step = step_res.scalar_one_or_none()
+    if not step:
+        raise HTTPException(status_code=404, detail="测试步骤不存在")
+
+    runner = get_runner(step.step_type)
+    device_req = scenario.device_requirement or {}
+    if not isinstance(device_req, dict):
+        device_req = {}
+    if not device_req.get("debug_visible"):
+        device_req = {**device_req, "debug_visible": True}
+        scenario.device_requirement = device_req
+        await db.commit()
+
+    context = ExecutionContext(scenario_id=str(scenario_id))
+
+    try:
+        result = await runner.execute(step_config=step.step_config or {}, context=context)
+        resp_data = result.response_data or {}
+        return {
+            "success": result.status == StepStatus.PASSED,
+            "status": result.status.value,
+            "logs": resp_data.get("logs", []),
+            "error_message": result.error_message,
+            "response_data": resp_data,
+            "elapsed_ms": getattr(result, "duration_ms", 0),
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "status": "error",
+            "logs": [],
+            "error_message": str(e),
+            "response_data": None,
+            "elapsed_ms": 0,
+        }
+
+
+@router.post("/{scenario_id}/save-storage-state")
+async def save_scenario_storage_state(
+    scenario_id: UUID,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """把当前场景在 Worker 开启的浏览器的 Cookies 与 LocalStorage 存为 storage_state.json"""
+    runner = get_runner("ui_action")
+    context = ExecutionContext(scenario_id=str(scenario_id))
+    try:
+        result = await runner.execute(
+            step_config={"action_hint": "save_storage_state", "instruction": "保存当前登录态"},
+            context=context,
+        )
+        return {"success": True, "message": "已保存当前登录凭证 (Cookie/Token)"}
+    except Exception as e:
+        return {"success": False, "message": str(e)}

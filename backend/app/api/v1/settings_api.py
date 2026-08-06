@@ -385,6 +385,38 @@ async def get_ai_model(model_id: str) -> dict | None:
             }
     return None
 
+async def get_default_ai_model() -> dict | None:
+    """
+    查 is_default_ui_automation 标记的默认AI模型，不需要调用方先知道具体的 model_id——
+    跟 get_default_prompt_by_type 是同一个模式，修复此前 model_id 没传时直接
+    OpenAILLM() 裸实例化(没有api_key，构造Authorization header 时变成非法的
+    "Bearer " 直接崩)的问题。
+
+    刻意不做"随便挑一个模型兜底"——is_default_generate/普通默认模型不一定支持多模态
+    (传图片)，AI 视觉复核这个场景传了图但模型看不懂图，比直接报错更隐蔽、更难排查。
+    只信任 is_default_ui_automation 这个专门为"UI自动化/视觉类任务"准备的标记（管理员
+    手动打的，隐含了"这个模型能处理图片"这层判断），没有就返回 None，交给调用方提示
+    用户去界面上显式选一个模型，而不是替用户瞎猜。
+    """
+    from sqlalchemy import select
+    from app.core.database import async_session_factory
+    async with async_session_factory() as db:
+        stmt = select(AIModelConfig).where(AIModelConfig.is_default_ui_automation == True)  # noqa: E712
+        item = (await db.execute(stmt)).scalars().first()
+        if item:
+            return {
+                "id": str(item.id),
+                "name": item.name,
+                "provider": item.provider,
+                "model": item.model,
+                "api_key": item.api_key,
+                "base_url": item.base_url,
+                "temperature": item.temperature,
+                "max_tokens": item.max_tokens,
+            }
+    return None
+
+
 async def get_prompt(prompt_id: str) -> dict | None:
     from app.core.database import async_session_factory
     async with async_session_factory() as db:

@@ -99,6 +99,12 @@ api_v1_router.include_router(ui_element_api.router, prefix="/ui-elements", tags=
 from app.api.v1 import ui_comparison
 api_v1_router.include_router(ui_comparison.router, prefix="/ui-comparison", tags=["UI Comparison"])
 
+# UI 自动化多端测试: Agent 注册/心跳/列表 + ui-worker(Midscene Worker)执行结果回调
+# 路由实现放在 app/modules/ui_automation/（按领域组织的模块，见该包 __init__.py 说明），
+# 这里只是全局注册点，不属于任何模块
+from app.modules.ui_automation import api as ui_automation
+api_v1_router.include_router(ui_automation.router, prefix="/ui-automation", tags=["UI Automation"])
+
 # 配置中心
 api_v1_router.include_router(sys_admin.router, prefix="/sys", tags=["System Admin"])
 api_v1_router.include_router(settings_api.router, prefix="/settings_api", tags=["Settings"])

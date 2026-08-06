@@ -151,26 +151,54 @@ class AssertionStepConfig(BaseSchema):
 
 class UIActionStepConfig(BaseSchema):
     """
-    UI 操作步骤配置
-    
-    支持: CLICK, TYPE, HOVER, SCROLL, WAIT, SCREENSHOT, NAVIGATE, ASSERT_VISIBLE
+    UI 自动化操作步骤配置（Midscene.js 视觉驱动，见
+    需求文档/UI自动化多端测试_实施方案.md 第 4/12 节）
+
+    跟旧版（selector/element_id 传统定位方式，配套的 hybrid_engine.py 执行引擎
+    已判定废弃并删除）不是同一套结构：核心是自然语言 instruction，action_hint
+    只是给 AI 的动作类型提示，不是精确的选择器操作。
+
+    支持: navigate, tap, input, scroll, swipe, wait, assert, assert_visual_precision, upload, auto
+
+    upload 是真实 bug 修复后新增的类型：Midscene 官方 FAQ 明确说了"没法访问 Chrome 的
+    原生元素，比如文件上传弹窗"——纯视觉方案天生碰不到操作系统级的原生文件选择弹窗，
+    这不是我们代码没写对，是这类工具的通用限制。upload 走 Playwright 底层的
+    filechooser 事件拦截（见 ui-worker/src/executor.ts），不依赖 AI 视觉点开原生弹窗，
+    只用 AI 视觉定位"点哪个按钮触发上传"这一步。value 必须是 **Worker 所在机器**能读到
+    的本地文件绝对路径，不是发起测试请求的浏览器/客户端机器（如果 Worker 跟你不在同一台
+    机器，要先把文件放到 Worker 能访问的路径）。目前只支持 Web 平台。
+
+    auto 是"复合动作"：tap/input 为了省 token 特意走 Midscene 的"即时动作"接口
+    （aiTap/aiInput，跳过任务规划直接定位单个元素，见 ui-worker/README.md 关于
+    Instant Action 的说明），一步只做一个精确动作。auto 反过来走 Midscene 真正的
+    aiAction() 规划接口——instruction 可以描述一段包含多个子动作的目标（比如"向下
+    滚动找到并点击提交按钮"），AI 自己拆解成多步执行，包括自动滚动查找当前不在
+    视野内的元素，不需要手动把每一步都拆成单独的 tap/scroll 步骤。代价是比
+    tap/input 多一次模型调用（规划），token 消耗更高，能不用 auto 就不用。
     """
     type: Literal["ui_action"] = "ui_action"
-    action: Literal[
-        "click", "type", "hover", "scroll", "wait", "screenshot", "navigate", "assert_visible"
-    ] = Field(..., description="UI 操作类型")
-    selector: str | None = Field(None, description="元素选择器（传统方式）")
-    value: str | None = Field(None, description="输入值/参数")
-    url: str | None = Field(None, description="导航 URL")
-    timeout: int = Field(default=10, ge=1, le=120, description="操作超时（秒）")
-    
+    instruction: str = Field(..., min_length=1, description="自然语言操作/断言指令")
+    action_hint: Literal[
+        "navigate", "tap", "input", "scroll", "swipe", "wait", "assert", "assert_visual_precision", "upload", "auto"
+    ] = Field(..., description="动作类型提示，辅助 AI 定位/减少歧义，不是精确选择器")
+    value: str | None = Field(
+        None,
+        description="输入值/URL/等待秒数/本地文件路径（action_hint=upload 时），支持 {{变量}} 插值"
+    )
+    design_frame_id: str | None = Field(
+        None, description="action_hint=assert_visual_precision 时必填，绑定的设计稿画板 ID"
+    )
+    comparison_profile_id: str | None = Field(None, description="确定性比对用的容差规则，不填则用默认规则")
+    model_id: str | None = Field(None, description="指定使用的 AI 模型配置，不填则用默认 UI 自动化模型")
+
     @model_validator(mode="after")
     def validate_ui_action(self) -> "UIActionStepConfig":
-        # 如果没有 selector，假设会通过 element_id 关联
-        if self.action == "navigate" and not self.url:
-            raise ValueError("navigate 操作必须指定 url")
-        if self.action == "type" and self.value is None:
-            raise ValueError("type 操作必须指定 value")
+        if self.action_hint == "navigate" and not self.value:
+            raise ValueError("navigate 操作必须在 value 里指定 URL")
+        if self.action_hint == "assert_visual_precision" and not self.design_frame_id:
+            raise ValueError("assert_visual_precision 必须指定 design_frame_id")
+        if self.action_hint == "upload" and not self.value:
+            raise ValueError("upload 操作必须在 value 里指定 Worker 机器上的本地文件绝对路径")
         return self
 
 

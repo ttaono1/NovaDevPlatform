@@ -16,7 +16,6 @@ from app.schemas.ui_test import UITestTaskCreate
 from app.core.database import async_session_factory
 from app.services.ai.generator import OpenAILLM, GeminiLLM, MockLLM
 from app.core.ui_executor.agent import UIAgent
-from app.core.ui_executor.engine import UIExecutorEngine
 
 class UITestService:
     async def create_task(self, db: AsyncSession, *, task_in: UITestTaskCreate, user_id: uuid.UUID, tenant_id: uuid.UUID) -> UITestTask:
