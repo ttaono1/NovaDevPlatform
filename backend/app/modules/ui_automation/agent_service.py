@@ -258,18 +258,22 @@ class AgentRegistry:
         agent_type: AgentType | None = None,
         sticky_key: str | None = None,
         required_capability: str | None = None,
+        require_display: bool = False,
     ) -> AgentInfo | None:
         """
         查找合适的 Agent
 
         **调度规则**：
         1. Sticky 优先：如果有 sticky_key 且之前分配过 Agent，优先复用（但要求这个
-           Agent 仍然满足 required_capability，不然二期上线前建的旧 sticky 记录可能
-           指向一个平台不对的 Agent，硬复用就把移动端任务发去了 Web Worker）
+           Agent 仍然满足 required_capability/require_display，不然二期上线前建的旧
+           sticky 记录可能指向一个平台不对/没有显示环境的 Agent，硬复用就把移动端任务
+           发去了 Web Worker，或者把调试模式任务发去了没有 GUI 的机器）
         2. 协议匹配：根据 step_type 筛选支持该协议的 Agent
         3. 类型匹配：根据 agent_type 筛选
         3.5 能力匹配：根据 required_capability 筛选（platform=android/ios 时用，
             web 场景不强制——兼容还没声明 capabilities 的旧 Web Agent）
+        3.6 显示环境匹配：require_display=True 时要求 Agent.capabilities 包含
+            "has_display"（调试模式用，见 ui-worker/src/displayDetect.ts）
         4. 最小负载：选择负载最低的 Agent
 
         Args:
@@ -279,6 +283,8 @@ class AgentRegistry:
             required_capability: 要求 Agent.capabilities 里必须包含的能力标签
                 （如 "android"/"ios"，见 app/modules/ui_automation/agent_service.py
                 AgentInfo.capabilities 的用法约定）
+            require_display: 要求 Agent.capabilities 包含 "has_display"（调试模式/
+                打开调试页面这类需要有头浏览器的场景要传 True）
 
         Returns:
             匹配的 Agent，无匹配返回 None
@@ -290,7 +296,7 @@ class AgentRegistry:
                 agent = await self.get_agent(sticky_agent_id)
                 if agent and agent.is_available and (
                     not required_capability or required_capability in agent.capabilities
-                ):
+                ) and (not require_display or "has_display" in agent.capabilities):
                     return agent
 
         # 2. 筛选候选 Agent
@@ -304,6 +310,9 @@ class AgentRegistry:
 
         if required_capability:
             candidates = [a for a in candidates if required_capability in a.capabilities]
+
+        if require_display:
+            candidates = [a for a in candidates if "has_display" in a.capabilities]
 
         if not candidates:
             return None
@@ -503,6 +512,7 @@ class AgentService:
         step_type: str,
         scenario_id: str | None = None,
         platform: str | None = None,
+        require_display: bool = False,
     ) -> AgentInfo | None:
         """
         为步骤查找合适的 Agent
@@ -512,6 +522,10 @@ class AgentService:
         "web" 的旧 Worker（二期上线前注册的 Web Agent），避免升级当天调度不到。
         platform 是 android/ios 时必须严格过滤，不然移动端步骤会被错误路由给
         Web-only 的 Worker（Web Worker 没装 @midscene/android/ios，跑起来就是错误）。
+
+        require_display: 调试模式（debug_visible）用——要求 Agent 声明了
+        "has_display" 能力（ui-worker 自动探测上报，见 displayDetect.ts），
+        避免有头浏览器任务被发去没有图形环境的机器导致 Worker 端崩溃。
         """
         # 确定 Agent 类型
         agent_type = self._infer_agent_type(step_type)
@@ -528,6 +542,7 @@ class AgentService:
             agent_type=agent_type,
             sticky_key=sticky_key,
             required_capability=required_capability,
+            require_display=require_display,
         )
 
     def _infer_agent_type(self, step_type: str) -> AgentType:

@@ -21,7 +21,7 @@ import {
   CheckCircleOutlined, CloseCircleOutlined, ClockCircleOutlined, LoadingOutlined,
   SettingOutlined, InfoCircleOutlined, CopyOutlined,
 } from '@ant-design/icons-vue'
-import { uiScenarioApi, settingsApi, uiModelFamilyRuleApi, uiDeviceApi } from '@/api'
+import { uiScenarioApi, settingsApi, uiModelFamilyRuleApi, uiDeviceApi, uiAgentApi } from '@/api'
 import { executionDrillApi } from '@/api/apiTestApi'
 import { designFrameApi } from '@/api/uiComparisonApi'
 import { useProjectStore } from '@/stores/project'
@@ -34,7 +34,7 @@ interface Scenario {
   description?: string
   project_id?: string
   platform?: string
-  device_requirement?: { debug_visible?: boolean; auto_grant_permissions?: string[]; device_id?: string } | null
+  device_requirement?: { debug_visible?: boolean; auto_grant_permissions?: string[]; device_id?: string; agent_id?: string } | null
   app_launch_policy?: { reset_mode?: 'no_reset' | 'full_reset'; app_install_url?: string } | null
   created_at: string
   updated_at: string
@@ -92,6 +92,33 @@ const deviceOptionsForSelectedScenario = computed(() => {
       value: d.id,
       disabled: !d.is_enabled,
     }))
+})
+
+// ============ 预选 Agent（Web 场景可以指定用哪台在线 Worker 执行，不指定则按能力
+// 自动分配；勾了调试模式后，没有 has_display 能力的 Agent 会显示为不可选——见
+// backend/app/modules/ui_automation/runner.py::execute() 的 pinned_agent_id 分支，
+// has_display 由 ui-worker 自动探测上报，不需要人工配置）============
+const agents = ref<any[]>([])
+async function loadAgents() {
+  try {
+    agents.value = await uiAgentApi.listOnline()
+  } catch {
+    // 加载失败不影响用例维护主流程，静默即可，下拉框会是空的
+  }
+}
+const agentOptionsForSelectedScenario = computed(() => {
+  const platform = selectedScenario.value?.platform || 'web'
+  if (platform !== 'web') return []
+  const debugVisible = !!selectedScenario.value?.device_requirement?.debug_visible
+  return agents.value.map(a => {
+    const hasDisplay = (a.capabilities || []).includes('has_display')
+    const disabled = debugVisible && !hasDisplay
+    return {
+      label: `${a.name}${disabled ? '（不支持调试模式）' : ''}`,
+      value: a.agent_id,
+      disabled,
+    }
+  })
 })
 
 const selectedScenario = computed(() => scenarios.value.find(s => s.id === selectedScenarioId.value) || null)
@@ -239,6 +266,7 @@ onMounted(async () => {
   if (!projectStore.projects.length) await projectStore.fetchProjects()
   loadDefaultUiModel()
   loadDevices()
+  loadAgents()
   await loadScenarios()
 })
 
@@ -349,7 +377,7 @@ async function handleOpenDebugPage(s: Scenario) {
     if (!s.device_requirement?.debug_visible) {
       await patchSelectedScenario({ device_requirement: { ...s.device_requirement, debug_visible: true } })
     }
-    await uiScenarioApi.openDebugPage(s.id, debugUrl.value.trim())
+    await uiScenarioApi.openDebugPage(s.id, debugUrl.value.trim(), s.device_requirement?.agent_id)
     message.success('调试页面已打开，去 Worker 所在机器上查看浏览器窗口')
   } catch (e: any) {
     message.error('打开调试页面失败: ' + (e?.response?.data?.detail || e?.message || ''))
@@ -380,6 +408,13 @@ function handleDeviceIdChange(deviceId: string | undefined) {
   // （见 backend/app/modules/ui_automation/runner.py::execute() 的 pinned_device_id 分支）
   const current = selectedScenario.value?.device_requirement || {}
   const next = { ...current, device_id: deviceId || undefined }
+  patchSelectedScenario({ device_requirement: Object.values(next).some(v => v) ? next : null })
+}
+function handleAgentIdChange(agentId: string | undefined) {
+  // Web 场景预选一台具体 Agent 后，执行/打开调试页面会严格定向到这台 Agent，不再走
+  // 负载均衡自动分配（见 runner.py::execute() 的 pinned_agent_id 分支）
+  const current = selectedScenario.value?.device_requirement || {}
+  const next = { ...current, agent_id: agentId || undefined }
   patchSelectedScenario({ device_requirement: Object.values(next).some(v => v) ? next : null })
 }
 function handleResetModeChange(val: string) {
@@ -679,6 +714,20 @@ function stepTableSaved() {
               >
                 调试模式
               </a-checkbox>
+              <a-tooltip
+                v-if="(selectedScenario.platform || 'web') === 'web'"
+                title="预选一台在线 Agent 执行/打开调试页面，不选则按能力自动分配；勾了调试模式后，不支持有头浏览器（无显示环境）的 Agent 会置灰"
+              >
+                <a-select
+                  :value="selectedScenario.device_requirement?.agent_id"
+                  :options="agentOptionsForSelectedScenario"
+                  placeholder="自动分配 Agent"
+                  allow-clear
+                  size="small"
+                  style="width: 160px"
+                  @change="handleAgentIdChange"
+                />
+              </a-tooltip>
               <template v-if="(selectedScenario.platform || 'web') === 'web'">
                 <a-input
                   v-model:value="debugUrl"

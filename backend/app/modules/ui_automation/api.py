@@ -194,6 +194,7 @@ class CallbackRequest(BaseModel):
 
 class DebugPageOpenRequest(BaseModel):
     target_url: str = Field(..., min_length=1, description="要导航过去的调试页面 URL")
+    agent_id: Optional[str] = Field(None, description="预选的 Agent ID，留空则自动分配一个支持调试模式（has_display）的在线 Agent")
 
 
 class GenerateStepsRequest(BaseModel):
@@ -336,7 +337,7 @@ async def open_scenario_debug_page(
     见 runner.open_debug_session() 内的详细说明。
     """
     try:
-        response_data = await open_debug_session(scenario_id, data.target_url)
+        response_data = await open_debug_session(scenario_id, data.target_url, agent_id=data.agent_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, "response_data": response_data}
