@@ -303,6 +303,21 @@ async def list_executions(
 
     result = await db.execute(query)
     executions = result.scalars().all()
+
+    # 列表页要显示"这条执行记录是否已经生成过 AI 报告"的标记，批量查一次
+    # ai_reports 表按 execution_id 建 map，不要在下面的循环里挨条查（每页最多 20 条
+    # 还好，但这是列表接口，N+1 是要避免的坏习惯）。
+    ai_report_status_map: dict[str, str] = {}
+    if executions:
+        ai_report_rows = (
+            await db.execute(
+                select(AiReport.execution_id, AiReport.status).where(
+                    AiReport.execution_id.in_([e.id for e in executions])
+                )
+            )
+        ).all()
+        ai_report_status_map = {str(eid): status for eid, status in ai_report_rows}
+
     items = [
         {
             "id": str(e.id),
@@ -327,6 +342,8 @@ async def list_executions(
             "environment_name": e.environment.name if e.environment else None,
             "error_message": e.error_message,
             "scheduled_task_id": str(e.scheduled_task_id) if e.scheduled_task_id else None,
+            # None=从没生成过；pending/generating/completed/failed 见 AiReport.status
+            "ai_report_status": ai_report_status_map.get(str(e.id)),
         }
         for e in executions
     ]

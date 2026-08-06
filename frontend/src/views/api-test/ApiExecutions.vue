@@ -26,6 +26,7 @@ import {
   BarChartOutlined,
   RightOutlined,
   DownOutlined,
+  RobotOutlined,
 } from '@ant-design/icons-vue'
 import { executionDrillApi, aiReportApi } from '@/api/apiTestApi'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
@@ -41,6 +42,9 @@ interface Execution {
   trigger_by?: string; trigger_source?: string;
   environment_name?: string | null; error_message?: string | null;
   scheduled_task_id?: string | null;
+  // null=从没生成过 AI 审查报告；pending/generating/completed/failed 见
+  // AiReport.status（后端 list_executions 现在批量带出来，不用逐条查）
+  ai_report_status?: string | null;
 }
 
 const testModeConfig: Record<string, { color: string; text: string }> = {
@@ -620,6 +624,15 @@ const getStepTypeInfo = (stepType?: string) => {
             <span v-if="record.trigger_source === 'scheduled' && record.scheduled_task_id" style="color: #8c8c8c; margin-left: 4px; font-size: 12px;">
               ({{ record.scheduled_task_id.substring(0, 8) }})
             </span>
+            <a-tooltip v-if="record.ai_report_status === 'completed'" title="已生成 AI 审查报告">
+              <RobotOutlined style="margin-left: 6px; color: #722ed1" />
+            </a-tooltip>
+            <a-tooltip v-else-if="record.ai_report_status === 'generating' || record.ai_report_status === 'pending'" title="AI 审查报告生成中">
+              <LoadingOutlined style="margin-left: 6px; color: #1890ff" />
+            </a-tooltip>
+            <a-tooltip v-else-if="record.ai_report_status === 'failed'" title="AI 审查报告生成失败">
+              <RobotOutlined style="margin-left: 6px; color: #ff4d4f" />
+            </a-tooltip>
           </template>
           <template v-if="column.key === 'type'"><a-tag :color="record.plan_id ? 'blue' : 'green'">{{ record.plan_id ? '计划' : '场景' }}</a-tag></template>
           <template v-if="column.key === 'environment'">
