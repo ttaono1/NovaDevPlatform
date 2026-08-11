@@ -22,14 +22,30 @@ import logging
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user
+from app.core.database import get_async_session
+from app.models.config import AIModelConfig
 from app.models.user import User
 from app.services.ai.generator import TestCaseGenerator
 from app.services.ai.report_generator import _strip_markdown_fence
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+async def _resolve_default_model_id(db: AsyncSession) -> str | None:
+    """未显式指定 model_id 时，取一个已配置的默认模型 id（优先默认评审模型，其次默认生成
+    模型）。TestCaseGenerator._get_llm(None) 只会落到 get_llm_service() 兜底——当
+    llm_provider=MOCK/未配置时那是个 MockLLM，会返回空结论。这里显式解析一个真实模型，
+    与 ai_review._resolve_model 的默认取法一致。都没配则返回 None，仍退回原兜底。"""
+    for col in (AIModelConfig.is_default_review, AIModelConfig.is_default_generate):
+        m = (await db.execute(select(AIModelConfig).where(col == True))).scalars().first()  # noqa: E712
+        if m:
+            return str(m.id)
+    return None
 
 
 # 硬编码兜底提示词：数据库还没导入 type="test_report_summary" 的系统模板时用这个。
@@ -75,10 +91,13 @@ def _parse_summary(raw: str) -> tuple[str, str]:
 @router.post("/summarize", response_model=SummarizeResp)
 async def summarize_test_report(
     req: SummarizeReq,
+    db: AsyncSession = Depends(get_async_session),
     _user: User = Depends(get_current_active_user),
 ) -> SummarizeResp:
+    # model_id 省略时解析一个已配置的默认模型，避免 _get_llm 落到 MockLLM 返回空结论。
+    model_id = req.model_id or await _resolve_default_model_id(db)
     gen = TestCaseGenerator()
-    llm, model_config = await gen._get_llm(req.model_id)
+    llm, model_config = await gen._get_llm(model_id)
     prompt = await gen._get_prompt_by_type_or_default("test_report_summary", _FALLBACK_PROMPT)
 
     final_prompt = prompt.replace(
