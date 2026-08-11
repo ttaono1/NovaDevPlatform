@@ -39,6 +39,7 @@ from app.api.v1 import (
     project_generation_config,
     generation_config_rules,
     public,
+    test_report_ai,
 )
 
 # 创建 v1 版本路由器
@@ -86,6 +87,8 @@ api_v1_router.include_router(
 )
 api_v1_router.include_router(ai_generate.router, prefix="/ai/generate", tags=["AI Generate"])
 api_v1_router.include_router(ai_review.router, prefix="/ai/review", tags=["AI Review"])
+# ai-work-testing 功能测试报告的 AI 结论/风险草稿（服务间直连，X-Internal-Secret 鉴权）
+api_v1_router.include_router(test_report_ai.router, prefix="/test-report", tags=["Test Report AI"])
 
 # AI 快速新建场景(自然语言意图 -> 接口编排方案,见 test_scenarios 模块的场景列表页入口)
 from app.api.v1 import ai_scenario_generate
