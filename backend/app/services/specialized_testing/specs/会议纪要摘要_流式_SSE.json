@@ -1,10 +1,10 @@
 {
   "name": "会议纪要摘要（流式 SSE）",
   "method": "POST",
-  "path": "/api/v1/meeting/summary/stream",
+  "path": "/api/v1/ai/meeting-summary",
   "module": "AI任务",
   "e2ee": true,
-  "summary": "对会议原文进行 AI 摘要生成，以 SSE 流式事件逐步返回结构化结果",
+  "summary": "[ACTIVE] 会议总结统一入口。2026-08-18：旧的 /api/v1/meeting/summary/stream 压测时连续 100% 500（明文/加密请求都一样，排除了参数问题），改打新的统一入口——字段完全兼容（仍只要求 meeting_text，鉴权同样是 Bearer，没有额外必填 header），stream 默认 true 走 SSE，事件结构不变。对会议原文进行 AI 摘要生成，以 SSE 流式事件逐步返回结构化结果",
   "auth_required": true,
   "headers": [
     {
@@ -25,13 +25,13 @@
           "type": "string",
           "description": "会议原文（≥10 字符）。注：2026-07-12 实测服务端字段名为 meeting_text，非早期文档写的 content"
         },
-        "customPrompt": {
+        "custom_prompt": {
           "type": "string",
-          "description": "自定义 system prompt，留空走内置模板"
+          "description": "自定义 system prompt，留空走内置模板。注：2026-08-18 核对新版 openapi.json，字段名是下划线 custom_prompt，不是驼峰 customPrompt（压测代码之前发错过 key，已修）"
         },
         "belongType": {
           "type": "string",
-          "description": "资源类型",
+          "description": "资源类型。注：2026-08-18 新版 openapi.json 的 schema 已不再列出该字段，但接口没有 additionalProperties:false，继续发送无害，按历史兼容字段保留",
           "enum": [
             "note",
             "page",
@@ -40,7 +40,7 @@
         },
         "appBizId": {
           "type": "string",
-          "description": "APP 端资源 id"
+          "description": "APP 端资源 id。注：同上，新文档未列出，按历史兼容字段保留"
         },
         "thinking": {
           "type": "string",
@@ -53,9 +53,7 @@
         }
       },
       "required": [
-        "meeting_text",
-        "belongType",
-        "appBizId"
+        "meeting_text"
       ]
     }
   },
@@ -201,7 +199,7 @@
     "content 字段必须 ≥10 字符",
     "belongType 枚举值：note / page / audio",
     "thinking 枚举值：auto（默认）/ enabled / disabled；不传时服务端默认策略为正文 >30000 字自动开启思考模式",
-    "customPrompt 留空时使用内置模板",
+    "custom_prompt 留空时使用内置模板",
     "SSE 事件流顺序：meta → section（title/keywords/summary 先于 delta）→ delta（abstract 逐字流出）→ section（role_summary/todos 在 delta 之后）→ final → done",
     "收到 section 事件（title/keywords/summary）可提前渲染标题区",
     "收到 delta 事件时，将 data.appendText 追加渲染到 abstract 区域",

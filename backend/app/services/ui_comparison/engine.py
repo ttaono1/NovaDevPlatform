@@ -149,6 +149,10 @@ def run_comparison(
         "overall_fail_ratio_threshold",
         scorer.DEFAULT_PROFILES["standard"]["overall_fail_ratio_threshold"],
     )
+    overall_pass_ratio_threshold = rules.get(
+        "overall_pass_ratio_threshold",
+        scorer.DEFAULT_PROFILES["standard"]["overall_pass_ratio_threshold"],
+    )
 
     # ── 逐对打分 ─────────────────────────────────────────────────────────
     points: list[dict] = []
@@ -323,8 +327,14 @@ def run_comparison(
         })
 
     # ── S2: 整体判定——失败率阈值化，避免少量误差拖垮整个页面 ─────────────
+    # 审计缺口补充：原逻辑只看 failed 占比，一个 passed=0、warning 占绝大多数（比如
+    # 全页几乎没有一处对得上，但大部分差异都还没大到 fail 阈值）的页面，failed 占比
+    # 天然很小，会被误判成"轻微差异"。现在额外要求 passed 占比达到
+    # overall_pass_ratio_threshold 才允许降级为 warning——两个条件必须同时满足，
+    # 真正做到"大部分通过、只有少数失败"才软化，而不是单看失败点这一个维度。
     verdicts = [p["verdict"] for p in points]
     total_pts = len(verdicts)
+    passed_count = sum(1 for v in verdicts if v == "passed")
     failed_count = sum(1 for v in verdicts if v == "failed")
     warning_count = sum(1 for v in verdicts if v == "warning")
 
@@ -334,8 +344,9 @@ def run_comparison(
         overall = "warning" if warning_count > 0 else "passed"
     else:
         fail_ratio = failed_count / total_pts
-        if fail_ratio <= overall_fail_ratio_threshold:
-            # 失败点占比在阈值内，整体从 failed 降为 warning
+        pass_ratio = passed_count / total_pts
+        if fail_ratio <= overall_fail_ratio_threshold and pass_ratio >= overall_pass_ratio_threshold:
+            # 失败点占比在阈值内，且通过点占比也达标，整体从 failed 降为 warning
             overall = "warning"
         else:
             overall = "failed"

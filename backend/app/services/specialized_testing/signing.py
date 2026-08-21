@@ -11,11 +11,12 @@ import hashlib
 import hmac
 import json
 import random
+import shlex
 import string
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 _HERE = Path(__file__).resolve().parent
 _SPECS_DIR = _HERE / "specs"
@@ -69,6 +70,26 @@ def build_headers(app_key: str, secret_key: str, body: Optional[Dict],
     if token:
         headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
     return headers
+
+
+def build_curl_command(method: str, url: str, headers: Dict[str, str],
+                        body: Any = None, *, redact_authorization: bool = True) -> str:
+    """构造可直接复制粘贴执行的 curl 命令，供报错日志里定位复现用。
+
+    multipart 请求（body 含二进制音频）不适合塞进 --data-raw，调用方传 None，
+    curl 命令里只带 headers，日志里另外单独标注多大的音频字节数。
+    """
+    parts = ["curl", "-i", "-X", method.upper(), shlex.quote(url)]
+    for k, v in headers.items():
+        if redact_authorization and k.lower() == "authorization":
+            bearer = str(v).replace("Bearer ", "")
+            v = f"Bearer {bearer[:12]}...(已脱敏)"
+        parts += ["-H", shlex.quote(f"{k}: {v}")]
+    if body is not None:
+        body_str = (json.dumps(body, ensure_ascii=False)
+                    if isinstance(body, (dict, list)) else str(body))
+        parts += ["--data-raw", shlex.quote(body_str)]
+    return " ".join(parts)
 
 
 def load_spec(api_name: str) -> ApiTarget:

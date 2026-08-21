@@ -20,6 +20,7 @@ signing.py，逻辑原样保留。本文件只是 FastAPI 胶水层：
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
@@ -180,15 +181,12 @@ class AsrRunRequest(BaseModel):
     app_key_var: str = Field(..., description="该环境下哪个变量对应签名 app_key")
     secret_key_var: str = Field(..., description="该环境下哪个变量对应签名 secret_key")
     token: str = Field(..., description="被压测目标接口的 Bearer Token；字面量或 {{变量名}} 引用环境变量")
-    mode: str = Field(..., description="file（本地文件 multipart 直传）| url（OSS 断网补偿）")
+    mode: str = Field(..., description="file（本地文件 multipart 直传）| url（JSON audioUrl 提交）")
     audio_url: Optional[str] = None
     audio_format: str = "ogg"
-    session_id: str = "asr-stress-session"
-    audio_offset_ms: int = 0
     chunk_start_ms: int = 0
     chunk_end_ms: int = 30000
-    is_final: bool = False
-    vendor_hint: Optional[str] = None
+    is_final: bool = Field(False, description="是否 FINAL（结束当前 audioId）；false 为 CONTINUE（继续当前录音）")
     concurrency: int = Field(1, ge=1, le=50, description="单档模式：并发数")
     count: int = Field(1, ge=1, le=500, description="单档模式：总请求数")
     concurrency_mode: str = Field("single", description="single（单档）| stepped（阶梯扫容量曲线）")
@@ -345,9 +343,9 @@ async def _asr_ai_advice(stats: Dict, concurrency: int, mode: str, model_id: Opt
 ## 关键指标
 - 接纳成功率（剔除429后被接纳请求的业务成功率）: {stats.get('accepted_success_rate', stats['success_rate'])}%
 - 被限流率(429): {stats.get('rate_limited_rate', 0)}%
-- 静音率: {stats['silent_rate']}%
-- 端到端转写延迟【仅接纳请求，已剔除429】: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s{rj_line}
-- 平均转写字数: {stats['full_text_len']['mean']}
+- Provider 分布: {stats.get('provider_dist', {})}
+- 端到端延迟【仅接纳请求，已剔除429】: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s{rj_line}
+- 平均已处理时长 processedMs: {stats.get('processed_ms', {}).get('mean', 0)}
 - 错误样本: {list(stats.get('error_msgs', {}).keys())[:3]}"""
     try:
         llm = await _resolve_llm(model_id)
@@ -448,6 +446,32 @@ async def _persist_result(run_id: str, *, status: str, total_requests: int,
 
 # ============== SSE 压测 ==============
 
+def _append_full_response_md(report_md: str, fr: Dict) -> str:
+    """单请求（并发=1 请求数=1）时，把完整响应拼进 markdown 报告末尾，方便下载/分享时也能核对。"""
+    lines = [report_md, "", "## 完整响应（单请求调试）", "",
+             f"- HTTP 状态码：`{fr.get('status')}`"]
+    headers = fr.get("headers") or {}
+    if headers:
+        lines.append("- 响应头：")
+        lines.extend(f"  - `{k}`: `{v}`" for k, v in headers.items())
+    if "raw_sse" in fr:  # SSE 流式
+        lines += ["", "### 解析后事件（event → data）", ""]
+        for ev in (fr.get("events") or []):
+            data = ev.get("data")
+            data_str = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2)
+            lines.append(f"- **`{ev.get('event')}`**")
+            lines.append("  ```")
+            lines.append(f"  {data_str}")
+            lines.append("  ```")
+        lines += ["", "### 原始 SSE 流", "", "```", fr.get("raw_sse", ""), "```"]
+    else:  # ASR 单次 JSON
+        lines += ["", "### 响应体（解密后）", "", "```json"]
+        payload = fr.get("payload")
+        lines.append(json.dumps(payload, ensure_ascii=False, indent=2) if payload is not None else "（无 payload）")
+        lines += ["```", "", "### 原始响应文本", "", "```", fr.get("raw", ""), "```"]
+    return "\n".join(lines)
+
+
 def _make_sse_runner(base: SseStressRunner, concurrency: int, count: int) -> SseStressRunner:
     """按新的并发/请求数复制一份 Runner 参数（阶梯模式每档都要一个新实例）。"""
     return SseStressRunner(
@@ -527,11 +551,16 @@ async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRun
 
     status = "success" if stats["failed"] == 0 else "failed"
     t = stats["ttfb_ms"]
+    summary = {"stats": stats, "ai_advice": ai_advice, "report_md": report_md}
+    full_response = results[0].full_response if (runner.capture_full and results) else None
+    if full_response:
+        summary["full_response"] = full_response
+        summary["report_md"] = _append_full_response_md(report_md, full_response)
     await _persist_result(
         run_id, status=status, total_requests=stats["total"],
         success_rate=stats["accepted_success_rate"], rate_limited_count=stats["rate_limited"],
         p50_ms=t["p50"], p95_ms=t["p95"], p99_ms=t["p99"],
-        report_summary={"stats": stats, "ai_advice": ai_advice, "report_md": report_md},
+        report_summary=summary,
     )
 
 
@@ -591,11 +620,10 @@ async def run_sse_stress(
 def _make_asr_runner(base: AsrStressRunner, concurrency: int, count: int) -> AsrStressRunner:
     return AsrStressRunner(
         target=base.target, base_url=base.base_url, app_key=base.app_key,
-        secret_key=base.secret_key, token=base.token, mode=base.mode, unified=base.unified,
+        secret_key=base.secret_key, token=base.token, mode=base.mode,
         audio_url=base.audio_url, audio_bytes=base.audio_bytes, audio_format=base.audio_format,
-        session_id=base.session_id, audio_offset_ms=base.audio_offset_ms,
         chunk_start_ms=base.chunk_start_ms, chunk_end_ms=base.chunk_end_ms,
-        is_final=base.is_final, vendor_hint=base.vendor_hint,
+        is_final=base.is_final,
         concurrency=concurrency, count=count, duration=base.duration, timeout=base.timeout,
         progress_state=base.progress_state, stop_event=base.stop_event,
         e2ee=base.e2ee, cert_pem=base.cert_pem,
@@ -668,11 +696,16 @@ async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRun
 
     status = "success" if stats["failed"] == 0 else "failed"
     lat = stats["latency_ms"]
+    summary = {"stats": stats, "ai_advice": ai_advice, "report_md": report_md}
+    full_response = results[0].full_response if (runner.capture_full and results) else None
+    if full_response:
+        summary["full_response"] = full_response
+        summary["report_md"] = _append_full_response_md(report_md, full_response)
     await _persist_result(
         run_id, status=status, total_requests=stats["total"],
         success_rate=stats["accepted_success_rate"], rate_limited_count=stats["rate_limited"],
         p50_ms=lat["p50"], p95_ms=lat["p95"], p99_ms=lat["p99"],
-        report_summary={"stats": stats, "ai_advice": ai_advice, "report_md": report_md},
+        report_summary=summary,
     )
 
 
@@ -720,12 +753,9 @@ async def run_asr_stress(
     mode: str = Form(...),
     audio_url: Optional[str] = Form(None),
     audio_format: str = Form("ogg"),
-    session_id: str = Form("asr-stress-session"),
-    audio_offset_ms: int = Form(0),
     chunk_start_ms: int = Form(0),
     chunk_end_ms: int = Form(30000),
     is_final: bool = Form(False),
-    vendor_hint: Optional[str] = Form(None),
     concurrency: int = Form(1),
     count: int = Form(1),
     concurrency_mode: str = Form("single"),
@@ -739,7 +769,7 @@ async def run_asr_stress(
     ai_advice: bool = Form(True),
     ai_model_id: Optional[str] = Form(None),
     ai_prompt_id: Optional[str] = Form(None),
-    upload_oss: bool = Form(False, description="mode=file 时，是否先传 OSS 拿 URL 再走断网 fun-asr 链路"),
+    upload_oss: bool = Form(False, description="mode=file 时，是否先传 OSS 拿 URL 再走 audioUrl 链路"),
     audio_file: Optional[UploadFile] = File(None),
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_session),
@@ -748,9 +778,9 @@ async def run_asr_stress(
     req = AsrRunRequest(
         environment_id=environment_id, base_url_var=base_url_var, app_key_var=app_key_var,
         secret_key_var=secret_key_var, token=token, mode=mode, audio_url=audio_url,
-        audio_format=audio_format, session_id=session_id, audio_offset_ms=audio_offset_ms,
+        audio_format=audio_format,
         chunk_start_ms=chunk_start_ms, chunk_end_ms=chunk_end_ms, is_final=is_final,
-        vendor_hint=vendor_hint, concurrency=concurrency, count=count,
+        concurrency=concurrency, count=count,
         concurrency_mode=concurrency_mode, concurrency_steps=concurrency_steps, waves=waves,
         duration=duration, timeout=timeout, e2ee=e2ee, cert_variable_key=cert_variable_key,
         cert_id=cert_id, ai_advice=ai_advice, ai_model_id=ai_model_id, ai_prompt_id=ai_prompt_id,
@@ -776,13 +806,12 @@ async def run_asr_stress(
         if not audio_bytes:
             raise HTTPException(400, "音频文件为空")
 
-    # api_name：fun-asr 走 audioUrl 断网补偿契约，其余（本地文件 / 未上传OSS的URL）走统一 ASR
-    api_name = "FunASR" if (req.mode == "url" or upload_oss) else "统一ASR"
+    # agent-os 已把联网直传 / OSS audioUrl 两条链路合并进同一个 Provider 中立入口，
+    # 不再需要按 mode 选不同 spec —— 只有一个目标了。
     try:
-        target = load_spec(api_name)
+        target = load_spec("统一ASR")
     except ValueError as e:
         raise HTTPException(500, str(e))
-    unified = not target.path.rstrip("/").endswith("/fun-asr")
 
     cert_pem = None
     if req.e2ee:
@@ -821,11 +850,10 @@ async def run_asr_stress(
     runner = AsrStressRunner(
         target=target, base_url=cred["base_url"], app_key=cred["app_key"],
         secret_key=cred["secret_key"], token=token_val,
-        mode=effective_mode, unified=unified,
+        mode=effective_mode,
         audio_url=audio_url_final, audio_bytes=audio_bytes,
-        audio_format=req.audio_format, session_id=req.session_id,
-        audio_offset_ms=req.audio_offset_ms, chunk_start_ms=req.chunk_start_ms,
-        chunk_end_ms=req.chunk_end_ms, is_final=req.is_final, vendor_hint=req.vendor_hint,
+        audio_format=req.audio_format, chunk_start_ms=req.chunk_start_ms,
+        chunk_end_ms=req.chunk_end_ms, is_final=req.is_final,
         concurrency=top_concurrency, count=top_count, duration=req.duration,
         timeout=req.timeout, progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,

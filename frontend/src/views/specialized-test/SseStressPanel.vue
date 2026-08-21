@@ -241,6 +241,16 @@
               <a-descriptions-item label="成功率">{{ progress.success_rate ?? 0 }}%</a-descriptions-item>
               <a-descriptions-item label="平均 TTFB">{{ progress.avg_ttfb_ms ?? 0 }} ms</a-descriptions-item>
             </a-descriptions>
+            <template v-if="progress.recent_errors && progress.recent_errors.length">
+              <h4 style="margin-top: 12px">最近失败（运行中，实时）</h4>
+              <a-list size="small" bordered :data-source="progress.recent_errors">
+                <template #renderItem="{ item }">
+                  <a-list-item>
+                    <span style="white-space: pre-wrap; font-size: 12px">{{ item }}</span>
+                  </a-list-item>
+                </template>
+              </a-list>
+            </template>
           </template>
 
           <template v-else-if="result?.stepped">
@@ -297,6 +307,41 @@
 
             <h4 style="margin-top: 16px">AI 性能建议</h4>
             <a-typography-paragraph style="white-space: pre-wrap">{{ result.ai_advice }}</a-typography-paragraph>
+
+            <template v-if="result.full_response">
+              <h4 style="margin-top: 16px">完整响应（单请求调试）</h4>
+              <a-descriptions :column="1" size="small" bordered style="margin-bottom: 12px">
+                <a-descriptions-item label="HTTP 状态码">{{ result.full_response.status }}</a-descriptions-item>
+                <a-descriptions-item label="响应头">
+                  <pre style="margin: 0; font-size: 12px">{{ fullHeadersText }}</pre>
+                </a-descriptions-item>
+              </a-descriptions>
+              <a-collapse size="small" :default-active-key="fullResponseDefaultKey">
+                <a-collapse-panel v-if="result.full_response.request_plaintext" key="request_plaintext" header="请求（明文 body）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullRequestPlaintext }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel v-if="result.full_response.request" key="request" header="请求（密文，可给开发复现）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.request }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel v-if="result.full_response.decrypted" key="decrypted" header="解密后错误（非 SSE 响应）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullDecryptedText }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel key="events" header="解析后事件（event → data）">
+                  <div
+                    v-for="(ev, i) in (result.full_response.events || [])"
+                    :key="i"
+                    style="margin-bottom: 8px"
+                  >
+                    <a-tag color="blue">{{ ev.event }}</a-tag>
+                    <pre style="margin: 4px 0 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; white-space: pre-wrap; word-break: break-all">{{ fmtEventData(ev.data) }}</pre>
+                  </div>
+                  <a-empty v-if="!(result.full_response.events && result.full_response.events.length)" description="无事件" />
+                </a-collapse-panel>
+                <a-collapse-panel key="raw" header="原始 SSE 流">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.raw_sse }}</pre>
+                </a-collapse-panel>
+              </a-collapse>
+            </template>
 
             <a-space>
               <a-button size="small" @click="downloadReport">下载MD报告</a-button>
@@ -464,6 +509,46 @@ const steppedRows = computed(() => {
     p50: `${lvl.stats.ttfb_ms.p50} ms`,
     p95: `${lvl.stats.ttfb_ms.p95} ms`,
   }))
+})
+
+// ============== 完整响应（单请求调试）展示 ==============
+const fullHeadersText = computed(() => {
+  const h = result.value?.full_response?.headers
+  if (!h) return ''
+  return Object.entries(h).map(([k, v]) => `${k}: ${v}`).join('\n')
+})
+
+function fmtEventData(data: any) {
+  if (typeof data === 'string') return data
+  try {
+    return JSON.stringify(data, null, 2)
+  } catch {
+    return String(data)
+  }
+}
+
+const fullDecryptedText = computed(() => {
+  const d = result.value?.full_response?.decrypted
+  if (d == null) return ''
+  try {
+    return JSON.stringify(d, null, 2)
+  } catch {
+    return String(d)
+  }
+})
+
+const fullRequestPlaintext = computed(() => {
+  const p = result.value?.full_response?.request_plaintext
+  if (p == null) return ''
+  try {
+    return JSON.stringify(p, null, 2)
+  } catch {
+    return String(p)
+  }
+})
+
+const fullResponseDefaultKey = computed(() => {
+  return result.value?.full_response?.decrypted ? ['decrypted'] : ['events']
 })
 
 async function startRun() {

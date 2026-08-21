@@ -1,134 +1,139 @@
 {
-  "name": "统一 ASR 离线转写（联网直传）",
+  "name": "统一 ASR - Provider 中立入口",
   "method": "POST",
-  "path": "/api/v1/ai_forward/offline_asr/transcribe-await",
+  "path": "/api/v1/ai/asr/transcribe",
   "module": "AI服务-ASR",
   "e2ee": true,
-  "summary": "统一 ASR 入口 — 异步提交+同步等待，按 Qwen3 统一 Schema 归一化输出。联网链路：客户端本地音频文件直传（multipart）或传公网 audioUrl。",
+  "summary": "[ACTIVE] 按 audioId 维护一段连续录音的独立时间轴，按 chunkId 逐片提交（chunkBoundary: CONTINUE/FLUSH/FINAL）。合并了原先的「统一 ASR 联网直传」与「百炼 FunASR 断网OSS补偿」两个接口——multipart 提交本地文件字节，或 JSON 提交 audioUrl，都打这一个入口。",
   "auth_required": true,
   "headers": [
     {
-      "name": "X-E2EE",
+      "name": "X-User-Id",
       "type": "string",
       "required": true,
-      "description": "值固定 v1；正式网关强制 E2EE 加密，见 utils/e2ee.py"
+      "description": "可信业务网关在完成 Bearer 鉴权后注入的稳定用户 ID，pattern ^[A-Za-z0-9._:@-]+$，1-128 字符；直连 Agent-OS 调试时需显式提供"
+    },
+    {
+      "name": "X-Request-ID",
+      "type": "string",
+      "required": false,
+      "description": "单次 HTTP 尝试的链路追踪 ID，不参与业务幂等；发送 X-E2EE: v1 时必填，需与信封 AAD 一致"
+    },
+    {
+      "name": "X-E2EE",
+      "type": "string",
+      "required": false,
+      "description": "值固定 v1；启用端到端加密"
+    },
+    {
+      "name": "Idempotency-Key",
+      "type": "string",
+      "required": false,
+      "description": "仅无音频的 FLUSH/FINAL 控制操作需要；带音频的操作禁止提供（幂等键用 body 里的 chunkId）"
     }
   ],
   "query_parameters": [],
   "path_parameters": [],
   "request_body": {
-    "content_type": "multipart/form-data 或 application/json（联网默认走 multipart 本地文件直传）",
+    "content_type": "application/json（audioUrl 提交）或 multipart/form-data（本地文件直传），二选一",
     "schema": {
       "type": "object",
+      "description": "两种 content-type 各自的必填不同：JSON 只需 audioId+chunkBoundary（可只发控制操作，不带音频）；multipart 必须带完整音频分片信息。",
       "properties": {
-        "audio": {
+        "audioId": {
           "type": "string",
-          "format": "binary",
-          "description": "音频文件字节（multipart 本地直传，与 audioUrl 二选一，同时提供以 audio 优先）"
+          "description": "一段连续录音的主键；每个 audioId 使用从 0 开始的独立时间轴，pause/stop 后 resume 必须创建新值"
+        },
+        "chunkId": {
+          "type": "string",
+          "description": "带音频操作的业务幂等键；重试同一分片时必须保持不变；无音频控制操作不得提供（multipart 恒为必填）"
+        },
+        "chunkBoundary": {
+          "type": "string",
+          "enum": ["CONTINUE", "FLUSH", "FINAL"],
+          "description": "CONTINUE 继续当前音频 / FLUSH 刷新当前结果 / FINAL 结束当前 audioId"
         },
         "audioUrl": {
           "type": "string",
-          "description": "可公网访问的音频 URL（JSON 场景，与 audio 二选一）"
+          "format": "uri",
+          "description": "服务端可下载的音频 URL；仅 JSON 请求可用，与 multipart 的 audio 字节二选一"
+        },
+        "audio": {
+          "type": "string",
+          "format": "binary",
+          "description": "本分片的音频文件字节；仅 multipart 请求可用"
         },
         "audioFormat": {
           "type": "string",
-          "description": "wav | mp3 | opus | ogg"
-        },
-        "audioOffsetMs": {
-          "type": "integer",
-          "description": "相对录音起点偏移（ms），= segment.startMs，默认 0"
-        },
-        "sessionId": {
-          "type": "string",
-          "description": "多包续传会话 ID，首包起固定"
-        },
-        "isFinal": {
-          "type": "boolean",
-          "description": "pause / finish flush 为 true"
+          "description": "wav | mp3 | opus | ogg；带音频操作必须提供"
         },
         "chunkStartMs": {
           "type": "integer",
-          "description": "= segment.startMs"
+          "description": "本分片在当前 audioId 独立时间轴上的起点（ms）；首片必须为 0"
         },
         "chunkEndMs": {
           "type": "integer",
-          "description": "= segment.endMs"
+          "description": "本分片在当前 audioId 独立时间轴上的（不含）终点（ms）；必须大于 chunkStartMs"
         },
-        "recordingId": {
+        "uploadMode": {
           "type": "string",
-          "description": "业务录音 ID（segment.audioId），可选"
-        },
-        "requestId": {
-          "type": "string",
-          "description": "建议 = segment.segmentId，可选"
-        },
-        "id": {
-          "type": "string",
-          "description": "segment.segmentId，日志/追踪，可选"
+          "enum": ["NORMAL", "RECONNECT_CATCHUP"],
+          "description": "正常分片用 NORMAL；离线期间新封口且从未发送过的补传分片用 RECONNECT_CATCHUP"
         },
         "speakerCount": {
           "type": "integer",
-          "description": "已知说话人数（暂不回传引擎），可选"
-        },
-        "vendorHint": {
-          "type": "string",
-          "description": "覆盖 Nacos 默认厂商：auto | bailian_funasr | volc_auc_turbo，可选"
+          "description": "已知说话人数，>=1；首次显式值绑定到当前 audioId"
         }
       },
-      "required": [
-        "audioFormat",
-        "sessionId",
-        "isFinal",
-        "chunkStartMs",
-        "chunkEndMs"
-      ]
+      "required_json": ["audioId", "chunkBoundary"],
+      "required_multipart": ["audioId", "chunkId", "chunkBoundary", "audio", "audioFormat", "chunkStartMs", "chunkEndMs"]
     }
   },
   "response_data_schema": {
     "type": "object",
-    "description": "统一 Schema（不含 processedEndMs）",
+    "description": "只回处理游标，不直接返回转写文本（无 fullText/utterances）",
     "properties": {
       "success": { "type": "boolean" },
-      "status": { "type": "string", "description": "如 FINISHED" },
-      "requestId": { "type": "string" },
-      "sessionId": { "type": "string" },
-      "language": { "type": "string" },
-      "durationMs": { "type": "integer" },
-      "fullText": { "type": "string", "description": "转写全文" },
-      "isSilent": { "type": "boolean" },
-      "utterances": {
-        "type": "array",
-        "description": "分句结果，含 text/startMs/endMs/speakerId/words[]"
-      },
-      "words": { "type": "array" },
-      "diarTurns": { "type": "array", "description": "说话人分离轮次" }
+      "status": { "type": "string", "description": "PROCESSING | FINISHED" },
+      "audioId": { "type": "string" },
+      "chunkId": { "type": "string" },
+      "chunkBoundary": { "type": "string", "description": "CONTINUE | FLUSH | FINAL" },
+      "provider": { "type": "object", "description": "{ name: string }，实际处理该请求的 Provider" },
+      "source": { "type": "string" },
+      "renderMode": { "type": "string", "description": "APPEND | OVERWRITE" },
+      "resultRevision": { "type": "integer" },
+      "receivedStartMs": { "type": "integer" },
+      "receivedEndMs": { "type": "integer" },
+      "processedStartMs": { "type": "integer" },
+      "processedEndMs": { "type": "integer" },
+      "nextUploadFromMs": { "type": "integer" },
+      "unprocessedTailMs": { "type": "integer" }
     }
   },
   "response_example": {
     "success": true,
-    "status": "FINISHED",
-    "requestId": "local-sess001-seg-0",
-    "sessionId": "local-sess001",
-    "language": "zh",
-    "durationMs": 8675,
-    "fullText": "试一下。测试一下测试一下。",
-    "isSilent": false,
-    "utterances": [
-      {
-        "text": "试一下。",
-        "startMs": 720,
-        "endMs": 1240,
-        "speakerId": "0"
-      }
-    ]
+    "status": "PROCESSING",
+    "audioId": "audio-018f5d7c",
+    "chunkId": "chunk-9b41a2e7",
+    "chunkBoundary": "CONTINUE",
+    "provider": { "name": "qwen3_hybrid" },
+    "source": "primary",
+    "renderMode": "APPEND",
+    "resultRevision": 1,
+    "receivedStartMs": 0,
+    "receivedEndMs": 30000,
+    "processedStartMs": 0,
+    "processedEndMs": 28420,
+    "nextUploadFromMs": 30000,
+    "unprocessedTailMs": 1580
   },
   "business_rules": [
-    "联网链路：客户端本地音频文件直传（multipart/form-data 上传 audio 字节），或传公网 audioUrl（JSON）",
-    "正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），audioUrl 用 seal_request 加密",
-    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密",
-    "成功判定看业务字段：success:true 或 status:FINISHED 或响应含 fullText/utterances",
-    "必填：audioFormat/sessionId/isFinal/chunkStartMs/chunkEndMs，加上 audio 或 audioUrl 二选一",
-    "正式流程经业务服务器网关透传转发到 AI 服务；参考工程直连 IP:18003 仅为绕过网关的隔离单测，非生产路径"
+    "content-type 决定输入模式：application/json 走 audioUrl（原「联网/断网 OSS 补偿」两条链路现在都走这个 JSON 分支）；multipart/form-data 走本地音频字节直传",
+    "chunkBoundary=FINAL 时期望响应 status=FINISHED 才算业务成功；CONTINUE/FLUSH 时 status 为 PROCESSING 或 FINISHED 都算正常（还没到终态不是失败）",
+    "X-User-Id 必填，直连调试需自己生成一个满足 pattern 的稳定值",
+    "audioOffsetMs / sessionId / recordingId / vendorHint / requestId / isFinal（旧字段）在新协议里都不存在了，别再发",
+    "正式网关强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），JSON 用 seal_request 加密",
+    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密"
   ],
-  "notes": "响应为统一 Qwen3 Schema，不含 processedEndMs。改造前百炼专用契约见 fun-asr 接口（断网 OSS 补偿）。ASR 转写较慢，客户端超时建议 ≥600s。"
+  "notes": "2026-08-18：agent-os 新版 openapi.json 把原来的「统一 ASR /transcribe-await（联网直传）」和「百炼 FunASR /transcribe-await/fun-asr（断网OSS补偿）」两个接口合并成了这一个 Provider 中立入口，旧两个接口仍标 [DEPRECATED] 可访问但不再是推荐入口。新协议不再同步返回转写文本，压测报告的成功判定和统计指标已相应调整（不再有平均转写字数/静音率，改为 Provider 分布 + 已处理时长）。"
 }

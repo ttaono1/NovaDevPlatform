@@ -17,10 +17,10 @@
 
             <TokenInput v-model:value="form.token" :environment-id="form.environment_id" :variables="envVariables" />
 
-            <a-form-item label="接口">
+            <a-form-item label="提交方式">
               <a-select v-model:value="form.mode">
-                <a-select-option value="file">统一 ASR 离线转写（联网直传）</a-select-option>
-                <a-select-option value="url">百炼 FunASR 离线转写（断网OSS补偿）</a-select-option>
+                <a-select-option value="file">统一 ASR（本地文件 multipart 直传）</a-select-option>
+                <a-select-option value="url">统一 ASR（audioUrl，JSON 提交）</a-select-option>
               </a-select>
             </a-form-item>
 
@@ -37,7 +37,7 @@
 
             <a-form-item v-else label="音频来源">
               <a-checkbox v-model:checked="useOss" style="margin-bottom: 8px">
-                📤 上传本地文件到 OSS 获取 URL（断网真实链路）
+                📤 上传本地文件到 OSS 获取 URL（复刻断网恢复后走 audioUrl 补传的真实链路）
               </a-checkbox>
               <template v-if="useOss">
                 <a-upload
@@ -80,25 +80,6 @@
                     </a-form-item>
                   </a-col>
                   <a-col :span="12">
-                    <a-form-item label="sessionId（统一 ASR）">
-                      <a-input v-model:value="form.session_id" />
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
-                    <a-form-item label="audioOffsetMs">
-                      <a-input-number v-model:value="form.audio_offset_ms" :min="0" style="width: 100%" />
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
-                    <a-form-item label="vendorHint">
-                      <a-select v-model:value="form.vendor_hint" allow-clear placeholder="（默认）">
-                        <a-select-option value="auto">auto</a-select-option>
-                        <a-select-option value="bailian_funasr">bailian_funasr</a-select-option>
-                        <a-select-option value="volc_auc_turbo">volc_auc_turbo</a-select-option>
-                      </a-select>
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
                     <a-form-item label="chunkStartMs">
                       <a-input-number v-model:value="form.chunk_start_ms" :min="0" style="width: 100%" />
                     </a-form-item>
@@ -109,7 +90,7 @@
                     </a-form-item>
                   </a-col>
                   <a-col :span="12">
-                    <a-form-item label="isFinal">
+                    <a-form-item label="isFinal（开=FINAL 结束当前录音，关=CONTINUE 继续）">
                       <a-switch v-model:checked="form.is_final" />
                     </a-form-item>
                   </a-col>
@@ -272,6 +253,16 @@
               <a-descriptions-item label="成功率">{{ progress.success_rate ?? 0 }}%</a-descriptions-item>
               <a-descriptions-item label="平均延迟">{{ progress.avg_latency_ms ?? 0 }} ms</a-descriptions-item>
             </a-descriptions>
+            <template v-if="progress.recent_errors && progress.recent_errors.length">
+              <h4 style="margin-top: 12px">最近失败（运行中，实时）</h4>
+              <a-list size="small" bordered :data-source="progress.recent_errors">
+                <template #renderItem="{ item }">
+                  <a-list-item>
+                    <span style="white-space: pre-wrap; font-size: 12px">{{ item }}</span>
+                  </a-list-item>
+                </template>
+              </a-list>
+            </template>
           </template>
 
           <template v-else-if="result?.stepped">
@@ -312,7 +303,7 @@
               <a-descriptions-item label="延迟 P50（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p50) }} s</a-descriptions-item>
               <a-descriptions-item label="延迟 P95（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p95) }} s</a-descriptions-item>
               <a-descriptions-item label="延迟 P99（仅接纳请求）">{{ fmtS(result.stats?.latency_ms?.p99) }} s</a-descriptions-item>
-              <a-descriptions-item label="静音率">{{ result.stats?.silent_rate }}%</a-descriptions-item>
+              <a-descriptions-item label="Provider 分布">{{ result.stats?.provider_dist }}</a-descriptions-item>
             </a-descriptions>
 
             <template v-if="result.stats?.error_msgs && Object.keys(result.stats.error_msgs).length">
@@ -328,6 +319,30 @@
 
             <h4 style="margin-top: 16px">AI 性能建议</h4>
             <a-typography-paragraph style="white-space: pre-wrap">{{ result.ai_advice }}</a-typography-paragraph>
+
+            <template v-if="result.full_response">
+              <h4 style="margin-top: 16px">完整响应（单请求调试）</h4>
+              <a-descriptions :column="1" size="small" bordered style="margin-bottom: 12px">
+                <a-descriptions-item label="HTTP 状态码">{{ result.full_response.status }}</a-descriptions-item>
+                <a-descriptions-item label="响应头">
+                  <pre style="margin: 0; font-size: 12px">{{ fullHeadersText }}</pre>
+                </a-descriptions-item>
+              </a-descriptions>
+              <a-collapse size="small" :default-active-key="['payload']">
+                <a-collapse-panel v-if="result.full_response.request_plaintext" key="request_plaintext" header="请求（明文 body）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullRequestPlaintext }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel v-if="result.full_response.request" key="request" header="请求（密文，可给开发复现）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.request }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel key="payload" header="响应体（解密后 JSON）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullPayloadText }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel key="raw" header="原始响应文本">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.raw }}</pre>
+                </a-collapse-panel>
+              </a-collapse>
+            </template>
 
             <a-space>
               <a-button size="small" @click="downloadReport">下载MD报告</a-button>
@@ -361,7 +376,7 @@ const store = useSpecializedTestStore('asr')
 const { progress, result, isRunning, stopRequested } = storeToRefs(store)
 
 const e2eeTip = '正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: v1 会返回 400 E2EE_REQUIRED。'
-  + 'ASR 转写较慢，await/fun-asr 服务端排队超时约 240s，超时(秒)参数须相应放宽，'
+  + 'ASR 转写较慢，服务端排队超时约 240s，超时(秒)参数须相应放宽，'
   + '否则排队中的请求会先被客户端超时误判为失败。'
 
 const envVariables = ref<Record<string, string>>({})
@@ -377,12 +392,9 @@ const form = reactive({
   mode: 'file' as 'file' | 'url',
   audio_url: '',
   audio_format: 'ogg',
-  session_id: 'asr-stress-session',
-  audio_offset_ms: 0,
   chunk_start_ms: 0,
   chunk_end_ms: 30000,
   is_final: false,
-  vendor_hint: undefined as string | undefined,
   concurrency: 3,
   count: 6,
   concurrency_mode: 'single' as 'single' | 'stepped',
@@ -402,7 +414,7 @@ function handleEnvVariables(vars: Record<string, string>) {
 const fileList = ref<UploadFile[]>([])
 const rawFile = ref<File | null>(null)
 
-// 断网 FunASR：先传 OSS 拿 URL 再回填 audioUrl（两步交互，跟原 api-test 页面一致）
+// url 模式：先传 OSS 拿 URL 再回填 audioUrl（两步交互，跟原 api-test 页面一致）
 const useOss = ref(false)
 const ossFileList = ref<UploadFile[]>([])
 const ossFile = ref<File | null>(null)
@@ -536,6 +548,33 @@ const steppedRows = computed(() => {
   }))
 })
 
+// ============== 完整响应（单请求调试）展示 ==============
+const fullHeadersText = computed(() => {
+  const h = result.value?.full_response?.headers
+  if (!h) return ''
+  return Object.entries(h).map(([k, v]) => `${k}: ${v}`).join('\n')
+})
+
+const fullPayloadText = computed(() => {
+  const p = result.value?.full_response?.payload
+  if (p == null) return '（无 payload）'
+  try {
+    return JSON.stringify(p, null, 2)
+  } catch {
+    return String(p)
+  }
+})
+
+const fullRequestPlaintext = computed(() => {
+  const p = result.value?.full_response?.request_plaintext
+  if (p == null) return ''
+  try {
+    return JSON.stringify(p, null, 2)
+  } catch {
+    return String(p)
+  }
+})
+
 async function startRun() {
   if (!form.environment_id) {
     message.warning('请先选择环境')
@@ -575,12 +614,9 @@ async function startRun() {
   fd.append('mode', form.mode)
   if (form.mode === 'url') fd.append('audio_url', form.audio_url)
   fd.append('audio_format', form.audio_format)
-  fd.append('session_id', form.session_id)
-  fd.append('audio_offset_ms', String(form.audio_offset_ms))
   fd.append('chunk_start_ms', String(form.chunk_start_ms))
   fd.append('chunk_end_ms', String(form.chunk_end_ms))
   fd.append('is_final', String(form.is_final))
-  if (form.vendor_hint) fd.append('vendor_hint', form.vendor_hint)
   fd.append('concurrency', String(form.concurrency))
   fd.append('count', String(form.count))
   fd.append('concurrency_mode', form.concurrency_mode)
