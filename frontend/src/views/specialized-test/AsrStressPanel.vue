@@ -39,6 +39,9 @@
               <a-checkbox v-model:checked="useOss" style="margin-bottom: 8px">
                 📤 上传本地文件到 OSS 获取 URL（复刻断网恢复后走 audioUrl 补传的真实链路）
               </a-checkbox>
+              <div v-if="useOss" style="margin-bottom: 8px; font-size: 12px; color: rgba(0, 0, 0, 0.45)">
+                OSS 补传链路将使用 uploadMode=RECONNECT_CATCHUP（支持整段长音频）
+              </div>
               <template v-if="useOss">
                 <a-upload
                   :file-list="ossFileList"
@@ -74,7 +77,6 @@
                       <a-select v-model:value="form.audio_format">
                         <a-select-option value="ogg">ogg</a-select-option>
                         <a-select-option value="wav">wav</a-select-option>
-                        <a-select-option value="mp3">mp3</a-select-option>
                         <a-select-option value="opus">opus</a-select-option>
                       </a-select>
                     </a-form-item>
@@ -617,6 +619,8 @@ async function startRun() {
   fd.append('chunk_start_ms', String(form.chunk_start_ms))
   fd.append('chunk_end_ms', String(form.chunk_end_ms))
   fd.append('is_final', String(form.is_final))
+  // OSS 补传链路（断网期间封口、恢复后整段补传）必须走 RECONNECT_CATCHUP 才能支持长音频
+  fd.append('upload_mode', form.mode === 'url' && useOss.value ? 'RECONNECT_CATCHUP' : 'NORMAL')
   fd.append('concurrency', String(form.concurrency))
   fd.append('count', String(form.count))
   fd.append('concurrency_mode', form.concurrency_mode)

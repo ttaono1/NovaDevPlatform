@@ -7,9 +7,13 @@ AI 建议改由路由层调用 AI-TestOps 自己的 `OpenAILLM`，落库改写
 `SpecializedTestRun` 表。
 
 首个落地接口：会议纪要摘要（流式 SSE）。事件顺序：
-  meta → section×N → delta×N（abstract 逐字流出）→ final → done
-成功判定：收到 done 事件（服务端落表完成）才算成功；只收到 final 未收到 done
-单独计入 final_only 桶，不计入成功率。
+  meta → progress（心跳）→ section×N → delta×N（abstract 逐字流出）→ final → done
+成功判定：收到 done 事件且其 data.status=success 才算成功；只收到 final 未收到 done
+单独计入 final_only 桶，不计入成功率。done(data.status=failed) 或收到 error 事件记为失败。
+
+请求体（2026-08-23 新版契约，additionalProperties:false）只发 meeting_text + stream=true，
+以及可选公开字段 custom_prompt/meeting_date/thinking/inputLanguage/outputLanguage/provider/model；
+早前兼容保留的 belongType/appBizId 已移除（新契约不再接受，会返回 400）。
 """
 from __future__ import annotations
 
@@ -120,10 +124,15 @@ def classify_rate_limit(status: int, text: str):
 class SseStressRunner:
     def __init__(self, target: ApiTarget, base_url: str,
                  app_key: str, secret_key: str, token: Optional[str],
-                 content: str, belong_type: str, app_biz_id_prefix: str,
-                 thinking: Optional[str], custom_prompt: Optional[str],
+                 content: str, thinking: Optional[str], custom_prompt: Optional[str],
                  concurrency: int, count: int, duration: Optional[int],
                  idle_timeout: float, max_stream_s: float = 300.0,
+                 stream: bool = True,
+                 input_language: Optional[str] = None,
+                 output_language: Optional[str] = None,
+                 provider: Optional[str] = None,
+                 model: Optional[str] = None,
+                 meeting_date: Optional[str] = None,
                  progress_state: Optional[Dict] = None,
                  stop_event: Optional[threading.Event] = None,
                  e2ee: bool = False, cert_pem: Optional[bytes] = None):
@@ -134,10 +143,14 @@ class SseStressRunner:
         self.secret_key = secret_key
         self.token = token
         self.content = content
-        self.belong_type = belong_type
-        self.app_biz_id_prefix = app_biz_id_prefix
         self.thinking = thinking
         self.custom_prompt = custom_prompt
+        self.stream = stream
+        self.input_language = input_language
+        self.output_language = output_language
+        self.provider = provider
+        self.model = model
+        self.meeting_date = meeting_date
         self.concurrency = concurrency
         self.count = count
         self.duration = duration
@@ -155,16 +168,25 @@ class SseStressRunner:
         self._start_time = 0.0
         self._stop_time: Optional[float] = None
 
-    def _build_body(self, seq: int) -> Dict:
+    def _build_body(self) -> Dict:
         body: Dict = {
             "meeting_text": self.content,
-            "belongType": self.belong_type,
-            "appBizId": f"{self.app_biz_id_prefix}_{seq}",
+            "stream": self.stream,
         }
         if self.custom_prompt:
             body["custom_prompt"] = self.custom_prompt
+        if self.meeting_date:
+            body["meeting_date"] = self.meeting_date
         if self.thinking:
             body["thinking"] = self.thinking
+        if self.input_language:
+            body["inputLanguage"] = self.input_language
+        if self.output_language:
+            body["outputLanguage"] = self.output_language
+        if self.provider:
+            body["provider"] = self.provider
+        if self.model:
+            body["model"] = self.model
         return body
 
     async def _next_seq(self) -> Optional[int]:
@@ -241,7 +263,7 @@ class SseStressRunner:
 
     async def _run_one(self, worker_id: int, seq: int,
                         session: aiohttp.ClientSession) -> SseResult:
-        body = self._build_body(seq)
+        body = self._build_body()
         url = self.base_url.rstrip("/") + self.target.path
         req_plaintext = body if self.e2ee else None
 
@@ -249,6 +271,7 @@ class SseStressRunner:
         ttfb_ms = 0.0
         events_by_type: Dict[str, int] = {}
         got_final = got_done = False
+        done_status = "success"
         status = 0
         first_event = True
         raw_preview: List[str] = []
@@ -313,6 +336,8 @@ class SseStressRunner:
                         got_final = True
                     elif ev_name == "done":
                         got_done = True
+                        if isinstance(ev_data, dict):
+                            done_status = str(ev_data.get("status", "success")).lower()
                         break
                     elif ev_name == "error":
                         error_event_data = ev_data
@@ -322,12 +347,15 @@ class SseStressRunner:
                 ttfb_ms = total_ms
 
             rl, reason = classify_rate_limit(status, " ".join(raw_preview))
+            success_ok = got_done and done_status == "success"
             diag = ""
-            if not got_done and not rl:
+            if not success_ok and not rl:
                 if decrypt_error:
                     summary = f"HTTP {status}：{decrypt_error}"
                 elif error_event_data is not None:
                     summary = f"HTTP {status}：收到 error 事件 {str(error_event_data)[:150]}"
+                elif got_done and done_status == "failed":
+                    summary = f"HTTP {status}：收到 done(status=failed) 流终止"
                 elif events_by_type:
                     summary = f"HTTP {status}：收到事件 {list(events_by_type.keys())} 后流未到 done"
                 elif raw_preview:
@@ -349,7 +377,7 @@ class SseStressRunner:
                 worker_id=worker_id, ttfb_ms=ttfb_ms, total_ms=total_ms,
                 event_count=sum(events_by_type.values()),
                 events_by_type=events_by_type,
-                got_final=got_final, got_done=got_done, success=got_done,
+                got_final=got_final, got_done=got_done, success=success_ok,
                 status=status, rate_limited=rl, limit_reason=reason, error=diag,
                 full_response=self._full_response(status, resp_headers, raw_lines, full_events, non_sse_plain, req_desc, req_plaintext),
             )

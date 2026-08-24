@@ -30,6 +30,24 @@
       "type": "string",
       "required": false,
       "description": "仅无音频的 FLUSH/FINAL 控制操作需要；带音频的操作禁止提供（幂等键用 body 里的 chunkId）"
+    },
+    {
+      "name": "X-ASR-Language",
+      "type": "string",
+      "required": false,
+      "description": "输入语言选择；缺省或 auto 由 Catalog/默认语言路由决定，首次 audioId 绑定后不可改"
+    },
+    {
+      "name": "X-ASR-Provider",
+      "type": "string",
+      "required": false,
+      "description": "Provider 选择；缺省或 auto 才有资格进入 A/B，显式值是客户端覆盖"
+    },
+    {
+      "name": "X-ASR-Model",
+      "type": "string",
+      "required": false,
+      "description": "模型选择；缺省或 auto 使用语言路由，显式值必须属于 allowed"
     }
   ],
   "query_parameters": [],
@@ -65,7 +83,8 @@
         },
         "audioFormat": {
           "type": "string",
-          "description": "wav | mp3 | opus | ogg；带音频操作必须提供"
+          "enum": ["ogg", "opus", "wav"],
+          "description": "音频格式标识；opus 与 ogg 都表示 Ogg Opus 文件；带音频操作必须提供（新版已不支持 mp3，需要 wav/flac/ogg 才能解码）"
         },
         "chunkStartMs": {
           "type": "integer",
@@ -98,7 +117,8 @@
       "audioId": { "type": "string" },
       "chunkId": { "type": "string" },
       "chunkBoundary": { "type": "string", "description": "CONTINUE | FLUSH | FINAL" },
-      "provider": { "type": "object", "description": "{ name: string }，实际处理该请求的 Provider" },
+      "provider": { "type": "object", "description": "{ name: string, model?: string }，实际处理该请求的 Provider" },
+      "execution": { "type": "object", "description": "{ provider, model, detectedLanguage, selectionSource: auto|client_override, fallback?: baseline }，统一入口实际执行的选模信息" },
       "source": { "type": "string" },
       "renderMode": { "type": "string", "description": "APPEND | OVERWRITE" },
       "resultRevision": { "type": "integer" },
@@ -117,6 +137,7 @@
     "chunkId": "chunk-9b41a2e7",
     "chunkBoundary": "CONTINUE",
     "provider": { "name": "qwen3_hybrid" },
+    "execution": { "provider": "qwen3", "model": "qwen3-asr", "detectedLanguage": "zh-CN", "selectionSource": "auto" },
     "source": "primary",
     "renderMode": "APPEND",
     "resultRevision": 1,
@@ -129,11 +150,12 @@
   },
   "business_rules": [
     "content-type 决定输入模式：application/json 走 audioUrl（原「联网/断网 OSS 补偿」两条链路现在都走这个 JSON 分支）；multipart/form-data 走本地音频字节直传",
+    "OSS 补传链路（audioUrl 提交离线期间封口、恢复后整段补传的音频）必须用 uploadMode=RECONNECT_CATCHUP，否则服务端按普通分片只认 chunkEndMs 时间窗内的短音频，长音频会被截断或拒绝",
     "chunkBoundary=FINAL 时期望响应 status=FINISHED 才算业务成功；CONTINUE/FLUSH 时 status 为 PROCESSING 或 FINISHED 都算正常（还没到终态不是失败）",
     "X-User-Id 必填，直连调试需自己生成一个满足 pattern 的稳定值",
     "audioOffsetMs / sessionId / recordingId / vendorHint / requestId / isFinal（旧字段）在新协议里都不存在了，别再发",
     "正式网关强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），JSON 用 seal_request 加密",
     "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密"
   ],
-  "notes": "2026-08-18：agent-os 新版 openapi.json 把原来的「统一 ASR /transcribe-await（联网直传）」和「百炼 FunASR /transcribe-await/fun-asr（断网OSS补偿）」两个接口合并成了这一个 Provider 中立入口，旧两个接口仍标 [DEPRECATED] 可访问但不再是推荐入口。新协议不再同步返回转写文本，压测报告的成功判定和统计指标已相应调整（不再有平均转写字数/静音率，改为 Provider 分布 + 已处理时长）。"
+  "notes": "2026-08-23：audioFormat 枚举收紧为 ogg/opus/wav（不再接受 mp3），新增 X-ASR-Language/X-ASR-Provider/X-ASR-Model 可选选模 header，响应新增 execution 选模溯源对象。此前（2026-08-18）agent-os 已把「统一 ASR /transcribe-await」和「百炼 FunASR /transcribe-await/fun-asr」合并为这一个 Provider 中立入口，新协议不再同步返回转写文本，压测报告的成功判定和统计指标已相应调整（改为 Provider 分布 + 已处理时长）。"
 }

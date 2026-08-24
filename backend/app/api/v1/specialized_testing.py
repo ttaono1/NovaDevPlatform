@@ -156,9 +156,14 @@ class SseRunRequest(BaseModel):
     secret_key_var: str = Field(..., description="该环境下哪个变量对应签名 secret_key")
     token: str = Field(..., description="被压测目标接口的 Bearer Token；字面量或 {{变量名}} 引用环境变量")
     content: Optional[str] = Field(None, description="会议原文，留空用内置短文案冒烟")
-    belong_type: str = Field("note", description="note | page | audio")
     thinking: Optional[str] = Field(None, description="auto | enabled | disabled")
     custom_prompt: Optional[str] = None
+    stream: bool = Field(True, description="true 走 SSE 流式返回；压测固定 true")
+    input_language: Optional[str] = Field(None, description="输入语言，auto 或 13 个 canonical localeCode 之一")
+    output_language: Optional[str] = Field(None, description="输出语言，auto 或 13 个 canonical localeCode 之一")
+    provider: Optional[str] = Field(None, description="公开 Provider 名称，如 doubao/gemini/azure_openai；省略=自动选择")
+    model: Optional[str] = Field(None, description="公开模型名；省略=自动选择")
+    meeting_date: Optional[str] = Field(None, description="会议基准日 YYYY-MM-DD")
     concurrency: int = Field(1, ge=1, le=200, description="单档模式：并发数")
     count: int = Field(1, ge=1, le=2000, description="单档模式：总请求数")
     concurrency_mode: str = Field("single", description="single（单档）| stepped（阶梯扫容量曲线）")
@@ -187,6 +192,7 @@ class AsrRunRequest(BaseModel):
     chunk_start_ms: int = 0
     chunk_end_ms: int = 30000
     is_final: bool = Field(False, description="是否 FINAL（结束当前 audioId）；false 为 CONTINUE（继续当前录音）")
+    upload_mode: str = Field("NORMAL", description="NORMAL（正常分片）| RECONNECT_CATCHUP（断网补传，OSS 上传链路必须用这个才支持整段长音频）")
     concurrency: int = Field(1, ge=1, le=50, description="单档模式：并发数")
     count: int = Field(1, ge=1, le=500, description="单档模式：总请求数")
     concurrency_mode: str = Field("single", description="single（单档）| stepped（阶梯扫容量曲线）")
@@ -477,8 +483,10 @@ def _make_sse_runner(base: SseStressRunner, concurrency: int, count: int) -> Sse
     return SseStressRunner(
         target=base.target, base_url=base.base_url, app_key=base.app_key,
         secret_key=base.secret_key, token=base.token, content=base.content,
-        belong_type=base.belong_type, app_biz_id_prefix=base.app_biz_id_prefix,
         thinking=base.thinking, custom_prompt=base.custom_prompt,
+        stream=base.stream, input_language=base.input_language,
+        output_language=base.output_language, provider=base.provider,
+        model=base.model, meeting_date=base.meeting_date,
         concurrency=concurrency, count=count, duration=base.duration,
         idle_timeout=base.idle_timeout, max_stream_s=base.max_stream_s,
         progress_state=base.progress_state,
@@ -603,9 +611,11 @@ async def run_sse_stress(
     runner = SseStressRunner(
         target=target, base_url=cred["base_url"], app_key=cred["app_key"],
         secret_key=cred["secret_key"], token=token_val,
-        content=req.content or DEFAULT_CONTENT, belong_type=req.belong_type,
-        app_biz_id_prefix=f"stress_{run_id.hex[:8]}",
+        content=req.content or DEFAULT_CONTENT,
         thinking=req.thinking, custom_prompt=req.custom_prompt,
+        stream=req.stream, input_language=req.input_language,
+        output_language=req.output_language, provider=req.provider,
+        model=req.model, meeting_date=req.meeting_date,
         concurrency=top_concurrency, count=top_count, duration=req.duration,
         idle_timeout=req.idle_timeout, max_stream_s=req.max_stream_s,
         progress_state={}, stop_event=stop_event,
@@ -623,7 +633,7 @@ def _make_asr_runner(base: AsrStressRunner, concurrency: int, count: int) -> Asr
         secret_key=base.secret_key, token=base.token, mode=base.mode,
         audio_url=base.audio_url, audio_bytes=base.audio_bytes, audio_format=base.audio_format,
         chunk_start_ms=base.chunk_start_ms, chunk_end_ms=base.chunk_end_ms,
-        is_final=base.is_final,
+        is_final=base.is_final, upload_mode=base.upload_mode,
         concurrency=concurrency, count=count, duration=base.duration, timeout=base.timeout,
         progress_state=base.progress_state, stop_event=base.stop_event,
         e2ee=base.e2ee, cert_pem=base.cert_pem,
@@ -756,6 +766,7 @@ async def run_asr_stress(
     chunk_start_ms: int = Form(0),
     chunk_end_ms: int = Form(30000),
     is_final: bool = Form(False),
+    upload_mode: str = Form("NORMAL"),
     concurrency: int = Form(1),
     count: int = Form(1),
     concurrency_mode: str = Form("single"),
@@ -780,6 +791,7 @@ async def run_asr_stress(
         secret_key_var=secret_key_var, token=token, mode=mode, audio_url=audio_url,
         audio_format=audio_format,
         chunk_start_ms=chunk_start_ms, chunk_end_ms=chunk_end_ms, is_final=is_final,
+        upload_mode=upload_mode,
         concurrency=concurrency, count=count,
         concurrency_mode=concurrency_mode, concurrency_steps=concurrency_steps, waves=waves,
         duration=duration, timeout=timeout, e2ee=e2ee, cert_variable_key=cert_variable_key,
@@ -787,6 +799,8 @@ async def run_asr_stress(
     )
     if req.mode not in ("file", "url"):
         raise HTTPException(400, "mode 必须是 file 或 url")
+    if req.upload_mode not in ("NORMAL", "RECONNECT_CATCHUP"):
+        raise HTTPException(400, "upload_mode 必须是 NORMAL 或 RECONNECT_CATCHUP")
     if req.mode == "file" and audio_file is None:
         raise HTTPException(400, "mode=file 需要上传 audio_file")
     if req.mode == "url" and not req.audio_url:
@@ -831,6 +845,12 @@ async def run_asr_stress(
         audio_bytes = None
         effective_mode = "url"
 
+    # OSS 补传（断网期间封口、恢复后整段补传）必须走 RECONNECT_CATCHUP：服务端按普通分片
+    # 处理时只认 chunkEndMs 时间窗内的短音频，长音频会被截断或拒绝。
+    effective_upload_mode = req.upload_mode
+    if upload_oss:
+        effective_upload_mode = "RECONNECT_CATCHUP"
+
     steps = parse_asr_steps(req.concurrency_steps or "") if req.concurrency_mode == "stepped" else []
     if req.concurrency_mode == "stepped" and not steps:
         raise HTTPException(400, "阶梯模式需要提供有效的并发档位，如 5,10,20,50")
@@ -854,6 +874,7 @@ async def run_asr_stress(
         audio_url=audio_url_final, audio_bytes=audio_bytes,
         audio_format=req.audio_format, chunk_start_ms=req.chunk_start_ms,
         chunk_end_ms=req.chunk_end_ms, is_final=req.is_final,
+        upload_mode=effective_upload_mode,
         concurrency=top_concurrency, count=top_count, duration=req.duration,
         timeout=req.timeout, progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,

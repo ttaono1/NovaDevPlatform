@@ -33,26 +33,56 @@
               </a-upload>
             </a-form-item>
 
-            <a-row :gutter="8">
-              <a-col :span="8">
-                <a-form-item label="资源类型">
-                  <a-select v-model:value="form.belong_type">
-                    <a-select-option value="note">note</a-select-option>
-                    <a-select-option value="page">page</a-select-option>
-                    <a-select-option value="audio">audio</a-select-option>
-                  </a-select>
-                </a-form-item>
-              </a-col>
-              <a-col :span="8">
-                <a-form-item label="思考模式">
-                  <a-select v-model:value="form.thinking" allow-clear placeholder="服务端默认">
-                    <a-select-option value="auto">auto</a-select-option>
-                    <a-select-option value="enabled">enabled</a-select-option>
-                    <a-select-option value="disabled">disabled</a-select-option>
-                  </a-select>
-                </a-form-item>
-              </a-col>
-            </a-row>
+            <a-form-item label="思考模式">
+              <a-select v-model:value="form.thinking" allow-clear placeholder="服务端默认">
+                <a-select-option value="auto">auto</a-select-option>
+                <a-select-option value="enabled">enabled</a-select-option>
+                <a-select-option value="disabled">disabled</a-select-option>
+              </a-select>
+            </a-form-item>
+
+            <a-collapse ghost style="margin-bottom: 12px">
+              <a-collapse-panel key="model-params" header="模型/语言选择参数（可选，默认 auto）">
+                <a-row :gutter="8">
+                  <a-col :span="12">
+                    <a-form-item label="inputLanguage">
+                      <a-select v-model:value="form.input_language" allow-clear placeholder="auto" show-search>
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option v-for="l in LOCALES" :key="l" :value="l">{{ l }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="outputLanguage">
+                      <a-select v-model:value="form.output_language" allow-clear placeholder="auto" show-search>
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option v-for="l in LOCALES" :key="l" :value="l">{{ l }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="provider">
+                      <a-select v-model:value="form.provider" allow-clear placeholder="auto">
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option value="doubao">doubao</a-select-option>
+                        <a-select-option value="gemini">gemini</a-select-option>
+                        <a-select-option value="azure_openai">azure_openai</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="model">
+                      <a-input v-model:value="form.model" allow-clear placeholder="auto（留空）" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="meeting_date">
+                      <a-input v-model:value="form.meeting_date" allow-clear placeholder="YYYY-MM-DD（可选）" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+              </a-collapse-panel>
+            </a-collapse>
 
             <a-form-item label="被测接口的 customPrompt（可选，控制 AI 怎么生成会议摘要，不是压测报告分析）">
               <a-select
@@ -379,6 +409,9 @@ const e2eeTip = '正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: 
 
 const envVariables = ref<Record<string, string>>({})
 
+// 新版契约的 13 个 canonical localeCode（inputLanguage/outputLanguage 显式值）
+const LOCALES = ['zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'de-DE', 'es-ES', 'fr-FR', 'it-IT', 'ja-JP', 'ko-KR', 'pl-PL', 'pt-BR', 'ru-RU']
+
 const form = reactive({
   environment_id: undefined as string | undefined,
   base_url_var: undefined as string | undefined,
@@ -388,9 +421,14 @@ const form = reactive({
   cert_id: undefined as string | undefined,
   token: '',
   content: '',
-  belong_type: 'note',
   thinking: undefined as string | undefined,
   custom_prompt: undefined as string | undefined,
+  stream: true,
+  input_language: undefined as string | undefined,
+  output_language: undefined as string | undefined,
+  provider: undefined as string | undefined,
+  model: undefined as string | undefined,
+  meeting_date: undefined as string | undefined,
   concurrency: 10,
   count: 30,
   concurrency_mode: 'single' as 'single' | 'stepped',

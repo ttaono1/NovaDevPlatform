@@ -90,6 +90,7 @@ class AsrStressRunner:
                  is_final: bool,
                  concurrency: int, count: int, duration: Optional[int],
                  timeout: float,
+                 upload_mode: str = "NORMAL",
                  progress_state: Optional[Dict] = None,
                  stop_event: Optional[threading.Event] = None,
                  e2ee: bool = False, cert_pem: Optional[bytes] = None):
@@ -105,6 +106,7 @@ class AsrStressRunner:
         self.chunk_start_ms = chunk_start_ms
         self.chunk_end_ms = chunk_end_ms
         self.is_final = is_final
+        self.upload_mode = upload_mode
         self.user_id = _sanitize_user_id(f"stress-{app_key}")
         self.concurrency = concurrency
         self.count = count
@@ -132,6 +134,7 @@ class AsrStressRunner:
             "audioFormat": self.audio_format,
             "chunkStartMs": self.chunk_start_ms,
             "chunkEndMs": self.chunk_end_ms,
+            "uploadMode": self.upload_mode,
         }
 
     def _multipart_sign_body(self, meta: Dict, envelope: Optional[Dict]) -> Optional[Dict]:
