@@ -583,6 +583,7 @@ export const settingsApi = {
     setDefaultGenerate: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-generate`),
     setDefaultReview: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-review`),
     setDefaultUIMode: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-ui`),
+    setDefaultGlobal: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-global`),
     listPrompts: (): Promise<any[]> => http.get('/settings_api/prompts'),
     createPrompt: (data: any): Promise<any> => http.post('/settings_api/prompts', data),
     updatePrompt: (id: string, data: any): Promise<any> => http.put(`/settings_api/prompts/${id}`, data),

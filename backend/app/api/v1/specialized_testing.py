@@ -223,15 +223,24 @@ class RunResponse(BaseModel):
 # 不做通用占位符替换（数据结构固定、代码里格式化更可靠，不用为此引入模板引擎）。
 
 async def _resolve_llm(model_id: Optional[str]):
-    """按 model_id 查 AIModelConfig 构造对应 LLM 实例；不传则用主站全局默认配置。"""
+    """按 model_id 查 AIModelConfig 构造对应 LLM 实例；未命中则回落全局默认(is_default_global)，
+    再退回裸 OpenAILLM。"""
+    from app.api.v1.settings_api import get_ai_model, get_default_global_ai_model
+    from app.services.ai.generator import CcrProxyLLM, GeminiLLM
+
+    cfg = None
     if model_id:
-        from app.api.v1.settings_api import get_ai_model
         cfg = await get_ai_model(model_id)
-        if cfg:
-            if (cfg.get("provider") or "").lower() == "gemini":
-                from app.services.ai.generator import GeminiLLM
-                return GeminiLLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
-            return OpenAILLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
+    if cfg is None:
+        cfg = await get_default_global_ai_model()
+
+    if cfg:
+        provider = (cfg.get("provider") or "").lower()
+        if provider == "gemini":
+            return GeminiLLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
+        if provider == "ccr-proxy":
+            return CcrProxyLLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
+        return OpenAILLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
     return OpenAILLM()
 
 

@@ -26,6 +26,7 @@ class AIModelConfig(BaseModel):
     is_default_generate: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为默认生成模型")
     is_default_review: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为默认评审模型")
     is_default_ui_automation: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为默认UI自动化模型")
+    is_default_global: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为全局默认模型(最后兜底)")
     status: Mapped[str] = mapped_column(String(20), default="unknown", comment="连接状态")
 
 
