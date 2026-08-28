@@ -54,14 +54,21 @@ def _asr_business_ok(payload: Any, chunk_boundary: str) -> bool:
     return status in ("PROCESSING", "FINISHED")
 
 
-def classify_rate_limit(status: int, text: str):
+def classify_rate_limit(status: int, text: str, decrypted: Any = None):
+    """429 判定看 HTTP 状态码；原因看响应体的 code 字段（新版 agent-os 错误体统一为
+    {success, code, msg, retryable, details} 结构）。E2EE 下 text 是密文，reason 必须
+    从调用方已解密的 payload 里取；decrypted 拿不到时退化为尝试把 text 当明文 JSON 解析，
+    都失败则为 unknown（不再猜 queue_full/wait_timeout 这类关键词，新协议不保证包含它们）。"""
     if status != 429:
         return False, ""
-    low = (text or "").lower()
-    if "queue_full" in low or "queue full" in low or "queuefull" in low:
-        return True, "queue_full"
-    if "wait_timeout" in low or "wait timeout" in low or "waittimeout" in low or "timeout" in low:
-        return True, "wait_timeout"
+    if isinstance(decrypted, dict) and decrypted.get("code"):
+        return True, str(decrypted["code"])
+    try:
+        body = json.loads(text)
+        if isinstance(body, dict) and body.get("code"):
+            return True, str(body["code"])
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
     return True, "unknown"
 
 
@@ -78,6 +85,11 @@ class AsrResult:
     limit_reason: str = ""
     error: str = ""
     full_response: Optional[Dict[str, Any]] = None
+    # GAP_Q 轮询相关：retry_after_s 仅在 status==202 时由 _attempt 填；submit_ms/poll_count
+    # 由 _run_one 收尾时统一填，CHUNK_Q 场景 submit_ms 恒等于 latency_ms、poll_count 恒为 0。
+    retry_after_s: Optional[float] = None
+    submit_ms: float = 0.0
+    poll_count: int = 0
 
 
 class AsrStressRunner:
@@ -90,7 +102,12 @@ class AsrStressRunner:
                  is_final: bool,
                  concurrency: int, count: int, duration: Optional[int],
                  timeout: float,
-                 upload_mode: str = "NORMAL",
+                 workload_kind: str = "CHUNK_Q",
+                 gap_poll_interval: float = 5.0,
+                 gap_poll_timeout_s: float = 300.0,
+                 asr_language: Optional[str] = None,
+                 asr_provider: Optional[str] = None,
+                 asr_model: Optional[str] = None,
                  progress_state: Optional[Dict] = None,
                  stop_event: Optional[threading.Event] = None,
                  e2ee: bool = False, cert_pem: Optional[bytes] = None):
@@ -106,7 +123,18 @@ class AsrStressRunner:
         self.chunk_start_ms = chunk_start_ms
         self.chunk_end_ms = chunk_end_ms
         self.is_final = is_final
-        self.upload_mode = upload_mode
+        # 2026-08-28 agent-os 把 uploadMode(NORMAL/RECONNECT_CATCHUP) 换成了必填的
+        # workloadKind(CHUNK_Q/GAP_Q)；GAP_Q 必须用 FINAL，在 _build_meta 里强制。
+        self.workload_kind = workload_kind
+        # GAP_Q 没有独立查询端点，轮询=用同一个 gapId/audioId 重新 POST 这同一个接口。
+        # gap_poll_interval：没有 Retry-After 头时的兜底轮询间隔；gap_poll_timeout_s：
+        # 从首次提交算起的整体轮询预算，超过判定超时失败。
+        self.gap_poll_interval = gap_poll_interval
+        self.gap_poll_timeout_s = gap_poll_timeout_s
+        # 选模覆盖 header（缺省 None = 不发，服务端按 auto 处理）；2026-08-27 agent-os 新增
+        self.asr_language = asr_language or None
+        self.asr_provider = asr_provider or None
+        self.asr_model = asr_model or None
         self.user_id = _sanitize_user_id(f"stress-{app_key}")
         self.concurrency = concurrency
         self.count = count
@@ -127,15 +155,35 @@ class AsrStressRunner:
 
     def _build_meta(self, seq: int) -> Dict:
         rid = uuid.uuid4().hex[:8]
-        return {
-            "audioId": f"asr-audio-{seq}-{rid}",
+        # GAP_Q（整段音频异步提交为一个 gapId Job）按文档要求必须用 FINAL，不看 is_final 开关。
+        chunk_boundary = "FINAL" if (self.is_final or self.workload_kind == "GAP_Q") else "CONTINUE"
+        audio_id = f"asr-audio-{seq}-{rid}"
+        meta = {
+            "audioId": audio_id,
             "chunkId": f"asr-chunk-{seq}-{rid}",
-            "chunkBoundary": "FINAL" if self.is_final else "CONTINUE",
+            "workloadKind": self.workload_kind,
+            "chunkBoundary": chunk_boundary,
             "audioFormat": self.audio_format,
             "chunkStartMs": self.chunk_start_ms,
             "chunkEndMs": self.chunk_end_ms,
-            "uploadMode": self.upload_mode,
         }
+        if self.mode == "url":
+            # 实测确认：audioUrl(JSON) 提交必须带 recordingSegmentId 且等于 audioId——文档描述过
+            # 这条关系，但 openapi.json 的 required 数组没列它，是运行时才暴露的业务级必填。
+            # recordingId 是同一批"录音生命周期"字段，一并带上，避免下一轮又撞见另一个隐性必填。
+            meta["recordingSegmentId"] = audio_id
+            meta["recordingId"] = f"asr-rec-{seq}-{rid}"
+            # 实测确认：audioUrl(JSON) 提交同样必须带 segmentStartMs/segmentEndMs（当前 segment
+            # 内的起止点），否则 400 BAD_REQUEST "segmentStartMs and segmentEndMs are required
+            # for audioUrl"。压测每个请求只发一个分片，segment 范围就等于这个分片的
+            # chunkStartMs/chunkEndMs。recordingStartMs/recordingEndMs 文档写的是"可选"，不带。
+            meta["segmentStartMs"] = self.chunk_start_ms
+            meta["segmentEndMs"] = self.chunk_end_ms
+            if self.workload_kind == "GAP_Q":
+                # gapId 是 GAP_Q 这个 Job 的幂等身份，跟 chunkId（分片幂等）是两个不同的键；
+                # 服务端校验过：GAP_Q 缺 gapId 会 400 INVALID_WORKLOAD_KIND。
+                meta["gapId"] = f"asr-gap-{seq}-{rid}"
+        return meta
 
     def _multipart_sign_body(self, meta: Dict, envelope: Optional[Dict]) -> Optional[Dict]:
         if envelope is not None:
@@ -219,14 +267,15 @@ class AsrStressRunner:
             self._seq += 1
             return self._seq
 
-    async def _run_one(self, worker_id: int, seq: int,
+    async def _attempt(self, worker_id: int, seq: int, meta: Dict, t0: float,
                         session: aiohttp.ClientSession) -> AsrResult:
+        """一次 HTTP 尝试（提交或轮询，二者协议完全一样）。t0 是整条请求（含后续轮询）的起点，
+        不是本次尝试的起点，latency_ms 因此累计的是「到目前为止」的总耗时——GAP_Q 轮询到最后一次
+        _attempt 时，返回结果的 latency_ms 就是端到端完成耗时；调用方 _run_one 负责编排轮询循环。"""
         url = self.base_url.rstrip("/") + self.target.path
-        meta = self._build_meta(seq)
         req_plaintext = None
         if self.e2ee:
             req_plaintext = {"audioUrl": self.audio_url, **meta} if self.mode == "url" else meta
-        t0 = time.monotonic()
         status = 0
         desc_body: Any = meta
         headers: Dict = {}
@@ -291,6 +340,12 @@ class AsrStressRunner:
                 headers.pop("Content-Type", None)
 
             headers["X-User-Id"] = self.user_id
+            if self.asr_language:
+                headers["X-ASR-Language"] = self.asr_language
+            if self.asr_provider:
+                headers["X-ASR-Provider"] = self.asr_provider
+            if self.asr_model:
+                headers["X-ASR-Model"] = self.asr_model
 
             req_desc = self._req_desc(desc_body, headers)
             logger.info("ASR 压测请求发出 worker=%d seq=%d: %s", worker_id, seq, req_desc)
@@ -302,18 +357,33 @@ class AsrStressRunner:
                 status = resp.status
                 if self.capture_full:
                     resp_headers = {k: v for k, v in resp.headers.items()}
+                retry_after_header = resp.headers.get("Retry-After")
                 raw = await resp.read()
                 latency_ms = (time.monotonic() - t0) * 1000
                 text = raw.decode("utf-8", errors="replace")
 
+                if status == 202:
+                    # GapQ 任务已提交、仍在异步处理，不是失败——不打错误日志，交给 _run_one
+                    # 的轮询循环决定要不要继续等。plain 只用于 capture_full 时人工核对内容。
+                    plain, _ = self._try_decrypt_body(sealed, text)
+                    try:
+                        retry_after_s = float(retry_after_header) if retry_after_header else None
+                    except (TypeError, ValueError):
+                        retry_after_s = None
+                    return AsrResult(
+                        worker_id=worker_id, latency_ms=latency_ms, status=status,
+                        success=False, retry_after_s=retry_after_s,
+                        full_response=self._full_response(status, resp_headers, text, plain, request_desc=req_desc, plaintext_body=req_plaintext))
+
                 if status != 200:
-                    rl, reason = classify_rate_limit(status, text)
+                    plain, dec_err = self._try_decrypt_body(sealed, text)
+                    rl, reason = classify_rate_limit(
+                        status, text, decrypted=plain if isinstance(plain, dict) else None)
                     if rl:
                         return AsrResult(
                             worker_id=worker_id, latency_ms=latency_ms, status=status,
                             success=False, rate_limited=True, limit_reason=reason,
-                            full_response=self._full_response(status, resp_headers, text, None, request_desc=req_desc, plaintext_body=req_plaintext))
-                    plain, dec_err = self._try_decrypt_body(sealed, text)
+                            full_response=self._full_response(status, resp_headers, text, plain, request_desc=req_desc, plaintext_body=req_plaintext))
                     if plain is not None:
                         err_body = f"HTTP {status}（已解密）: {json.dumps(plain, ensure_ascii=False)[:300]}"
                     elif dec_err:
@@ -387,6 +457,40 @@ class AsrStressRunner:
                 error=self._log_failure(str(e)[:150], desc_body, headers),
                 full_response=self._full_response(status, resp_headers, text, None, request_desc=req_desc, plaintext_body=req_plaintext))
 
+    async def _run_one(self, worker_id: int, seq: int,
+                        session: aiohttp.ClientSession) -> AsrResult:
+        """提交 + （GAP_Q 才有的）轮询编排。GAP_Q 没有独立查询端点，轮询就是拿同一个
+        meta（同一个 audioId/chunkId/gapId/chunkBoundary=FINAL）重新调一次 _attempt，
+        直到不再是 202、或超过 gap_poll_timeout_s、或 stop_event 被设置。"""
+        meta = self._build_meta(seq)
+        t0 = time.monotonic()
+        result = await self._attempt(worker_id, seq, meta, t0, session)
+        submit_ms = result.latency_ms  # 首次响应耗时（"首字"）：CHUNK_Q 恒等于最终 latency_ms
+        poll_count = 0
+
+        if self.workload_kind == "GAP_Q":
+            deadline = t0 + self.gap_poll_timeout_s
+            while result.status == 202:
+                if (self.stop_event and self.stop_event.is_set()) or time.monotonic() >= deadline:
+                    result = AsrResult(
+                        worker_id=worker_id, latency_ms=(time.monotonic() - t0) * 1000,
+                        status=202, success=False,
+                        error=self._log_failure(
+                            f"GAP_Q 轮询超时（{self.gap_poll_timeout_s:.0f}s 内共轮询 {poll_count} 次"
+                            f"仍未完成，gapId={meta.get('gapId')}）", meta, {}))
+                    break
+                wait_s = result.retry_after_s or self.gap_poll_interval
+                await asyncio.sleep(max(wait_s, 0.1))
+                poll_count += 1
+                result = await self._attempt(worker_id, seq, meta, t0, session)
+
+        result.submit_ms = round(submit_ms, 1)
+        result.poll_count = poll_count
+        if result.full_response is not None:
+            result.full_response["submit_ms"] = result.submit_ms
+            result.full_response["poll_count"] = poll_count
+        return result
+
     async def _worker(self, worker_id: int, session: aiohttp.ClientSession) -> None:
         while True:
             if self.stop_event and self.stop_event.is_set():
@@ -451,7 +555,7 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
     failed = [r for r in results if not r.success and not r.rate_limited]
     accepted_results = [r for r in results if not r.rate_limited]  # 被接纳（未被 429 挡回）
     accepted = len(accepted_results)
-    # 延迟分位只统计接纳请求：429 的耗时（queue_full 秒拒 / wait_timeout 苦等）语义不同，
+    # 延迟分位只统计接纳请求：429 的耗时（原因不同，有的秒拒有的排队久等）语义不同，
     # 混进来会污染分位（拉低 P50 或顶高 P99），单独放 rejection_ms 桶
     latency_vals = [r.latency_ms for r in accepted_results]
 
@@ -460,7 +564,8 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
         if r.provider_name:
             provider_dist[r.provider_name] = provider_dist.get(r.provider_name, 0) + 1
 
-    # 429 拒绝耗时（按原因分：queue_full 应很小、wait_timeout 应接近服务端排队超时）
+    # 429 拒绝耗时（按 reason=服务端 code 分组；秒拒的 code 耗时应很小，
+    # 排队等满超时的 code 耗时应接近服务端排队超时）
     rejection_ms: Dict[str, Any] = {}
     if rate_limited:
         rl_lat = [r.latency_ms for r in rate_limited]
@@ -494,6 +599,24 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
 
     processed_ms_vals = [r.processed_ms for r in success if r.processed_ms]
 
+    # GAP_Q 提交确认（submit_ms，"首字"）与轮询次数；CHUNK_Q 场景 poll_count 恒为 0，
+    # 不生成这个键，报告和下游消费者的结构跟现在完全一样。
+    poll_counts = [r.poll_count for r in accepted_results]
+    gap_polling = None
+    if any(pc > 0 for pc in poll_counts):
+        submit_vals = [r.submit_ms for r in accepted_results if r.submit_ms]
+        gap_polling = {
+            "submit_ms": {
+                "p50": pct(submit_vals, 50), "p95": pct(submit_vals, 95), "p99": pct(submit_vals, 99),
+                "mean": round(sum(submit_vals) / len(submit_vals), 1) if submit_vals else 0,
+                "max": round(max(submit_vals), 1) if submit_vals else 0,
+            },
+            "poll_count": {
+                "mean": round(sum(poll_counts) / len(poll_counts), 1) if poll_counts else 0,
+                "max": max(poll_counts, default=0),
+            },
+        }
+
     return {
         "total": len(results),
         "success": len(success),
@@ -519,6 +642,7 @@ def compute_asr_stats(results: List[AsrResult], wall_elapsed_s: Optional[float] 
         },
         "error_msgs": dict(sorted(error_msgs.items(), key=lambda x: -x[1])[:5]),
         "requests_per_min": (round(len(results) / wall_elapsed_s * 60, 1) if wall_elapsed_s else None),
+        "gap_polling": gap_polling,
     }
 
 
@@ -557,12 +681,34 @@ def build_asr_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
     if stats.get("accepted", 1) == 0:
         lines.append("| ⚠️ 延迟说明 | 本轮无接纳请求（全部被 429 限流），延迟分位无样本 |")
     lines += _fmt_rejection_md(stats.get("rejection_ms", {}), unit="s")
+    lines += _fmt_gap_polling_md(stats.get("gap_polling"))
     if stats.get("error_msgs"):
         lines += ["", "## 失败样本（Top 5，含 HTTP 状态码与响应体预览）", ""]
         for msg, cnt in stats["error_msgs"].items():
             lines.append(f"- `{msg}` × {cnt}")
     lines += ["", "## AI 性能建议", "", ai_advice]
     return "\n".join(lines)
+
+
+def _fmt_gap_polling_md(gap_polling: Optional[Dict]) -> List[str]:
+    """GAP_Q 提交确认（submit_ms）与轮询次数的 markdown 段落；CHUNK_Q 场景 gap_polling 为
+    None，不生成这段，报告格式跟没有轮询前完全一样。"""
+    if not gap_polling:
+        return []
+    sm = gap_polling["submit_ms"]
+    pc = gap_polling["poll_count"]
+    return [
+        "", "## GAP_Q 提交确认与轮询（断网补传异步链路）", "",
+        "submit_ms 是首次响应耗时（202 或直接 200，相当于「首字」）；上面的转写延迟才是"
+        "轮询到 FINISHED 的端到端完成耗时。", "",
+        "| 指标 | 值 |", "| --- | --- |",
+        f"| 提交确认延迟 P50 | {sm['p50']:.0f} ms |",
+        f"| 提交确认延迟 P95 | {sm['p95']:.0f} ms |",
+        f"| 提交确认延迟 P99 | {sm['p99']:.0f} ms |",
+        f"| 提交确认延迟 均值/最大 | {sm['mean']:.0f} ms / {sm['max']:.0f} ms |",
+        f"| 平均轮询次数 | {pc['mean']} |",
+        f"| 最大轮询次数 | {pc['max']} |",
+    ]
 
 
 def _fmt_rejection_md(rejection_ms: Dict, unit: str = "ms") -> List[str]:
@@ -572,7 +718,8 @@ def _fmt_rejection_md(rejection_ms: Dict, unit: str = "ms") -> List[str]:
     def _v(x):
         return f"{x/1000:.1f}s" if unit == "s" else f"{x:.0f}ms"
     lines = ["", "## 429 拒绝耗时（被限流请求，与接纳请求延迟分开看）", "",
-             f"queue_full 应很小（秒拒）、wait_timeout 应接近服务端排队超时。"
+             f"原因为服务端 429 响应体里的 code 字段（解密后取值，未按固定桶分类）；"
+             f"秒拒的 code 耗时应很小，排队等满超时的 code 耗时应接近服务端排队超时。"
              f"整体：均值 {_v(rejection_ms['mean'])} / 最大 {_v(rejection_ms['max'])}", "",
              "| 原因 | 个数 | 均值 | 最大 |", "| --- | --- | --- | --- |"]
     for reason, d in rejection_ms.get("by_reason", {}).items():
@@ -636,6 +783,21 @@ def build_asr_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
                               for k, d in rj.get("by_reason", {}).items())
                 lines.append(f"| {c} | {s.get('rate_limited', 0)} "
                              f"| {rj['mean']/1000:.1f}s | {rj['max']/1000:.1f}s | {by} |")
+
+    # GAP_Q 提交确认与轮询（各档）；纯 CHUNK_Q 阶梯压测不会有任何一档带 gap_polling，整段不出现
+    if any(s.get("gap_polling") for _, s in per_level):
+        lines += ["", "## 各档位 GAP_Q 提交确认与轮询", "",
+                  "submit_ms 是首次响应耗时（202 或直接 200，相当于「首字」）。", "",
+                  "| 并发 | 提交确认P50 | 提交确认P95 | 提交确认P99 | 平均轮询次数 | 最大轮询次数 |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for c, s in per_level:
+            gp = s.get("gap_polling")
+            if not gp:
+                lines.append(f"| {c} | — | — | — | — | — |")
+            else:
+                sm = gp["submit_ms"]
+                lines.append(f"| {c} | {sm['p50']:.0f}ms | {sm['p95']:.0f}ms | {sm['p99']:.0f}ms "
+                             f"| {gp['poll_count']['mean']} | {gp['poll_count']['max']} |")
 
     lines += ["", "## AI 阶梯容量分析（基于完整曲线）", "", ai_advice]
     return "\n".join(lines)

@@ -40,8 +40,23 @@
                 📤 上传本地文件到 OSS 获取 URL（复刻断网恢复后走 audioUrl 补传的真实链路）
               </a-checkbox>
               <div v-if="useOss" style="margin-bottom: 8px; font-size: 12px; color: rgba(0, 0, 0, 0.45)">
-                OSS 补传链路将使用 uploadMode=RECONNECT_CATCHUP（支持整段长音频）
+                OSS 补传链路将使用 workloadKind=GAP_Q（整段音频异步提交，chunkBoundary 自动为 FINAL，支持整段长音频）。
+                GAP_Q 提交后服务端可能返回 202（仍在处理），压测器会自动轮询直到拿到最终结果。
               </div>
+              <a-row v-if="useOss" :gutter="8" style="margin-bottom: 8px">
+                <a-col :span="12">
+                  <a-form-item label="轮询兜底间隔(秒)" style="margin-bottom: 0">
+                    <a-input-number v-model:value="form.gap_poll_interval" :min="1" style="width: 100%" />
+                    <div style="font-size: 12px; color: rgba(0, 0, 0, 0.45)">服务端 202 响应带 Retry-After 头时优先用那个值</div>
+                  </a-form-item>
+                </a-col>
+                <a-col :span="12">
+                  <a-form-item label="轮询总超时(秒)" style="margin-bottom: 0">
+                    <a-input-number v-model:value="form.gap_max_wait" :min="1" style="width: 100%" />
+                    <div style="font-size: 12px; color: rgba(0, 0, 0, 0.45)">从首次提交起算，超过仍未完成判定超时失败</div>
+                  </a-form-item>
+                </a-col>
+              </a-row>
               <template v-if="useOss">
                 <a-upload
                   :file-list="ossFileList"
@@ -94,6 +109,25 @@
                   <a-col :span="12">
                     <a-form-item label="isFinal（开=FINAL 结束当前录音，关=CONTINUE 继续）">
                       <a-switch v-model:checked="form.is_final" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+              </a-collapse-panel>
+              <a-collapse-panel key="model-override" header="选模覆盖（可选，留空=auto）">
+                <a-row :gutter="8">
+                  <a-col :span="24">
+                    <a-form-item label="X-ASR-Language">
+                      <a-input v-model:value="form.asr_language" placeholder="留空=auto，由 Catalog/默认语言路由决定" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="24">
+                    <a-form-item label="X-ASR-Provider">
+                      <a-input v-model:value="form.asr_provider" placeholder="留空=auto，才有资格进入 A/B；显式值是客户端覆盖" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="24">
+                    <a-form-item label="X-ASR-Model">
+                      <a-input v-model:value="form.asr_model" placeholder="留空=auto，使用语言路由；显式值必须属于 allowed" />
                     </a-form-item>
                   </a-col>
                 </a-row>
@@ -397,6 +431,11 @@ const form = reactive({
   chunk_start_ms: 0,
   chunk_end_ms: 30000,
   is_final: false,
+  asr_language: '',
+  asr_provider: '',
+  asr_model: '',
+  gap_poll_interval: 5,
+  gap_max_wait: 300,
   concurrency: 3,
   count: 6,
   concurrency_mode: 'single' as 'single' | 'stepped',
@@ -619,8 +658,13 @@ async function startRun() {
   fd.append('chunk_start_ms', String(form.chunk_start_ms))
   fd.append('chunk_end_ms', String(form.chunk_end_ms))
   fd.append('is_final', String(form.is_final))
-  // OSS 补传链路（断网期间封口、恢复后整段补传）必须走 RECONNECT_CATCHUP 才能支持长音频
-  fd.append('upload_mode', form.mode === 'url' && useOss.value ? 'RECONNECT_CATCHUP' : 'NORMAL')
+  if (form.asr_language) fd.append('asr_language', form.asr_language)
+  if (form.asr_provider) fd.append('asr_provider', form.asr_provider)
+  if (form.asr_model) fd.append('asr_model', form.asr_model)
+  // OSS 补传链路（断网期间封口、恢复后整段补传）必须走 GAP_Q 才能支持长音频
+  fd.append('workload_kind', form.mode === 'url' && useOss.value ? 'GAP_Q' : 'CHUNK_Q')
+  fd.append('gap_poll_interval', String(form.gap_poll_interval))
+  fd.append('gap_poll_timeout', String(form.gap_max_wait))
   fd.append('concurrency', String(form.concurrency))
   fd.append('count', String(form.count))
   fd.append('concurrency_mode', form.concurrency_mode)

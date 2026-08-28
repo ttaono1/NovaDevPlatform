@@ -43,12 +43,12 @@
         },
         "inputLanguage": {
           "type": "string",
-          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
-          "description": "主要输入语言提示；省略/null/auto 表示自动选择；显式值必须是 13 个 canonical localeCode 之一"
+          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "ar-SA", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
+          "description": "主要输入语言提示；省略/null/auto 表示自动选择；显式值必须是 14 个 canonical localeCode 之一（2026-08-27 新增 ar-SA）"
         },
         "outputLanguage": {
           "type": "string",
-          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
+          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "ar-SA", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
           "description": "输出语言；省略/null/auto 时先跟随 inputLanguage，否则用目录默认值"
         },
         "provider": {
@@ -152,7 +152,7 @@
     "stream 默认 true：SSE 流式返回；压测固定传 stream=true",
     "请求体 additionalProperties:false：不再接受 belongType/appBizId 等历史字段，旧的 language/vendorHint/selection-control 字段会返回 400",
     "thinking 枚举值：auto（默认）/ enabled / disabled；不传时服务端默认策略为正文 >30000 字自动开启思考模式",
-    "inputLanguage/outputLanguage 显式值必须是 13 个 canonical localeCode 之一（区分大小写，不接受短码/下划线/空格）",
+    "inputLanguage/outputLanguage 显式值必须是 14 个 canonical localeCode 之一（区分大小写，不接受短码/下划线/空格；2026-08-27 新增 ar-SA）",
     "custom_prompt 留空时使用内置模板",
     "SSE 事件流顺序：meta → section/delta（abstract 逐字流出）→ final → done；progress 为 5s 无内容时的心跳；error 事件后紧随 done(status=failed)",
     "收到 section 事件（title/keywords/summary）可提前渲染标题区",
@@ -162,5 +162,5 @@
     "正式网关（cn.ugeecloud.com）强制要求 E2EE：不带 X-E2EE: v1 会返回 400 E2EE_REQUIRED。请求体须用 HPKE 封装 + AES-256-GCM 加密为 envelope（见 utils/e2ee.py），响应 SSE 每帧 data 亦为密文需逐帧解密",
     "正式流程经业务服务器网关透传转发到 AI 服务；HMAC 签名对象为实际发出的 envelope（非明文业务体）。参考工程直连 AI 服务 IP:18003 仅为绕过网关的隔离单测，非生产路径"
   ],
-  "notes": "响应 Content-Type 为 text/event-stream，非标准 JSON 响应壳。2026-08-23 更新：请求体加 additionalProperties:false（belongType/appBizId 会导致 400），新增 meeting_date/inputLanguage/outputLanguage/provider/model 公开字段，新增 progress 心跳事件，done 事件从完整 AiSummaryVo 改为 {status} 收尾信号。"
+  "notes": "响应 Content-Type 为 text/event-stream，非标准 JSON 响应壳。2026-08-23 更新：请求体加 additionalProperties:false（belongType/appBizId 会导致 400），新增 meeting_date/inputLanguage/outputLanguage/provider/model 公开字段，新增 progress 心跳事件，done 事件从完整 AiSummaryVo 改为 {status} 收尾信号。2026-08-27 更新：inputLanguage/outputLanguage 枚举新增 ar-SA（13→14 个）；错误响应体确认为 {code, message} 结构，code 枚举含 BAD_REQUEST/INVALID_LANGUAGE/UNSUPPORTED_LANGUAGE/INVALID_MODEL_SELECTION/UNKNOWN_PROVIDER/UNKNOWN_MODEL/UNSUPPORTED_MODEL_SELECTION/PROVIDER_ERROR/PROVIDER_RATE_LIMIT/PROVIDER_UNAVAILABLE/PROVIDER_TIMEOUT/INTERNAL_ERROR，429 对应 PROVIDER_RATE_LIMIT——压测工具的 429 原因分布已改为解密响应体后取 code 字段原样展示，不再是 queue_full/wait_timeout 关键词猜测。"
 }

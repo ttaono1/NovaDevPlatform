@@ -110,14 +110,22 @@ class SseResult:
     full_response: Optional[Dict[str, Any]] = None
 
 
-def classify_rate_limit(status: int, text: str):
+def classify_rate_limit(status: int, text: str, decrypted: Any = None):
+    """429 判定看 HTTP 状态码；原因看响应体的 code 字段（会议总结新版错误体为
+    {code, message}，429 对应 code=PROVIDER_RATE_LIMIT）。E2EE 下 text 是密文，reason
+    必须从调用方已解密的 payload 里取；decrypted 拿不到时退化为尝试把 text 当明文 JSON
+    解析，都失败则为 unknown（不再猜 queue_full/wait_timeout 这类关键词，新协议不保证
+    包含它们）。"""
     if status != 429:
         return False, ""
-    low = (text or "").lower()
-    if "queue_full" in low or "queue full" in low or "queuefull" in low:
-        return True, "queue_full"
-    if "wait_timeout" in low or "wait timeout" in low or "waittimeout" in low or "timeout" in low:
-        return True, "wait_timeout"
+    if isinstance(decrypted, dict) and decrypted.get("code"):
+        return True, str(decrypted["code"])
+    try:
+        body = json.loads(text)
+        if isinstance(body, dict) and body.get("code"):
+            return True, str(body["code"])
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
     return True, "unknown"
 
 
@@ -346,7 +354,12 @@ class SseStressRunner:
             if first_event:
                 ttfb_ms = total_ms
 
-            rl, reason = classify_rate_limit(status, " ".join(raw_preview))
+            decrypted_err: Any = None
+            if status == 429 and raw_preview:
+                decrypted_err, _ = self._try_decrypt_body(sealed, " ".join(raw_preview))
+            rl, reason = classify_rate_limit(
+                status, " ".join(raw_preview),
+                decrypted=decrypted_err if isinstance(decrypted_err, dict) else None)
             success_ok = got_done and done_status == "success"
             diag = ""
             if not success_ok and not rl:
@@ -497,7 +510,8 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
     total_vals = [r.total_ms for r in success]
     event_counts = [r.event_count for r in results]
 
-    # 429 拒绝耗时（按原因分：queue_full 应很小、wait_timeout 应接近服务端排队超时）
+    # 429 拒绝耗时（按 reason=服务端 code 分组；秒拒的 code 耗时应很小，
+    # 排队等满超时的 code 耗时应接近服务端排队超时）
     rejection_ms: Dict[str, Any] = {}
     if rate_limited:
         rl_lat = [r.ttfb_ms for r in rate_limited]
@@ -633,7 +647,8 @@ def _fmt_rejection_md(rejection_ms: Dict) -> List[str]:
     if not rejection_ms:
         return []
     lines = ["", "## 429 拒绝耗时（被限流流，与接纳流 TTFB 分开看）", "",
-             f"queue_full 应很小（秒拒）、wait_timeout 应接近服务端排队超时。"
+             f"原因为服务端 429 响应体里的 code 字段（解密后取值，未按固定桶分类）；"
+             f"秒拒的 code 耗时应很小，排队等满超时的 code 耗时应接近服务端排队超时。"
              f"整体：均值 {rejection_ms['mean']:.0f}ms / 最大 {rejection_ms['max']:.0f}ms", "",
              "| 原因 | 个数 | 均值(ms) | 最大(ms) |", "| --- | --- | --- | --- |"]
     for reason, d in rejection_ms.get("by_reason", {}).items():

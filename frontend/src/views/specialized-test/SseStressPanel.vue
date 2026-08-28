@@ -409,8 +409,8 @@ const e2eeTip = '正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: 
 
 const envVariables = ref<Record<string, string>>({})
 
-// 新版契约的 13 个 canonical localeCode（inputLanguage/outputLanguage 显式值）
-const LOCALES = ['zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'de-DE', 'es-ES', 'fr-FR', 'it-IT', 'ja-JP', 'ko-KR', 'pl-PL', 'pt-BR', 'ru-RU']
+// 新版契约的 14 个 canonical localeCode（inputLanguage/outputLanguage 显式值；2026-08-27 新增 ar-SA）
+const LOCALES = ['zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'de-DE', 'ar-SA', 'es-ES', 'fr-FR', 'it-IT', 'ja-JP', 'ko-KR', 'pl-PL', 'pt-BR', 'ru-RU']
 
 const form = reactive({
   environment_id: undefined as string | undefined,

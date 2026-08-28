@@ -191,8 +191,13 @@ class AsrRunRequest(BaseModel):
     audio_format: str = "ogg"
     chunk_start_ms: int = 0
     chunk_end_ms: int = 30000
-    is_final: bool = Field(False, description="是否 FINAL（结束当前 audioId）；false 为 CONTINUE（继续当前录音）")
-    upload_mode: str = Field("NORMAL", description="NORMAL（正常分片）| RECONNECT_CATCHUP（断网补传，OSS 上传链路必须用这个才支持整段长音频）")
+    is_final: bool = Field(False, description="是否 FINAL（结束当前 audioId）；false 为 CONTINUE（继续当前录音）；workload_kind=GAP_Q 时服务端语义要求恒为 FINAL，压测器会自动纠正")
+    workload_kind: str = Field("CHUNK_Q", description="CHUNK_Q（连续分片同步执行）| GAP_Q（整段音频异步提交为一个 gapId Job，断网补传场景必须用这个才支持整段长音频，且 chunkBoundary 会被自动置为 FINAL）")
+    asr_language: Optional[str] = Field(None, description="X-ASR-Language 选模覆盖 header；缺省=auto，由 Catalog/默认语言路由决定")
+    asr_provider: Optional[str] = Field(None, description="X-ASR-Provider 选模覆盖 header；缺省=auto，才有资格进入 A/B，显式值是客户端覆盖")
+    asr_model: Optional[str] = Field(None, description="X-ASR-Model 选模覆盖 header；缺省=auto，使用语言路由，显式值必须属于 allowed")
+    gap_poll_interval: float = Field(5.0, description="GAP_Q 轮询兜底间隔(秒)；服务端 202 响应带 Retry-After 头时优先用那个值")
+    gap_poll_timeout: float = Field(300.0, description="GAP_Q 从首次提交起的整体轮询预算(秒)，超过仍未 FINISHED 判定超时失败")
     concurrency: int = Field(1, ge=1, le=50, description="单档模式：并发数")
     count: int = Field(1, ge=1, le=500, description="单档模式：总请求数")
     concurrency_mode: str = Field("single", description="single（单档）| stepped（阶梯扫容量曲线）")
@@ -268,7 +273,20 @@ def _rejection_line(rejection_ms: Dict, unit_divisor: float = 1.0) -> str:
     unit = "s" if unit_divisor != 1 else "ms"
     return (f"\n- 429 拒绝耗时: 均值{rejection_ms['mean']/unit_divisor:.1f}{unit} "
             f"最大{rejection_ms['max']/unit_divisor:.1f}{unit}（{by}）"
-            f"——queue_full=队列满秒拒，wait_timeout=排队等满超时")
+            f"——原因为服务端 429 响应体的 code 字段原样值，耗时短的通常是秒级拒绝，"
+            f"耗时接近服务端排队超时阈值的通常是排队等满后才拒绝")
+
+
+def _gap_polling_line(gap_polling: Optional[Dict]) -> str:
+    """GAP_Q 提交确认耗时（submit_ms，相当于「首字」）与轮询次数提示行，拼进 AI prompt；
+    CHUNK_Q 场景 gap_polling 为 None，返回空串，不影响现有 prompt。"""
+    if not gap_polling:
+        return ""
+    sm = gap_polling["submit_ms"]
+    pc = gap_polling["poll_count"]
+    return (f"\n- GAP_Q 提交确认耗时(submit_ms，即拿到首次 202/200 响应的时间): "
+            f"P50={sm['p50']:.0f}ms P95={sm['p95']:.0f}ms，平均轮询{pc['mean']}次/最大{pc['max']}次"
+            f"——转写延迟是轮询到 FINISHED 的端到端耗时，提交确认耗时才是真正的「首字」")
 
 
 async def _sse_ai_advice(stats: Dict, concurrency: int, model_id: Optional[str] = None,
@@ -347,6 +365,7 @@ async def _asr_ai_advice(stats: Dict, concurrency: int, mode: str, model_id: Opt
                           prompt_id: Optional[str] = None) -> str:
     lat = stats["latency_ms"]
     rj_line = _rejection_line(stats.get("rejection_ms") or {}, unit_divisor=1000)
+    gp_line = _gap_polling_line(stats.get("gap_polling"))
     instruction = await _resolve_advice_prompt(prompt_id, "specialized_asr_advice", _ASR_ADVICE_FALLBACK)
     prompt = f"""{instruction}
 
@@ -359,7 +378,7 @@ async def _asr_ai_advice(stats: Dict, concurrency: int, mode: str, model_id: Opt
 - 接纳成功率（剔除429后被接纳请求的业务成功率）: {stats.get('accepted_success_rate', stats['success_rate'])}%
 - 被限流率(429): {stats.get('rate_limited_rate', 0)}%
 - Provider 分布: {stats.get('provider_dist', {})}
-- 端到端延迟【仅接纳请求，已剔除429】: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s{rj_line}
+- 端到端延迟【仅接纳请求，已剔除429】: P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s{rj_line}{gp_line}
 - 平均已处理时长 processedMs: {stats.get('processed_ms', {}).get('mean', 0)}
 - 错误样本: {list(stats.get('error_msgs', {}).keys())[:3]}"""
     try:
@@ -380,9 +399,12 @@ async def _asr_ai_advice_stepped(per_level, mode: str, model_id: Optional[str] =
         na = s.get("accepted", 1) == 0
         lat_str = ("无接纳样本(全被429)" if na else
                    f"P50={lat['p50']/1000:.1f}s P95={lat['p95']/1000:.1f}s P99={lat['p99']/1000:.1f}s")
+        gp = s.get("gap_polling")
+        gp_str = (f" GAP_Q提交确认P50={gp['submit_ms']['p50']:.0f}ms 平均轮询{gp['poll_count']['mean']}次"
+                  if gp else "")
         rows.append(f"- 并发{c}（{s['total']}请求）: 接纳成功率{s.get('accepted_success_rate', 0)}% "
                     f"429率{s.get('rate_limited_rate', 0)}% 真实失败{s.get('failed', 0)}个 "
-                    f"延迟{lat_str}")
+                    f"延迟{lat_str}{gp_str}")
     curve = "\n".join(rows)
     instruction = await _resolve_advice_prompt(prompt_id, "specialized_asr_advice", _ASR_ADVICE_FALLBACK)
     prompt = f"""{instruction}
@@ -642,7 +664,9 @@ def _make_asr_runner(base: AsrStressRunner, concurrency: int, count: int) -> Asr
         secret_key=base.secret_key, token=base.token, mode=base.mode,
         audio_url=base.audio_url, audio_bytes=base.audio_bytes, audio_format=base.audio_format,
         chunk_start_ms=base.chunk_start_ms, chunk_end_ms=base.chunk_end_ms,
-        is_final=base.is_final, upload_mode=base.upload_mode,
+        is_final=base.is_final, workload_kind=base.workload_kind,
+        gap_poll_interval=base.gap_poll_interval, gap_poll_timeout_s=base.gap_poll_timeout_s,
+        asr_language=base.asr_language, asr_provider=base.asr_provider, asr_model=base.asr_model,
         concurrency=concurrency, count=count, duration=base.duration, timeout=base.timeout,
         progress_state=base.progress_state, stop_event=base.stop_event,
         e2ee=base.e2ee, cert_pem=base.cert_pem,
@@ -775,7 +799,12 @@ async def run_asr_stress(
     chunk_start_ms: int = Form(0),
     chunk_end_ms: int = Form(30000),
     is_final: bool = Form(False),
-    upload_mode: str = Form("NORMAL"),
+    workload_kind: str = Form("CHUNK_Q"),
+    gap_poll_interval: float = Form(5.0),
+    gap_poll_timeout: float = Form(300.0),
+    asr_language: Optional[str] = Form(None),
+    asr_provider: Optional[str] = Form(None),
+    asr_model: Optional[str] = Form(None),
     concurrency: int = Form(1),
     count: int = Form(1),
     concurrency_mode: str = Form("single"),
@@ -800,7 +829,9 @@ async def run_asr_stress(
         secret_key_var=secret_key_var, token=token, mode=mode, audio_url=audio_url,
         audio_format=audio_format,
         chunk_start_ms=chunk_start_ms, chunk_end_ms=chunk_end_ms, is_final=is_final,
-        upload_mode=upload_mode,
+        workload_kind=workload_kind,
+        gap_poll_interval=gap_poll_interval, gap_poll_timeout=gap_poll_timeout,
+        asr_language=asr_language, asr_provider=asr_provider, asr_model=asr_model,
         concurrency=concurrency, count=count,
         concurrency_mode=concurrency_mode, concurrency_steps=concurrency_steps, waves=waves,
         duration=duration, timeout=timeout, e2ee=e2ee, cert_variable_key=cert_variable_key,
@@ -808,8 +839,8 @@ async def run_asr_stress(
     )
     if req.mode not in ("file", "url"):
         raise HTTPException(400, "mode 必须是 file 或 url")
-    if req.upload_mode not in ("NORMAL", "RECONNECT_CATCHUP"):
-        raise HTTPException(400, "upload_mode 必须是 NORMAL 或 RECONNECT_CATCHUP")
+    if req.workload_kind not in ("CHUNK_Q", "GAP_Q"):
+        raise HTTPException(400, "workload_kind 必须是 CHUNK_Q 或 GAP_Q")
     if req.mode == "file" and audio_file is None:
         raise HTTPException(400, "mode=file 需要上传 audio_file")
     if req.mode == "url" and not req.audio_url:
@@ -854,11 +885,12 @@ async def run_asr_stress(
         audio_bytes = None
         effective_mode = "url"
 
-    # OSS 补传（断网期间封口、恢复后整段补传）必须走 RECONNECT_CATCHUP：服务端按普通分片
-    # 处理时只认 chunkEndMs 时间窗内的短音频，长音频会被截断或拒绝。
-    effective_upload_mode = req.upload_mode
+    # OSS 补传（断网期间封口、恢复后整段补传）必须走 GAP_Q：服务端按 CHUNK_Q 连续分片
+    # 处理时只认 chunkEndMs 时间窗内的短音频，长音频会被截断或拒绝。GAP_Q 的 chunkBoundary=
+    # FINAL 由 AsrStressRunner._build_meta 强制，这里不用管。
+    effective_workload_kind = req.workload_kind
     if upload_oss:
-        effective_upload_mode = "RECONNECT_CATCHUP"
+        effective_workload_kind = "GAP_Q"
 
     steps = parse_asr_steps(req.concurrency_steps or "") if req.concurrency_mode == "stepped" else []
     if req.concurrency_mode == "stepped" and not steps:
@@ -883,7 +915,9 @@ async def run_asr_stress(
         audio_url=audio_url_final, audio_bytes=audio_bytes,
         audio_format=req.audio_format, chunk_start_ms=req.chunk_start_ms,
         chunk_end_ms=req.chunk_end_ms, is_final=req.is_final,
-        upload_mode=effective_upload_mode,
+        workload_kind=effective_workload_kind,
+        gap_poll_interval=req.gap_poll_interval, gap_poll_timeout_s=req.gap_poll_timeout,
+        asr_language=req.asr_language, asr_provider=req.asr_provider, asr_model=req.asr_model,
         concurrency=top_concurrency, count=top_count, duration=req.duration,
         timeout=req.timeout, progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,
