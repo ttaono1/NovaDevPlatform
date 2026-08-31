@@ -179,12 +179,12 @@
                 {{ execution.status === 'passed' ? '符合UI预期' : (execution.status === 'warning' ? '存在轻微差异' : '不符合UI预期') }}
               </div>
               <div class="report-meta">
-                <span v-if="execution.comparison_mode === 'ai_direct'" class="report-ai-badge" style="background: #722ed1">
+                <a-tag v-if="execution.comparison_mode === 'ai_direct'" color="purple" style="font-size: 13px; padding: 2px 10px; margin-left: 0">
                   <robot-outlined /> 大模型直接对比结论
-                </span>
-                <span v-else-if="execution.ai_correction_applied" class="report-ai-badge">
+                </a-tag>
+                <a-tag v-else-if="execution.ai_correction_applied" color="purple" style="font-size: 13px; padding: 2px 10px; margin-left: 0">
                   <robot-outlined /> 结论已按 AI 复核矫正
-                </span>
+                </a-tag>
                 <span v-else>算法原始判定{{ execution.ai_analysis_status === 'completed' ? '（AI 复核意见见下方，尚未应用）' : '' }}</span>
               </div>
             </div>
