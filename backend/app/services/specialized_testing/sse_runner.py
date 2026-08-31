@@ -583,10 +583,28 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
     }
 
 
+def _fmt_time_lines(started_at: Optional[datetime], finished_at: Optional[datetime]) -> List[str]:
+    """压测开始/结束时间 + 总耗时的 markdown 行。两个都传时才算总耗时；缺一个就退化成
+    只显示"生成时间"（兼容没有 started_at/finished_at 的调用方）。开始/结束时间存的是
+    UTC，这里转成本机时区展示，跟报告里其它时间戳的习惯一致。"""
+    if started_at and finished_at:
+        s = started_at.astimezone()
+        f = finished_at.astimezone()
+        return [
+            f"**压测开始时间：** {s.strftime('%Y-%m-%d %H:%M:%S')}  ",
+            f"**压测结束时间：** {f.strftime('%Y-%m-%d %H:%M:%S')}  ",
+            f"**总耗时：** {(f - s).total_seconds():.1f} s  ",
+        ]
+    ts = finished_at or started_at or datetime.now()
+    ts = ts.astimezone() if ts.tzinfo else ts
+    return [f"**生成时间：** {ts.strftime('%Y-%m-%d %H:%M:%S')}  "]
+
+
 def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: int,
                       env: str, ai_advice: str, base_url: str = "", region: str = "",
-                      e2ee: bool = False) -> str:
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                      e2ee: bool = False,
+                      started_at: Optional[datetime] = None,
+                      finished_at: Optional[datetime] = None) -> str:
     t = stats["ttfb_ms"]
     d = stats["total_ms"]
     has_success = bool(stats["success"])
@@ -594,7 +612,7 @@ def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
 
     lines = [
         "# SSE 流式压测报告", "",
-        f"**生成时间：** {now}  ",
+        *_fmt_time_lines(started_at, finished_at),
         f"**测试接口：** {target.name}  ",
         f"**请求地址：** `{target.method} {full_url}`  ",
         f"**环境 / 区域：** {env} / {region or '-'}  ",
@@ -658,13 +676,14 @@ def _fmt_rejection_md(rejection_ms: Dict) -> List[str]:
 
 def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
                               ai_advice: str, base_url: str = "", region: str = "",
-                              e2ee: bool = False) -> str:
+                              e2ee: bool = False,
+                              started_at: Optional[datetime] = None,
+                              finished_at: Optional[datetime] = None) -> str:
     """阶梯并发对比报告。per_level: List[(concurrency, stats)]，每档流数=并发×waves。"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     full_url = (base_url.rstrip("/") + target.path) if base_url else target.path
     lines = [
         "# SSE 流式 阶梯并发压测报告", "",
-        f"**生成时间：** {now}  ",
+        *_fmt_time_lines(started_at, finished_at),
         f"**测试接口：** {target.name}  ",
         f"**请求地址：** `{target.method} {full_url}`  ",
         f"**环境 / 区域：** {env} / {region or '-'}  ",

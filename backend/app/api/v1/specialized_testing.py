@@ -464,7 +464,8 @@ async def _run_progress_loop(run_id: str, progress_state: Dict,
 async def _persist_result(run_id: str, *, status: str, total_requests: int,
                            success_rate: Optional[float], rate_limited_count: int,
                            p50_ms: Optional[float], p95_ms: Optional[float],
-                           p99_ms: Optional[float], report_summary: Dict) -> None:
+                           p99_ms: Optional[float], report_summary: Dict,
+                           finished_at: Optional[datetime] = None) -> None:
     async with async_session_factory() as db:
         run = await db.get(SpecializedTestRun, uuid.UUID(run_id))
         if not run:
@@ -477,7 +478,9 @@ async def _persist_result(run_id: str, *, status: str, total_requests: int,
         run.p95_ms = p95_ms
         run.p99_ms = p99_ms
         run.report_summary = report_summary
-        run.finished_at = datetime.now(timezone.utc)
+        # finished_at 由调用方传入时，跟报告 markdown 里"压测结束时间"用的是同一个时间戳，
+        # 避免两处各自 datetime.now() 出现几毫秒到几百毫秒的不一致。
+        run.finished_at = finished_at or datetime.now(timezone.utc)
         await db.commit()
 
 
@@ -526,7 +529,8 @@ def _make_sse_runner(base: SseStressRunner, concurrency: int, count: int) -> Sse
 
 
 async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRunRequest,
-                                target, cred: Dict, env_name: str, steps: Optional[list] = None) -> None:
+                                target, cred: Dict, env_name: str, steps: Optional[list] = None,
+                                started_at: Optional[datetime] = None) -> None:
     stop_loop = asyncio.Event()
     progress_task = asyncio.create_task(
         _run_progress_loop(run_id, runner.progress_state, runner.stop_event, stop_loop))
@@ -548,18 +552,21 @@ async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRun
         stop_loop.set()
         progress_task.cancel()
     wall_elapsed = time.monotonic() - wall_t0
+    finished_at = datetime.now(timezone.utc)
 
     if steps:
         if not per_level:
             await _persist_result(run_id, status="stopped", total_requests=0, success_rate=0.0,
                                    rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
-                                   report_summary={"error": "阶梯压测未跑完任何一档就被停止"})
+                                   report_summary={"error": "阶梯压测未跑完任何一档就被停止"},
+                                   finished_at=finished_at)
             return
         _, last_stats = per_level[-1]
         ai_advice = (await _sse_ai_advice_stepped(per_level, req.ai_model_id, req.ai_prompt_id)
                      if req.ai_advice else "（已跳过 AI 分析）")
         report_md = build_sse_stepped_report(per_level, target, req.waves, env_name, ai_advice,
-                                              base_url=cred["base_url"], region="", e2ee=req.e2ee)
+                                              base_url=cred["base_url"], region="", e2ee=req.e2ee,
+                                              started_at=started_at, finished_at=finished_at)
         total_failed = sum(s.get("failed", 0) for _, s in per_level)
         status = "success" if total_failed == 0 else "failed"
         t = last_stats["ttfb_ms"]
@@ -573,20 +580,23 @@ async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRun
             success_rate=last_stats["accepted_success_rate"],
             rate_limited_count=sum(s["rate_limited"] for _, s in per_level),
             p50_ms=t["p50"], p95_ms=t["p95"], p99_ms=t["p99"], report_summary=summary,
+            finished_at=finished_at,
         )
         return
 
     if not results:
         await _persist_result(run_id, status="failed", total_requests=0, success_rate=0.0,
                                rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
-                               report_summary={"error": "未收到任何响应，请检查 token/网络"})
+                               report_summary={"error": "未收到任何响应，请检查 token/网络"},
+                               finished_at=finished_at)
         return
 
     stats = compute_sse_stats(results, wall_elapsed_s=wall_elapsed)
     ai_advice = (await _sse_ai_advice(stats, runner.concurrency, req.ai_model_id, req.ai_prompt_id)
                  if req.ai_advice else "（已跳过 AI 分析）")
     report_md = build_sse_report(stats, target, runner.concurrency, runner.count, env_name,
-                                  ai_advice, base_url=cred["base_url"], region="", e2ee=req.e2ee)
+                                  ai_advice, base_url=cred["base_url"], region="", e2ee=req.e2ee,
+                                  started_at=started_at, finished_at=finished_at)
 
     status = "success" if stats["failed"] == 0 else "failed"
     t = stats["ttfb_ms"]
@@ -599,7 +609,7 @@ async def _run_sse_stress_task(run_id: str, runner: SseStressRunner, req: SseRun
         run_id, status=status, total_requests=stats["total"],
         success_rate=stats["accepted_success_rate"], rate_limited_count=stats["rate_limited"],
         p50_ms=t["p50"], p95_ms=t["p95"], p99_ms=t["p99"],
-        report_summary=summary,
+        report_summary=summary, finished_at=finished_at,
     )
 
 
@@ -630,10 +640,11 @@ async def run_sse_stress(
     top_count = (steps[0] * req.waves) if steps else req.count
 
     run_id = uuid.uuid4()
+    run_started_at = datetime.now(timezone.utc)
     run = SpecializedTestRun(
         id=run_id, test_type="sse", api_name=target.name, env=env_name, region="",
         concurrency=top_concurrency, count=top_count, e2ee=req.e2ee, status="running",
-        started_at=datetime.now(timezone.utc),
+        started_at=run_started_at,
     )
     db.add(run)
     await db.commit()
@@ -652,7 +663,8 @@ async def run_sse_stress(
         progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,
     )
-    background_tasks.add_task(_run_sse_stress_task, str(run_id), runner, req, target, cred, env_name, steps)
+    background_tasks.add_task(_run_sse_stress_task, str(run_id), runner, req, target, cred, env_name, steps,
+                               started_at=run_started_at)
     return RunResponse(run_id=str(run_id), status="running")
 
 
@@ -674,7 +686,8 @@ def _make_asr_runner(base: AsrStressRunner, concurrency: int, count: int) -> Asr
 
 
 async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRunRequest,
-                                target, cred: Dict, env_name: str, steps: Optional[list] = None) -> None:
+                                target, cred: Dict, env_name: str, steps: Optional[list] = None,
+                                started_at: Optional[datetime] = None) -> None:
     stop_loop = asyncio.Event()
     progress_task = asyncio.create_task(
         _run_progress_loop(run_id, runner.progress_state, runner.stop_event, stop_loop))
@@ -696,19 +709,22 @@ async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRun
         stop_loop.set()
         progress_task.cancel()
     wall_elapsed = time.monotonic() - wall_t0
+    finished_at = datetime.now(timezone.utc)
 
     if steps:
         if not per_level:
             await _persist_result(run_id, status="stopped", total_requests=0, success_rate=0.0,
                                    rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
-                                   report_summary={"error": "阶梯压测未跑完任何一档就被停止"})
+                                   report_summary={"error": "阶梯压测未跑完任何一档就被停止"},
+                                   finished_at=finished_at)
             return
         _, last_stats = per_level[-1]
         ai_advice = (await _asr_ai_advice_stepped(per_level, req.mode, req.ai_model_id, req.ai_prompt_id)
                      if req.ai_advice else "（已跳过 AI 分析）")
         report_md = build_asr_stepped_report(per_level, target, req.waves, env_name, req.mode,
                                               ai_advice, base_url=cred["base_url"],
-                                              region="", e2ee=req.e2ee)
+                                              region="", e2ee=req.e2ee,
+                                              started_at=started_at, finished_at=finished_at)
         total_failed = sum(s.get("failed", 0) for _, s in per_level)
         status = "success" if total_failed == 0 else "failed"
         lat = last_stats["latency_ms"]
@@ -722,20 +738,23 @@ async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRun
             success_rate=last_stats["accepted_success_rate"],
             rate_limited_count=sum(s["rate_limited"] for _, s in per_level),
             p50_ms=lat["p50"], p95_ms=lat["p95"], p99_ms=lat["p99"], report_summary=summary,
+            finished_at=finished_at,
         )
         return
 
     if not results:
         await _persist_result(run_id, status="failed", total_requests=0, success_rate=0.0,
                                rate_limited_count=0, p50_ms=None, p95_ms=None, p99_ms=None,
-                               report_summary={"error": "未收到任何响应，请检查 token/网络"})
+                               report_summary={"error": "未收到任何响应，请检查 token/网络"},
+                               finished_at=finished_at)
         return
 
     stats = compute_asr_stats(results, wall_elapsed_s=wall_elapsed)
     ai_advice = (await _asr_ai_advice(stats, runner.concurrency, req.mode, req.ai_model_id, req.ai_prompt_id)
                  if req.ai_advice else "（已跳过 AI 分析）")
     report_md = build_asr_report(stats, target, runner.concurrency, runner.count, env_name, req.mode,
-                                  ai_advice, base_url=cred["base_url"], region="", e2ee=req.e2ee)
+                                  ai_advice, base_url=cred["base_url"], region="", e2ee=req.e2ee,
+                                  started_at=started_at, finished_at=finished_at)
 
     status = "success" if stats["failed"] == 0 else "failed"
     lat = stats["latency_ms"]
@@ -748,7 +767,7 @@ async def _run_asr_stress_task(run_id: str, runner: AsrStressRunner, req: AsrRun
         run_id, status=status, total_requests=stats["total"],
         success_rate=stats["accepted_success_rate"], rate_limited_count=stats["rate_limited"],
         p50_ms=lat["p50"], p95_ms=lat["p95"], p99_ms=lat["p99"],
-        report_summary=summary,
+        report_summary=summary, finished_at=finished_at,
     )
 
 
@@ -899,10 +918,11 @@ async def run_asr_stress(
     top_count = (steps[0] * req.waves) if steps else req.count
 
     run_id = uuid.uuid4()
+    run_started_at = datetime.now(timezone.utc)
     run = SpecializedTestRun(
         id=run_id, test_type="asr", api_name=target.name, env=env_name, region="",
         concurrency=top_concurrency, count=top_count, e2ee=req.e2ee, status="running",
-        started_at=datetime.now(timezone.utc),
+        started_at=run_started_at,
     )
     db.add(run)
     await db.commit()
@@ -922,7 +942,8 @@ async def run_asr_stress(
         timeout=req.timeout, progress_state={}, stop_event=stop_event,
         e2ee=req.e2ee, cert_pem=cert_pem,
     )
-    background_tasks.add_task(_run_asr_stress_task, str(run_id), runner, req, target, cred, env_name, steps)
+    background_tasks.add_task(_run_asr_stress_task, str(run_id), runner, req, target, cred, env_name, steps,
+                               started_at=run_started_at)
     return RunResponse(run_id=str(run_id), status="running")
 
 
