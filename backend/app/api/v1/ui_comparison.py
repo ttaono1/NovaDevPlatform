@@ -978,6 +978,11 @@ async def _run_ai_direct_comparison_task(
                 custom_prompt = await _resolve_ai_analysis_prompt(prompt_id)
                 if custom_prompt:
                     prompt_text = custom_prompt
+            else:
+                from app.api.v1.settings_api import get_default_prompt_by_type
+                p = await get_default_prompt_by_type("ui_comparison_direct_vlm")
+                if p and p.get("content"):
+                    prompt_text = p["content"]
 
             content_blocks = [
                 {"type": "text", "text": prompt_text},

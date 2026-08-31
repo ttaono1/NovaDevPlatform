@@ -221,7 +221,7 @@ PROMPTS = [
         # {{ }} 转义，改这份内容时不要把这两种搞混，不然要么占位符替换不掉、要么示例JSON
         # 输出成对花括号被吞掉一层。
         "type": 'ui_comparison_analysis',
-        "name": 'UI视觉比对AI复核(默认)',
+        "name": 'UI视觉比对AI复核(算法后复核默认)',
         "category": 'ui_comparison',
         "is_default": True,
         "content": """你是一个资深 UI 视觉走查专家。附带两张图：第一张是设计稿参考图，第二张是被测 App 的实际截图。
@@ -241,6 +241,38 @@ PROMPTS = [
   ]
 }}
 corrections 数组要覆盖输入列表里的每一个 point_id，reason 务必简短（这一点很重要，输出长度有限制，reason 啰嗦会导致后面的 point_id 写不完、整个JSON被截断作废）。""",
+    },
+    {
+        "type": 'ui_comparison_direct_vlm',
+        "name": '大模型直接UI对比(纯视觉/绕过算法默认)',
+        "category": 'ui_comparison',
+        "is_default": True,
+        "content": """你是一个资深 UI/UX 视觉走查专家。附带两张图：
+- 第一张图：设计稿参考图（Expected / Reference Design）
+- 第二张图：被测 App / Web 的实际还原截图（Actual Screenshot）
+
+请你绕过任何传统识别算法，直接从视觉与用户体验角度，将【实际截图】与【设计稿参考图】进行全方位的视觉比对走查。
+
+对比要点：
+1. 界面元素存在性（组件、图标、按钮、文本是否有遗漏或多余）
+2. 文本文案一致性（标题、标签、说明文案是否拼写错误、断行错误或内容不符）
+3. 布局与对齐（整体排版、内边距、间距、相对位置是否明显错位）
+4. 视觉风格与颜色（主要配色、按钮形态、图标视觉样式是否一致）
+
+请只输出一个合法 JSON 对象（不要包含任何 Markdown 代码块包裹或解释性文字），结构如下：
+{{
+  "overall_verdict": "passed" | "warning" | "failed",
+  "overall_summary": "自然语言总结比对结论（200字以内），说明视觉还原度及核心差异项",
+  "issues": [
+    {{
+      "layer_name": "相关元素/图层说明",
+      "point_type": "text/position/size/color/missing_element/extra_element",
+      "description": "具体的差异问题说明（30字以内）",
+      "verdict": "warning" | "failed"
+    }}
+  ]
+}}
+若实际截图与设计稿完全符合，overall_verdict 返回 "passed"，issues 数组返回空列表 []。""",
     },
     # ── 专项测试（SSE/ASR 压测，见 app/api/v1/specialized_testing.py）──────────
     # 这三条最初只加在 app/core/init_db.py 的 init_data() 里（每次后端启动自动跑），

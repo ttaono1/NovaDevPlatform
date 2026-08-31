@@ -1019,11 +1019,28 @@ onMounted(async () => {
   const defaultModel = aiModels.value.find((m: any) => m.is_default_ui_automation)
   if (defaultModel) aiAnalyzeModelId.value = defaultModel.id
 
-  const allPrompts = (await settingsApi.listPrompts()) as any[]
-  aiComparisonPrompts.value = allPrompts.filter(p => p.type === 'ui_comparison_analysis')
+  rawAllPrompts.value = (await settingsApi.listPrompts()) as any[]
+  updatePromptListByEngine()
+})
+
+const rawAllPrompts = ref<any[]>([])
+
+function updatePromptListByEngine() {
+  if (compareEngine.value === 'ai_direct') {
+    aiComparisonPrompts.value = rawAllPrompts.value.filter(
+      p => p.type === 'ui_comparison_direct_vlm' || (p.category === 'ui_comparison' && p.type !== 'ui_comparison_analysis')
+    )
+  } else {
+    aiComparisonPrompts.value = rawAllPrompts.value.filter(p => p.type === 'ui_comparison_analysis')
+  }
   const defaultPrompt = aiComparisonPrompts.value.find((p: any) => p.is_default) ?? aiComparisonPrompts.value[0]
   if (defaultPrompt) aiAnalyzePromptId.value = defaultPrompt.id
+}
+
+watch(compareEngine, () => {
+  updatePromptListByEngine()
 })
+
 onUnmounted(() => {
   document.removeEventListener('paste', handlePaste)
 })
