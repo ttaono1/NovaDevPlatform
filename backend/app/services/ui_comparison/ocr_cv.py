@@ -50,11 +50,25 @@ _reader_cache: Optional[Any] = None
 
 
 def _get_reader():
-    """EasyOCR Reader 首次调用会自动下载识别模型(体积较大),复用同一个实例避免重复加载"""
+    """EasyOCR Reader 首次调用会自动下载识别模型(体积较大),复用同一个实例避免重复加载。
+    增加 socket 超时处理，防止新服务器在没有离线模型且无法连接 GitHub 时卡死无限挂起。"""
     global _reader_cache
     if _reader_cache is None:
         import easyocr
-        _reader_cache = easyocr.Reader(["ch_sim", "en"], gpu=False)
+        import socket
+        default_timeout = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(15)
+            _reader_cache = easyocr.Reader(["ch_sim", "en"], gpu=False, verbose=False)
+        except Exception as e:
+            logger.error(f"EasyOCR 模型初始化/网络下载失败: {e}")
+            raise RuntimeError(
+                f"EasyOCR 模型初始化失败 ({type(e).__name__}: {e})。"
+                f"若服务器处于内网或无法访问外网(GitHub)，请手动将 craft_mlt_25k.pth (80MB) "
+                f"和 zh_sim_g2.pth (21MB) 拷贝至服务器的 ~/.EasyOCR/model/ 目录。"
+            ) from e
+        finally:
+            socket.setdefaulttimeout(default_timeout)
     return _reader_cache
 
 
