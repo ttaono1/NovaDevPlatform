@@ -324,10 +324,12 @@ async def _sync_frames_task(source_id: str, node_ids: list[str]):
             await db.commit()
         except Exception as e:
             logger.exception(f"Figma 同步失败: source_id={source_id}, node_ids={node_ids}")
-            source.sync_status = "error"
-            # 有些异常(如超时) str(e) 是空字符串,兜底带上异常类型名,不然数据库里存个空字符串等于没记
-            source.sync_error = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:500]
-            await db.commit()
+            await db.rollback()
+            source = await db.get(UIDesignSource, uuid.UUID(source_id))
+            if source:
+                source.sync_status = "error"
+                source.sync_error = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:500]
+                await db.commit()
 
 
 @router.post("/ui-design-sources/{source_id}/sync")
@@ -873,10 +875,13 @@ async def _run_comparison_task_direct(execution_id: str, profile_id: str, scale_
             await db.commit()
         except Exception as e:
             logger.exception(f"UI 比对执行失败: execution_id={execution_id}")
-            execution.status = "error"
-            execution.error_message = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:1000]
-            execution.duration_ms = int((time.time() - t0) * 1000)
-            await db.commit()
+            await db.rollback()
+            execution = await db.get(UIComparisonExecution, uuid.UUID(execution_id))
+            if execution:
+                execution.status = "error"
+                execution.error_message = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:1000]
+                execution.duration_ms = int((time.time() - t0) * 1000)
+                await db.commit()
 
 
 async def _run_comparison_task(execution_id, design_frame_id, screenshot_path, ui_scenario_id, profile_id, scale_mode, scale_value, design_region, actual_region):
@@ -1535,11 +1540,12 @@ async def _run_ai_analysis_task(
             await db.commit()
         except Exception as e:
             logger.exception(f"AI 分析矫正失败: execution_id={execution_id}")
-            execution.ai_analysis_status = "failed"
-            # str(e) 对某些异常(如 asyncio.TimeoutError)是空字符串,兜底带上异常类型名,
-            # 不然又是之前 Figma 同步踩过的"数据库里存个空字符串等于没记"那个坑。
-            execution.ai_analysis = f"AI 分析失败: {str(e) or type(e).__name__}"
-            await db.commit()
+            await db.rollback()
+            execution = await db.get(UIComparisonExecution, uuid.UUID(execution_id))
+            if execution:
+                execution.ai_analysis_status = "failed"
+                execution.ai_analysis = f"AI 分析失败: {str(e) or type(e).__name__}"
+                await db.commit()
 
 
 def _extract_json_object(text: Optional[str]) -> Optional[dict]:
