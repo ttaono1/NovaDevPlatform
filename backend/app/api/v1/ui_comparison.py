@@ -729,6 +729,9 @@ async def quick_run(
     actual_region: Optional[str] = Form(None),
     ui_scenario_id: Optional[uuid.UUID] = Form(None),
     name: Optional[str] = Form(None, description="比对名称,不填前端按画板名+时间兜底显示"),
+    compare_engine: str = Form("algorithm", description="algorithm: 传统算法比对; ai_direct: 大模型直接比对"),
+    model_id: Optional[uuid.UUID] = Form(None),
+    prompt_id: Optional[uuid.UUID] = Form(None),
     file: Optional[UploadFile] = File(None),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(check_permission("ui:comparison:run")),
@@ -741,14 +744,15 @@ async def quick_run(
         raise HTTPException(404, "设计稿画板不存在")
 
     screenshot_path = None
-    comparison_mode = "visual"
+    comparison_mode = "ai_direct" if compare_engine == "ai_direct" else "visual"
     dom_snapshot = None
 
     if ui_scenario_id:
         screenshot_path, dom_snapshot = await _resolve_scenario_screenshot(db, str(ui_scenario_id))
         if not screenshot_path:
             raise HTTPException(400, "「关联 UI 场景」功能暂未实现（依赖的 UI 场景执行引擎还在开发中），请改用手动上传截图")
-        comparison_mode = "dom" if dom_snapshot else "visual"
+        if compare_engine != "ai_direct":
+            comparison_mode = "dom" if dom_snapshot else "visual"
     elif file:
         ext = os.path.splitext(file.filename or "")[1].lower() or ".png"
         screenshot_path = os.path.join(SCREENSHOT_DIR, f"{uuid.uuid4()}{ext}")
@@ -767,10 +771,18 @@ async def quick_run(
     await db.commit()
     await db.refresh(execution)
 
-    background_tasks.add_task(
-        _run_comparison_task_direct, str(execution.id), str(profile_id),
-        scale_mode, scale_value,
-    )
+    if compare_engine == "ai_direct":
+        background_tasks.add_task(
+            _run_ai_direct_comparison_task,
+            str(execution.id),
+            str(model_id) if model_id else None,
+            str(prompt_id) if prompt_id else None,
+        )
+    else:
+        background_tasks.add_task(
+            _run_comparison_task_direct, str(execution.id), str(profile_id),
+            scale_mode, scale_value,
+        )
     return QuickRunResponse(execution_id=str(execution.id), status="pending")
 
 
@@ -880,6 +892,153 @@ async def _run_comparison_task_direct(execution_id: str, profile_id: str, scale_
             if execution:
                 execution.status = "error"
                 execution.error_message = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:1000]
+                execution.duration_ms = int((time.time() - t0) * 1000)
+                await db.commit()
+
+
+async def _run_ai_direct_comparison_task(
+    execution_id: str, model_id: Optional[str], prompt_id: Optional[str],
+):
+    """大模型直接 UI 比对（绕过传统算法比对）"""
+    async with async_session_factory() as db:
+        execution = await db.get(UIComparisonExecution, uuid.UUID(execution_id))
+        if not execution:
+            return
+        execution.status = "running"
+        execution.ai_analysis_status = "running"
+        await db.commit()
+
+        t0 = time.time()
+        try:
+            frame = await db.get(UIDesignFrame, execution.design_frame_id)
+            if not frame or not frame.reference_image_path or not os.path.exists(frame.reference_image_path):
+                raise RuntimeError("设计稿参考图不存在，无法进行大模型直接对比")
+            if not execution.actual_screenshot_path or not os.path.exists(execution.actual_screenshot_path):
+                raise RuntimeError("实际截图文件不存在，无法进行大模型直接对比")
+
+            import cv2
+            design_img = cv2.imread(frame.reference_image_path)
+            actual_img = cv2.imread(execution.actual_screenshot_path)
+
+            if execution.design_region and design_img is not None:
+                r = execution.design_region
+                d_scale = (design_img.shape[1] / frame.design_width) if frame.design_width else 1.0
+                design_b64 = _crop_and_encode(
+                    design_img,
+                    r.get("x", 0) * d_scale,
+                    r.get("y", 0) * d_scale,
+                    r.get("width", 0) * d_scale,
+                    r.get("height", 0) * d_scale,
+                )
+            else:
+                design_b64 = _encode_image_base64(frame.reference_image_path)
+
+            if execution.actual_region and actual_img is not None:
+                r = execution.actual_region
+                actual_b64 = _crop_and_encode(
+                    actual_img,
+                    r.get("x", 0),
+                    r.get("y", 0),
+                    r.get("width", 0),
+                    r.get("height", 0),
+                )
+            else:
+                actual_b64 = _encode_image_base64(execution.actual_screenshot_path)
+
+            if not design_b64 or not actual_b64:
+                raise RuntimeError("图像文件读取或编码失败，无法完成大模型对比")
+
+            prompt_text = (
+                "你是一个资深 UI/UX 视觉走查专家。附带两张图：\n"
+                "- 第一张图：设计稿参考图（Expected / Reference Design）\n"
+                "- 第二张图：被测 App / Web 的实际还原截图（Actual Screenshot）\n\n"
+                "请你绕过任何传统识别算法，直接从视觉与用户体验角度，将【实际截图】与【设计稿参考图】进行全方位的视觉比对走查。\n\n"
+                "对比要点：\n"
+                "1. 界面元素存在性（组件、图标、按钮、文本是否有遗漏或多余）\n"
+                "2. 文本文案一致性（标题、标签、说明文案是否拼写错误、断行错误或内容不符）\n"
+                "3. 布局与对齐（整体排版、内边距、间距、相对位置是否明显错位）\n"
+                "4. 视觉风格与颜色（主要配色、按钮形态、图标视觉样式是否一致）\n\n"
+                "请只输出一个合法 JSON 对象（不要包含任何 Markdown 代码块包裹或解释性文字），结构如下：\n"
+                "{\n"
+                '  "overall_verdict": "passed" | "warning" | "failed",\n'
+                '  "overall_summary": "自然语言总结比对结论（200字以内），说明视觉还原度及核心差异项",\n'
+                '  "issues": [\n'
+                "    {\n"
+                '      "layer_name": "相关元素/图层说明",\n'
+                '      "point_type": "text/position/size/color/missing_element/extra_element",\n'
+                '      "description": "具体的差异问题说明（30字以内）",\n'
+                '      "verdict": "warning" | "failed"\n'
+                "    }\n"
+                "  ]\n"
+                "}\n"
+                '若实际截图与设计稿完全符合，overall_verdict 返回 "passed"，issues 数组返回空列表 []。'
+            )
+
+            if prompt_id:
+                custom_prompt = await _resolve_ai_analysis_prompt(prompt_id)
+                if custom_prompt:
+                    prompt_text = custom_prompt
+
+            content_blocks = [
+                {"type": "text", "text": prompt_text},
+                {"type": "text", "text": "【设计稿参考图】"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{design_b64}"}},
+                {"type": "text", "text": "【实际截图】"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{actual_b64}"}},
+            ]
+
+            llm = await _resolve_vision_llm(model_id)
+            resp = await llm.generate(
+                messages=[{"role": "user", "content": content_blocks}],
+                temperature=0.2,
+                max_tokens=4096,
+            )
+
+            parsed = _extract_json_object(resp.content)
+            issues = (parsed.get("issues") or []) if parsed else []
+            summary = (parsed.get("overall_summary") or resp.content or "") if parsed else (resp.content or "")
+            overall_verdict = (parsed.get("overall_verdict") or "warning") if parsed else "warning"
+            if overall_verdict not in ("passed", "warning", "failed"):
+                overall_verdict = "warning"
+
+            passed_count = 0 if issues else 1
+            warning_count = sum(1 for item in issues if item.get("verdict") == "warning")
+            failed_count = sum(1 for item in issues if item.get("verdict") == "failed")
+            if not issues and overall_verdict == "passed":
+                passed_count = 1
+
+            for issue in issues:
+                db.add(UIComparisonPoint(
+                    execution_id=execution.id,
+                    design_layer_id=None,
+                    design_layer_name=(issue.get("layer_name") or issue.get("description") or "大模型差异判定")[:190],
+                    point_type=(issue.get("point_type") or "ai_visual_issue")[:20],
+                    expected_value=None,
+                    actual_value={"description": issue.get("description")},
+                    diff_value=None,
+                    is_estimated=True,
+                    verdict=issue.get("verdict") if issue.get("verdict") in ("warning", "failed") else "warning",
+                    ai_verdict=issue.get("verdict"),
+                    ai_reason=(issue.get("description") or "")[:200],
+                ))
+
+            execution.status = overall_verdict
+            execution.summary = {"passed": passed_count, "warning": warning_count, "failed": failed_count}
+            execution.ai_analysis = summary
+            execution.ai_corrected_status = overall_verdict
+            execution.ai_analysis_status = "completed"
+            execution.duration_ms = int((time.time() - t0) * 1000)
+            await db.commit()
+
+        except Exception as e:
+            logger.exception(f"大模型直接 UI 比对执行失败: execution_id={execution_id}")
+            await db.rollback()
+            execution = await db.get(UIComparisonExecution, uuid.UUID(execution_id))
+            if execution:
+                execution.status = "error"
+                execution.error_message = (str(e) or f"{type(e).__name__}(无详细信息，请看后端日志)")[:1000]
+                execution.ai_analysis_status = "failed"
+                execution.ai_analysis = f"大模型比对失败: {str(e) or type(e).__name__}"
                 execution.duration_ms = int((time.time() - t0) * 1000)
                 await db.commit()
 

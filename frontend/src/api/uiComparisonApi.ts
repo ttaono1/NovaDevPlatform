@@ -71,6 +71,9 @@ export interface QuickRunParams {
     ui_scenario_id?: string
     name?: string
     file?: File
+    compare_engine?: 'algorithm' | 'ai_direct'
+    model_id?: string
+    prompt_id?: string
 }
 
 export const comparisonApi = {
@@ -85,6 +88,9 @@ export const comparisonApi = {
         if (params.ui_scenario_id) fd.append('ui_scenario_id', params.ui_scenario_id)
         if (params.name) fd.append('name', params.name)
         if (params.file) fd.append('file', params.file)
+        if (params.compare_engine) fd.append('compare_engine', params.compare_engine)
+        if (params.model_id) fd.append('model_id', params.model_id)
+        if (params.prompt_id) fd.append('prompt_id', params.prompt_id)
         return http.post('/ui-comparison/ui-comparison/quick-run', fd, {
             headers: { 'Content-Type': 'multipart/form-data' },
         })
