@@ -879,29 +879,77 @@ class CcrProxyLLM(BaseLLM):
         return self._client
 
     @staticmethod
-    def _to_anthropic_messages(messages: list[dict[str, str]]):
+    def _to_anthropic_messages(messages: list[dict[str, Any]]):
         """把 OpenAI 风格 [{role, content}] 转成 Anthropic Messages 格式。
 
-        system 抽成顶层 system 字段，其余 user/assistant 转成
-        content: [{type:"text", text}] 结构。"""
+        支持 string content 以及包含 text / image_url 的 list content。
+        system 抽成顶层 system 字段，其余 user/assistant 转成 Anthropic content 数组。
+        """
         system_parts: list[str] = []
         out: list[dict] = []
         for msg in messages:
             role = (msg.get("role") or "user").lower()
-            content = msg.get("content") or ""
-            if not isinstance(content, str):
-                content = str(content)
+            content = msg.get("content")
             if role == "system":
-                system_parts.append(content)
-            else:
-                role = "assistant" if role == "assistant" else "user"
+                if isinstance(content, str):
+                    system_parts.append(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            system_parts.append(item.get("text") or "")
+                continue
+
+            role = "assistant" if role == "assistant" else "user"
+            if isinstance(content, str):
                 out.append({"role": role, "content": [{"type": "text", "text": content}]})
+            elif isinstance(content, list):
+                anthropic_blocks: list[dict] = []
+                for item in content:
+                    if not isinstance(item, dict):
+                        anthropic_blocks.append({"type": "text", "text": str(item)})
+                        continue
+                    item_type = item.get("type")
+                    if item_type == "text":
+                        anthropic_blocks.append({"type": "text", "text": item.get("text") or ""})
+                    elif item_type == "image_url":
+                        img_info = item.get("image_url") or {}
+                        url = img_info.get("url") if isinstance(img_info, dict) else str(img_info)
+                        url = url or ""
+                        if url.startswith("data:"):
+                            try:
+                                header, b64_data = url.split(",", 1)
+                                media_type = header.split(";")[0].replace("data:", "") or "image/png"
+                                anthropic_blocks.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": b64_data,
+                                    }
+                                })
+                            except Exception:
+                                pass
+                        elif url.startswith("http://") or url.startswith("https://"):
+                            anthropic_blocks.append({
+                                "type": "image",
+                                "source": {
+                                    "type": "url",
+                                    "url": url,
+                                }
+                            })
+                    elif item_type == "image":
+                        anthropic_blocks.append(item)
+                    else:
+                        anthropic_blocks.append(item)
+                out.append({"role": role, "content": anthropic_blocks})
+            else:
+                out.append({"role": role, "content": [{"type": "text", "text": str(content or "")}]})
         system = "\n\n".join(system_parts).strip()
         return system, out
 
     async def generate(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.3,
         max_tokens: int = 4096,
     ) -> LLMResponse:
@@ -944,13 +992,25 @@ class CcrProxyLLM(BaseLLM):
             )
             raise Exception(f"ccr-proxy 调用失败 ({e.response.status_code}): {error_text}") from e
 
-        content = "".join(
-            block.get("text", "")
-            for block in data.get("content", [])
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
+        text_blocks = []
+        thinking_blocks = []
+        for block in data.get("content", []):
+            if isinstance(block, dict):
+                b_type = block.get("type")
+                if b_type == "text":
+                    text_blocks.append(block.get("text", ""))
+                elif b_type == "thinking":
+                    thinking_blocks.append(block.get("thinking", ""))
+
+        content = "".join(text_blocks)
+        if not content and thinking_blocks:
+            content = "".join(thinking_blocks)
+
+        usage = data.get("usage", {})
+
         return LLMResponse(
             content=content,
+            usage=usage,
             model=data.get("model") or self.model,
         )
 

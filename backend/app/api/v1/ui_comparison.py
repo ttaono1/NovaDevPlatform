@@ -1202,20 +1202,14 @@ def _compute_visual_scales(frame, execution) -> tuple[float, float, float, Optio
 
 async def _resolve_vision_llm(model_id: Optional[str]):
     """
-    只支持 OpenAI 系视觉模型(现有 OpenAILLM 封装是"消息体原样转发",天然支持传图片内容块;
-    GeminiLLM 的消息转换写死了只转文本，传图会直接丢失/报错，暂不支持，选了 Gemini 直接报错
-    提示用户换模型，不要悄悄地退化成纯文本瞎猜)。
+    支持 OpenAI 系及 ccr-proxy 网关的视觉模型。
     """
-    from app.services.ai.generator import OpenAILLM
+    from app.services.ai.generator import OpenAILLM, CcrProxyLLM
     from app.api.v1.settings_api import get_ai_model, get_default_ai_model
 
     if model_id:
         cfg = await get_ai_model(model_id)
     else:
-        # 修复：之前 model_id 没传时直接裸实例化 OpenAILLM()，没有 api_key，构造
-        # Authorization header 时变成非法的 "Bearer "（没内容）直接崩，报错信息完全
-        # 看不出是"没选模型"。改成去数据库找标了默认的 AI 模型（勾选自动复核走这条，
-        # 用户没打开过下拉框选择时也能工作），跟 get_default_prompt_by_type 是同一个模式。
         cfg = await get_default_ai_model()
     if not cfg:
         raise HTTPException(
@@ -1224,8 +1218,11 @@ async def _resolve_vision_llm(model_id: Optional[str]):
             "「UI自动化默认」）。请在页面上手动选择一个支持视觉的模型，不要依赖自动兜底——"
             "普通默认模型不一定支持传图片识别。",
         )
-    if (cfg.get("provider") or "").lower() == "gemini":
-        raise HTTPException(400, "AI 分析矫正功能暂不支持 Gemini 模型(现有封装不支持传图片)，请选择 OpenAI 系视觉模型")
+    provider_lower = (cfg.get("provider") or "").lower()
+    if provider_lower == "gemini":
+        raise HTTPException(400, "AI 分析矫正功能暂不支持 Gemini 模型(现有封装不支持传图片)，请选择 OpenAI 或 ccr-proxy 视觉模型")
+    elif provider_lower == "ccr-proxy":
+        return CcrProxyLLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
     return OpenAILLM(api_key=cfg["api_key"], model=cfg["model"], base_url=cfg.get("base_url"))
 
 
