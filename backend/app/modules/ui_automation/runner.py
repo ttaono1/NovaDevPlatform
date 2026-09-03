@@ -239,20 +239,25 @@ class UIActionRunner(BaseRunner):
                 result.error_message = "没有可用的 AI 模型配置（未指定 model_id，且没有默认 UI 自动化/生成模型）"
                 return result
 
-            # 3. 找一个在线且空闲的 UI Agent。两条路径：
+            # 3. 找一个在线且空闲的 UI Agent。三条路径：
             #    - 场景在 device_requirement.device_id 里预选了具体设备（"设备管理"页
             #      登记过的某一台）：直接定向到这台设备归属的 Agent，不走负载均衡挑选——
             #      选定了就该精确执行在这台设备上，静默换一台会让"预选设备"这个操作失去
             #      意义，所以这条路径下 Agent 不在线/无空闲槽位/设备被占用都直接失败，
             #      不回退到自动分配。
+            #    - Web 场景在 device_requirement.agent_id 里预选了具体 Agent：同上，
+            #      直接定向，不回退；如果场景同时开了调试模式，还要求这台 Agent 声明了
+            #      has_display（否则有头浏览器在没有图形环境的机器上会直接崩溃）。
             #    - 否则走原有的按平台自动挑一个空闲 Agent（同场景内 sticky，见
             #      AgentService.find_agent_for_step 说明，platform=android/ios 时严格
             #      要求 Agent 声明了对应 capabilities，不会把移动端步骤错发给 Web-only
-            #      Worker）。
+            #      Worker；调试模式打开时同样要求 has_display）。
             scenario_context = await _resolve_scenario_context(context.scenario_id)
             platform = scenario_context["platform"]
-            pinned_device_id = (scenario_context["device_requirement"] or {}).get("device_id") if platform != "web" else None
-            pinned_agent_id: str | None = None
+            device_requirement = scenario_context["device_requirement"] or {}
+            debug_visible = bool(device_requirement.get("debug_visible"))
+            pinned_device_id = device_requirement.get("device_id") if platform != "web" else None
+            pinned_agent_id = device_requirement.get("agent_id") if platform == "web" else None
 
             if pinned_device_id:
                 from app.modules.ui_automation.models import UIDevice
@@ -268,13 +273,28 @@ class UIActionRunner(BaseRunner):
                     result.status = StepStatus.ERROR
                     result.error_message = f"预选设备「{pinned_device_row.name}」归属的 Agent 当前不在线"
                     return result
+            elif pinned_agent_id:
+                agent = await agent_service.get_agent(pinned_agent_id)
+                if not agent:
+                    result.status = StepStatus.ERROR
+                    result.error_message = "预选的 Agent 当前不在线"
+                    return result
+                if debug_visible and "has_display" not in agent.capabilities:
+                    result.status = StepStatus.ERROR
+                    result.error_message = f"预选的 Agent「{agent.name}」不支持调试模式（无可用显示环境），请换一台或关闭调试模式"
+                    return result
             else:
                 agent = await agent_service.find_agent_for_step(
                     step_type="ui_action",
                     scenario_id=context.scenario_id,
                     platform=platform,
+                    require_display=debug_visible,
                 )
                 if not agent:
+                    if debug_visible:
+                        result.status = StepStatus.ERROR
+                        result.error_message = "没有同时在线且支持调试模式（有显示环境）的 UI Agent"
+                        return result
                     result.status = StepStatus.ERROR
                     result.error_message = (
                         f"没有在线的 UI Agent（Worker 未注册或已离线，平台要求：{platform}）"
@@ -310,7 +330,6 @@ class UIActionRunner(BaseRunner):
                 device_config = device.config
 
             # 4. 入队
-            debug_visible = bool((scenario_context["device_requirement"] or {}).get("debug_visible"))
             await enqueue_task(agent.agent_id, {
                 "ui_task_id": ui_task_id,
                 "step_config": resolved_config,
@@ -361,7 +380,7 @@ class UIActionRunner(BaseRunner):
         return result
 
 
-async def open_debug_session(scenario_id: str, target_url: str) -> dict[str, Any]:
+async def open_debug_session(scenario_id: str, target_url: str, agent_id: str | None = None) -> dict[str, Any]:
     """
     手动打开一个调试用的浏览器页面，给「自动化用例管理」页面的"打开调试页面"按钮用——
     不是场景的一个步骤，不经过 execute_scenario/TestExecution 那整套落库流程，只是单独
@@ -379,6 +398,13 @@ async def open_debug_session(scenario_id: str, target_url: str) -> dict[str, Any
 
     只支持 Web 平台——Android/iOS 没有"调试页面"这个概念（设备状态在设备本身上，不是
     靠打开一个网页）。
+
+    这个函数本身永远是 debug_visible=True（打开调试页面=必须拉起一个有头浏览器），所以
+    不管是 agent_id 手动指定还是自动分配，都强制要求 Agent 声明了 has_display——不满足
+    直接拒绝，不会把任务派发给没有图形环境的 Worker 导致它崩溃（见 displayDetect.ts）。
+
+    agent_id: 场景在 device_requirement.agent_id 里预选了具体 Agent 时传入——直接定向，
+    不满足 has_display 或不在线都直接失败，不回退到自动分配（语义同 pinned_device_id）。
     """
     import json
 
@@ -389,11 +415,19 @@ async def open_debug_session(scenario_id: str, target_url: str) -> dict[str, Any
 
     ui_task_id = str(uuid.uuid4())
     agent_service = AgentService()
-    agent = await agent_service.find_agent_for_step(
-        step_type="ui_action", scenario_id=scenario_id, platform=platform,
-    )
-    if not agent:
-        raise ValueError("没有在线的 UI Agent（Worker 未注册或已离线）")
+
+    if agent_id:
+        agent = await agent_service.get_agent(agent_id)
+        if not agent:
+            raise ValueError("预选的 Agent 当前不在线")
+        if "has_display" not in agent.capabilities:
+            raise ValueError(f"预选的 Agent「{agent.name}」不支持调试模式（无可用显示环境），请换一台")
+    else:
+        agent = await agent_service.find_agent_for_step(
+            step_type="ui_action", scenario_id=scenario_id, platform=platform, require_display=True,
+        )
+        if not agent:
+            raise ValueError("没有同时在线且支持调试模式（有显示环境）的 UI Agent")
 
     if not await agent_service.acquire_task(agent.agent_id):
         raise ValueError(f"UI Agent {agent.name} 当前无空闲任务槽位")

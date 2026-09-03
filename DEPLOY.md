@@ -141,21 +141,20 @@ CICD_API_KEY=<用 openssl rand -hex 32 生成的随机值，或留空>
 ### 5.3 初始化数据库
 
 ```bash
+# 激活虚拟环境 (或显式使用 ./venv/bin/python)
+source venv/bin/activate
+
 # 1. 建表结构（按迁移历史把表结构建到最新版本）
 alembic upgrade head
 
-# 2. 补齐 Alembic 迁移链没能完全覆盖到的表/列（这套迁移历史里有一段（V4 前后）是从
-#    "先用 create_all 建库、后补 Alembic 管理"过渡过来的，实测单跑 alembic upgrade head
-#    在全新库上会有表结构缺列的情况，必须补跑这两个脚本才是完整的）
+# 2. 补齐 Alembic 迁移链没能完全覆盖到的表/列
 python safe_init_db.py
 python repair_schema.py
 
-# 3. 灌入全部提示词种子数据（AI 生成用例/场景/断言等功能依赖的 25 个系统提示词，
-#    只有这一份是"唯一权威来源"，见文件头注释）
+# 3. 灌入全部提示词种子数据（AI 生成用例/场景/断言等功能依赖的系统提示词）
 python seed_all_prompts.py
 
-# 4. 灌入示例环境变量等默认业务数据（全局公共环境的 base_url/timeout 占位值、
-#    默认缺陷严重程度等，非必需但建议跑一下，省得每个新环境都要从空白开始配）
+# 4. 灌入示例环境变量等默认业务数据
 python seed_defaults.py
 ```
 

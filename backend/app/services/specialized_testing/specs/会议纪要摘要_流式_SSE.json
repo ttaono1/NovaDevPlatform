@@ -1,17 +1,17 @@
 {
   "name": "会议纪要摘要（流式 SSE）",
   "method": "POST",
-  "path": "/api/v1/meeting/summary/stream",
+  "path": "/api/v1/ai/meeting-summary",
   "module": "AI任务",
   "e2ee": true,
-  "summary": "对会议原文进行 AI 摘要生成，以 SSE 流式事件逐步返回结构化结果",
+  "summary": "[ACTIVE] 会议总结统一入口。stream=true 走 SSE 流式返回，stream=false 返回完整 JSON。2026-08-23：新版 openapi.json 的请求体加了 additionalProperties:false 且明确「旧 language、vendorHint 与私有 selection-control 字段会返回 400」——早前兼容保留的 belongType/appBizId 现已不再被接受，压测请求体已改为只发 meeting_text + stream + 可选公开字段（custom_prompt/meeting_date/thinking/inputLanguage/outputLanguage/provider/model）。",
   "auth_required": true,
   "headers": [
     {
       "name": "Accept",
       "type": "string",
       "required": false,
-      "description": "建议携带 text/event-stream"
+      "description": "建议携带 text/event-stream（SSE 流式）"
     }
   ],
   "query_parameters": [],
@@ -20,43 +20,52 @@
     "content_type": "application/json",
     "schema": {
       "type": "object",
+      "additionalProperties": false,
+      "description": "明文请求体。additionalProperties:false——不再接受 belongType/appBizId 等历史字段，旧的 language/vendorHint/selection-control 字段会返回 400。",
       "properties": {
         "meeting_text": {
           "type": "string",
-          "description": "会议原文（≥10 字符）。注：2026-07-12 实测服务端字段名为 meeting_text，非早期文档写的 content"
+          "minLength": 10,
+          "description": "待总结的完整会议转写文本，至少 10 个字符"
         },
-        "customPrompt": {
+        "custom_prompt": {
           "type": "string",
-          "description": "自定义 system prompt，留空走内置模板"
+          "description": "可选自定义提示词；普通产品请求建议省略并使用服务端内置 prompt"
         },
-        "belongType": {
+        "meeting_date": {
           "type": "string",
-          "description": "资源类型",
-          "enum": [
-            "note",
-            "page",
-            "audio"
-          ]
-        },
-        "appBizId": {
-          "type": "string",
-          "description": "APP 端资源 id"
+          "description": "会议基准日，建议 YYYY-MM-DD；仅用于帮助模型理解会议时序"
         },
         "thinking": {
           "type": "string",
-          "description": "思考模式，不传走服务端默认策略（正文 >30000 字自动开启）",
-          "enum": [
-            "auto",
-            "enabled",
-            "disabled"
-          ]
+          "enum": ["auto", "enabled", "disabled"],
+          "description": "思考模式覆盖；省略或 auto 使用服务端默认策略"
+        },
+        "inputLanguage": {
+          "type": "string",
+          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "ar-SA", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
+          "description": "主要输入语言提示；省略/null/auto 表示自动选择；显式值必须是 14 个 canonical localeCode 之一（2026-08-27 新增 ar-SA）"
+        },
+        "outputLanguage": {
+          "type": "string",
+          "enum": ["zh-CN", "zh-HK", "zh-TW", "en-US", "de-DE", "ar-SA", "es-ES", "fr-FR", "it-IT", "ja-JP", "ko-KR", "pl-PL", "pt-BR", "ru-RU", "auto"],
+          "description": "输出语言；省略/null/auto 时先跟随 inputLanguage，否则用目录默认值"
+        },
+        "provider": {
+          "type": "string",
+          "description": "公开 Provider 名称（doubao/gemini/azure_openai）；省略/null/auto 表示服务端自动选择，显式组合按公开目录校验并绕过 A/B"
+        },
+        "model": {
+          "type": "string",
+          "description": "公开模型名称；省略/null/auto 表示服务端自动选择"
+        },
+        "stream": {
+          "type": "boolean",
+          "default": true,
+          "description": "true 返回 SSE 流，false 返回完整 JSON。压测固定 true"
         }
       },
-      "required": [
-        "meeting_text",
-        "belongType",
-        "appBizId"
-      ]
+      "required": ["meeting_text"]
     }
   },
   "response_data_schema": {
@@ -68,18 +77,11 @@
         "event": {
           "type": "string",
           "description": "事件类型",
-          "enum": [
-            "meta",
-            "section",
-            "delta",
-            "final",
-            "error",
-            "done"
-          ]
+          "enum": ["meta", "progress", "section", "delta", "final", "error", "done"]
         },
         "data": {
           "type": "object",
-          "description": "事件数据，结构随 event 类型变化：meta→{requestId,model,thinking,rawTextCount,abstractTargetCount}；section→{field,value}（field 可为 title/keywords/summary/role_summary/todos）；delta→{field,appendText}；final→{result:{title,keywords,summary,abstract,role_summary,todos,metadata},usage}；done→完整 AiSummaryVo 对象（含 id,belongType,appBizId,version,isLatest,isEdited,title,summary,keywords,todos,roleSummary,traceId,createTime,updateTime）"
+          "description": "事件数据，结构随 event 类型变化：meta→{requestId,provider,model,thinking,rawTextCount,abstractTargetCount,execution}；progress→{phase,elapsedMs}（5s 无内容时的心跳）；section→{field,value}（field 可为 title/keywords/summary/role_summary/todos）；delta→{field=abstract,appendText}（逐字增量）；final→{result:{title,keywords,summary,abstract,role_summary,todos,metadata},usage}；error→{code,message,retryable}；done→{status: success|failed}（流终止信号，非完整业务对象）"
         }
       }
     }
@@ -88,91 +90,52 @@
     {
       "event": "meta",
       "data": {
-        "requestId": "doubao_xxx",
-        "model": "doubao-seed-1-8-251228",
+        "requestId": "meeting_1747282921000",
+        "provider": "doubao",
+        "model": "model-a",
         "thinking": "disabled",
-        "rawTextCount": 33,
-        "abstractTargetCount": 3
+        "rawTextCount": 5234,
+        "abstractTargetCount": 523,
+        "execution": {
+          "provider": "doubao",
+          "model": "model-a",
+          "detectedLanguage": null,
+          "selectionSource": "auto",
+          "fallback": false
+        }
+      }
+    },
+    {
+      "event": "delta",
+      "data": {
+        "field": "abstract",
+        "appendText": "1. 实时 ASR\n"
       }
     },
     {
       "event": "section",
       "data": {
         "field": "title",
-        "value": "项目进度讨论会议"
-      }
-    },
-    {
-      "event": "section",
-      "data": {
-        "field": "keywords",
-        "value": [
-          "项目进度",
-          "前端开发",
-          "后端开发",
-          "上线计划"
-        ]
-      }
-    },
-    {
-      "event": "section",
-      "data": {
-        "field": "summary",
-        "value": "本次会议讨论项目进度，明确张三负责前端、李四负责后端，项目计划下周上线。"
-      }
-    },
-    {
-      "event": "delta",
-      "data": {
-        "field": "abstract",
-        "appendText": "1"
-      }
-    },
-    {
-      "event": "delta",
-      "data": {
-        "field": "abstract",
-        "appendText": "."
-      }
-    },
-    {
-      "event": "delta",
-      "data": {
-        "field": "abstract",
-        "appendText": " 项目"
-      }
-    },
-    {
-      "event": "section",
-      "data": {
-        "field": "role_summary",
-        "value": [
-          {
-            "role": "张三（前端）",
-            "content": "负责前端开发"
-          }
-        ]
-      }
-    },
-    {
-      "event": "section",
-      "data": {
-        "field": "todos",
-        "value": [
-          "下周完成前后端开发并上线"
-        ]
+        "value": "Q4 产品评审会"
       }
     },
     {
       "event": "final",
       "data": {
         "result": {
-          "title": "项目进度讨论会议",
-          "keywords": [],
-          "summary": "...",
-          "abstract": "...",
+          "title": "Q4 产品评审会",
+          "keywords": ["实时 ASR"],
+          "summary": "会议确认接入方案。",
+          "abstract": "1. 实时 ASR\n",
           "role_summary": [],
-          "todos": []
+          "todos": [],
+          "metadata": {
+            "model": "model-a",
+            "generated_at": "2026-08-13T09:00:00+08:00",
+            "version": "3.0",
+            "raw_text_count": 5234,
+            "abstract_count": 523
+          }
         },
         "usage": {}
       }
@@ -180,35 +143,24 @@
     {
       "event": "done",
       "data": {
-        "id": "2049310000000000002",
-        "belongType": "audio",
-        "appBizId": "500001",
-        "version": 2,
-        "isLatest": 1,
-        "isEdited": 0,
-        "title": "项目进度讨论会议",
-        "summary": "...",
-        "keywords": [],
-        "todos": [],
-        "roleSummary": [],
-        "traceId": "8f1a2b3c...",
-        "createTime": 1763019689000,
-        "updateTime": 1763019689000
+        "status": "success"
       }
     }
   ],
   "business_rules": [
-    "content 字段必须 ≥10 字符",
-    "belongType 枚举值：note / page / audio",
+    "meeting_text 字段必须 ≥10 字符",
+    "stream 默认 true：SSE 流式返回；压测固定传 stream=true",
+    "请求体 additionalProperties:false：不再接受 belongType/appBizId 等历史字段，旧的 language/vendorHint/selection-control 字段会返回 400",
     "thinking 枚举值：auto（默认）/ enabled / disabled；不传时服务端默认策略为正文 >30000 字自动开启思考模式",
-    "customPrompt 留空时使用内置模板",
-    "SSE 事件流顺序：meta → section（title/keywords/summary 先于 delta）→ delta（abstract 逐字流出）→ section（role_summary/todos 在 delta 之后）→ final → done",
+    "inputLanguage/outputLanguage 显式值必须是 14 个 canonical localeCode 之一（区分大小写，不接受短码/下划线/空格；2026-08-27 新增 ar-SA）",
+    "custom_prompt 留空时使用内置模板",
+    "SSE 事件流顺序：meta → section/delta（abstract 逐字流出）→ final → done；progress 为 5s 无内容时的心跳；error 事件后紧随 done(status=failed)",
     "收到 section 事件（title/keywords/summary）可提前渲染标题区",
     "收到 delta 事件时，将 data.appendText 追加渲染到 abstract 区域",
-    "收到 done 事件表示服务端落表完成，data 为完整 AiSummaryVo 结构（含 id）",
+    "收到 done 事件表示流终止，data 为 {status: success|failed}（前端只看此事件关闭 loading）",
     "会议总结流式传输为服务器透传 AI 服务生成结果，具体以 AI 服务方为准",
     "正式网关（cn.ugeecloud.com）强制要求 E2EE：不带 X-E2EE: v1 会返回 400 E2EE_REQUIRED。请求体须用 HPKE 封装 + AES-256-GCM 加密为 envelope（见 utils/e2ee.py），响应 SSE 每帧 data 亦为密文需逐帧解密",
     "正式流程经业务服务器网关透传转发到 AI 服务；HMAC 签名对象为实际发出的 envelope（非明文业务体）。参考工程直连 AI 服务 IP:18003 仅为绕过网关的隔离单测，非生产路径"
   ],
-  "notes": "响应 Content-Type 为 text/event-stream，非标准 JSON 响应壳；error 事件由 AI 服务自定义格式返回"
+  "notes": "响应 Content-Type 为 text/event-stream，非标准 JSON 响应壳。2026-08-23 更新：请求体加 additionalProperties:false（belongType/appBizId 会导致 400），新增 meeting_date/inputLanguage/outputLanguage/provider/model 公开字段，新增 progress 心跳事件，done 事件从完整 AiSummaryVo 改为 {status} 收尾信号。2026-08-27 更新：inputLanguage/outputLanguage 枚举新增 ar-SA（13→14 个）；错误响应体确认为 {code, message} 结构，code 枚举含 BAD_REQUEST/INVALID_LANGUAGE/UNSUPPORTED_LANGUAGE/INVALID_MODEL_SELECTION/UNKNOWN_PROVIDER/UNKNOWN_MODEL/UNSUPPORTED_MODEL_SELECTION/PROVIDER_ERROR/PROVIDER_RATE_LIMIT/PROVIDER_UNAVAILABLE/PROVIDER_TIMEOUT/INTERNAL_ERROR，429 对应 PROVIDER_RATE_LIMIT——压测工具的 429 原因分布已改为解密响应体后取 code 字段原样展示，不再是 queue_full/wait_timeout 关键词猜测。"
 }

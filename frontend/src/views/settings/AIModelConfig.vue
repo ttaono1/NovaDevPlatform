@@ -32,6 +32,7 @@ interface AIModel {
   is_default_generate: boolean
   is_default_review: boolean
   is_default_ui_automation: boolean
+  is_default_global: boolean
   status: 'connected' | 'disconnected' | 'unknown'
 }
 
@@ -50,6 +51,7 @@ const providers = [
   { value: 'deepseek', label: 'DeepSeek' },
   { value: 'qwen', label: '通义千问' },
   { value: 'custom', label: '自定义' },
+  { value: 'ccr-proxy', label: 'CCR-Proxy 直连' },
 ]
 
 const statusConfig: Record<string, { color: string; text: string }> = {
@@ -96,7 +98,9 @@ function handleEdit(model: AIModel) {
 }
 
 async function handleSave() {
-  if (!editForm.name || !editForm.model) { message.warning('请填写必要信息'); return }
+  if (!editForm.name) { message.warning('请填写配置名称'); return }
+  // ccr-proxy 直连时 model 可选（留空走服务端默认模型）；其余 provider 仍必填
+  if (!editForm.model && editForm.provider !== 'ccr-proxy') { message.warning('请填写模型名称'); return }
   
   try {
     if (isCreating.value) {
@@ -169,6 +173,14 @@ async function setDefaultUI(model: AIModel) {
   try {
     await settingsApi.setDefaultUIMode(model.id)
     message.success(`已将「${model.name}」设为默认UI自动化模型`)
+    await fetchModels()
+  } catch (err) {}
+}
+
+async function setDefaultGlobal(model: AIModel) {
+  try {
+    await settingsApi.setDefaultGlobal(model.id)
+    message.success(`已将「${model.name}」设为全局默认模型`)
     await fetchModels()
   } catch (err) {}
 }
@@ -276,6 +288,16 @@ async function setDefaultUI(model: AIModel) {
                   UI自动化
                 </a-tag>
               </a-tooltip>
+              <a-tooltip :title="model.is_default_global ? '当前全局默认模型（最后兜底）' : '设为全局默认模型（无专项默认时兜底）'">
+                <a-tag
+                  :color="model.is_default_global ? 'purple' : 'default'"
+                  style="cursor: pointer"
+                  @click="setDefaultGlobal(model)"
+                >
+                  <component :is="model.is_default_global ? StarFilled : StarOutlined" />
+                  全局
+                </a-tag>
+              </a-tooltip>
             </div>
 
             <template #actions>
@@ -304,8 +326,12 @@ async function setDefaultUI(model: AIModel) {
             </a-form-item>
           </a-col>
         </a-row>
-        <a-form-item label="模型名" required>
-          <a-input v-model:value="editForm.model" placeholder="如: gpt-4, deepseek-chat" style="font-family: monospace" />
+        <a-form-item label="模型名" :required="editForm.provider !== 'ccr-proxy'">
+          <a-input
+            v-model:value="editForm.model"
+            :placeholder="editForm.provider === 'ccr-proxy' ? '留空走 ccr-proxy 服务端默认模型' : '如: gpt-4, deepseek-chat'"
+            style="font-family: monospace"
+          />
         </a-form-item>
         <a-form-item label="API Key" required>
           <a-input-password v-model:value="editForm.api_key" placeholder="输入 API Key" />

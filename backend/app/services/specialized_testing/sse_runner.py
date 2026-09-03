@@ -7,14 +7,19 @@ AI 建议改由路由层调用 AI-TestOps 自己的 `OpenAILLM`，落库改写
 `SpecializedTestRun` 表。
 
 首个落地接口：会议纪要摘要（流式 SSE）。事件顺序：
-  meta → section×N → delta×N（abstract 逐字流出）→ final → done
-成功判定：收到 done 事件（服务端落表完成）才算成功；只收到 final 未收到 done
-单独计入 final_only 桶，不计入成功率。
+  meta → progress（心跳）→ section×N → delta×N（abstract 逐字流出）→ final → done
+成功判定：收到 done 事件且其 data.status=success 才算成功；只收到 final 未收到 done
+单独计入 final_only 桶，不计入成功率。done(data.status=failed) 或收到 error 事件记为失败。
+
+请求体（2026-08-23 新版契约，additionalProperties:false）只发 meeting_text + stream=true，
+以及可选公开字段 custom_prompt/meeting_date/thinking/inputLanguage/outputLanguage/provider/model；
+早前兼容保留的 belongType/appBizId 已移除（新契约不再接受，会返回 400）。
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 import time
@@ -26,7 +31,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
 from .e2ee import decrypt_payload, seal_request
-from .signing import ApiTarget, build_headers
+from .signing import ApiTarget, build_curl_command, build_headers
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CONTENT = (
     "本次会议讨论项目进度，张三负责前端开发，李四负责后端开发，"
@@ -40,7 +47,8 @@ class _StreamTotalTimeout(Exception):
 
 async def _iter_sse_events(resp: aiohttp.ClientResponse, idle_timeout_s: float,
                             raw_preview: Optional[List[str]] = None,
-                            deadline: Optional[float] = None):
+                            deadline: Optional[float] = None,
+                            raw_lines: Optional[List[str]] = None):
     """按 SSE 规范逐行解析 resp.content，yield (event_name, data)。
 
     deadline（可选，monotonic 绝对时刻）：单条流总时长硬上限。服务端排队期间会发
@@ -69,6 +77,8 @@ async def _iter_sse_events(resp: aiohttp.ClientResponse, idle_timeout_s: float,
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
         if raw_preview is not None and line and len(raw_preview) < 5:
             raw_preview.append(line)
+        if raw_lines is not None:
+            raw_lines.append(line)
         if line == "":
             if event_name is not None or data_lines:
                 yield _flush()
@@ -97,26 +107,40 @@ class SseResult:
     rate_limited: bool = False
     limit_reason: str = ""
     error: str = ""
+    full_response: Optional[Dict[str, Any]] = None
 
 
-def classify_rate_limit(status: int, text: str):
+def classify_rate_limit(status: int, text: str, decrypted: Any = None):
+    """429 判定看 HTTP 状态码；原因看响应体的 code 字段（会议总结新版错误体为
+    {code, message}，429 对应 code=PROVIDER_RATE_LIMIT）。E2EE 下 text 是密文，reason
+    必须从调用方已解密的 payload 里取；decrypted 拿不到时退化为尝试把 text 当明文 JSON
+    解析，都失败则为 unknown（不再猜 queue_full/wait_timeout 这类关键词，新协议不保证
+    包含它们）。"""
     if status != 429:
         return False, ""
-    low = (text or "").lower()
-    if "queue_full" in low or "queue full" in low or "queuefull" in low:
-        return True, "queue_full"
-    if "wait_timeout" in low or "wait timeout" in low or "waittimeout" in low or "timeout" in low:
-        return True, "wait_timeout"
+    if isinstance(decrypted, dict) and decrypted.get("code"):
+        return True, str(decrypted["code"])
+    try:
+        body = json.loads(text)
+        if isinstance(body, dict) and body.get("code"):
+            return True, str(body["code"])
+    except (json.JSONDecodeError, ValueError, TypeError):
+        pass
     return True, "unknown"
 
 
 class SseStressRunner:
     def __init__(self, target: ApiTarget, base_url: str,
                  app_key: str, secret_key: str, token: Optional[str],
-                 content: str, belong_type: str, app_biz_id_prefix: str,
-                 thinking: Optional[str], custom_prompt: Optional[str],
+                 content: str, thinking: Optional[str], custom_prompt: Optional[str],
                  concurrency: int, count: int, duration: Optional[int],
                  idle_timeout: float, max_stream_s: float = 300.0,
+                 stream: bool = True,
+                 input_language: Optional[str] = None,
+                 output_language: Optional[str] = None,
+                 provider: Optional[str] = None,
+                 model: Optional[str] = None,
+                 meeting_date: Optional[str] = None,
                  progress_state: Optional[Dict] = None,
                  stop_event: Optional[threading.Event] = None,
                  e2ee: bool = False, cert_pem: Optional[bytes] = None):
@@ -127,10 +151,14 @@ class SseStressRunner:
         self.secret_key = secret_key
         self.token = token
         self.content = content
-        self.belong_type = belong_type
-        self.app_biz_id_prefix = app_biz_id_prefix
         self.thinking = thinking
         self.custom_prompt = custom_prompt
+        self.stream = stream
+        self.input_language = input_language
+        self.output_language = output_language
+        self.provider = provider
+        self.model = model
+        self.meeting_date = meeting_date
         self.concurrency = concurrency
         self.count = count
         self.duration = duration
@@ -139,6 +167,8 @@ class SseStressRunner:
         self.stop_event = stop_event
         self.e2ee = e2ee
         self.cert_pem = cert_pem
+        # 单请求（并发=1 且请求数=1）时采集完整响应，供人工核对接口正确性
+        self.capture_full = (concurrency == 1 and count == 1)
         self.results: List[SseResult] = []
         self._lock = asyncio.Lock()
         self._seq = 0
@@ -146,16 +176,25 @@ class SseStressRunner:
         self._start_time = 0.0
         self._stop_time: Optional[float] = None
 
-    def _build_body(self, seq: int) -> Dict:
+    def _build_body(self) -> Dict:
         body: Dict = {
             "meeting_text": self.content,
-            "belongType": self.belong_type,
-            "appBizId": f"{self.app_biz_id_prefix}_{seq}",
+            "stream": self.stream,
         }
         if self.custom_prompt:
-            body["customPrompt"] = self.custom_prompt
+            body["custom_prompt"] = self.custom_prompt
+        if self.meeting_date:
+            body["meeting_date"] = self.meeting_date
         if self.thinking:
             body["thinking"] = self.thinking
+        if self.input_language:
+            body["inputLanguage"] = self.input_language
+        if self.output_language:
+            body["outputLanguage"] = self.output_language
+        if self.provider:
+            body["provider"] = self.provider
+        if self.model:
+            body["model"] = self.model
         return body
 
     async def _next_seq(self) -> Optional[int]:
@@ -177,18 +216,70 @@ class SseStressRunner:
         body_str = json.dumps(body, ensure_ascii=False)
         headers_str = json.dumps(safe_headers, ensure_ascii=False)
         e2ee_note = "[E2EE 已启用，body 为 envelope 密文] " if self.e2ee else ""
+        curl = build_curl_command(self.target.method, url, headers, body)
         return (f"{e2ee_note}{self.target.method} {url}\n      body: {body_str}\n"
-                f"      headers: {headers_str}")
+                f"      headers: {headers_str}\n      curl: {curl}")
+
+    def _log_failure(self, summary: str, body: Dict, headers: Dict) -> str:
+        """立即把失败请求的 curl 复现命令 + 报错打到后端日志，不等整轮压测跑完落库。"""
+        desc = self._req_desc(body, headers)
+        logger.error("SSE 压测请求失败: %s\n      请求: %s", summary, desc)
+        return f"{summary}\n      请求: {desc}"
+
+    def _full_response(self, status: int, headers: Dict[str, str],
+                       raw_lines: List[str], events: List[Dict[str, Any]],
+                       decrypted: Any = None, request_desc: str = "",
+                       plaintext_body: Any = None) -> Optional[Dict[str, Any]]:
+        """单请求（并发=1 请求数=1）时把完整响应打包：原始 SSE 流 + 解析后事件 + 状态码/响应头，
+        供人工核对接口正确性。非单请求返回 None（避免大批量压测内存膨胀）。"""
+        if not self.capture_full:
+            return None
+        data = {
+            "status": status,
+            "headers": headers,
+            "raw_sse": "\n".join(raw_lines),
+            "events": events,
+        }
+        if decrypted is not None:
+            data["decrypted"] = decrypted
+        if request_desc:
+            data["request"] = request_desc
+        if plaintext_body is not None:
+            data["request_plaintext"] = plaintext_body
+        return data
+
+    def _try_decrypt_body(self, sealed: Optional[Dict[str, Any]],
+                          raw_text: str) -> Tuple[Any, str]:
+        """尝试把非 SSE 的 E2EE 错误响应体（envelope JSON）解密成明文。
+
+        返回 (plaintext, error)：plaintext 为 None 表示「不是 E2EE 信封 / 未启用 E2EE /
+        解密失败」，此时 error 为 ""（不是信封，走原样预览）或解密失败原因。"""
+        if not sealed or not raw_text:
+            return None, ""
+        try:
+            body = json.loads(raw_text)
+        except (json.JSONDecodeError, ValueError):
+            return None, ""
+        if not isinstance(body, dict) or "ct" not in body or "iv" not in body:
+            return None, ""
+        try:
+            plain = decrypt_payload(
+                body, key1=sealed["key1"], base_iv=sealed["base_iv"], aad=sealed["aad"])
+            return plain, ""
+        except Exception as de:
+            return None, f"非 SSE 响应体解密失败: {de}"
 
     async def _run_one(self, worker_id: int, seq: int,
                         session: aiohttp.ClientSession) -> SseResult:
-        body = self._build_body(seq)
+        body = self._build_body()
         url = self.base_url.rstrip("/") + self.target.path
+        req_plaintext = body if self.e2ee else None
 
         t0 = time.monotonic()
         ttfb_ms = 0.0
         events_by_type: Dict[str, int] = {}
         got_final = got_done = False
+        done_status = "success"
         status = 0
         first_event = True
         raw_preview: List[str] = []
@@ -197,6 +288,11 @@ class SseStressRunner:
         sealed: Optional[Dict[str, Any]] = None
         wire_body: Dict = body
         headers: Dict = {}
+        resp_headers: Dict[str, str] = {}
+        raw_lines: List[str] = []
+        full_events: List[Dict[str, Any]] = []
+        non_sse_plain: Any = None
+        req_desc = ""
 
         try:
             if self.e2ee:
@@ -214,6 +310,9 @@ class SseStressRunner:
                 headers["X-E2EE"] = "v1"
                 headers["X-Request-Id"] = request_id
 
+            req_desc = self._req_desc(wire_body, headers)
+            logger.info("SSE 压测请求发出 worker=%d seq=%d: %s", worker_id, seq, req_desc)
+
             stream_deadline = t0 + self.max_stream_s
             async with session.request(
                 self.target.method, url, json=wire_body, headers=headers,
@@ -222,8 +321,11 @@ class SseStressRunner:
                 timeout=aiohttp.ClientTimeout(total=self.max_stream_s, sock_connect=15),
             ) as resp:
                 status = resp.status
+                if self.capture_full:
+                    resp_headers = {k: v for k, v in resp.headers.items()}
                 async for ev_name, ev_data in _iter_sse_events(
-                        resp, self.idle_timeout, raw_preview, deadline=stream_deadline):
+                        resp, self.idle_timeout, raw_preview, deadline=stream_deadline,
+                        raw_lines=raw_lines if self.capture_full else None):
                     if first_event:
                         ttfb_ms = (time.monotonic() - t0) * 1000
                         first_event = False
@@ -236,10 +338,14 @@ class SseStressRunner:
                             decrypt_error = f"SSE 帧解密失败: {de}"
                             break
                     events_by_type[ev_name] = events_by_type.get(ev_name, 0) + 1
+                    if self.capture_full:
+                        full_events.append({"event": ev_name, "data": ev_data})
                     if ev_name == "final":
                         got_final = True
                     elif ev_name == "done":
                         got_done = True
+                        if isinstance(ev_data, dict):
+                            done_status = str(ev_data.get("status", "success")).lower()
                         break
                     elif ev_name == "error":
                         error_event_data = ev_data
@@ -248,30 +354,45 @@ class SseStressRunner:
             if first_event:
                 ttfb_ms = total_ms
 
-            rl, reason = classify_rate_limit(status, " ".join(raw_preview))
+            decrypted_err: Any = None
+            if status == 429 and raw_preview:
+                decrypted_err, _ = self._try_decrypt_body(sealed, " ".join(raw_preview))
+            rl, reason = classify_rate_limit(
+                status, " ".join(raw_preview),
+                decrypted=decrypted_err if isinstance(decrypted_err, dict) else None)
+            success_ok = got_done and done_status == "success"
             diag = ""
-            if not got_done and not rl:
-                req_desc = self._req_desc(wire_body, headers)
+            if not success_ok and not rl:
                 if decrypt_error:
-                    diag = f"HTTP {status}：{decrypt_error}\n      请求: {req_desc}"
+                    summary = f"HTTP {status}：{decrypt_error}"
                 elif error_event_data is not None:
-                    diag = (f"HTTP {status}：收到 error 事件 "
-                            f"{str(error_event_data)[:150]}\n      请求: {req_desc}")
+                    summary = f"HTTP {status}：收到 error 事件 {str(error_event_data)[:150]}"
+                elif got_done and done_status == "failed":
+                    summary = f"HTTP {status}：收到 done(status=failed) 流终止"
                 elif events_by_type:
-                    diag = (f"HTTP {status}：收到事件 {list(events_by_type.keys())} "
-                            f"后流未到 done\n      请求: {req_desc}")
+                    summary = f"HTTP {status}：收到事件 {list(events_by_type.keys())} 后流未到 done"
                 elif raw_preview:
-                    diag = (f"HTTP {status}：非 SSE 响应体，预览: "
-                            f"{' | '.join(raw_preview)[:200]}\n      请求: {req_desc}")
+                    non_sse_plain, non_sse_decrypt_err = self._try_decrypt_body(
+                        sealed, "\n".join(raw_preview))
+                    if non_sse_plain is not None:
+                        summary = (f"HTTP {status}：非 SSE 响应（已解密）: "
+                                   f"{json.dumps(non_sse_plain, ensure_ascii=False)[:300]}")
+                    elif non_sse_decrypt_err:
+                        summary = f"HTTP {status}：{non_sse_decrypt_err}"
+                    else:
+                        summary = (f"HTTP {status}：非 SSE 响应体，预览: "
+                                   f"{' | '.join(raw_preview)[:200]}")
                 else:
-                    diag = f"HTTP {status}：空响应，未收到任何数据\n      请求: {req_desc}"
+                    summary = f"HTTP {status}：空响应，未收到任何数据"
+                diag = self._log_failure(summary, wire_body, headers)
 
             return SseResult(
                 worker_id=worker_id, ttfb_ms=ttfb_ms, total_ms=total_ms,
                 event_count=sum(events_by_type.values()),
                 events_by_type=events_by_type,
-                got_final=got_final, got_done=got_done, success=got_done,
+                got_final=got_final, got_done=got_done, success=success_ok,
                 status=status, rate_limited=rl, limit_reason=reason, error=diag,
+                full_response=self._full_response(status, resp_headers, raw_lines, full_events, non_sse_plain, req_desc, req_plaintext),
             )
         except _StreamTotalTimeout:
             total_ms = (time.monotonic() - t0) * 1000
@@ -282,8 +403,10 @@ class SseStressRunner:
                 events_by_type=events_by_type,
                 got_final=got_final, got_done=got_done, success=False,
                 status=status,
-                error=f"单流总时长超上限（{self.max_stream_s:.0f}s，疑似服务端排队心跳致 "
-                      f"idle-timeout 失效）\n      请求: {self._req_desc(wire_body, headers)}",
+                error=self._log_failure(
+                    f"单流总时长超上限（{self.max_stream_s:.0f}s，疑似服务端排队心跳致 "
+                    f"idle-timeout 失效）", wire_body, headers),
+                full_response=self._full_response(status, resp_headers, raw_lines, full_events, request_desc=req_desc, plaintext_body=req_plaintext),
             )
         except asyncio.TimeoutError:
             total_ms = (time.monotonic() - t0) * 1000
@@ -299,7 +422,8 @@ class SseStressRunner:
                 events_by_type=events_by_type,
                 got_final=got_final, got_done=got_done, success=False,
                 status=status,
-                error=f"{why}\n      请求: {self._req_desc(wire_body, headers)}",
+                error=self._log_failure(why, wire_body, headers),
+                full_response=self._full_response(status, resp_headers, raw_lines, full_events, request_desc=req_desc, plaintext_body=req_plaintext),
             )
         except Exception as e:
             total_ms = (time.monotonic() - t0) * 1000
@@ -310,7 +434,8 @@ class SseStressRunner:
                 events_by_type=events_by_type,
                 got_final=got_final, got_done=got_done, success=False,
                 status=status,
-                error=f"{str(e)[:150]}\n      请求: {self._req_desc(wire_body, headers)}",
+                error=self._log_failure(str(e)[:150], wire_body, headers),
+                full_response=self._full_response(status, resp_headers, raw_lines, full_events, request_desc=req_desc, plaintext_body=req_plaintext),
             )
 
     async def _worker(self, worker_id: int, session: aiohttp.ClientSession) -> None:
@@ -331,6 +456,10 @@ class SseStressRunner:
                 elapsed = max(time.monotonic() - self._start_time, 0.001)
                 if self.progress_state is not None:
                     ok = sum(1 for x in self.results if x.success)
+                    if r.error and not r.rate_limited:
+                        recent = list(self.progress_state.get("recent_errors") or [])
+                        recent.append(r.error.splitlines()[0])
+                        self.progress_state["recent_errors"] = recent[-10:]
                     self.progress_state.update({
                         "completed": self._done_count,
                         "total": self.count,
@@ -381,7 +510,8 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
     total_vals = [r.total_ms for r in success]
     event_counts = [r.event_count for r in results]
 
-    # 429 拒绝耗时（按原因分：queue_full 应很小、wait_timeout 应接近服务端排队超时）
+    # 429 拒绝耗时（按 reason=服务端 code 分组；秒拒的 code 耗时应很小，
+    # 排队等满超时的 code 耗时应接近服务端排队超时）
     rejection_ms: Dict[str, Any] = {}
     if rate_limited:
         rl_lat = [r.ttfb_ms for r in rate_limited]
@@ -453,10 +583,28 @@ def compute_sse_stats(results: List[SseResult], wall_elapsed_s: Optional[float] 
     }
 
 
+def _fmt_time_lines(started_at: Optional[datetime], finished_at: Optional[datetime]) -> List[str]:
+    """压测开始/结束时间 + 总耗时的 markdown 行。两个都传时才算总耗时；缺一个就退化成
+    只显示"生成时间"（兼容没有 started_at/finished_at 的调用方）。开始/结束时间存的是
+    UTC，这里转成本机时区展示，跟报告里其它时间戳的习惯一致。"""
+    if started_at and finished_at:
+        s = started_at.astimezone()
+        f = finished_at.astimezone()
+        return [
+            f"**压测开始时间：** {s.strftime('%Y-%m-%d %H:%M:%S')}  ",
+            f"**压测结束时间：** {f.strftime('%Y-%m-%d %H:%M:%S')}  ",
+            f"**总耗时：** {(f - s).total_seconds():.1f} s  ",
+        ]
+    ts = finished_at or started_at or datetime.now()
+    ts = ts.astimezone() if ts.tzinfo else ts
+    return [f"**生成时间：** {ts.strftime('%Y-%m-%d %H:%M:%S')}  "]
+
+
 def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: int,
                       env: str, ai_advice: str, base_url: str = "", region: str = "",
-                      e2ee: bool = False) -> str:
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                      e2ee: bool = False,
+                      started_at: Optional[datetime] = None,
+                      finished_at: Optional[datetime] = None) -> str:
     t = stats["ttfb_ms"]
     d = stats["total_ms"]
     has_success = bool(stats["success"])
@@ -464,7 +612,7 @@ def build_sse_report(stats: Dict, target: ApiTarget, concurrency: int, count: in
 
     lines = [
         "# SSE 流式压测报告", "",
-        f"**生成时间：** {now}  ",
+        *_fmt_time_lines(started_at, finished_at),
         f"**测试接口：** {target.name}  ",
         f"**请求地址：** `{target.method} {full_url}`  ",
         f"**环境 / 区域：** {env} / {region or '-'}  ",
@@ -517,7 +665,8 @@ def _fmt_rejection_md(rejection_ms: Dict) -> List[str]:
     if not rejection_ms:
         return []
     lines = ["", "## 429 拒绝耗时（被限流流，与接纳流 TTFB 分开看）", "",
-             f"queue_full 应很小（秒拒）、wait_timeout 应接近服务端排队超时。"
+             f"原因为服务端 429 响应体里的 code 字段（解密后取值，未按固定桶分类）；"
+             f"秒拒的 code 耗时应很小，排队等满超时的 code 耗时应接近服务端排队超时。"
              f"整体：均值 {rejection_ms['mean']:.0f}ms / 最大 {rejection_ms['max']:.0f}ms", "",
              "| 原因 | 个数 | 均值(ms) | 最大(ms) |", "| --- | --- | --- | --- |"]
     for reason, d in rejection_ms.get("by_reason", {}).items():
@@ -527,13 +676,14 @@ def _fmt_rejection_md(rejection_ms: Dict) -> List[str]:
 
 def build_sse_stepped_report(per_level, target: ApiTarget, waves: int, env: str,
                               ai_advice: str, base_url: str = "", region: str = "",
-                              e2ee: bool = False) -> str:
+                              e2ee: bool = False,
+                              started_at: Optional[datetime] = None,
+                              finished_at: Optional[datetime] = None) -> str:
     """阶梯并发对比报告。per_level: List[(concurrency, stats)]，每档流数=并发×waves。"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     full_url = (base_url.rstrip("/") + target.path) if base_url else target.path
     lines = [
         "# SSE 流式 阶梯并发压测报告", "",
-        f"**生成时间：** {now}  ",
+        *_fmt_time_lines(started_at, finished_at),
         f"**测试接口：** {target.name}  ",
         f"**请求地址：** `{target.method} {full_url}`  ",
         f"**环境 / 区域：** {env} / {region or '-'}  ",

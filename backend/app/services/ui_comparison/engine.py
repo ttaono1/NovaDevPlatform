@@ -149,6 +149,10 @@ def run_comparison(
         "overall_fail_ratio_threshold",
         scorer.DEFAULT_PROFILES["standard"]["overall_fail_ratio_threshold"],
     )
+    overall_pass_ratio_threshold = rules.get(
+        "overall_pass_ratio_threshold",
+        scorer.DEFAULT_PROFILES["standard"]["overall_pass_ratio_threshold"],
+    )
 
     # ── 逐对打分 ─────────────────────────────────────────────────────────
     points: list[dict] = []
@@ -156,12 +160,15 @@ def run_comparison(
 
     for pair in pairs:
         d = pair.design
+        d_node_id = d.node_id[:95] if d.node_id else None
+        d_name = d.name[:190] if d.name else None
+
         if pair.actual is None:
             unmatched_count += 1
             # S1: 未匹配节点产出 warning 而非 failed，减少假阳性
             points.append({
-                "design_layer_id": d.node_id,
-                "design_layer_name": d.name,
+                "design_layer_id": d_node_id,
+                "design_layer_name": d_name,
                 "point_type": "text" if d.is_text else "position",
                 "expected_value": {"text": d.text} if d.is_text else {"x": d.x, "y": d.y, "width": d.width, "height": d.height},
                 "actual_value": None,
@@ -190,7 +197,7 @@ def run_comparison(
             d_center, a_center, rules, is_visual=is_visual_mode, expected_wh=(d.width, d.height),
         )
         points.append({
-            "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "position",
+            "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "position",
             "expected_value": {"x": d.x, "y": d.y},
             # P2: 补上 actual 侧宽高,overlay_image 画标注框时能贴合实际识别到的元素轮廓,
             # 不用再退化成固定的 40x20 默认框。
@@ -222,7 +229,7 @@ def run_comparison(
                 if d_crop is not None and a_crop is not None:
                     dp_diff, dp_verdict = scorer.score_divider_presence(d_crop, a_crop, rules)
                     points.append({
-                        "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "divider_presence",
+                        "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "divider_presence",
                         "expected_value": None, "actual_value": None,
                         "diff_value": dp_diff, "is_estimated": False, "verdict": dp_verdict,
                     })
@@ -230,7 +237,7 @@ def run_comparison(
 
         size_diff, size_verdict = scorer.score_size((d.width, d.height), (a.width, a.height), rules, is_visual=is_visual_mode)
         points.append({
-            "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "size",
+            "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "size",
             "expected_value": {"width": d.width, "height": d.height}, "actual_value": {"width": a.width, "height": a.height},
             "diff_value": size_diff, "is_estimated": False, "verdict": size_verdict,
         })
@@ -251,7 +258,7 @@ def run_comparison(
             if d_crop is not None and a_crop is not None:
                 vc_diff, vc_verdict = scorer.score_visual_content(d_crop, a_crop, rules)
                 points.append({
-                    "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "visual_content",
+                    "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "visual_content",
                     "expected_value": None, "actual_value": None,
                     "diff_value": vc_diff, "is_estimated": False, "verdict": vc_verdict,
                 })
@@ -259,7 +266,7 @@ def run_comparison(
         if d.is_text:
             text_diff, text_verdict = scorer.score_text(d.text, a.text, rules)
             points.append({
-                "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "text",
+                "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "text",
                 "expected_value": {"text": d.text}, "actual_value": {"text": a.text},
                 "diff_value": text_diff, "is_estimated": False, "verdict": text_verdict,
             })
@@ -267,7 +274,7 @@ def run_comparison(
         if d.font_size is not None and a.font_size is not None:
             fs_diff, fs_verdict = scorer.score_font_size(d.font_size, a.font_size, rules, is_visual=is_visual_mode)
             points.append({
-                "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "font_size",
+                "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "font_size",
                 "expected_value": {"font_size": d.font_size}, "actual_value": {"font_size": a.font_size},
                 "diff_value": fs_diff, "is_estimated": is_visual_mode, "verdict": fs_verdict,
             })
@@ -277,7 +284,7 @@ def run_comparison(
                 d.color, a.color, rules, is_visual=is_visual_mode, is_text=d.is_text,
             )
             points.append({
-                "design_layer_id": d.node_id, "design_layer_name": d.name, "point_type": "color",
+                "design_layer_id": d_node_id, "design_layer_name": d_name, "point_type": "color",
                 "expected_value": {"rgb": list(d.color)}, "actual_value": {"rgb": list(a.color)},
                 "diff_value": color_diff, "is_estimated": is_visual_mode, "verdict": color_verdict,
             })
@@ -323,8 +330,14 @@ def run_comparison(
         })
 
     # ── S2: 整体判定——失败率阈值化，避免少量误差拖垮整个页面 ─────────────
+    # 审计缺口补充：原逻辑只看 failed 占比，一个 passed=0、warning 占绝大多数（比如
+    # 全页几乎没有一处对得上，但大部分差异都还没大到 fail 阈值）的页面，failed 占比
+    # 天然很小，会被误判成"轻微差异"。现在额外要求 passed 占比达到
+    # overall_pass_ratio_threshold 才允许降级为 warning——两个条件必须同时满足，
+    # 真正做到"大部分通过、只有少数失败"才软化，而不是单看失败点这一个维度。
     verdicts = [p["verdict"] for p in points]
     total_pts = len(verdicts)
+    passed_count = sum(1 for v in verdicts if v == "passed")
     failed_count = sum(1 for v in verdicts if v == "failed")
     warning_count = sum(1 for v in verdicts if v == "warning")
 
@@ -334,8 +347,9 @@ def run_comparison(
         overall = "warning" if warning_count > 0 else "passed"
     else:
         fail_ratio = failed_count / total_pts
-        if fail_ratio <= overall_fail_ratio_threshold:
-            # 失败点占比在阈值内，整体从 failed 降为 warning
+        pass_ratio = passed_count / total_pts
+        if fail_ratio <= overall_fail_ratio_threshold and pass_ratio >= overall_pass_ratio_threshold:
+            # 失败点占比在阈值内，且通过点占比也达标，整体从 failed 降为 warning
             overall = "warning"
         else:
             overall = "failed"

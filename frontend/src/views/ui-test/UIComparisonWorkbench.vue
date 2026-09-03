@@ -127,24 +127,43 @@
 
         <a-card size="small" style="margin-top: 12px">
           <a-space wrap>
+            <span>比对模式:</span>
+            <a-radio-group v-model:value="compareEngine" button-style="solid" size="small">
+              <a-radio-button value="algorithm">算法比对 (混合模式)</a-radio-button>
+              <a-radio-button value="ai_direct">大模型直接对比 🤖</a-radio-button>
+            </a-radio-group>
             <span>比对名称:</span>
-            <a-input v-model:value="compareName" :placeholder="defaultCompareName || '不填则用画板名+时间'" style="width: 220px" />
-            <span>容差规则:</span>
-            <a-select v-model:value="selectedProfileId" style="width: 200px" placeholder="选择容差规则模板">
-              <a-select-option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
-            </a-select>
-            <a-tooltip :title="aiModels.length === 0 ? '未配置可用的AI视觉模型，请先在系统设置里添加一个模型' : ''">
-              <a-checkbox v-model:checked="autoAiRecheckEnabled" :disabled="aiModels.length === 0">完成后自动AI复核</a-checkbox>
-            </a-tooltip>
-            <!-- 默认模型不一定支持多模态(传图片)，这里必须让用户自己显式选，不能瞎猜一个兜底 -->
-            <a-select
-              v-if="autoAiRecheckEnabled"
-              v-model:value="aiAnalyzeModelId"
-              style="width: 180px"
-              placeholder="选择支持视觉的AI模型"
-            >
-              <a-select-option v-for="m in aiModels" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
-            </a-select>
+            <a-input v-model:value="compareName" :placeholder="defaultCompareName || '不填则用画板名+时间'" style="width: 180px" />
+
+            <template v-if="compareEngine === 'algorithm'">
+              <span>容差规则:</span>
+              <a-select v-model:value="selectedProfileId" style="width: 180px" placeholder="选择容差规则模板">
+                <a-select-option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              </a-select>
+              <a-tooltip :title="aiModels.length === 0 ? '未配置可用的AI视觉模型，请先在系统设置里添加一个模型' : ''">
+                <a-checkbox v-model:checked="autoAiRecheckEnabled" :disabled="aiModels.length === 0">完成后自动AI复核</a-checkbox>
+              </a-tooltip>
+              <a-select
+                v-if="autoAiRecheckEnabled"
+                v-model:value="aiAnalyzeModelId"
+                style="width: 180px"
+                placeholder="选择支持视觉的AI模型"
+              >
+                <a-select-option v-for="m in aiModels" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
+              </a-select>
+            </template>
+
+            <template v-else>
+              <span>视觉大模型:</span>
+              <a-select v-model:value="aiAnalyzeModelId" style="width: 200px" placeholder="选择支持视觉的AI模型" allow-clear>
+                <a-select-option v-for="m in aiModels" :key="m.id" :value="m.id">{{ m.name }}（{{ m.provider }}）</a-select-option>
+              </a-select>
+              <span>提示词模板:</span>
+              <a-select v-model:value="aiAnalyzePromptId" style="width: 200px" placeholder="提示词模板(默认标准比对)" allow-clear>
+                <a-select-option v-for="p in aiComparisonPrompts" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              </a-select>
+            </template>
+
             <a-button type="primary" :loading="running" :disabled="!canRun" @click="startCompare">开始比对</a-button>
           </a-space>
         </a-card>
@@ -160,9 +179,12 @@
                 {{ execution.status === 'passed' ? '符合UI预期' : (execution.status === 'warning' ? '存在轻微差异' : '不符合UI预期') }}
               </div>
               <div class="report-meta">
-                <span v-if="execution.ai_correction_applied" class="report-ai-badge">
+                <a-tag v-if="execution.comparison_mode === 'ai_direct'" color="purple" style="font-size: 13px; padding: 2px 10px; margin-left: 0">
+                  <robot-outlined /> 大模型直接对比结论
+                </a-tag>
+                <a-tag v-else-if="execution.ai_correction_applied" color="purple" style="font-size: 13px; padding: 2px 10px; margin-left: 0">
                   <robot-outlined /> 结论已按 AI 复核矫正
-                </span>
+                </a-tag>
                 <span v-else>算法原始判定{{ execution.ai_analysis_status === 'completed' ? '（AI 复核意见见下方，尚未应用）' : '' }}</span>
               </div>
             </div>
@@ -171,8 +193,9 @@
               <a-tag :color="verdictColor(execution.status)" style="font-size: 14px; padding: 4px 12px">
                 {{ verdictLabel(execution.status) }}
               </a-tag>
+              <a-tag v-if="execution.comparison_mode === 'ai_direct'" color="purple">大模型直接对比</a-tag>
               <span v-if="execution.overall_similarity != null">整体相似度: {{ execution.overall_similarity }}%</span>
-              <span v-if="execution.profile_name">容差规则: <a-tag color="blue">{{ execution.profile_name }}</a-tag></span>
+              <span v-if="execution.profile_name && execution.comparison_mode !== 'ai_direct'">容差规则: <a-tag color="blue">{{ execution.profile_name }}</a-tag></span>
               <span v-if="execution.summary">
                 通过 {{ execution.summary.passed || 0 }} / 警告 {{ execution.summary.warning || 0 }} / 失败 {{ execution.summary.failed || 0 }}
               </span>
@@ -602,9 +625,11 @@ function handlePaste(e: ClipboardEvent) {
 // ------- 容差规则 -------
 const profiles = ref<any[]>([])
 const selectedProfileId = ref<string>()
+const compareEngine = ref<'algorithm' | 'ai_direct'>('algorithm')
 
 const canRun = computed(() => {
-  if (!selectedFrameId.value || !selectedProfileId.value) return false
+  if (!selectedFrameId.value) return false
+  if (compareEngine.value === 'algorithm' && !selectedProfileId.value) return false
   if (screenshotSource.value === 'scenario') return !!selectedScenarioId.value
   return !!screenshotFile.value
 })
@@ -658,12 +683,15 @@ async function startCompare() {
   try {
     const res: any = await comparisonApi.quickRun({
       design_frame_id: selectedFrameId.value!,
-      profile_id: selectedProfileId.value!,
+      profile_id: selectedProfileId.value || profiles.value[0]?.id,
       design_region: designRegion.value,
       actual_region: actualRegion.value,
       ui_scenario_id: screenshotSource.value === 'scenario' ? selectedScenarioId.value : undefined,
       name: compareName.value.trim() || defaultCompareName.value,
       file: screenshotSource.value === 'upload' ? screenshotFile.value : undefined,
+      compare_engine: compareEngine.value,
+      model_id: compareEngine.value === 'ai_direct' ? aiAnalyzeModelId.value : undefined,
+      prompt_id: compareEngine.value === 'ai_direct' ? aiAnalyzePromptId.value : undefined,
     })
     await pollExecution(res.execution_id, myGeneration)
   } catch (e: any) {
@@ -689,7 +717,7 @@ async function pollExecution(id: string, generation: number) {
         // 一次 ROI 裁剪版复核；全通过就不用叫大模型。手动"发起AI复核"按钮完全不受影响，
         // 还是整图模式，两条路径互不覆盖。
         const unresolvedCount = (res.summary?.warning || 0) + (res.summary?.failed || 0)
-        if (autoAiRecheckEnabled.value && unresolvedCount > 0) {
+        if (autoAiRecheckEnabled.value && unresolvedCount > 0 && res.comparison_mode !== 'ai_direct') {
           if (!aiAnalyzeModelId.value) {
             message.warning('还没选择AI视觉模型，跳过本次自动复核。请在"完成后自动AI复核"旁边的下拉框里选一个模型')
           } else {
@@ -991,11 +1019,28 @@ onMounted(async () => {
   const defaultModel = aiModels.value.find((m: any) => m.is_default_ui_automation)
   if (defaultModel) aiAnalyzeModelId.value = defaultModel.id
 
-  const allPrompts = (await settingsApi.listPrompts()) as any[]
-  aiComparisonPrompts.value = allPrompts.filter(p => p.type === 'ui_comparison_analysis')
+  rawAllPrompts.value = (await settingsApi.listPrompts()) as any[]
+  updatePromptListByEngine()
+})
+
+const rawAllPrompts = ref<any[]>([])
+
+function updatePromptListByEngine() {
+  if (compareEngine.value === 'ai_direct') {
+    aiComparisonPrompts.value = rawAllPrompts.value.filter(
+      p => p.type === 'ui_comparison_direct_vlm' || (p.category === 'ui_comparison' && p.type !== 'ui_comparison_analysis')
+    )
+  } else {
+    aiComparisonPrompts.value = rawAllPrompts.value.filter(p => p.type === 'ui_comparison_analysis')
+  }
   const defaultPrompt = aiComparisonPrompts.value.find((p: any) => p.is_default) ?? aiComparisonPrompts.value[0]
   if (defaultPrompt) aiAnalyzePromptId.value = defaultPrompt.id
+}
+
+watch(compareEngine, () => {
+  updatePromptListByEngine()
 })
+
 onUnmounted(() => {
   document.removeEventListener('paste', handlePaste)
 })

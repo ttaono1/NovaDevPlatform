@@ -33,26 +33,56 @@
               </a-upload>
             </a-form-item>
 
-            <a-row :gutter="8">
-              <a-col :span="8">
-                <a-form-item label="资源类型">
-                  <a-select v-model:value="form.belong_type">
-                    <a-select-option value="note">note</a-select-option>
-                    <a-select-option value="page">page</a-select-option>
-                    <a-select-option value="audio">audio</a-select-option>
-                  </a-select>
-                </a-form-item>
-              </a-col>
-              <a-col :span="8">
-                <a-form-item label="思考模式">
-                  <a-select v-model:value="form.thinking" allow-clear placeholder="服务端默认">
-                    <a-select-option value="auto">auto</a-select-option>
-                    <a-select-option value="enabled">enabled</a-select-option>
-                    <a-select-option value="disabled">disabled</a-select-option>
-                  </a-select>
-                </a-form-item>
-              </a-col>
-            </a-row>
+            <a-form-item label="思考模式">
+              <a-select v-model:value="form.thinking" allow-clear placeholder="服务端默认">
+                <a-select-option value="auto">auto</a-select-option>
+                <a-select-option value="enabled">enabled</a-select-option>
+                <a-select-option value="disabled">disabled</a-select-option>
+              </a-select>
+            </a-form-item>
+
+            <a-collapse ghost style="margin-bottom: 12px">
+              <a-collapse-panel key="model-params" header="模型/语言选择参数（可选，默认 auto）">
+                <a-row :gutter="8">
+                  <a-col :span="12">
+                    <a-form-item label="inputLanguage">
+                      <a-select v-model:value="form.input_language" allow-clear placeholder="auto" show-search>
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option v-for="l in LOCALES" :key="l" :value="l">{{ l }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="outputLanguage">
+                      <a-select v-model:value="form.output_language" allow-clear placeholder="auto" show-search>
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option v-for="l in LOCALES" :key="l" :value="l">{{ l }}</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="provider">
+                      <a-select v-model:value="form.provider" allow-clear placeholder="auto">
+                        <a-select-option value="auto">auto</a-select-option>
+                        <a-select-option value="doubao">doubao</a-select-option>
+                        <a-select-option value="gemini">gemini</a-select-option>
+                        <a-select-option value="azure_openai">azure_openai</a-select-option>
+                      </a-select>
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="model">
+                      <a-input v-model:value="form.model" allow-clear placeholder="auto（留空）" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="meeting_date">
+                      <a-input v-model:value="form.meeting_date" allow-clear placeholder="YYYY-MM-DD（可选）" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+              </a-collapse-panel>
+            </a-collapse>
 
             <a-form-item label="被测接口的 customPrompt（可选，控制 AI 怎么生成会议摘要，不是压测报告分析）">
               <a-select
@@ -241,6 +271,16 @@
               <a-descriptions-item label="成功率">{{ progress.success_rate ?? 0 }}%</a-descriptions-item>
               <a-descriptions-item label="平均 TTFB">{{ progress.avg_ttfb_ms ?? 0 }} ms</a-descriptions-item>
             </a-descriptions>
+            <template v-if="progress.recent_errors && progress.recent_errors.length">
+              <h4 style="margin-top: 12px">最近失败（运行中，实时）</h4>
+              <a-list size="small" bordered :data-source="progress.recent_errors">
+                <template #renderItem="{ item }">
+                  <a-list-item>
+                    <span style="white-space: pre-wrap; font-size: 12px">{{ item }}</span>
+                  </a-list-item>
+                </template>
+              </a-list>
+            </template>
           </template>
 
           <template v-else-if="result?.stepped">
@@ -298,6 +338,41 @@
             <h4 style="margin-top: 16px">AI 性能建议</h4>
             <a-typography-paragraph style="white-space: pre-wrap">{{ result.ai_advice }}</a-typography-paragraph>
 
+            <template v-if="result.full_response">
+              <h4 style="margin-top: 16px">完整响应（单请求调试）</h4>
+              <a-descriptions :column="1" size="small" bordered style="margin-bottom: 12px">
+                <a-descriptions-item label="HTTP 状态码">{{ result.full_response.status }}</a-descriptions-item>
+                <a-descriptions-item label="响应头">
+                  <pre style="margin: 0; font-size: 12px">{{ fullHeadersText }}</pre>
+                </a-descriptions-item>
+              </a-descriptions>
+              <a-collapse size="small" :default-active-key="fullResponseDefaultKey">
+                <a-collapse-panel v-if="result.full_response.request_plaintext" key="request_plaintext" header="请求（明文 body）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullRequestPlaintext }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel v-if="result.full_response.request" key="request" header="请求（密文，可给开发复现）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.request }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel v-if="result.full_response.decrypted" key="decrypted" header="解密后错误（非 SSE 响应）">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ fullDecryptedText }}</pre>
+                </a-collapse-panel>
+                <a-collapse-panel key="events" header="解析后事件（event → data）">
+                  <div
+                    v-for="(ev, i) in (result.full_response.events || [])"
+                    :key="i"
+                    style="margin-bottom: 8px"
+                  >
+                    <a-tag color="blue">{{ ev.event }}</a-tag>
+                    <pre style="margin: 4px 0 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; white-space: pre-wrap; word-break: break-all">{{ fmtEventData(ev.data) }}</pre>
+                  </div>
+                  <a-empty v-if="!(result.full_response.events && result.full_response.events.length)" description="无事件" />
+                </a-collapse-panel>
+                <a-collapse-panel key="raw" header="原始 SSE 流">
+                  <pre style="margin: 0; font-size: 12px; background: #1f1f1f; color: #d9d9d9; border: 1px solid #303030; padding: 8px; overflow: auto; max-height: 400px; white-space: pre-wrap; word-break: break-all">{{ result.full_response.raw_sse }}</pre>
+                </a-collapse-panel>
+              </a-collapse>
+            </template>
+
             <a-space>
               <a-button size="small" @click="downloadReport">下载MD报告</a-button>
               <a-button size="small" @click="downloadHtmlReport">下载HTML报告</a-button>
@@ -334,6 +409,9 @@ const e2eeTip = '正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: 
 
 const envVariables = ref<Record<string, string>>({})
 
+// 新版契约的 14 个 canonical localeCode（inputLanguage/outputLanguage 显式值；2026-08-27 新增 ar-SA）
+const LOCALES = ['zh-CN', 'zh-HK', 'zh-TW', 'en-US', 'de-DE', 'ar-SA', 'es-ES', 'fr-FR', 'it-IT', 'ja-JP', 'ko-KR', 'pl-PL', 'pt-BR', 'ru-RU']
+
 const form = reactive({
   environment_id: undefined as string | undefined,
   base_url_var: undefined as string | undefined,
@@ -343,9 +421,14 @@ const form = reactive({
   cert_id: undefined as string | undefined,
   token: '',
   content: '',
-  belong_type: 'note',
   thinking: undefined as string | undefined,
   custom_prompt: undefined as string | undefined,
+  stream: true,
+  input_language: undefined as string | undefined,
+  output_language: undefined as string | undefined,
+  provider: undefined as string | undefined,
+  model: undefined as string | undefined,
+  meeting_date: undefined as string | undefined,
   concurrency: 10,
   count: 30,
   concurrency_mode: 'single' as 'single' | 'stepped',
@@ -464,6 +547,46 @@ const steppedRows = computed(() => {
     p50: `${lvl.stats.ttfb_ms.p50} ms`,
     p95: `${lvl.stats.ttfb_ms.p95} ms`,
   }))
+})
+
+// ============== 完整响应（单请求调试）展示 ==============
+const fullHeadersText = computed(() => {
+  const h = result.value?.full_response?.headers
+  if (!h) return ''
+  return Object.entries(h).map(([k, v]) => `${k}: ${v}`).join('\n')
+})
+
+function fmtEventData(data: any) {
+  if (typeof data === 'string') return data
+  try {
+    return JSON.stringify(data, null, 2)
+  } catch {
+    return String(data)
+  }
+}
+
+const fullDecryptedText = computed(() => {
+  const d = result.value?.full_response?.decrypted
+  if (d == null) return ''
+  try {
+    return JSON.stringify(d, null, 2)
+  } catch {
+    return String(d)
+  }
+})
+
+const fullRequestPlaintext = computed(() => {
+  const p = result.value?.full_response?.request_plaintext
+  if (p == null) return ''
+  try {
+    return JSON.stringify(p, null, 2)
+  } catch {
+    return String(p)
+  }
+})
+
+const fullResponseDefaultKey = computed(() => {
+  return result.value?.full_response?.decrypted ? ['decrypted'] : ['events']
 })
 
 async function startRun() {

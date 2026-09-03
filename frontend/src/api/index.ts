@@ -477,8 +477,8 @@ export const uiScenarioApi = {
         http.post('/ui-automation/generate-steps', data, { timeout: 120000 }),
     // 手动打开一个调试页面（不是场景步骤，不落库）——路径不在 /test-scenarios 下，
     // 是 ui_automation 模块自己的路由，见 backend/app/modules/ui_automation/api.py
-    openDebugPage: (scenarioId: string, targetUrl: string): Promise<any> =>
-        http.post(`/ui-automation/scenarios/${scenarioId}/debug-page`, { target_url: targetUrl }, { timeout: 35000 }),
+    openDebugPage: (scenarioId: string, targetUrl: string, agentId?: string): Promise<any> =>
+        http.post(`/ui-automation/scenarios/${scenarioId}/debug-page`, { target_url: targetUrl, agent_id: agentId }, { timeout: 35000 }),
     executeSingleStep: (scenarioId: string, stepId: string): Promise<any> =>
         http.post(`/test-scenarios/${scenarioId}/steps/${stepId}/execute`),
     saveStorageState: (scenarioId: string): Promise<any> =>
@@ -583,6 +583,7 @@ export const settingsApi = {
     setDefaultGenerate: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-generate`),
     setDefaultReview: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-review`),
     setDefaultUIMode: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-ui`),
+    setDefaultGlobal: (id: string): Promise<any> => http.put(`/settings_api/ai-models/${id}/set-default-global`),
     listPrompts: (): Promise<any[]> => http.get('/settings_api/prompts'),
     createPrompt: (data: any): Promise<any> => http.post('/settings_api/prompts', data),
     updatePrompt: (id: string, data: any): Promise<any> => http.put(`/settings_api/prompts/${id}`, data),

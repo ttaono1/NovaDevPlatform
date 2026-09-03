@@ -35,6 +35,7 @@ class AIModelConfigItem(BaseModel):
     is_default_generate: bool = False
     is_default_review: bool = False
     is_default_ui_automation: bool = False
+    is_default_global: bool = False
     status: str = "unknown"
 
     class Config:
@@ -49,6 +50,7 @@ class AIModelConfigCreate(BaseModel):
     base_url: str = ""
     temperature: float = 0.7
     max_tokens: int = 4096
+    is_default_global: bool = False
 
 
 @router.get("/ai-models", response_model=list[AIModelConfigItem])
@@ -107,13 +109,15 @@ async def test_ai_model(model_id: str, db: AsyncSession = Depends(get_async_sess
     base_url = item.base_url
 
     try:
-        from app.services.ai.generator import OpenAILLM, GeminiLLM
-        
+        from app.services.ai.generator import OpenAILLM, GeminiLLM, CcrProxyLLM
+
         # 创建临时实例进行测试
         if provider in ["openai", "deepseek", "qwen", "custom", "azure"]:
             llm = OpenAILLM(api_key=api_key, model=model_name, base_url=base_url)
         elif provider == "gemini":
             llm = GeminiLLM(api_key=api_key, model=model_name, base_url=base_url)
+        elif provider == "ccr-proxy":
+            llm = CcrProxyLLM(api_key=api_key, model=model_name, base_url=base_url)
         else:
             return {"status": "error", "message": f"不支持的提供商: {provider}"}
 
@@ -183,6 +187,16 @@ async def set_default_ui(model_id: str, db: AsyncSession = Depends(get_async_ses
     await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_ui_automation=True))
     await db.commit()
     return {"message": "已设为默认UI自动化模型"}
+
+
+@router.put("/ai-models/{model_id}/set-default-global")
+async def set_default_global(model_id: str, db: AsyncSession = Depends(get_async_session)):
+    # 取消其他全局默认
+    await db.execute(update(AIModelConfig).values(is_default_global=False))
+    # 设置当前为全局默认
+    await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_global=True))
+    await db.commit()
+    return {"message": "已设为全局默认模型"}
 
 
 # ============== 提示词管理 ==============
@@ -384,6 +398,34 @@ async def get_ai_model(model_id: str) -> dict | None:
                 "max_tokens": item.max_tokens
             }
     return None
+
+
+async def get_default_global_ai_model() -> dict | None:
+    """
+    查 is_default_global 标记的全局默认模型，返回与 get_ai_model 同构的 dict。
+
+    这是最后兜底：专项默认（is_default_generate / is_default_review /
+    is_default_ui_automation）都解析不到时，各功能回落到这个全局默认；再没有才
+    退回 get_llm_service() 的环境变量兜底。
+    """
+    from sqlalchemy import select
+    from app.core.database import async_session_factory
+    async with async_session_factory() as db:
+        stmt = select(AIModelConfig).where(AIModelConfig.is_default_global == True)  # noqa: E712
+        item = (await db.execute(stmt)).scalars().first()
+        if item:
+            return {
+                "id": str(item.id),
+                "name": item.name,
+                "provider": item.provider,
+                "model": item.model,
+                "api_key": item.api_key,
+                "base_url": item.base_url,
+                "temperature": item.temperature,
+                "max_tokens": item.max_tokens,
+            }
+    return None
+
 
 async def get_default_ai_model() -> dict | None:
     """

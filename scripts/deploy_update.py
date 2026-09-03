@@ -1,0 +1,86 @@
+import os
+import subprocess
+import sys
+import time
+
+# 本机直接运行版：脚本放在仓库的 scripts/ 目录下，直接在 172.16.14.121 上执行，
+# 不走 SSH，不需要账号密码。
+# 涉及 sudo 的步骤（rsync 到 /var/www/html）会用当前终端交互式要密码，正常输入即可。
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根目录，在 scripts/ 上一级
+STATIC_DIR = "/var/www/html/ai-testops"   # nginx root 指向这里，不是 frontend/dist 本身
+BACKEND_PORT = 8986
+
+
+def run_cmd(command, cwd=None):
+    print(f"\n[RUN] {command}")
+    # shell=True 默认走 /bin/sh，Ubuntu/Debian 上 /bin/sh 是 dash，没有 source 这个 bash
+    # 内置命令（source venv/bin/activate 会报 "source: not found"），显式指定用 bash 执行
+    result = subprocess.run(command, shell=True, cwd=cwd, executable="/bin/bash")
+    print(f"Exit code: {result.returncode}")
+    return result.returncode
+
+
+def must_run(step, command, cwd=None):
+    if run_cmd(command, cwd=cwd) != 0:
+        print(f"\nError: {step} 失败，中止部署。")
+        sys.exit(1)
+
+
+def main():
+    # 1. 拉取最新代码
+    # 只检查"已跟踪文件"有没有未提交改动：--untracked-files=no 排除未跟踪文件
+    # （ui-worker/worker.pid、storage_state.json 这类运行时生成、没被 .gitignore 覆盖到的
+    # 文件，不会被 git pull 影响，不该拦）；backend/.env 每台服务器都有专属改动（数据库密码
+    # 等），属于正常漂移，用 pathspec 排除掉。注意用 git status 而不是 git diff——仓库
+    # .gitattributes 配了 text=auto eol=lf，git diff 计算内容差异时会对每个文本文件做一次
+    # 行尾归一化检查，磁盘上只要不是纯 LF 就会打印一堆 "CRLF will be replaced" 警告刷屏
+    # （哪怕实际没有内容变化），git status 不会触发这个检查路径，效果一样但没有噪音。
+    print("\n=== STEP 1: 拉取最新代码 ===")
+    dirty_check = "if [ -n \"$(git status --porcelain --untracked-files=no -- . ':!backend/.env')\" ]; then " \
+                  "echo 'ERROR: tracked files have uncommitted changes (除 backend/.env 外), abort'; exit 1; fi"
+    must_run("工作区检查", dirty_check, cwd=PROJECT_DIR)
+    must_run("git pull", "git pull", cwd=PROJECT_DIR)
+
+    # 2. 更新后端：装依赖 + 数据库迁移
+    print("\n=== STEP 2: 更新后端依赖与数据库 ===")
+    backend_update_cmd = (
+        "source venv/bin/activate && "
+        "pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple && "
+        "alembic upgrade head"
+    )
+    must_run("后端依赖/迁移", backend_update_cmd, cwd=f"{PROJECT_DIR}/backend")
+
+    # 3. 重启后端（没有 systemd 服务，实际就是 nohup 起一个 gunicorn 丢后台）
+    print("\n=== STEP 3: 重启后端服务 ===")
+    run_cmd("pkill -f 'gunicorn app.main:app' || true")
+    time.sleep(2)
+    restart_cmd = (
+        "source venv/bin/activate && "
+        "nohup gunicorn app.main:app "
+        "-w 4 -k uvicorn.workers.UvicornWorker "
+        f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
+        "> backend_output.log 2>&1 &"
+    )
+    must_run("启动后端", restart_cmd, cwd=f"{PROJECT_DIR}/backend")
+    time.sleep(3)
+
+    # 4. 更新前端：装依赖 + 构建 + 同步到 nginx 实际指向的静态目录
+    # nginx root 是 /var/www/html/ai-testops，不是 frontend/dist 本身，build 完必须 rsync 过去才生效
+    print("\n=== STEP 4: 更新前端 ===")
+    frontend_update_cmd = "npm install --registry=https://registry.npmmirror.com && npm run build"
+    must_run("前端构建", frontend_update_cmd, cwd=f"{PROJECT_DIR}/frontend")
+    must_run(
+        "同步静态文件",
+        f"sudo rsync -a --delete {PROJECT_DIR}/frontend/dist/ {STATIC_DIR}/",
+    )
+
+    # 5. 验证
+    print("\n=== STEP 5: 验证后端健康状态 ===")
+    run_cmd(f"curl -s http://127.0.0.1:{BACKEND_PORT}/api/v1/health")
+
+    print("\n=== 更新部署完成 ===")
+
+
+if __name__ == "__main__":
+    main()

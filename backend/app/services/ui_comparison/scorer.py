@@ -29,6 +29,9 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.5,
         # 失败测试点占比不超过此值时，整体判定从 failed 降为 warning（宽松模式）
         "overall_fail_ratio_threshold": 0.4,
+        # 且同时要求通过点占比不低于此值，才允许降级为 warning——避免"几乎全是 warning、
+        # 几乎没有 passed"的页面因为 failed 占比小就被误判成"轻微差异"（宽松模式容忍度高）
+        "overall_pass_ratio_threshold": 0.4,
         # 局部裁剪 SSIM 差值（100-相似度%），用于捕捉"位置尺寸对但内容不同"（如图标换了图案）
         "visual_content": {"warn": 20, "fail": 40},
         # hairline(分隔线/描边)存在性检测——边缘强度比设计参考图下降的百分比，宽松模式容忍度高
@@ -49,6 +52,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.35,
         # 标准模式：失败点占比不超过 30% 时整体降为 warning
         "overall_fail_ratio_threshold": 0.3,
+        # 且同时要求通过点占比不低于 50%（标准模式）
+        "overall_pass_ratio_threshold": 0.5,
         "visual_content": {"warn": 15, "fail": 30},
         "divider_presence": {"warn": 40, "fail": 70},
     },
@@ -67,6 +72,8 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "unmatched_fail_ratio": 0.2,
         # 严格模式：失败点占比不超过 15% 时整体降为 warning
         "overall_fail_ratio_threshold": 0.15,
+        # 且同时要求通过点占比不低于 60%（严格模式要求最高）
+        "overall_pass_ratio_threshold": 0.6,
         "visual_content": {"warn": 8, "fail": 20},
         "divider_presence": {"warn": 25, "fail": 55},
     },

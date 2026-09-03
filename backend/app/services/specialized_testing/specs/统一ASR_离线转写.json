@@ -1,134 +1,186 @@
 {
-  "name": "统一 ASR 离线转写（联网直传）",
+  "name": "统一 ASR - Provider 中立入口",
   "method": "POST",
-  "path": "/api/v1/ai_forward/offline_asr/transcribe-await",
+  "path": "/api/v1/ai/asr/transcribe",
   "module": "AI服务-ASR",
   "e2ee": true,
-  "summary": "统一 ASR 入口 — 异步提交+同步等待，按 Qwen3 统一 Schema 归一化输出。联网链路：客户端本地音频文件直传（multipart）或传公网 audioUrl。",
+  "summary": "[ACTIVE] 按 audioId 维护一段连续录音的独立时间轴，按 chunkId 逐片提交（chunkBoundary: CONTINUE/FLUSH/FINAL）。合并了原先的「统一 ASR 联网直传」与「百炼 FunASR 断网OSS补偿」两个接口——multipart 提交本地文件字节，或 JSON 提交 audioUrl，都打这一个入口。",
   "auth_required": true,
   "headers": [
     {
-      "name": "X-E2EE",
+      "name": "X-User-Id",
       "type": "string",
       "required": true,
-      "description": "值固定 v1；正式网关强制 E2EE 加密，见 utils/e2ee.py"
+      "description": "可信业务网关在完成 Bearer 鉴权后注入的稳定用户 ID，pattern ^[A-Za-z0-9._:@-]+$，1-128 字符；直连 Agent-OS 调试时需显式提供"
+    },
+    {
+      "name": "X-Request-ID",
+      "type": "string",
+      "required": false,
+      "description": "单次 HTTP 尝试的链路追踪 ID，不参与业务幂等；发送 X-E2EE: v1 时必填，需与信封 AAD 一致"
+    },
+    {
+      "name": "X-E2EE",
+      "type": "string",
+      "required": false,
+      "description": "值固定 v1；启用端到端加密"
+    },
+    {
+      "name": "Idempotency-Key",
+      "type": "string",
+      "required": false,
+      "description": "仅无音频的 FLUSH/FINAL 控制操作需要；带音频的操作禁止提供（幂等键用 body 里的 chunkId）"
+    },
+    {
+      "name": "X-ASR-Language",
+      "type": "string",
+      "required": false,
+      "description": "输入语言选择；缺省或 auto 由 Catalog/默认语言路由决定，首次 audioId 绑定后不可改"
+    },
+    {
+      "name": "X-ASR-Provider",
+      "type": "string",
+      "required": false,
+      "description": "Provider 选择；缺省或 auto 才有资格进入 A/B，显式值是客户端覆盖"
+    },
+    {
+      "name": "X-ASR-Model",
+      "type": "string",
+      "required": false,
+      "description": "模型选择；缺省或 auto 使用语言路由，显式值必须属于 allowed"
     }
   ],
   "query_parameters": [],
   "path_parameters": [],
   "request_body": {
-    "content_type": "multipart/form-data 或 application/json（联网默认走 multipart 本地文件直传）",
+    "content_type": "application/json（audioUrl 提交）或 multipart/form-data（本地文件直传），二选一",
     "schema": {
       "type": "object",
+      "description": "两种 content-type 各自的必填不同：JSON 只需 audioId+chunkBoundary（可只发控制操作，不带音频）；multipart 必须带完整音频分片信息。",
       "properties": {
-        "audio": {
+        "audioId": {
           "type": "string",
-          "format": "binary",
-          "description": "音频文件字节（multipart 本地直传，与 audioUrl 二选一，同时提供以 audio 优先）"
+          "description": "一段连续录音的主键；每个 audioId 使用从 0 开始的独立时间轴，pause/stop 后 resume 必须创建新值"
+        },
+        "chunkId": {
+          "type": "string",
+          "description": "带音频操作的业务幂等键；重试同一分片时必须保持不变；无音频控制操作不得提供（multipart 恒为必填）"
+        },
+        "chunkBoundary": {
+          "type": "string",
+          "enum": ["CONTINUE", "FLUSH", "FINAL"],
+          "description": "CONTINUE 继续当前音频 / FLUSH 刷新当前结果 / FINAL 结束当前 audioId；workloadKind=GAP_Q 必须使用 FINAL"
         },
         "audioUrl": {
           "type": "string",
-          "description": "可公网访问的音频 URL（JSON 场景，与 audio 二选一）"
+          "format": "uri",
+          "description": "服务端可下载的音频 URL；仅 JSON 请求可用，与 multipart 的 audio 字节二选一"
         },
-        "audioFormat": {
+        "recordingSegmentId": {
           "type": "string",
-          "description": "wav | mp3 | opus | ogg"
-        },
-        "audioOffsetMs": {
-          "type": "integer",
-          "description": "相对录音起点偏移（ms），= segment.startMs，默认 0"
-        },
-        "sessionId": {
-          "type": "string",
-          "description": "多包续传会话 ID，首包起固定"
-        },
-        "isFinal": {
-          "type": "boolean",
-          "description": "pause / finish flush 为 true"
-        },
-        "chunkStartMs": {
-          "type": "integer",
-          "description": "= segment.startMs"
-        },
-        "chunkEndMs": {
-          "type": "integer",
-          "description": "= segment.endMs"
+          "description": "说话人生命周期和覆盖范围边界；必须等于 audioId。实测确认：带 audioUrl 的 JSON 请求不带这个字段会 400 code=BAD_REQUEST msg=\"recordingSegmentId is required for audioUrl\"（openapi.json 的 required 数组没写，同样是运行时才暴露的必填）"
         },
         "recordingId": {
           "type": "string",
-          "description": "业务录音 ID（segment.audioId），可选"
+          "description": "所属 note 的稳定录音集合身份；跟 recordingSegmentId/audioId 是同一批录音生命周期字段，audioUrl 提交时建议一并带上"
         },
-        "requestId": {
+        "audio": {
           "type": "string",
-          "description": "建议 = segment.segmentId，可选"
+          "format": "binary",
+          "description": "本分片的音频文件字节；仅 multipart 请求可用"
         },
-        "id": {
+        "audioFormat": {
           "type": "string",
-          "description": "segment.segmentId，日志/追踪，可选"
+          "enum": ["ogg", "opus", "wav"],
+          "description": "音频格式标识；opus 与 ogg 都表示 Ogg Opus 文件；带音频操作必须提供（新版已不支持 mp3，需要 wav/flac/ogg 才能解码）"
+        },
+        "chunkStartMs": {
+          "type": "integer",
+          "description": "本分片在当前 audioId 独立时间轴上的起点（ms）；首片必须为 0"
+        },
+        "chunkEndMs": {
+          "type": "integer",
+          "description": "本分片在当前 audioId 独立时间轴上的（不含）终点（ms）；必须大于 chunkStartMs"
+        },
+        "segmentStartMs": {
+          "type": "integer",
+          "description": "当前 segment（recordingSegmentId）内的起点。实测确认：带 audioUrl 的 JSON 请求不带这个字段（连同 segmentEndMs）会 400 code=BAD_REQUEST msg=\"segmentStartMs and segmentEndMs are required for audioUrl\"（openapi.json 没标必填）。压测每请求只发一个分片，取值等于 chunkStartMs"
+        },
+        "segmentEndMs": {
+          "type": "integer",
+          "description": "当前 segment（recordingSegmentId）内的不含终点，与 segmentStartMs 同为 audioUrl 请求实测必填；压测取值等于 chunkEndMs"
+        },
+        "workloadKind": {
+          "type": "string",
+          "enum": ["CHUNK_Q", "GAP_Q"],
+          "description": "业务执行类型（2026-08-28 起必填，取代旧的 uploadMode）：CHUNK_Q 同步执行连续分片；GAP_Q 以完整音频异步提交一个 gapId Job（离线期间新封口、恢复后整段补传的场景用这个），且 GAP_Q 必须搭配 chunkBoundary=FINAL"
+        },
+        "gapId": {
+          "type": "string",
+          "description": "GAP_Q 这个 Job 的幂等身份，跟 chunkId（分片幂等）是两个不同的键；仅 JSON/audioUrl 提交场景使用。实测确认：workloadKind=GAP_Q 但不带 gapId 会 400 code=INVALID_WORKLOAD_KIND msg=\"GAP_Q requires gapId\"（openapi.json 里这个字段是可选的，但业务上 GAP_Q 必填）"
         },
         "speakerCount": {
           "type": "integer",
-          "description": "已知说话人数（暂不回传引擎），可选"
-        },
-        "vendorHint": {
-          "type": "string",
-          "description": "覆盖 Nacos 默认厂商：auto | bailian_funasr | volc_auc_turbo，可选"
+          "description": "已知说话人数，>=1；首次显式值绑定到当前 audioId"
         }
       },
-      "required": [
-        "audioFormat",
-        "sessionId",
-        "isFinal",
-        "chunkStartMs",
-        "chunkEndMs"
-      ]
+      "required_json": ["audioId", "workloadKind", "chunkBoundary"],
+      "required_multipart": ["audioId", "workloadKind", "chunkId", "chunkBoundary", "audio", "audioFormat", "chunkStartMs", "chunkEndMs"]
     }
   },
   "response_data_schema": {
     "type": "object",
-    "description": "统一 Schema（不含 processedEndMs）",
+    "description": "只回处理游标，不直接返回转写文本（无 fullText/utterances）",
     "properties": {
       "success": { "type": "boolean" },
-      "status": { "type": "string", "description": "如 FINISHED" },
-      "requestId": { "type": "string" },
-      "sessionId": { "type": "string" },
-      "language": { "type": "string" },
-      "durationMs": { "type": "integer" },
-      "fullText": { "type": "string", "description": "转写全文" },
-      "isSilent": { "type": "boolean" },
-      "utterances": {
-        "type": "array",
-        "description": "分句结果，含 text/startMs/endMs/speakerId/words[]"
-      },
-      "words": { "type": "array" },
-      "diarTurns": { "type": "array", "description": "说话人分离轮次" }
+      "status": { "type": "string", "description": "PROCESSING | FINISHED" },
+      "audioId": { "type": "string" },
+      "chunkId": { "type": "string" },
+      "chunkBoundary": { "type": "string", "description": "CONTINUE | FLUSH | FINAL" },
+      "provider": { "type": "object", "description": "{ name: string, model?: string }，实际处理该请求的 Provider" },
+      "execution": { "type": "object", "description": "{ provider, model, detectedLanguage, selectionSource: auto|client_override, fallback?: baseline }，统一入口实际执行的选模信息" },
+      "source": { "type": "string" },
+      "renderMode": { "type": "string", "description": "APPEND | OVERWRITE" },
+      "resultRevision": { "type": "integer" },
+      "receivedStartMs": { "type": "integer" },
+      "receivedEndMs": { "type": "integer" },
+      "processedStartMs": { "type": "integer" },
+      "processedEndMs": { "type": "integer" },
+      "nextUploadFromMs": { "type": "integer" },
+      "unprocessedTailMs": { "type": "integer" }
     }
   },
   "response_example": {
     "success": true,
-    "status": "FINISHED",
-    "requestId": "local-sess001-seg-0",
-    "sessionId": "local-sess001",
-    "language": "zh",
-    "durationMs": 8675,
-    "fullText": "试一下。测试一下测试一下。",
-    "isSilent": false,
-    "utterances": [
-      {
-        "text": "试一下。",
-        "startMs": 720,
-        "endMs": 1240,
-        "speakerId": "0"
-      }
-    ]
+    "status": "PROCESSING",
+    "audioId": "audio-018f5d7c",
+    "chunkId": "chunk-9b41a2e7",
+    "chunkBoundary": "CONTINUE",
+    "provider": { "name": "qwen3_hybrid" },
+    "execution": { "provider": "qwen3", "model": "qwen3-asr", "detectedLanguage": "zh-CN", "selectionSource": "auto" },
+    "source": "primary",
+    "renderMode": "APPEND",
+    "resultRevision": 1,
+    "receivedStartMs": 0,
+    "receivedEndMs": 30000,
+    "processedStartMs": 0,
+    "processedEndMs": 28420,
+    "nextUploadFromMs": 30000,
+    "unprocessedTailMs": 1580
   },
   "business_rules": [
-    "联网链路：客户端本地音频文件直传（multipart/form-data 上传 audio 字节），或传公网 audioUrl（JSON）",
-    "正式网关（cn.ugeecloud.com）强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），audioUrl 用 seal_request 加密",
-    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密",
-    "成功判定看业务字段：success:true 或 status:FINISHED 或响应含 fullText/utterances",
-    "必填：audioFormat/sessionId/isFinal/chunkStartMs/chunkEndMs，加上 audio 或 audioUrl 二选一",
-    "正式流程经业务服务器网关透传转发到 AI 服务；参考工程直连 IP:18003 仅为绕过网关的隔离单测，非生产路径"
+    "content-type 决定输入模式：application/json 走 audioUrl（原「联网/断网 OSS 补偿」两条链路现在都走这个 JSON 分支）；multipart/form-data 走本地音频字节直传",
+    "workloadKind 是必填字段（2026-08-28 起，JSON 和 multipart 都要求），不再是可选的 uploadMode；CHUNK_Q 同步执行连续分片，GAP_Q 异步提交并按 gapId 轮询，与 audioUrl/multipart 传输方式无关",
+    "GAP_Q 提交成功后可能收到 202 {status:PROCESSING,gapId}（不是失败）；没有独立查询端点，轮询=用完全相同的请求体（同一 audioId/chunkId/gapId/chunkBoundary=FINAL）重新 POST 回同一路径，直到 200 {status:FINISHED}；Retry-After 响应头给建议轮询间隔",
+    "OSS 补传链路（audioUrl 提交离线期间封口、恢复后整段补传的音频）必须用 workloadKind=GAP_Q 且 chunkBoundary=FINAL，否则服务端按 CHUNK_Q 连续分片处理时只认 chunkEndMs 时间窗内的短音频，长音频会被截断或拒绝",
+    "workloadKind=GAP_Q 必须同时带 gapId，否则 400 INVALID_WORKLOAD_KIND（openapi.json 的 required 数组里没写这条，是运行时才暴露的业务级必填，光看 schema 会漏掉）；gapId 只在 JSON/audioUrl 提交时有意义，multipart 请求体 schema 里没有这个字段",
+    "带 audioUrl 的 JSON 请求（不分 CHUNK_Q/GAP_Q）必须带 recordingSegmentId 且等于 audioId，否则 400 BAD_REQUEST \"recordingSegmentId is required for audioUrl\"；同样是运行时才暴露、required 数组没写的必填字段，压测器已一并带上 recordingId",
+    "带 audioUrl 的 JSON 请求还必须带 segmentStartMs/segmentEndMs（当前 segment 内的起止点），否则 400 BAD_REQUEST \"segmentStartMs and segmentEndMs are required for audioUrl\"；recordingStartMs/recordingEndMs 文档明确写的是可选，不受此约束",
+    "chunkBoundary=FINAL 时期望响应 status=FINISHED 才算业务成功；CONTINUE/FLUSH 时 status 为 PROCESSING 或 FINISHED 都算正常（还没到终态不是失败）",
+    "X-User-Id 必填，直连调试需自己生成一个满足 pattern 的稳定值",
+    "audioOffsetMs / sessionId / vendorHint / requestId / isFinal（旧字段）在新协议里都不存在了，别再发（2026-08-28 更正：recordingId 不在此列，它是 2026-08-18 引入、audioUrl 请求实测必填的现役字段，上一条规则曾错误地把它归为「不存在的旧字段」）",
+    "正式网关强制 E2EE：不带 X-E2EE: v1 返回 400 E2EE_REQUIRED；multipart 用 seal_multipart_request 加密（envelope + audio 密文），JSON 用 seal_request 加密",
+    "响应体在 E2EE 模式下亦为密文，需用请求时的会话密钥 decrypt_payload 解密"
   ],
-  "notes": "响应为统一 Qwen3 Schema，不含 processedEndMs。改造前百炼专用契约见 fun-asr 接口（断网 OSS 补偿）。ASR 转写较慢，客户端超时建议 ≥600s。"
+  "notes": "2026-08-23：audioFormat 枚举收紧为 ogg/opus/wav（不再接受 mp3），新增 X-ASR-Language/X-ASR-Provider/X-ASR-Model 可选选模 header，响应新增 execution 选模溯源对象。此前（2026-08-18）agent-os 已把「统一 ASR /transcribe-await」和「百炼 FunASR /transcribe-await/fun-asr」合并为这一个 Provider 中立入口，新协议不再同步返回转写文本，压测报告的成功判定和统计指标已相应调整（改为 Provider 分布 + 已处理时长）。2026-08-27：X-ASR-Language/X-ASR-Provider/X-ASR-Model 三个选模覆盖 header 已在压测工具里接入（AsrStressPanel「选模覆盖」输入框，留空=不发=服务端 auto），此前只在本文档记录、压测器从未设置过；同时压测的 429 原因分布改为解密响应体后取 code 字段原样展示，不再是 queue_full/wait_timeout 关键词猜测（新版错误体为 {success, code, msg, retryable, details} 结构，E2EE 下密文没有可猜的关键词）。2026-08-28：破坏性改动——可选的 uploadMode(NORMAL/RECONNECT_CATCHUP) 被必填的 workloadKind(CHUNK_Q/GAP_Q) 取代，且 GAP_Q 必须搭配 chunkBoundary=FINAL；压测工具（asr_runner.py/specialized_testing.py/AsrStressPanel.vue）已同步改名，OSS 补传场景改发 workloadKind=GAP_Q（FINAL 由 runner 自动强制，不依赖 UI 的 isFinal 开关）。同日联调 OSS 补传链路又实测出两个 schema 里没写但运行时强校验的必填字段：GAP_Q 必须带 gapId（否则 400 INVALID_WORKLOAD_KIND），带 audioUrl 的 JSON 请求（不分 CHUNK_Q/GAP_Q）必须带 recordingSegmentId=audioId（否则 400 BAD_REQUEST）；asr_runner.py._build_meta 已在 mode=url 时补上 recordingSegmentId/recordingId，GAP_Q 时再补 gapId。此前 business_rules 里「recordingId 在新协议里不存在」的说法是错的（跟 2026-08-18 引入的 GapQ 字段冲突），已更正。联调又发现第三个隐性必填：audioUrl 请求还要带 segmentStartMs/segmentEndMs（否则 400 BAD_REQUEST），已在 _build_meta 里取 chunkStartMs/chunkEndMs 的值补上；recordingStartMs/recordingEndMs 文档写的是可选，未加。mode=url 请求已知的隐性必填字段（recordingSegmentId、segmentStartMs、segmentEndMs，GAP_Q 再加 gapId）目前已在 _build_meta 里补齐，验证通过——同一批 gapId 请求实测收到 HTTP 202 {status:PROCESSING,gapId}，字段层面确认全部走通。202 是 GapQ 正常异步语义，不是失败：接口没有独立查询端点，轮询=用完全相同的请求体（同一 audioId/chunkId/gapId/chunkBoundary=FINAL，重新走一遍 E2EE 封包）重新 POST 回同一路径，直到拿到最终 200 {status:FINISHED}；`Retry-After` 响应头给出建议轮询间隔（原文 \"Minimum seconds before the next POST poll\"）。压测工具已实现轮询（asr_runner.py 的 `_attempt` 单次尝试 + `_run_one` 编排循环），新增 `gap_poll_interval`（没有 Retry-After 时的兜底间隔，默认 5s）、`gap_poll_timeout`（整体轮询预算，默认 300s，超时判失败）两个可配置项，并新增 `submit_ms`（首次响应耗时，即「首字」）、`poll_count`（轮询次数）两个指标；`latency_ms`（转写延迟）现在是轮询到 FINISHED 的真实端到端耗时。CHUNK_Q 场景不受任何影响（submit_ms 恒等于 latency_ms，poll_count 恒为 0，报告不出现 GAP_Q 专属表格）。"
 }

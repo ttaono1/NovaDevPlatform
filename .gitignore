@@ -38,3 +38,10 @@ tpm/
 !.env.example
 !.env.production.example
 
+# Temporary / Generated runtime files
+ASR/
+openapi.json
+backend/openapi.json
+ui-worker/storage_state.json
+ui-worker/worker.pid
+

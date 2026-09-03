@@ -848,6 +848,181 @@ class GeminiLLM(BaseLLM):
                 raise e
 
 
+class CcrProxyLLM(BaseLLM):
+    """
+    CCR-Proxy LLM 服务（服务端直连 ccr-proxy 网关）
+
+    走 ccr-proxy 的 /v1/messages（Anthropic Messages 格式、非流式），与
+    ai-work-testing 的 ccrproxy 客户端对齐。base_url 填 ccr-proxy 根地址
+    （不含 /v1/messages 后缀），鉴权用 Authorization: Bearer <api_key>。
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ):
+        self.api_key = (api_key or "").strip()
+        self.model = (model or "").strip()
+        self.base_url = (base_url or "").strip().rstrip("/")
+        self._client = None
+
+    async def _get_client(self):
+        if self._client is None:
+            import httpx
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=httpx.Timeout(connect=10.0, read=240.0, write=30.0, pool=10.0),
+            )
+        return self._client
+
+    @staticmethod
+    def _to_anthropic_messages(messages: list[dict[str, Any]]):
+        """把 OpenAI 风格 [{role, content}] 转成 Anthropic Messages 格式。
+
+        支持 string content 以及包含 text / image_url 的 list content。
+        system 抽成顶层 system 字段，其余 user/assistant 转成 Anthropic content 数组。
+        """
+        system_parts: list[str] = []
+        out: list[dict] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").lower()
+            content = msg.get("content")
+            if role == "system":
+                if isinstance(content, str):
+                    system_parts.append(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            system_parts.append(item.get("text") or "")
+                continue
+
+            role = "assistant" if role == "assistant" else "user"
+            if isinstance(content, str):
+                out.append({"role": role, "content": [{"type": "text", "text": content}]})
+            elif isinstance(content, list):
+                anthropic_blocks: list[dict] = []
+                for item in content:
+                    if not isinstance(item, dict):
+                        anthropic_blocks.append({"type": "text", "text": str(item)})
+                        continue
+                    item_type = item.get("type")
+                    if item_type == "text":
+                        anthropic_blocks.append({"type": "text", "text": item.get("text") or ""})
+                    elif item_type == "image_url":
+                        img_info = item.get("image_url") or {}
+                        url = img_info.get("url") if isinstance(img_info, dict) else str(img_info)
+                        url = url or ""
+                        if url.startswith("data:"):
+                            try:
+                                header, b64_data = url.split(",", 1)
+                                media_type = header.split(";")[0].replace("data:", "") or "image/png"
+                                anthropic_blocks.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": b64_data,
+                                    }
+                                })
+                            except Exception:
+                                pass
+                        elif url.startswith("http://") or url.startswith("https://"):
+                            anthropic_blocks.append({
+                                "type": "image",
+                                "source": {
+                                    "type": "url",
+                                    "url": url,
+                                }
+                            })
+                    elif item_type == "image":
+                        anthropic_blocks.append(item)
+                    else:
+                        anthropic_blocks.append(item)
+                out.append({"role": role, "content": anthropic_blocks})
+            else:
+                out.append({"role": role, "content": [{"type": "text", "text": str(content or "")}]})
+        system = "\n\n".join(system_parts).strip()
+        return system, out
+
+    async def generate(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> LLMResponse:
+        """调用 ccr-proxy /v1/messages（非流式）。"""
+        import httpx
+
+        if not self.base_url:
+            raise Exception("ccr-proxy 未配置 base_url")
+        if not self.api_key:
+            raise Exception("ccr-proxy 未配置 api_key")
+
+        system, anthropic_messages = self._to_anthropic_messages(messages)
+        payload: dict = {
+            "max_tokens": max_tokens,
+            "messages": anthropic_messages,
+        }
+        # 与 ai-work-testing 的 ccrproxy 客户端对齐：model 留空则省略（服务端用默认模型）
+        if self.model:
+            payload["model"] = self.model
+        if system:
+            payload["system"] = system
+        # 与 ai-work-testing 的 ccrproxy 客户端对齐：不发送 temperature，
+        # 让 ccr-proxy/模型用其默认值（Anthropic Messages 缺省为 1.0）。
+        # 留 temperature 参数仅为保持 BaseLLM.generate 接口一致，此处忽略。
+
+        client = await self._get_client()
+        try:
+            response = await client.post("/v1/messages", json=payload)
+            response.raise_for_status()
+            data = response.json()
+        except httpx.HTTPStatusError as e:
+            try:
+                error_text = e.response.text[:300]
+            except Exception:
+                error_text = ""
+            logger.error(
+                "ccr-proxy 调用失败: url=%s/v1/messages model=%r api_key=%s… status=%s error=%s",
+                self.base_url, self.model, (self.api_key or "")[:6],
+                e.response.status_code, error_text,
+            )
+            raise Exception(f"ccr-proxy 调用失败 ({e.response.status_code}): {error_text}") from e
+
+        text_blocks = []
+        thinking_blocks = []
+        for block in data.get("content", []):
+            if isinstance(block, dict):
+                b_type = block.get("type")
+                if b_type == "text":
+                    text_blocks.append(block.get("text", ""))
+                elif b_type == "thinking":
+                    thinking_blocks.append(block.get("thinking", ""))
+
+        content = "".join(text_blocks)
+        if not content and thinking_blocks:
+            content = "".join(thinking_blocks)
+
+        usage = data.get("usage", {})
+
+        return LLMResponse(
+            content=content,
+            usage=usage,
+            model=data.get("model") or self.model,
+        )
+
+    async def stream_generate(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ):
+        """ccr-proxy 直连为非流式客户端，暂不支持流式。"""
+        raise NotImplementedError("ccr-proxy 直连暂不支持流式生成")
+
 
 def get_llm_service() -> BaseLLM:
     """获取 LLM 服务实例"""
@@ -897,24 +1072,36 @@ class TestCaseGenerator:
         self._retriever = retriever
     async def _get_llm(self, model_id: str | None = None) -> BaseLLM:
         """Get LLM instance, optionally by model_id from settings"""
+        from app.api.v1.settings_api import get_ai_model, get_default_global_ai_model
+
+        model_config = None
         if model_id:
-            from app.api.v1.settings_api import get_ai_model
             model_config = await get_ai_model(model_id)
-            if model_config:
-                provider_lower = model_config["provider"].lower()
-                if provider_lower in ["openai", "deepseek", "qwen", "custom", "azure"]:
-                    return OpenAILLM(
-                        api_key=model_config["api_key"],
-                        model=model_config["model"],
-                        base_url=model_config["base_url"]
-                    ), model_config
-                elif provider_lower == "gemini":
-                    return GeminiLLM(
-                        api_key=model_config["api_key"],
-                        model=model_config["model"],
-                        base_url=model_config.get("base_url")
-                    ), model_config
-        
+        if model_config is None:
+            # 无显式 model_id 或未命中 → 回落全局默认(is_default_global)，最后才退回 get_llm_service()
+            model_config = await get_default_global_ai_model()
+
+        if model_config:
+            provider_lower = model_config["provider"].lower()
+            if provider_lower in ["openai", "deepseek", "qwen", "custom", "azure"]:
+                return OpenAILLM(
+                    api_key=model_config["api_key"],
+                    model=model_config["model"],
+                    base_url=model_config["base_url"]
+                ), model_config
+            elif provider_lower == "gemini":
+                return GeminiLLM(
+                    api_key=model_config["api_key"],
+                    model=model_config["model"],
+                    base_url=model_config.get("base_url")
+                ), model_config
+            elif provider_lower == "ccr-proxy":
+                return CcrProxyLLM(
+                    api_key=model_config["api_key"],
+                    model=model_config["model"],
+                    base_url=model_config.get("base_url")
+                ), model_config
+
         return self._llm or get_llm_service(), None
 
     async def _get_prompt(self, prompt_id: str | None = None) -> str:
