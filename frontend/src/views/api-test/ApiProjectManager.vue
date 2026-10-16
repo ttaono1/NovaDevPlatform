@@ -1105,6 +1105,15 @@ function handleSyncDebugConfigFromEditForm(record?: any) {
   debugResponse.scriptLogs = []
 }
 
+// 调试面板响应数据展示框（支持动态右下角拖动大小与重置）
+const inlineResponseBoxRef = ref<HTMLElement | null>(null)
+function handleResetInlineResponseSize() {
+  if (inlineResponseBoxRef.value) {
+    inlineResponseBoxRef.value.style.width = ''
+    inlineResponseBoxRef.value.style.height = '420px'
+  }
+}
+
 const debugDrawerVisible = ref(false)
 const debugAsset = ref<any>(null)
 // 调试抽屉标题的"用例名称"——真实bug复盘：之前优先取 debugStepName(TestStep.name)，
@@ -2159,7 +2168,7 @@ async function handleConfirmBatchTag() {
       v-model:open="editDrawerVisible"
       :title="(editingAsset ? '编辑 / 调试：' + editingAsset.name : '新建接口') + (editingAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
-      :width="1160"
+      :width="1220"
       :maskClosable="false"
       @close="editDrawerVisible = false"
     >
@@ -2519,7 +2528,7 @@ async function handleConfirmBatchTag() {
       </div><!-- end 左侧编辑表单 -->
 
       <!-- 右侧：调试面板 -->
-      <div style="width: 480px; min-width: 440px; border-left: 1px solid rgba(255,255,255,0.08); padding-left: 16px; display: flex; flex-direction: column; overflow-y: auto">
+      <div style="width: 530px; min-width: 480px; border-left: 1px solid rgba(255,255,255,0.08); padding-left: 16px; display: flex; flex-direction: column; overflow-y: auto">
         <div style="font-size: 13px; font-weight: 600; color: rgba(255,255,255,0.85); margin-bottom: 10px; display: flex; align-items: center; gap: 8px">
           <BugOutlined />
           调试面板
@@ -2556,54 +2565,74 @@ async function handleConfirmBatchTag() {
           <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="font-size: 12px; white-space: nowrap">执行前重新生成Token</a-checkbox>
         </div>
 
-        <!-- 响应结果区 -->
-        <div v-if="debugResponse.status" style="flex: 1">
-          <div style="display: flex; align-items: center; margin-bottom: 10px">
-            <a-tag :color="debugResponse.status < 300 ? 'success' : debugResponse.status < 400 ? 'warning' : 'error'">
-              {{ debugResponse.status }} {{ debugResponse.statusText }}
-            </a-tag>
-            <span style="font-size: 12px; color: #8c8c8c; margin-left: 8px">{{ debugResponse.time }}ms</span>
+        <!-- 响应结果区（支持右下角拖拽拉伸与默认大视窗） -->
+        <div v-if="debugResponse.status" class="resizable-response-wrapper">
+          <div class="response-meta-bar">
+            <div class="meta-left">
+              <a-tag :color="debugResponse.status < 300 ? 'success' : debugResponse.status < 400 ? 'warning' : 'error'">
+                {{ debugResponse.status }} {{ debugResponse.statusText }}
+              </a-tag>
+              <span style="font-size: 12px; color: #8c8c8c">{{ debugResponse.time }}ms</span>
+            </div>
+            <div class="meta-actions">
+              <span style="color: #8c8c8c; font-size: 11px">右下角可拖拽大小 ↘</span>
+              <a-button type="link" size="small" style="padding: 0 4px; font-size: 11px; height: auto" @click="handleResetInlineResponseSize">重置</a-button>
+            </div>
           </div>
-          <a-tabs size="small" type="card">
-            <a-tab-pane key="body" tab="Body">
-              <pre style="padding: 10px; background: #141414; border-radius: 6px; font-family: monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 300px; overflow-y: auto; color: #52c41a; margin: 0">{{ debugResponse.body }}</pre>
-            </a-tab-pane>
-            <a-tab-pane key="resp-headers" tab="Headers">
-              <div style="background: #141414; padding: 10px; border-radius: 6px; max-height: 300px; overflow-y: auto">
-                <div v-for="h in debugResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                  <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
-                  <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
-                </div>
-              </div>
-            </a-tab-pane>
-            <a-tab-pane key="assertion-result" :tab="'断言 (' + debugResponse.assertionResults.length + ')'">
-              <div v-if="debugResponse.assertionResults.length" style="padding: 6px">
-                <div v-for="(ar, i) in debugResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
-                  <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
-                  <div style="font-size: 12px; font-family: monospace">
-                    <span style="color: #1890ff">{{ ar.field }}</span>
-                    <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
-                    <span style="color: #faad14">{{ ar.expected }}</span>
-                    <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+
+          <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
+            <a-tabs size="small" type="card">
+              <a-tab-pane key="body" tab="Body">
+                <pre class="response-content-scroll pre-code">{{ debugResponse.body }}</pre>
+              </a-tab-pane>
+              <a-tab-pane key="resp-headers" tab="Headers">
+                <div class="response-content-scroll">
+                  <div v-for="h in debugResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
+                    <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
                   </div>
                 </div>
-              </div>
-              <a-empty v-else description="无断言结果" />
-            </a-tab-pane>
-            <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
-              <div style="padding: 10px; background: #141414; border-radius: 6px; max-height: 300px; overflow-y: auto">
-                <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                  <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
-                  <span style="margin: 0 8px; color: #8c8c8c">=</span>
-                  <span style="color: #d9d9d9">{{ val }}</span>
+              </a-tab-pane>
+              <a-tab-pane key="assertion-result" :tab="'断言 (' + debugResponse.assertionResults.length + ')'">
+                <div v-if="debugResponse.assertionResults.length" class="response-content-scroll">
+                  <div v-for="(ar, i) in debugResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
+                    <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
+                    <div style="font-size: 12px; font-family: monospace">
+                      <span style="color: #1890ff">{{ ar.field }}</span>
+                      <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                      <span style="color: #faad14">{{ ar.expected }}</span>
+                      <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </a-tab-pane>
-            <a-tab-pane key="inline-console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
-              <LogViewer v-if="debugResponse.scriptLogs.length" :logs="debugResponse.scriptLogs" :height="260" title="控制台" />
-              <a-empty v-else description="无脚本输出" />
-            </a-tab-pane>
-          </a-tabs>
+                <a-empty v-else description="无断言结果" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
+                <div v-if="Object.keys(debugResponse.extractedVariables).length" class="response-content-scroll">
+                  <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                    <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                    <span style="color: #d9d9d9">{{ val }}</span>
+                  </div>
+                </div>
+                <a-empty v-else description="无提取变量" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="inline-console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
+                <div class="response-content-scroll" style="padding: 0">
+                  <LogViewer v-if="debugResponse.scriptLogs.length" :logs="debugResponse.scriptLogs" height="100%" title="控制台" />
+                  <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
+                </div>
+              </a-tab-pane>
+            </a-tabs>
+            <!-- 右下角拖动手柄提示图标 -->
+            <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
+              <svg viewBox="0 0 10 10" width="10" height="10">
+                <line x1="9" y1="1" x2="1" y2="9" />
+                <line x1="9" y1="5" x2="5" y2="9" />
+                <line x1="9" y1="8" x2="8" y2="9" />
+              </svg>
+            </div>
+          </div>
         </div>
         <a-empty v-else description="点击发送查看响应" style="margin-top: 40px" />
       </div><!-- end 右侧调试面板 -->
@@ -3283,6 +3312,141 @@ async function handleConfirmBatchTag() {
       &:hover, &:focus {
         border-color: #1890ff;
       }
+    }
+  }
+}
+
+// 可拉伸响应结果展示容器（默认大视窗 + 支持右下角动态拖动改变大小）
+.resizable-response-wrapper {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+
+  .response-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+
+    .meta-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: #8c8c8c;
+    }
+  }
+
+  .resizable-response-box {
+    resize: both;
+    overflow: hidden;
+    min-height: 260px;
+    height: 420px;
+    max-height: 85vh;
+    min-width: 100%;
+    max-width: 90vw;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    background: #141414;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+
+    :deep(.ant-tabs) {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      border: none;
+
+      .ant-tabs-nav {
+        margin-bottom: 0;
+        background: #1a1a1a;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 4px 8px 0;
+      }
+
+      .ant-tabs-content-holder {
+        flex: 1;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .ant-tabs-content {
+        height: 100%;
+      }
+
+      .ant-tabs-tabpane {
+        height: 100%;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+    }
+
+    .response-content-scroll {
+      flex: 1;
+      height: 100%;
+      overflow: auto;
+      padding: 12px;
+      box-sizing: border-box;
+
+      &.pre-code {
+        margin: 0;
+        font-family: 'JetBrains Mono', Consolas, Menlo, Monaco, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        word-break: break-all;
+        color: #52c41a;
+        background: transparent;
+      }
+    }
+
+    :deep(.log-viewer) {
+      height: 100% !important;
+      display: flex;
+      flex-direction: column;
+      border: none;
+      border-radius: 0;
+    }
+
+    :deep(.log-container) {
+      flex: 1;
+      overflow-x: auto;
+    }
+
+    // 右下角拖动手柄视觉角标
+    .resize-corner-handle {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 16px;
+      height: 16px;
+      pointer-events: none;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      z-index: 10;
+      opacity: 0.7;
+      transition: opacity 0.2s;
+
+      svg {
+        stroke: rgba(255, 255, 255, 0.75);
+        stroke-width: 1.5;
+        stroke-linecap: round;
+      }
+    }
+
+    &:hover .resize-corner-handle {
+      opacity: 1;
     }
   }
 }
