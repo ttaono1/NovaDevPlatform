@@ -68,6 +68,7 @@ DEFAULT_PERMISSIONS = [
     {"module": "接口测试", "name": "接口资产:查看", "code": "api:asset:view"},
     {"module": "接口测试", "name": "接口资产:新建/编辑", "code": "api:asset:edit"},
     {"module": "接口测试", "name": "接口资产:删除", "code": "api:asset:delete"},
+    {"module": "接口测试", "name": "接口资产:服务维护", "code": "api:service:edit"},
     {"module": "接口测试", "name": "接口调试:查看", "code": "api:debug:view"},
     {"module": "接口测试", "name": "测试场景:查看", "code": "api:scenario:view"},
     {"module": "接口测试", "name": "测试场景:新建/编辑", "code": "api:scenario:edit"},

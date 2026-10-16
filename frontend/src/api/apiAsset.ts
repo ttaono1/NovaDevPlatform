@@ -36,6 +36,40 @@ export function deleteModule(id: string) {
 }
 
 // ==========================================
+// 接口服务 (ApiService) 相关 API
+// ==========================================
+
+export function getServiceTree() {
+    return request({
+        url: '/api-assets/services/tree',
+        method: 'get'
+    })
+}
+
+export function createService(data: any) {
+    return request({
+        url: '/api-assets/services',
+        method: 'post',
+        data
+    })
+}
+
+export function updateService(id: string, data: any) {
+    return request({
+        url: `/api-assets/services/${id}`,
+        method: 'put',
+        data
+    })
+}
+
+export function deleteService(id: string) {
+    return request({
+        url: `/api-assets/services/${id}`,
+        method: 'delete'
+    })
+}
+
+// ==========================================
 // 接口资产 (ApiAsset) 相关 API
 // ==========================================
 

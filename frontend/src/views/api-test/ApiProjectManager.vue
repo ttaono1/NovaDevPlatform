@@ -19,6 +19,7 @@ import {
   GlobalOutlined,
   SearchOutlined,
   ApartmentOutlined,
+  ClusterOutlined,
   InboxOutlined,
   BugOutlined,
   SendOutlined,
@@ -32,7 +33,9 @@ import {
   InfoCircleOutlined,
   UploadOutlined,
   TagsOutlined,
+  EditOutlined,
 } from '@ant-design/icons-vue'
+
 
 import { projectApi } from '@/api'
 import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
@@ -184,6 +187,7 @@ watch(selectedEnvId, (val) => {
 
 interface Project { id: string; name: string; description?: string }
 interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[] }
+interface Service { id: string; name: string; parent_id: string | null; children?: Service[] }
 
 // ============ 证书列表（用于下拉选择） ============
 const certificates = ref<{ id: string; name: string; cert_type: string }[]>([])
@@ -206,8 +210,8 @@ const clientKeys = computed(() => certificates.value.filter(c => c.cert_type ===
 const SIDEBAR_MODE_CACHE_KEY = 'api_asset_sidebar_mode'
 const collapsed = ref(false)
 // 默认按项目展示,但记住用户上一次的选择(localStorage),下次进入直接用上次的
-const sidebarMode = ref<'project' | 'module'>(
-  (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module') || 'project'
+const sidebarMode = ref<'project' | 'module' | 'service'>(
+  (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module' | 'service') || 'project'
 )
 
 // === 项目列表相关 ===
@@ -222,6 +226,10 @@ watch(selectedProjectKeys, (keys) => {
 // === 模块列表相关 ===
 const allModules = ref<Module[]>([])   // 按模块模式下，左侧所有模块
 const selectedModuleKeys = ref<string[]>(['module-all']) // 按模块模式下，左侧选中的模块
+
+// === 服务列表相关 ===
+const allServices = ref<Service[]>([])   // 按服务模式下，左侧所有服务(扁平化)
+const selectedServiceKeys = ref<string[]>(['service-all']) // 按服务模式下，左侧选中的服务
 
 // === 右侧过滤器（互换逻辑） ===
 const modules = ref<Module[]>([])           // 当 sidebarMode=project 时，右侧按模块筛选用
@@ -290,6 +298,7 @@ const assetColumns = ref([
   { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
   { title: '请求', key: 'request', width: 300, resizable: true },
   { title: '模块', dataIndex: 'module_id', key: 'module', width: 140, resizable: true },
+  { title: '所属服务', dataIndex: 'service_id', key: 'service', width: 140, resizable: true },
   { title: '标签', dataIndex: 'tags', key: 'tags', width: 160, resizable: true },
   { title: '创建人', key: 'created_by', width: 100, resizable: true },
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 150, resizable: true },
@@ -320,6 +329,12 @@ const isCreatingModule = ref(true)
 const moduleForm = ref({ name: '', parent_id: null as string | null })
 const selectedModule = ref<Module | null>(null)
 
+// === 服务维护弹窗 ===
+const serviceModalVisible = ref(false)
+const isCreatingService = ref(true)
+const serviceForm = ref({ name: '', parent_id: null as string | null })
+const selectedService = ref<Service | null>(null)
+
 // === 数据加载 ===
 async function loadProjects() {
   loadingProjects.value = true
@@ -347,11 +362,11 @@ async function loadModulesForFilter() {
 // 侧边栏每一行展示的接口数量,{project_id/module_id(或"none"): count}——单独一次GROUP BY
 // 查询拿到,不是把全部资产拉到前端数,跟着 loadAssets() 一起刷新,保证增删资产/切换筛选后
 // 数字不会过期
-const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number> }>({ total: 0, by_project: {}, by_module: {} })
+const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>({ total: 0, by_project: {}, by_module: {}, by_service: {} })
 async function loadAssetCounts() {
   try {
     const data: any = await apiAssetApi.getCounts()
-    assetCounts.value = { total: data.total || 0, by_project: data.by_project || {}, by_module: data.by_module || {} }
+    assetCounts.value = { total: data.total || 0, by_project: data.by_project || {}, by_module: data.by_module || {}, by_service: data.by_service || {} }
   } catch { /* 统计加载失败不影响主功能,侧边栏数字就先不显示 */ }
 }
 
@@ -388,6 +403,24 @@ function flattenModules(list: Module[]): Module[] {
   return result
 }
 
+/** 加载左侧服务列表（按服务模式用）*/
+async function loadAllServices() {
+  try {
+    // 服务是全局的,不需要传 project_id
+    const data: any = await apiAssetApi.getServiceTree()
+    allServices.value = flattenServices(data || [])
+  } catch { /* ignore */ }
+}
+
+function flattenServices(list: Service[]): Service[] {
+  const result: Service[] = []
+  for (const s of list) {
+    result.push(s)
+    if (s.children?.length) result.push(...flattenServices(s.children))
+  }
+  return result
+}
+
 async function loadAssets() {
   loadingAssets.value = true
   try {
@@ -399,7 +432,7 @@ async function loadAssets() {
       // 左侧按项目，右侧按模块
       params.project_id = selectedProjectId.value
       if (filterModuleId.value) params.module_id = filterModuleId.value
-    } else {
+    } else if (sidebarMode.value === 'module') {
       // 左侧按模块，右侧按项目
       const selMod = selectedModuleKeys.value[0]
       if (selMod === 'module-all') {
@@ -411,6 +444,23 @@ async function loadAssets() {
         params.project_id = 'all'
       } else if (selMod) {
         params.module_id = selMod
+        params.project_id = 'all'
+      } else {
+        params.project_id = 'all'
+      }
+      if (filterProjectId.value) params.project_id = filterProjectId.value
+    } else if (sidebarMode.value === 'service') {
+      // 左侧按服务，右侧按项目
+      const selService = selectedServiceKeys.value[0]
+      if (selService === 'service-all') {
+        // 全部服务 - 不加服务筛选
+        params.project_id = 'all'
+      } else if (selService === 'service-none') {
+        // 未归类 - service_id 为 null
+        params.service_id = 'none'
+        params.project_id = 'all'
+      } else if (selService) {
+        params.service_id = selService
         params.project_id = 'all'
       } else {
         params.project_id = 'all'
@@ -466,7 +516,7 @@ async function consumeDebugHandoff() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
+  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadAllServices(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
   loadAssets()
   consumeDebugHandoff()
 })
@@ -477,9 +527,11 @@ watch(sidebarMode, () => {
   filterModuleId.value = undefined
   filterProjectId.value = undefined
   selectedModuleKeys.value = ['module-all']
+  selectedServiceKeys.value = ['service-all']
   selectedProjectKeys.value = ['all']
   selectedProjectId.value = 'all'
   if (sidebarMode.value === 'module') loadAllModules()
+  else if (sidebarMode.value === 'service') loadAllServices()
   else loadModulesForFilter()
   loadAssets()
 })
@@ -572,6 +624,73 @@ async function handleDeleteModule(module: any) {
   })
 }
 
+// 父服务候选:扁平 allServices 列表,编辑时排除自身(避免把服务挂到自己下面成环)
+const serviceParentOptions = computed(() =>
+  allServices.value.filter(s => !(!isCreatingService.value && selectedService.value && s.id === selectedService.value.id))
+)
+
+// 新建服务
+function handleCreateService() {
+  isCreatingService.value = true
+  serviceForm.value = {
+    name: '',
+    parent_id: null
+  }
+  serviceModalVisible.value = true
+}
+
+// 编辑服务名称——只改 name,不动 id,已关联该服务的资产(service_id 外键)不受影响
+function handleEditService(service: Service) {
+  isCreatingService.value = false
+  selectedService.value = service
+  serviceForm.value = { name: service.name, parent_id: service.parent_id }
+  serviceModalVisible.value = true
+}
+
+async function handleSaveService() {
+  if (!serviceForm.value.name.trim()) {
+    message.warning('请输入服务名称')
+    return
+  }
+  try {
+    const payload: any = { name: serviceForm.value.name.trim() }
+    if (serviceForm.value.parent_id) payload.parent_id = serviceForm.value.parent_id
+    if (isCreatingService.value) {
+      await apiAssetApi.createService(payload)
+      message.success('创建成功')
+    } else if (selectedService.value) {
+      await apiAssetApi.updateService(selectedService.value.id, { name: payload.name })
+      message.success('更新成功')
+    }
+    serviceModalVisible.value = false
+    await loadAllServices()
+    loadAssets()
+  } catch (e: any) {
+    message.error(e.response?.data?.detail || '操作失败')
+  }
+}
+
+async function handleDeleteService(service: any) {
+  Modal.confirm({
+    title: '删除服务',
+    content: `确定删除服务「${service.name}」？该服务下的接口将被移至“未归类”。`,
+    okType: 'danger',
+    async onOk() {
+      try {
+        await apiAssetApi.deleteService(service.id)
+        message.success('删除成功')
+        await loadAllServices()
+        if (selectedServiceKeys.value.includes(service.id)) {
+          selectedServiceKeys.value = ['service-all']
+        }
+        loadAssets()
+      } catch (e: any) {
+        message.error(e.response?.data?.detail || '删除失败')
+      }
+    },
+  })
+}
+
 const getProjectName = (id: string) => {
   if (id === 'all') return '全部接口'
   if (id === 'none') return '未归类 (空项目)'
@@ -582,7 +701,17 @@ const getSelectedModuleName = () =>
     ? (allModules.value.find(m => m.id === selectedModuleKeys.value[0])?.name || '选中模块')
     : '全部接口 (按模块)'
 
-const headerTitle = () => sidebarMode.value === 'project' ? getProjectName(selectedProjectId.value) : getSelectedModuleName()
+const getSelectedServiceName = () =>
+  selectedServiceKeys.value[0] === 'service-all'
+    ? '全部服务 (按服务)'
+    : (allServices.value.find(s => s.id === selectedServiceKeys.value[0])?.name || '选中服务')
+
+const headerTitle = () =>
+  sidebarMode.value === 'project'
+    ? getProjectName(selectedProjectId.value)
+    : sidebarMode.value === 'module'
+      ? getSelectedModuleName()
+      : getSelectedServiceName()
 
 function getModuleNameByAsset(asset: any): string {
   if (!asset.module_id) return '-'
@@ -600,6 +729,22 @@ function getModuleNameByAsset(asset: any): string {
   return findName(allModules.value, asset.module_id) || asset.module_id
 }
 
+function getServiceNameByAsset(asset: any): string {
+  if (!asset.service_id) return '-'
+  // 递归寻找
+  const findName = (nodes: Service[], id: string): string | null => {
+    for (const node of nodes) {
+      if (node.id === id) return node.name
+      if (node.children && node.children.length) {
+        const found = findName(node.children, id)
+        if (found) return found
+      }
+    }
+    return null
+  }
+  return findName(allServices.value, asset.service_id) || asset.service_id
+}
+
 // ============ 编辑资产 ============
 const editDrawerVisible = ref(false)
 const editingAsset = ref<any>(null)
@@ -610,6 +755,7 @@ const assetForm = ref({
   case_description: '',
   project_id: null as string | null,
   module_id: null as string | null,
+  service_id: null as string | null,
   protocol_type: 'http',
   // HTTP fields
   method: 'GET',
@@ -654,6 +800,7 @@ function handleEditAsset(asset: any) {
     case_description: asset.description || '',
     project_id: asset.project_id || null,
     module_id: asset.module_id || null,
+    service_id: asset.service_id || null,
     protocol_type: asset.protocol_type || 'http',
     // HTTP
     method: cfg.method || 'GET',
@@ -694,6 +841,8 @@ function handleEditAsset(asset: any) {
     tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
   }
   editDrawerVisible.value = true
+  // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
+  handleSyncDebugConfigFromEditForm(asset)
 }
 
 
@@ -746,6 +895,7 @@ async function handleSaveAsset() {
     description: f.case_description.trim() || null,
     project_id: f.project_id,
     module_id: f.module_id,
+    service_id: f.service_id,
     protocol_type: f.protocol_type,
     config,
     tags: f.tags.map((t: string) => t.trim()).filter(Boolean),
@@ -785,6 +935,7 @@ function handleCreateAsset() {
     case_description: '',
     project_id: defaultProjectId,
     module_id: null,
+    service_id: null,
     protocol_type: 'http',
     method: 'GET',
     url: '',
@@ -895,6 +1046,74 @@ async function handleDoSync() {
 }
 
 // ============ 资产调试 ============
+// 从编辑表单同步配置到 debugConfig（供编辑抽屉内联调试面板使用）
+function handleSyncDebugConfigFromEditForm(record?: any) {
+  const asset = record || editingAsset.value
+  if (!asset) return
+  debugAsset.value = asset
+  debugStepName.value = ''
+  const cfg = asset.config || {}
+  const isMqtt = asset.protocol_type === 'mqtt'
+  if (isMqtt) {
+    debugConfig.mqtt_broker = cfg.broker || ''
+    debugConfig.mqtt_client_id = cfg.client_id || ''
+    debugConfig.mqtt_username = cfg.username || ''
+    debugConfig.mqtt_password = cfg.password || ''
+    debugConfig.mqtt_tls_insecure = cfg.tls_insecure || false
+    debugConfig.mqtt_ca_cert_id = cfg.ca_cert_id || undefined
+    debugConfig.mqtt_client_cert_id = cfg.client_cert_id || undefined
+    debugConfig.mqtt_client_key_id = cfg.client_key_id || undefined
+    debugConfig.mqtt_pub_topic = cfg.pub_topic || ''
+    debugConfig.mqtt_pub_payload = cfg.pub_payload || ''
+    debugConfig.mqtt_pub_qos = cfg.pub_qos ?? 1
+    debugConfig.mqtt_pub_retain = cfg.pub_retain || false
+    debugConfig.mqtt_sub_topic = cfg.sub_topic || ''
+    debugConfig.mqtt_sub_qos = cfg.sub_qos ?? 1
+    debugConfig.mqtt_timeout_seconds = cfg.timeout_seconds ?? 10
+    debugConfig.mqtt_step_type = cfg.step_type || (cfg.pub_topic && cfg.sub_topic ? 'mqtt_pub_sub' : (cfg.sub_topic ? 'mqtt_subscribe' : 'mqtt_publish'))
+  } else {
+    debugConfig.method = cfg.method || 'GET'
+    debugConfig.url = cfg.url || ''
+    const p = cfg.params || {}
+    debugConfig.params = Object.entries(p).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    if (debugConfig.params.length === 0) debugConfig.params.push({ key: '', value: '', enabled: true })
+    const h = cfg.headers || {}
+    debugConfig.headers = Object.entries(h).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    if (debugConfig.headers.length === 0) debugConfig.headers.push({ key: '', value: '', enabled: true })
+    debugConfig.body = typeof cfg.body === 'string' ? cfg.body : JSON.stringify(cfg.body || {}, null, 2)
+    debugConfig.body_type = cfg.body_type || 'json'
+    debugConfig.body_form = (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
+      ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
+      : []
+    debugConfig.body_files = Array.isArray(cfg.body_files) && cfg.body_files.length
+      ? cfg.body_files.map((f: any) => ({ key: f.field_name, fileId: f.file_id, filename: '已选择文件' }))
+      : [{ key: 'file' }]
+    debugConfig.verify_ssl = cfg.verify_ssl !== false
+  }
+  debugConfig.pre_script = cfg.pre_script || ''
+  debugConfig.post_script = cfg.post_script || ''
+  debugConfig.assertions = Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : []
+  debugConfig.extractors = Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : []
+  // Reset response
+  debugResponse.status = 0
+  debugResponse.statusText = ''
+  debugResponse.time = 0
+  debugResponse.headers = []
+  debugResponse.body = ''
+  debugResponse.assertionResults = []
+  debugResponse.extractedVariables = {}
+  debugResponse.scriptLogs = []
+}
+
+// 调试面板响应数据展示框（支持动态右下角拖动大小与重置）
+const inlineResponseBoxRef = ref<HTMLElement | null>(null)
+function handleResetInlineResponseSize() {
+  if (inlineResponseBoxRef.value) {
+    inlineResponseBoxRef.value.style.width = ''
+    inlineResponseBoxRef.value.style.height = '420px'
+  }
+}
+
 const debugDrawerVisible = ref(false)
 const debugAsset = ref<any>(null)
 // 调试抽屉标题的"用例名称"——真实bug复盘：之前优先取 debugStepName(TestStep.name)，
@@ -1325,6 +1544,7 @@ async function handleSaveDebugConfig() {
     await apiAssetApi.updateAsset(debugAsset.value.id, {
       name: debugAsset.value.name,
       module_id: debugAsset.value.module_id,
+      service_id: debugAsset.value.service_id,
       protocol_type: debugAsset.value.protocol_type || 'http',
       config,
     })
@@ -1472,10 +1692,18 @@ async function handleConfirmBatchTag() {
           >
             <ApartmentOutlined /> 按模块
           </div>
+          <div
+            class="sider-tab"
+            :class="{ active: sidebarMode === 'service' }"
+            @click="sidebarMode = 'service'"
+          >
+            <ClusterOutlined /> 按服务
+          </div>
         </div>
         <div class="sider-tabs-collapsed" v-else @click="collapsed = false">
           <ProjectOutlined v-if="sidebarMode === 'project'" />
-          <ApartmentOutlined v-else />
+          <ApartmentOutlined v-else-if="sidebarMode === 'module'" />
+          <ClusterOutlined v-else />
         </div>
 
         <!-- 按项目模式的列表 -->
@@ -1498,8 +1726,51 @@ async function handleConfirmBatchTag() {
           </a-menu>
         </template>
 
+        <!-- 按服务模式的列表 -->
+        <template v-else-if="sidebarMode === 'service'">
+          <a-menu v-model:selectedKeys="selectedServiceKeys" mode="inline" class="project-menu">
+            <a-menu-item key="service-all">
+              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
+              <span class="module-item-content"><span>全部服务</span><span class="asset-count">{{ assetCounts.total ?? 0 }}</span></span>
+            </a-menu-item>
+            <a-menu-item key="service-none">
+              <template #icon><InboxOutlined style="color: #faad14" /></template>
+              <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_service['none'] || 0 }}</span></span>
+            </a-menu-item>
+            <a-divider v-if="allServices.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div v-if="allServices.length > 0" class="menu-label">所有服务</div>
+            <a-menu-item v-for="s in allServices" :key="s.id" class="module-menu-item">
+              <template #icon><FolderOutlined style="color: #722ed1" /></template>
+              <div class="module-item-content">
+                <span class="module-name-stack">
+                  <span class="module-name">{{ s.name }}</span>
+                </span>
+                <span class="asset-count">{{ assetCounts.by_service[s.id] || 0 }}</span>
+                <a-button
+                  type="text"
+                  size="small"
+                  class="edit-icon"
+                  @click.stop="handleEditService(s)"
+                >
+                  <template #icon><span style="font-size: 12px">✎</span></template>
+                </a-button>
+                <a-button
+                  type="text"
+                  size="small"
+                  danger
+                  class="delete-icon"
+                  @click.stop="handleDeleteService(s)"
+                >
+                  <DeleteOutlined />
+                </a-button>
+              </div>
+            </a-menu-item>
+            <a-empty v-if="allServices.length === 0" :image-size="40" description="暂无服务" style="margin: 16px 0" />
+          </a-menu>
+        </template>
+
         <!-- 按模块模式的列表 -->
-        <template v-else>
+        <template v-else-if="sidebarMode === 'module'">
           <a-menu v-model:selectedKeys="selectedModuleKeys" mode="inline" class="project-menu">
             <a-menu-item key="module-all">
               <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
@@ -1558,8 +1829,8 @@ async function handleConfirmBatchTag() {
           <div class="header-left">
             <h2>{{ headerTitle() }}</h2>
             <div class="mode-indicator">
-              <a-tag :color="sidebarMode === 'project' ? 'blue' : 'purple'">
-                {{ sidebarMode === 'project' ? '📁 按项目筛选' : '📂 按模块筛选' }}
+              <a-tag :color="sidebarMode === 'project' ? 'blue' : sidebarMode === 'module' ? 'purple' : 'cyan'">
+                {{ sidebarMode === 'project' ? '📁 按项目筛选' : sidebarMode === 'module' ? '📂 按模块筛选' : '📡 按服务筛选' }}
               </a-tag>
               <p class="header-desc">展示当前筛选条件下的所有接口资产</p>
             </div>
@@ -1591,6 +1862,9 @@ async function handleConfirmBatchTag() {
             </a-button>
             <a-button type="primary" @click="handleCreateModule" v-if="userStore.hasPermission('api:module:edit')">
               <PlusOutlined /> 新建模块
+            </a-button>
+            <a-button type="primary" @click="handleCreateService" v-if="userStore.hasPermission('api:service:edit')">
+              <PlusOutlined /> 新建服务
             </a-button>
           </div>
         </div>
@@ -1743,6 +2017,9 @@ async function handleConfirmBatchTag() {
               <template v-if="column.key === 'module'">
                 {{ getModuleNameByAsset(record) }}
               </template>
+              <template v-if="column.key === 'service'">
+                {{ getServiceNameByAsset(record) }}
+              </template>
               <template v-if="column.key === 'tags'">
                 <a-select
                   v-if="editingTagsRowId === record.id"
@@ -1778,12 +2055,12 @@ async function handleConfirmBatchTag() {
               </template>
               <template v-if="column.key === 'action'">
                 <a-space>
-                  <a-button type="link" size="small" @click="handleDebugAsset(record)"><BugOutlined /> 调试</a-button>
+                  <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
                   <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-button>
-                  <a-button type="link" size="small" @click="handleEditAsset(record)">编辑</a-button>
                   <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
                 </a-space>
               </template>
+
             </template>
           </a-table>
         </a-card>
@@ -1799,6 +2076,21 @@ async function handleConfirmBatchTag() {
           <a-select v-model:value="moduleForm.parent_id" placeholder="可选父级模块" allow-clear>
             <a-select-option v-for="m in (sidebarMode === 'project' ? modules : allModules)" :key="m.id" :value="m.id">
               {{ m.name }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <a-modal v-model:open="serviceModalVisible" :title="isCreatingService ? '新建服务' : '编辑服务'" @ok="handleSaveService">
+      <a-form layout="vertical">
+        <a-form-item label="服务名称" required>
+          <a-input v-model:value="serviceForm.name" placeholder="请输入服务名称" />
+        </a-form-item>
+        <a-form-item label="上级服务">
+          <a-select v-model:value="serviceForm.parent_id" placeholder="可选父级服务" allow-clear>
+            <a-select-option v-for="s in serviceParentOptions" :key="s.id" :value="s.id">
+              {{ s.name }}
             </a-select-option>
           </a-select>
         </a-form-item>
@@ -1871,16 +2163,20 @@ async function handleConfirmBatchTag() {
       </a-table>
     </a-modal>
 
-    <!-- 编辑资产抽屉 -->
+    <!-- 编辑/调试一体抽屉 -->
     <a-drawer
       v-model:open="editDrawerVisible"
-      :title="'编辑接口: ' + (editingAsset?.name || '')"
+      :title="(editingAsset ? '编辑 / 调试：' + editingAsset.name : '新建接口') + (editingAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
-      :width="720"
+      :width="1220"
       :maskClosable="false"
       @close="editDrawerVisible = false"
     >
+      <div style="display: flex; gap: 16px; height: 100%; overflow: hidden">
+      <!-- 左侧：编辑表单 -->
+      <div style="flex: 1; min-width: 0; overflow-y: auto; padding-right: 8px">
       <a-form layout="vertical">
+
         <a-row :gutter="16">
           <a-col :span="8">
             <a-form-item label="接口名称" required>
@@ -1901,6 +2197,18 @@ async function handleConfirmBatchTag() {
                 :tree-data="allModules"
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属模块"
+                allow-clear
+                tree-default-expand-all
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :span="8">
+            <a-form-item label="所属服务">
+              <a-tree-select
+                v-model:value="assetForm.service_id"
+                :tree-data="allServices"
+                :field-names="{ label: 'name', value: 'id', children: 'children' }"
+                placeholder="选择所属服务"
                 allow-clear
                 tree-default-expand-all
               />
@@ -2217,6 +2525,119 @@ async function handleConfirmBatchTag() {
           </a-tabs>
         </template>
       </a-form>
+      </div><!-- end 左侧编辑表单 -->
+
+      <!-- 右侧：调试面板 -->
+      <div style="width: 530px; min-width: 480px; border-left: 1px solid rgba(255,255,255,0.08); padding-left: 16px; display: flex; flex-direction: column; overflow-y: auto">
+        <div style="font-size: 13px; font-weight: 600; color: rgba(255,255,255,0.85); margin-bottom: 10px; display: flex; align-items: center; gap: 8px">
+          <BugOutlined />
+          调试面板
+          <span style="font-size: 11px; color: #8c8c8c; font-weight: normal">（保存后右侧可直接发送调试）</span>
+        </div>
+
+        <!-- HTTP 请求行 -->
+        <template v-if="editingAsset?.protocol_type !== 'mqtt'">
+          <div style="display: flex; gap: 8px; margin-bottom: 8px">
+            <a-select v-model:value="debugConfig.method" style="width: 110px" size="small">
+              <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">{{ m }}</a-select-option>
+            </a-select>
+            <a-input v-model:value="debugConfig.url" placeholder="URL" size="small" style="flex: 1">
+              <template #suffix>
+                <a-checkbox v-model:checked="debugConfig.verify_ssl" style="font-size:11px">SSL</a-checkbox>
+              </template>
+            </a-input>
+          </div>
+        </template>
+        <!-- MQTT 步骤类型 -->
+        <template v-else>
+          <a-select v-model:value="debugConfig.mqtt_step_type" size="small" style="width: 200px; margin-bottom: 8px">
+            <a-select-option value="mqtt_publish">📤 仅发布 (Publish)</a-select-option>
+            <a-select-option value="mqtt_subscribe">📥 仅订阅 (Subscribe)</a-select-option>
+            <a-select-option value="mqtt_pub_sub">🔄 发布+订阅 (Pub &amp; Sub)</a-select-option>
+          </a-select>
+        </template>
+
+        <!-- 发送按钮行 -->
+        <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap">
+          <a-button type="primary" size="small" :loading="debugSending" @click="handleSendDebug">
+            <SendOutlined /> {{ editingAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
+          </a-button>
+          <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="font-size: 12px; white-space: nowrap">执行前重新生成Token</a-checkbox>
+        </div>
+
+        <!-- 响应结果区（支持右下角拖拽拉伸与默认大视窗） -->
+        <div v-if="debugResponse.status" class="resizable-response-wrapper">
+          <div class="response-meta-bar">
+            <div class="meta-left">
+              <a-tag :color="debugResponse.status < 300 ? 'success' : debugResponse.status < 400 ? 'warning' : 'error'">
+                {{ debugResponse.status }} {{ debugResponse.statusText }}
+              </a-tag>
+              <span style="font-size: 12px; color: #8c8c8c">{{ debugResponse.time }}ms</span>
+            </div>
+            <div class="meta-actions">
+              <span style="color: #8c8c8c; font-size: 11px">右下角可拖拽大小 ↘</span>
+              <a-button type="link" size="small" style="padding: 0 4px; font-size: 11px; height: auto" @click="handleResetInlineResponseSize">重置</a-button>
+            </div>
+          </div>
+
+          <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
+            <a-tabs size="small" type="card">
+              <a-tab-pane key="body" tab="Body">
+                <pre class="response-content-scroll pre-code">{{ debugResponse.body }}</pre>
+              </a-tab-pane>
+              <a-tab-pane key="resp-headers" tab="Headers">
+                <div class="response-content-scroll">
+                  <div v-for="h in debugResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
+                    <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
+                  </div>
+                </div>
+              </a-tab-pane>
+              <a-tab-pane key="assertion-result" :tab="'断言 (' + debugResponse.assertionResults.length + ')'">
+                <div v-if="debugResponse.assertionResults.length" class="response-content-scroll">
+                  <div v-for="(ar, i) in debugResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
+                    <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
+                    <div style="font-size: 12px; font-family: monospace">
+                      <span style="color: #1890ff">{{ ar.field }}</span>
+                      <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                      <span style="color: #faad14">{{ ar.expected }}</span>
+                      <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+                    </div>
+                  </div>
+                </div>
+                <a-empty v-else description="无断言结果" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
+                <div v-if="Object.keys(debugResponse.extractedVariables).length" class="response-content-scroll">
+                  <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                    <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                    <span style="color: #d9d9d9">{{ val }}</span>
+                  </div>
+                </div>
+                <a-empty v-else description="无提取变量" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="inline-console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
+                <div class="response-content-scroll" style="padding: 0">
+                  <LogViewer v-if="debugResponse.scriptLogs.length" :logs="debugResponse.scriptLogs" height="100%" title="控制台" />
+                  <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
+                </div>
+              </a-tab-pane>
+            </a-tabs>
+            <!-- 右下角拖动手柄提示图标 -->
+            <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
+              <svg viewBox="0 0 10 10" width="10" height="10">
+                <line x1="9" y1="1" x2="1" y2="9" />
+                <line x1="9" y1="5" x2="5" y2="9" />
+                <line x1="9" y1="8" x2="8" y2="9" />
+              </svg>
+            </div>
+          </div>
+        </div>
+        <a-empty v-else description="点击发送查看响应" style="margin-top: 40px" />
+      </div><!-- end 右侧调试面板 -->
+      </div><!-- end flex container -->
+
       <template #footer>
         <div style="text-align: right">
           <a-button style="margin-right: 8px" @click="editDrawerVisible = false">取消</a-button>
@@ -2224,6 +2645,7 @@ async function handleConfirmBatchTag() {
         </div>
       </template>
     </a-drawer>
+
 
     <!-- 资产调试抽屉 -->
     <a-drawer
@@ -2890,6 +3312,141 @@ async function handleConfirmBatchTag() {
       &:hover, &:focus {
         border-color: #1890ff;
       }
+    }
+  }
+}
+
+// 可拉伸响应结果展示容器（默认大视窗 + 支持右下角动态拖动改变大小）
+.resizable-response-wrapper {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+
+  .response-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+
+    .meta-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: #8c8c8c;
+    }
+  }
+
+  .resizable-response-box {
+    resize: both;
+    overflow: hidden;
+    min-height: 260px;
+    height: 420px;
+    max-height: 85vh;
+    min-width: 100%;
+    max-width: 90vw;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    background: #141414;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+
+    :deep(.ant-tabs) {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      border: none;
+
+      .ant-tabs-nav {
+        margin-bottom: 0;
+        background: #1a1a1a;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 4px 8px 0;
+      }
+
+      .ant-tabs-content-holder {
+        flex: 1;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .ant-tabs-content {
+        height: 100%;
+      }
+
+      .ant-tabs-tabpane {
+        height: 100%;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+    }
+
+    .response-content-scroll {
+      flex: 1;
+      height: 100%;
+      overflow: auto;
+      padding: 12px;
+      box-sizing: border-box;
+
+      &.pre-code {
+        margin: 0;
+        font-family: 'JetBrains Mono', Consolas, Menlo, Monaco, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        white-space: pre-wrap;
+        word-break: break-all;
+        color: #52c41a;
+        background: transparent;
+      }
+    }
+
+    :deep(.log-viewer) {
+      height: 100% !important;
+      display: flex;
+      flex-direction: column;
+      border: none;
+      border-radius: 0;
+    }
+
+    :deep(.log-container) {
+      flex: 1;
+      overflow-x: auto;
+    }
+
+    // 右下角拖动手柄视觉角标
+    .resize-corner-handle {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 16px;
+      height: 16px;
+      pointer-events: none;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      z-index: 10;
+      opacity: 0.7;
+      transition: opacity 0.2s;
+
+      svg {
+        stroke: rgba(255, 255, 255, 0.75);
+        stroke-width: 1.5;
+        stroke-linecap: round;
+      }
+    }
+
+    &:hover .resize-corner-handle {
+      opacity: 1;
     }
   }
 }

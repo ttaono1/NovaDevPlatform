@@ -163,12 +163,16 @@ export const apiAssetApi = {
     getModuleTree: (projectId?: string) =>
         http.get('/api-assets/modules/tree', { params: { project_id: projectId } }),
     /** 按项目/按模块分别统计接口资产数量,侧边栏每一行展示用 */
-    getCounts: () => http.get<{ total: number; by_project: Record<string, number>; by_module: Record<string, number> }>('/api-assets/assets/counts'),
+    getCounts: () => http.get<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>('/api-assets/assets/counts'),
     /** 聚合现有接口资产已用过的标签(去重+按使用频率降序),用于标签下拉的预设候选 */
     getTags: () => http.get<{ name: string; count: number }[]>('/api-assets/assets/tags'),
     createModule: (data: any) => http.post('/api-assets/modules', data),
     updateModule: (id: string, data: any) => http.put(`/api-assets/modules/${id}`, data),
     deleteModule: (id: string) => http.delete(`/api-assets/modules/${id}`),
+    getServiceTree: () => http.get('/api-assets/services/tree'),
+    createService: (data: any) => http.post('/api-assets/services', data),
+    updateService: (id: string, data: any) => http.put(`/api-assets/services/${id}`, data),
+    deleteService: (id: string) => http.delete(`/api-assets/services/${id}`),
 
     listAssets: (params?: any) => http.get('/api-assets/assets', { params }),
     getAsset: (id: string) => http.get(`/api-assets/assets/${id}`),

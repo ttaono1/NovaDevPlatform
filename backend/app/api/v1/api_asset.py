@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiModule
+from app.models.api_asset import ApiAsset, ApiModule, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetCreate,
@@ -25,6 +25,10 @@ from app.schemas.api_asset import (
     ApiModuleTreeResponse,
     ApiModuleUpdate,
     ApiAssetSyncRequest,
+    ApiServiceCreate,
+    ApiServiceResponse,
+    ApiServiceTreeResponse,
+    ApiServiceUpdate,
 )
 
 router = APIRouter()
@@ -161,6 +165,113 @@ async def get_module_tree(
     return tree
 
 
+# ==============================================================================
+# ApiService (接口服务) 路由
+# ==============================================================================
+
+@router.post("/services", response_model=ApiServiceResponse)
+async def create_service(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    service_in: ApiServiceCreate,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    新建接口服务
+    """
+    if service_in.parent_id:
+        parent = await db.get(ApiService, service_in.parent_id)
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent service not found")
+
+    service = ApiService(**service_in.model_dump())
+    db.add(service)
+    await db.commit()
+    await db.refresh(service)
+    return service
+
+
+@router.put("/services/{service_id}", response_model=ApiServiceResponse)
+async def update_service(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    service_id: uuid.UUID,
+    service_in: ApiServiceUpdate,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    更新接口服务
+    """
+    service = await db.get(ApiService, service_id)
+    if not service:
+        raise HTTPException(status_code=404, detail="Service not found")
+
+    update_data = service_in.model_dump(exclude_unset=True)
+
+    if "parent_id" in update_data and update_data["parent_id"] is not None:
+        if update_data["parent_id"] == service_id:
+            raise HTTPException(status_code=400, detail="Cannot set parent to self")
+        parent = await db.get(ApiService, update_data["parent_id"])
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent service not found")
+
+    for field, value in update_data.items():
+        setattr(service, field, value)
+
+    db.add(service)
+    await db.commit()
+    await db.refresh(service)
+    return service
+
+
+@router.delete("/services/{service_id}")
+async def delete_service(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    service_id: uuid.UUID,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    删除接口服务 (级联删除子服务，但将关联资产置空)
+    """
+    service = await db.get(ApiService, service_id)
+    if not service:
+        raise HTTPException(status_code=404, detail="Service not found")
+
+    await db.delete(service)
+    await db.commit()
+    return {"message": "Service deleted successfully"}
+
+
+@router.get("/services/tree", response_model=list[ApiServiceTreeResponse])
+async def get_service_tree(
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    获取全局服务树结构
+    """
+    query = select(ApiService).order_by(ApiService.sort_order.asc())
+    result = await db.execute(query)
+    services = result.scalars().all()
+
+    service_dict = {
+        service.id: ApiServiceTreeResponse(**ApiServiceResponse.model_validate(service).model_dump())
+        for service in services
+    }
+    tree = []
+
+    for service in services:
+        node = service_dict[service.id]
+        if service.parent_id and service.parent_id in service_dict:
+            parent_node = service_dict[service.parent_id]
+            parent_node.children.append(node)
+        else:
+            tree.append(node)
+
+    return tree
+
+
 @router.get("/assets/counts")
 async def get_asset_counts(
     db: AsyncSession = Depends(get_async_session),
@@ -186,7 +297,12 @@ async def get_asset_counts(
     )).all()
     by_module = {(str(mid) if mid else "none"): c for mid, c in module_rows}
 
-    return {"total": total, "by_project": by_project, "by_module": by_module}
+    service_rows = (await db.execute(
+        select(ApiAsset.service_id, func.count()).group_by(ApiAsset.service_id)
+    )).all()
+    by_service = {(str(sid) if sid else "none"): c for sid, c in service_rows}
+
+    return {"total": total, "by_project": by_project, "by_module": by_module, "by_service": by_service}
 
 
 @router.get("/assets/tags")
@@ -228,7 +344,12 @@ async def create_asset(
         module = await db.get(ApiModule, asset_in.module_id)
         if not module:
             raise HTTPException(status_code=404, detail="Module not found")
-            
+
+    if asset_in.service_id:
+        service = await db.get(ApiService, asset_in.service_id)
+        if not service:
+            raise HTTPException(status_code=404, detail="Service not found")
+
     asset = ApiAsset(**asset_in.model_dump(), created_by_id=user.id)
     db.add(asset)
     await db.commit()
@@ -257,7 +378,12 @@ async def update_asset(
         module = await db.get(ApiModule, update_data["module_id"])
         if not module:
             raise HTTPException(status_code=404, detail="Module not found")
-            
+
+    if "service_id" in update_data and update_data["service_id"] is not None:
+        service = await db.get(ApiService, update_data["service_id"])
+        if not service:
+            raise HTTPException(status_code=404, detail="Service not found")
+
     for field, value in update_data.items():
         setattr(asset, field, value)
     asset.updated_by_id = user.id
@@ -304,10 +430,28 @@ async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -
     return module_ids
 
 
+async def _get_all_sub_service_ids(db: AsyncSession, root_service_id: uuid.UUID) -> list[uuid.UUID]:
+    """获取指定服务及其所有下级子孙服务的 ID 列表"""
+    service_ids = [root_service_id]
+    current_parents = [root_service_id]
+
+    while current_parents:
+        stmt = select(ApiService.id).where(ApiService.parent_id.in_(current_parents), ApiService.deleted_at.is_(None))
+        result = await db.execute(stmt)
+        children = result.scalars().all()
+        if not children:
+            break
+        service_ids.extend(children)
+        current_parents = children
+
+    return service_ids
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
     module_id: str | None = Query(None, description="所属模块 ID, 支持 'none' 或 UUID"),
+    service_id: str | None = Query(None, description="所属服务 ID, 支持 'none' 或 UUID"),
     keyword: str | None = Query(None, description="搜索关键词"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
@@ -343,7 +487,17 @@ async def list_assets(
             query = query.where(ApiAsset.module_id.in_(all_mod_ids))
         except ValueError:
             pass
-        
+
+    if service_id == 'none':
+        query = query.where(ApiAsset.service_id.is_(None))
+    elif service_id:
+        try:
+            sid = uuid.UUID(service_id)
+            all_sids = await _get_all_sub_service_ids(db, sid)
+            query = query.where(ApiAsset.service_id.in_(all_sids))
+        except ValueError:
+            pass
+
     if keyword:
         query = query.where(ApiAsset.name.ilike(f"%{keyword}%"))
 

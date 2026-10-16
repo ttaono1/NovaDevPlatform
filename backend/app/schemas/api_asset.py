@@ -41,7 +41,37 @@ class ApiModuleResponse(ApiModuleBase):
 
 class ApiModuleTreeResponse(ApiModuleResponse):
     children: list["ApiModuleTreeResponse"] = []
-    
+
+    model_config = ConfigDict(from_attributes=True)
+
+# ==============================================================================
+# 服务 (ApiService) 相关的 Schemas
+# ==============================================================================
+
+class ApiServiceBase(BaseModel):
+    name: str = Field(..., max_length=100, description="服务名称")
+    parent_id: Optional[uuid.UUID] = Field(None, description="父服务ID")
+    sort_order: int = Field(0, description="排序索引")
+
+class ApiServiceCreate(ApiServiceBase):
+    pass
+
+class ApiServiceUpdate(BaseModel):
+    name: Optional[str] = Field(None, max_length=100)
+    parent_id: Optional[uuid.UUID] = Field(None)
+    sort_order: Optional[int] = Field(None)
+
+class ApiServiceResponse(ApiServiceBase):
+    id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+    tenant_id: uuid.UUID
+
+    model_config = ConfigDict(from_attributes=True)
+
+class ApiServiceTreeResponse(ApiServiceResponse):
+    children: list["ApiServiceTreeResponse"] = []
+
     model_config = ConfigDict(from_attributes=True)
 
 # ==============================================================================
@@ -55,6 +85,7 @@ class ApiAssetBase(BaseModel):
     protocol_type: ProtocolType = Field(..., description="协议类型 (http/mqtt/websocket)")
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID")
     module_id: Optional[uuid.UUID] = Field(None, description="所属模块ID")
+    service_id: Optional[uuid.UUID] = Field(None, description="所属服务ID")
     config: dict[str, Any] = Field(default_factory=dict, description="接口配置")
     description: Optional[str] = Field(None, description="用例描述")
     tags: Optional[list[str]] = Field(default_factory=list, description="标签列表")
@@ -69,6 +100,7 @@ class ApiAssetUpdate(BaseModel):
     protocol_type: Optional[ProtocolType] = Field(None)
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID,传 null 可改回全局接口")
     module_id: Optional[uuid.UUID] = Field(None)
+    service_id: Optional[uuid.UUID] = Field(None)
     config: Optional[dict[str, Any]] = Field(None)
     description: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(None)
@@ -103,3 +135,4 @@ class ApiAssetSyncRequest(BaseModel):
 
 # 处理递归类型所需
 ApiModuleTreeResponse.model_rebuild()
+ApiServiceTreeResponse.model_rebuild()

@@ -401,20 +401,26 @@ const saveForm = ref({
   name: '',
   project_id: undefined as string | undefined,
   module_id: undefined as string | undefined,
+  service_id: undefined as string | undefined,
 })
 const saveProjects = ref<any[]>([])
 const saveModules = ref<any[]>([])
+const saveServices = ref<any[]>([])
 
 async function handleOpenSaveDialog() {
   saveModalVisible.value = true
   saveForm.value.project_id = undefined
   saveForm.value.module_id = undefined
+  saveForm.value.service_id = undefined
   saveForm.value.name = ''
   try {
     const res: any = await projectApi.list({ page: 1, size: 100 })
     saveProjects.value = res.items || res
     const mRes: any = await apiAssetApi.getModuleTree(undefined)
     saveModules.value = mRes || []
+    // 服务树是全局的，不随项目切换刷新
+    const sRes: any = await apiAssetApi.getServiceTree()
+    saveServices.value = sRes || []
   } catch (error) {
     console.error(error)
   }
@@ -441,6 +447,7 @@ async function handleSaveAsset() {
     protocol_type: activeProtocol.value,
     project_id: saveForm.value.project_id,
     module_id: saveForm.value.module_id,
+    service_id: saveForm.value.service_id,
     config: {}
   }
 
@@ -2119,6 +2126,16 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
             :tree-data="saveModules"
             :field-names="{ label: 'name', value: 'id', children: 'children' }"
             placeholder="请选择模块"
+            allow-clear
+            tree-default-expand-all
+          />
+        </a-form-item>
+        <a-form-item label="所属服务 (选填)">
+          <a-tree-select
+            v-model:value="saveForm.service_id"
+            :tree-data="saveServices"
+            :field-names="{ label: 'name', value: 'id', children: 'children' }"
+            placeholder="请选择服务"
             allow-clear
             tree-default-expand-all
           />
