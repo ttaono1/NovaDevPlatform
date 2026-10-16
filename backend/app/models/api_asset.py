@@ -58,6 +58,31 @@ class ApiModule(BaseModel, SoftDeleteMixin):
     parent: Mapped["ApiModule"] = relationship("ApiModule", back_populates="children", remote_side="ApiModule.id")
 
 
+class ApiService(BaseModel, SoftDeleteMixin):
+    """
+    接口服务树
+
+    用于管理接口资产的无限层级服务目录(全局共享,不按项目隔离)
+    """
+    __tablename__ = "api_services"
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False, comment="服务名称")
+    parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_services.id", ondelete="CASCADE"),
+        nullable=True,
+        comment="父服务ID"
+    )
+    sort_order: Mapped[int] = mapped_column(default=0, comment="排序序号")
+
+    children: Mapped[list["ApiService"]] = relationship(
+        "ApiService",
+        back_populates="parent",
+        cascade="all, delete-orphan",
+    )
+    parent: Mapped["ApiService"] = relationship("ApiService", back_populates="children", remote_side="ApiService.id")
+
+
 class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     """
     接口资产
@@ -93,6 +118,13 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         nullable=True,
         index=True,
         comment="所属模块ID"
+    )
+    service_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_services.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属服务ID"
     )
     config: Mapped[dict[str, Any]] = mapped_column(
         JSONB, 
