@@ -14,6 +14,7 @@ export const scenarioApi = {
     create: (data: any) => http.post('/test-scenarios', data),
     update: (id: string, data: any) => http.put(`/test-scenarios/${id}`, data),
     delete: (id: string) => http.delete(`/test-scenarios/${id}`),
+    copy: (id: string) => http.post(`/test-scenarios/${id}/copy`),
     execute: (id: string, environment_id?: string, variables?: any) =>
         http.post(`/executions/execute`, { scenario_id: id, environment_id, variables: variables || {} }),
 }

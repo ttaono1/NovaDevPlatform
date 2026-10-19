@@ -15,6 +15,7 @@ import {
   ApartmentOutlined,
   PlusOutlined,
   EditOutlined,
+  CopyOutlined,
   DeleteOutlined,
   PlayCircleOutlined,
   RobotOutlined,
@@ -94,7 +95,7 @@ const columns = ref([
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170, resizable: true },
   { title: '更新人', key: 'updated_by', width: 100, resizable: true },
   { title: '更新时间', dataIndex: 'updated_at', key: 'updated_at', width: 170, resizable: true },
-  { title: '操作', key: 'action', width: 220, fixed: 'right' },
+  { title: '操作', key: 'action', width: 260, fixed: 'right' },
 ])
 
 async function fetchScenarios() {
@@ -159,6 +160,16 @@ async function handleSave() {
 
 function handleOpenEditor(scenario: Scenario) {
   router.push(`/api-test/scenarios/${scenario.id}/edit`)
+}
+
+async function handleCopy(scenario: Scenario) {
+  try {
+    await scenarioApi.copy(scenario.id)
+    message.success('场景已复制')
+    fetchScenarios()
+  } catch (e: any) {
+    message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  }
 }
 
 async function handleRun(scenario: Scenario) {
@@ -291,6 +302,9 @@ const onResizeStart = (e: MouseEvent, column: any) => {
               </a-button>
               <a-button type="link" size="small" @click="handleOpenEditor(record)">
                 <EditOutlined /> 编辑步骤
+              </a-button>
+              <a-button type="link" size="small" @click="handleCopy(record)">
+                <CopyOutlined /> 复制
               </a-button>
               <a-button type="link" size="small" @click="handleEdit(record)">
                 编辑
