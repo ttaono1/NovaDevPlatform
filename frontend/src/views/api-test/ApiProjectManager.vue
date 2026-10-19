@@ -472,6 +472,12 @@ async function loadAssets() {
     let filtered = data || []
     if (activeProtocol.value) filtered = filtered.filter((a: any) => a.protocol_type === activeProtocol.value)
     assets.value = filtered
+    // 用后端落库的调试状态初始化「调试状态」列(刷新后仍能显示)
+    filtered.forEach((a: any) => {
+      if (a.debug_status) {
+        assetDebugStatus.value[a.id] = { status: a.debug_status, error: a.debug_error }
+      }
+    })
     loadAssetCounts()
   } catch (e: any) { message.error('获取资产失败: ' + (e.response?.data?.detail || e.message)) }
   finally { loadingAssets.value = false }
@@ -1471,10 +1477,9 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
 
     const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
     if (debugAsset.value?.id) {
-      assetDebugStatus.value[debugAsset.value.id] = {
-        status: (success && allAssertionsPassed) ? 'success' : 'failed',
-        error: data.error,
-      }
+      const debugResult: { status: 'success' | 'failed'; error: string | null } = { status: (success && allAssertionsPassed) ? 'success' : 'failed', error: data.error || null }
+      assetDebugStatus.value[debugAsset.value.id] = { status: debugResult.status, error: data.error }
+      apiAssetApi.saveDebugResult(debugAsset.value.id, debugResult).catch(() => {})
     }
     if (success) {
       message.success('执行成功')
@@ -1589,7 +1594,11 @@ async function handleBatchDebug() {
     batchResult.value = data
     batchResultVisible.value = true
     ;(data.results || []).forEach((r: any) => {
-      if (r.asset_id) assetDebugStatus.value[r.asset_id] = { status: r.status === 'success' ? 'success' : 'failed', error: r.error }
+      if (r.asset_id) {
+        const st = r.status === 'success' ? 'success' : 'failed'
+        assetDebugStatus.value[r.asset_id] = { status: st, error: r.error }
+        apiAssetApi.saveDebugResult(r.asset_id, { status: st, error: r.error || null }).catch(() => {})
+      }
     })
     const passed = data.passed ?? 0
     const failed = data.failed ?? 0

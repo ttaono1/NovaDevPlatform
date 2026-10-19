@@ -182,6 +182,9 @@ export const apiAssetApi = {
     createAsset: (data: any) => http.post('/api-assets/assets', data),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
+    /** 回写接口资产最近一次调试结果(debug_status / error),时间由后端填充 */
+    saveDebugResult: (id: string, data: { status: string; error?: string | null }) =>
+        http.post(`/api-assets/assets/${id}/debug-result`, data),
 }
 
 // ============== 环境 (Environment) ==============

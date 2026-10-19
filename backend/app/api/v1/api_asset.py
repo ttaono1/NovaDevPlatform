@@ -5,6 +5,7 @@ API 资产路由
 """
 
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -18,6 +19,7 @@ from app.models.api_asset import ApiAsset, ApiModule, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetCreate,
+    ApiAssetDebugResultUpdate,
     ApiAssetResponse,
     ApiAssetUpdate,
     ApiModuleCreate,
@@ -387,7 +389,28 @@ async def update_asset(
     for field, value in update_data.items():
         setattr(asset, field, value)
     asset.updated_by_id = user.id
-        
+
+    db.add(asset)
+    await db.commit()
+    await db.refresh(asset)
+    return asset
+
+
+@router.post("/assets/{asset_id}/debug-result", response_model=ApiAssetResponse)
+async def update_asset_debug_result(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    data: ApiAssetDebugResultUpdate,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """回写接口资产的最近一次调试结果(供列表「调试状态」列持久化显示)"""
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    asset.debug_status = data.status
+    asset.debug_error = data.error
+    asset.last_debug_at = datetime.now(timezone.utc)
     db.add(asset)
     await db.commit()
     await db.refresh(asset)
