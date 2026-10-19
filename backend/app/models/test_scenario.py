@@ -103,7 +103,15 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         index=True,
         comment="所属测试集合 ID",
     )
-    
+
+    environment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("environments.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="执行环境 ID(不配则跟随顶部激活环境)",
+    )
+
     # ============== 排序与状态 ==============
     order_index: Mapped[int] = mapped_column(
         Integer,

@@ -80,6 +80,7 @@ class TestPlanRead(TestPlanBase, IDMixin, TimestampMixin):
     cron_expression: str | None = None
     is_active: bool | None = None
     environment_id: UUID | None = None
+    environment_name: str | None = None
     env_overrides: dict | None = None
     notify_config: dict | None = None
     concurrency: int | None = None

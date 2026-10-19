@@ -113,8 +113,16 @@ class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
     source_generation_id: Optional[uuid.UUID] = Field(
         None, description="AI生成采纳溯源:回指生成记录(api_generated_cases),只读,不接受用户创建/更新时传入"
     )
+    debug_status: Optional[str] = Field(None, description="调试状态: success/failed,只读")
+    last_debug_at: Optional[datetime] = Field(None, description="最近一次调试时间,只读")
+    debug_error: Optional[str] = Field(None, description="调试失败原因,只读")
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ApiAssetDebugResultUpdate(BaseModel):
+    status: str = Field(..., description="调试状态: success/failed")
+    error: Optional[str] = Field(None, description="调试失败原因")
 
 # ==============================================================================
 # 批量同步相关的 Schemas

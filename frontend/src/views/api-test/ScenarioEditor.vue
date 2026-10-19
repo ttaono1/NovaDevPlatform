@@ -23,7 +23,7 @@ import {
   SettingOutlined,
   UploadOutlined,
 } from '@ant-design/icons-vue'
-import { scenarioApi, stepApi, apiAssetApi, testFileApi } from '@/api/apiTestApi'
+import { scenarioApi, stepApi, apiAssetApi, testFileApi, environmentApi } from '@/api/apiTestApi'
 import { projectApi, settingsApi } from '@/api'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
@@ -76,6 +76,15 @@ async function handleUploadBodyFile(row: { key: string; fileId?: string; filenam
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
 const envVariables = ref<Record<string, string>>({})
+
+// 场景自配执行环境用的候选列表
+const environments = ref<any[]>([])
+async function fetchEnvironments() {
+  try {
+    const data: any = await environmentApi.list()
+    environments.value = data || []
+  } catch {}
+}
 
 function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
   envVariables.value = env?.variables || {}
@@ -260,7 +269,11 @@ const settingsForm = ref({
   enable_self_healing: false,
   self_healing_model_id: undefined as string | undefined,
   self_healing_prompt_content: undefined as string | undefined,
+  environment_id: undefined as string | undefined,
 })
+
+// 已保存的场景自配环境(执行时优先于顶部选择的环境)
+const scenarioEnvironmentId = ref<string | undefined>(undefined)
 
 // "按迭代数"模式下渐进加压没有意义(没有持续的稳态可以渐进爬升),强制置0并在模板里禁用输入
 watch(() => settingsForm.value.perf_stop_mode, (mode) => {
@@ -326,8 +339,10 @@ async function loadScenario() {
       enable_self_healing: data.enable_self_healing || false,
       self_healing_model_id: data.self_healing_model_id || undefined,
       self_healing_prompt_content: data.self_healing_prompt_content || undefined,
+      environment_id: data.environment_id || undefined,
     }
     if (settingsForm.value.variables.length === 0) settingsForm.value.variables.push({ key: '', value: '' })
+    scenarioEnvironmentId.value = data.environment_id || undefined
   } catch {
     message.error('加载场景失败')
   }
@@ -391,6 +406,7 @@ async function loadAssets() {
 }
 
 onMounted(async () => {
+  fetchEnvironments()
   await loadScenario()
   await loadSteps()
   loadAssets()
@@ -450,7 +466,9 @@ async function handleSaveSettings() {
       enable_self_healing: settingsForm.value.enable_self_healing,
       self_healing_model_id: settingsForm.value.enable_self_healing ? settingsForm.value.self_healing_model_id : null,
       self_healing_prompt_content: settingsForm.value.enable_self_healing ? (settingsForm.value.self_healing_prompt_content || null) : null,
+      environment_id: settingsForm.value.environment_id || null,
     })
+    scenarioEnvironmentId.value = settingsForm.value.environment_id || undefined
     message.success('场景设置已保存')
     settingsDrawerVisible.value = false
     loadScenario() // 刷新场景名称等信息
@@ -1051,7 +1069,10 @@ async function handleRun() {
   executionStatus.value = 'running'
   executionLogs.value = ['🚀 开始执行场景...']
   try {
-    const res: any = await scenarioApi.execute(scenarioId.value, selectedEnvId.value, envVariables.value || {})
+    // 场景自配环境 > 顶部选择的环境 > 后端激活环境兜底
+    const envId = scenarioEnvironmentId.value || selectedEnvId.value
+    const vars = scenarioEnvironmentId.value ? {} : (envVariables.value || {})
+    const res: any = await scenarioApi.execute(scenarioId.value, envId, vars)
     executionLogs.value.push(`✅ 执行已启动，execution_id: ${res.execution_id || res.id || ''}`)
     executionStatus.value = 'success'
     message.success('执行已启动')
@@ -1601,6 +1622,17 @@ const methodColors: Record<string, string> = {
         </a-form-item>
         <a-form-item label="描述">
           <a-textarea v-model:value="settingsForm.description" :rows="2" placeholder="场景描述" />
+        </a-form-item>
+        <a-form-item label="执行环境">
+          <a-select v-model:value="settingsForm.environment_id" placeholder="不配置则跟随顶部选择的环境" allow-clear show-search
+            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())">
+            <a-select-option v-for="env in environments" :key="env.id" :value="env.id" :label="env.name">
+              <div style="display: flex; justify-content: space-between">
+                <span>{{ env.name }}</span>
+                <a-tag v-if="env.is_active" color="green" size="small">当前激活</a-tag>
+              </div>
+            </a-select-option>
+          </a-select>
         </a-form-item>
         <a-form-item label="失败时继续执行">
           <a-switch v-model:checked="settingsForm.continue_on_failure" />

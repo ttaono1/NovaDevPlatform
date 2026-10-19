@@ -5,7 +5,8 @@ API 资产模型
 """
 
 import uuid
-from sqlalchemy import Enum as SQLEnum, ForeignKey, String, Text
+from datetime import datetime
+from sqlalchemy import Enum as SQLEnum, ForeignKey, String, Text, DateTime
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING, Optional, Any
@@ -141,4 +142,11 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         index=True,
         comment="AI生成采纳溯源:回指生成记录(api_generated_cases)",
     )
+    debug_status: Mapped[Optional[str]] = mapped_column(
+        String(20), nullable=True, comment="调试状态: success/failed"
+    )
+    last_debug_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="最近一次调试时间"
+    )
+    debug_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
 
