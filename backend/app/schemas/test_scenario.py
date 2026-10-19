@@ -37,6 +37,7 @@ class TestScenarioCreate(TestScenarioBase):
     project_id: UUID | None = Field(None, description="所属项目 ID (可选, 为空则为全局公共场景)")
     module_id: UUID | None = Field(None, description="所属模块树节点 ID")
     suite_id: UUID | None = Field(None, description="所属测试集合 ID (可选)")
+    environment_id: UUID | None = Field(None, description="执行环境 ID")
     order_index: int = Field(default=0, description="排序索引")
     status: ScenarioStatus = Field(default=ScenarioStatus.DRAFT, description="场景状态")
     variables: dict | None = Field(None, description="场景级局部变量")
@@ -72,6 +73,7 @@ class TestScenarioUpdate(BaseSchema):
     project_id: UUID | None = None
     module_id: UUID | None = None
     suite_id: UUID | None = None
+    environment_id: UUID | None = Field(None, description="执行环境 ID")
     order_index: int | None = None
     status: ScenarioStatus | None = None
     timeout_seconds: int | None = Field(None, ge=1, le=3600)
@@ -114,6 +116,8 @@ class TestScenarioRead(TestScenarioBase, IDMixin, TimestampMixin, UserTrackingRe
     project_id: UUID | None = None
     module_id: UUID | None = None
     suite_id: UUID | None = None
+    environment_id: UUID | None = Field(None, description="执行环境 ID")
+    environment_name: str | None = None
     order_index: int | None = None
     status: str | None = None
     category: str | None = None

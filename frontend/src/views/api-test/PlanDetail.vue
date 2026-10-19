@@ -218,7 +218,9 @@ const executePlan = async () => {
         return
     }
     try {
-        const res: any = await planApi.execute(planId, selectedEnvId.value, envVariables.value)
+        const envId = plan.value.environment_id || selectedEnvId.value
+        const vars = plan.value.environment_id ? {} : (envVariables.value || {})
+        const res: any = await planApi.execute(planId, envId, vars)
         message.success(`已发起执行, execution_id: ${res.execution_id}`)
         router.push(`/api-test/executions?id=${res.execution_id}`)
     } catch (e: any) {

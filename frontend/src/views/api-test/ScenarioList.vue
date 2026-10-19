@@ -19,7 +19,7 @@ import {
   PlayCircleOutlined,
   RobotOutlined,
 } from '@ant-design/icons-vue'
-import { scenarioApi } from '@/api/apiTestApi'
+import { scenarioApi, environmentApi } from '@/api/apiTestApi'
 import { executionApi } from '@/api/index'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import AIScenarioGenerateModal from './AIScenarioGenerateModal.vue'
@@ -58,6 +58,8 @@ interface Scenario {
   step_count?: number
   interface_count?: number
   estimated_case_count?: number
+  environment_id?: string
+  environment_name?: string
   created_at: string
   updated_at: string
   created_by?: { username: string }
@@ -66,10 +68,19 @@ interface Scenario {
 
 const scenarios = ref<Scenario[]>([])
 
+// 场景自配执行环境可选列表
+const environments = ref<any[]>([])
+async function fetchEnvironments() {
+  try {
+    const data: any = await environmentApi.list()
+    environments.value = data || []
+  } catch { /* ignore */ }
+}
+
 const modalVisible = ref(false)
 const isCreating = ref(true)
 const editingId = ref<string | null>(null)
-const editForm = ref({ name: '', description: '' })
+const editForm = ref({ name: '', description: '', environment_id: undefined as string | undefined })
 const saving = ref(false)
 
 const columns = ref([
@@ -78,6 +89,7 @@ const columns = ref([
   { title: '描述', dataIndex: 'description', key: 'description', width: 200, resizable: true, ellipsis: true },
   { title: '数据源', key: 'data_source', width: 80, resizable: true },
   { title: '接口/用例', key: 'coverage', width: 140, resizable: true },
+  { title: '执行环境', key: 'environment', width: 140, resizable: true },
   { title: '创建人', key: 'created_by', width: 100, resizable: true },
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170, resizable: true },
   { title: '更新人', key: 'updated_by', width: 100, resizable: true },
@@ -99,12 +111,12 @@ async function fetchScenarios() {
   }
 }
 
-onMounted(fetchScenarios)
+onMounted(() => { fetchScenarios(); fetchEnvironments() })
 
 function handleCreate() {
   isCreating.value = true
   editingId.value = null
-  editForm.value = { name: '', description: '' }
+  editForm.value = { name: '', description: '', environment_id: undefined }
   modalVisible.value = true
 }
 
@@ -119,7 +131,7 @@ function handleAIGenerated(scenarioId: string) {
 function handleEdit(scenario: Scenario) {
   isCreating.value = false
   editingId.value = scenario.id
-  editForm.value = { name: scenario.name, description: scenario.description || '' }
+  editForm.value = { name: scenario.name, description: scenario.description || '', environment_id: (scenario as any).environment_id || undefined }
   modalVisible.value = true
 }
 
@@ -128,12 +140,12 @@ async function handleSave() {
   saving.value = true
   try {
     if (isCreating.value) {
-      const res: any = await scenarioApi.create(editForm.value)
+      const res: any = await scenarioApi.create({ ...editForm.value, environment_id: editForm.value.environment_id || null })
       message.success('场景创建成功')
       modalVisible.value = false
       router.push(`/api-test/scenarios/${res.id}/edit`)
     } else {
-      await scenarioApi.update(editingId.value!, editForm.value)
+      await scenarioApi.update(editingId.value!, { ...editForm.value, environment_id: editForm.value.environment_id || null })
       message.success('场景更新成功')
       modalVisible.value = false
       fetchScenarios()
@@ -151,7 +163,10 @@ function handleOpenEditor(scenario: Scenario) {
 
 async function handleRun(scenario: Scenario) {
   try {
-    const res: any = await executionApi.start(scenario.id, undefined, selectedEnvId.value, envVariables.value || {})
+    // 场景自配环境 > 顶部选择的环境 > 后端激活环境兜底
+    const envId = scenario.environment_id || selectedEnvId.value
+    const vars = scenario.environment_id ? {} : (envVariables.value || {})
+    const res: any = await executionApi.start(scenario.id, undefined, envId, vars)
     message.success(`已发起执行, execution_id: ${res.execution_id}`)
   } catch (e: any) {
     message.error('执行失败: ' + (e.response?.data?.detail || e.message))
@@ -264,6 +279,11 @@ const onResizeStart = (e: MouseEvent, column: any) => {
             <div v-else style="font-size: 12px; color: #8c8c8c">{{ record.estimated_case_count ?? 0 }} 个用例</div>
           </template>
 
+          <template v-if="column.key === 'environment'">
+            <a-tag v-if="record.environment_name" color="green">{{ record.environment_name }}</a-tag>
+            <span v-else style="color: #8c8c8c">跟随顶部</span>
+          </template>
+
           <template v-if="column.key === 'action'">
             <a-space>
               <a-button type="primary" size="small" ghost @click="handleRun(record)">
@@ -292,6 +312,17 @@ const onResizeStart = (e: MouseEvent, column: any) => {
         </a-form-item>
         <a-form-item label="描述">
           <a-textarea v-model:value="editForm.description" :rows="3" placeholder="场景描述（可选）" />
+        </a-form-item>
+        <a-form-item label="执行环境">
+          <a-select v-model:value="editForm.environment_id" placeholder="不配置则跟随顶部选择的环境" allow-clear show-search
+            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())">
+            <a-select-option v-for="env in environments" :key="env.id" :value="env.id" :label="env.name">
+              <div style="display: flex; justify-content: space-between">
+                <span>{{ env.name }}</span>
+                <a-tag v-if="env.is_active" color="green" size="small">当前激活</a-tag>
+              </div>
+            </a-select-option>
+          </a-select>
         </a-form-item>
       </a-form>
     </a-modal>

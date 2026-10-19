@@ -15,6 +15,7 @@ from app.models.user import User
 from app.models.test_plan import TestPlan
 from app.models.plan_item import PlanItem
 from app.models.test_scenario import TestScenario
+from app.models.environment import Environment
 from app.schemas.test_plan import TestPlanCreate, TestPlanRead, TestPlanUpdate, PlanItemCreate, PlanItemRead
 
 router = APIRouter()
@@ -75,7 +76,21 @@ async def list_plans(
         query = query.where(TestPlan.status == status)
     query = query.order_by(TestPlan.updated_at.desc()).offset(skip).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    plans = result.scalars().all()
+    # 批量查询环境名,填充 environment_name(未配置执行环境的计划保持 None)
+    env_ids = [p.environment_id for p in plans if p.environment_id]
+    env_map = {}
+    if env_ids:
+        env_result = await db.execute(select(Environment).where(Environment.id.in_(env_ids)))
+        env_map = {e.id: e.name for e in env_result.scalars().all()}
+
+    reads = []
+    for p in plans:
+        read = TestPlanRead.model_validate(p)
+        if p.environment_id and p.environment_id in env_map:
+            read.environment_name = env_map[p.environment_id]
+        reads.append(read)
+    return reads
 
 
 @router.get("/{plan_id}", response_model=TestPlanRead)
@@ -90,7 +105,12 @@ async def get_plan(
     plan = result.scalar_one_or_none()
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
-    return plan
+    read = TestPlanRead.model_validate(plan)
+    if plan.environment_id:
+        env = await db.get(Environment, plan.environment_id)
+        if env:
+            read.environment_name = env.name
+    return read
 
 
 @router.post("", response_model=TestPlanRead, status_code=201)

@@ -143,6 +143,23 @@ async def get_active_env_variables(db: AsyncSession) -> Dict[str, Any]:
         return {}
 
 
+async def resolve_execution_environment_id(db: AsyncSession, environment_id, scenario_id=None, plan_id=None):
+    """解析最终执行环境:显式传入 > 场景/计划自配 > None(交由激活环境兜底)。
+
+    统一返回 str | None。"""
+    if environment_id:
+        return environment_id if isinstance(environment_id, str) else str(environment_id)
+    if scenario_id:
+        sc = await db.get(TestScenario, scenario_id)
+        if sc and sc.environment_id:
+            return str(sc.environment_id)
+    if plan_id:
+        pl = await db.get(TestPlan, plan_id)
+        if pl and pl.environment_id:
+            return str(pl.environment_id)
+    return None
+
+
 # ============== WebSocket 连接管理器 ==============
 
 class ConnectionManager:
@@ -1716,8 +1733,13 @@ async def execute_scenario(
     if not request.scenario_id and not request.plan_id:
         raise HTTPException(status_code=400, detail="必须提供 scenario_id 或 plan_id")
 
+    environment_id = await resolve_execution_environment_id(
+        db, request.environment_id,
+        scenario_id=request.scenario_id, plan_id=request.plan_id,
+    )
+
     variables = request.variables
-    if not variables:
+    if not variables and not environment_id:
         variables = await get_active_env_variables(db)
         if variables:
             print(f"DEBUG: Request variables empty, falling back to active env: {list(variables.keys())}")
@@ -1746,7 +1768,7 @@ async def execute_scenario(
         passed_steps=0,
         failed_steps=0,
         environment_snapshot=variables,
-        environment_id=request.environment_id,
+        environment_id=environment_id,
         platform=execution_platform,
     )
     
@@ -1760,7 +1782,7 @@ async def execute_scenario(
             scenario_id=request.scenario_id,
             execution_id=str(exc_id),
             variables=variables,
-            environment_id=request.environment_id
+            environment_id=environment_id
         )
     elif request.plan_id:
         background_tasks.add_task(
@@ -1768,7 +1790,7 @@ async def execute_scenario(
             plan_id=request.plan_id,
             execution_id=str(exc_id),
             variables=variables,
-            environment_id=request.environment_id
+            environment_id=environment_id
         )
     
     # 3. 立即返回
@@ -2939,12 +2961,14 @@ async def execute_plan(
     """
     执行测试计划
     """
+    environment_id = await resolve_execution_environment_id(db, request.environment_id if request else None, plan_id=plan_id)
+
     # 处理 variables
     variables = {}
     if request and request.variables:
         variables = request.variables
-    
-    if not variables:
+
+    if not variables and not environment_id:
         variables = await get_active_env_variables(db)
         if variables:
             print(f"DEBUG: Plan variables empty, falling back to active env: {list(variables.keys())}")
@@ -2960,7 +2984,7 @@ async def execute_plan(
         trigger_by=user.username if user else "system",
         trigger_source="manual",
         environment_snapshot=variables,
-        environment_id=request.environment_id if request else None,
+        environment_id=environment_id,
     )
     db.add(execution)
     await db.commit()
@@ -2971,7 +2995,7 @@ async def execute_plan(
         plan_id=plan_id,
         execution_id=str(exc_id),
         variables=variables,
-        environment_id=request.environment_id if request else None
+        environment_id=environment_id
     )
 
     return ExecuteResponse(
@@ -3014,10 +3038,11 @@ async def cicd_execute_plan(
     db: AsyncSession = Depends(get_async_session),
 ):
     """CI/CD 专属计划触发（X-API-Key 鉴权，不需要登录态）"""
+    environment_id = await resolve_execution_environment_id(db, request.environment_id if request else None, plan_id=plan_id)
     variables = {}
     if request and request.variables:
         variables = request.variables
-    if not variables:
+    if not variables and not environment_id:
         variables = await get_active_env_variables(db)
 
     exc_id = uuid.uuid4()
@@ -3030,7 +3055,7 @@ async def cicd_execute_plan(
         trigger_by="CI_System",
         trigger_source="ci",
         environment_snapshot=variables,
-        environment_id=uuid.UUID(request.environment_id) if request and request.environment_id else None,
+        environment_id=uuid.UUID(environment_id) if environment_id else None,
     )
     db.add(execution)
     await db.commit()
@@ -3040,7 +3065,7 @@ async def cicd_execute_plan(
         plan_id=plan_id,
         execution_id=str(exc_id),
         variables=variables,
-        environment_id=request.environment_id if request else None,
+        environment_id=environment_id,
     )
 
     return ExecuteResponse(

@@ -14,6 +14,7 @@ from app.api.deps import get_current_active_user
 from app.models.user import User
 from app.models.test_scenario import TestScenario
 from app.models.test_step import TestStep
+from app.models.environment import Environment
 from app.schemas.test_scenario import TestScenarioCreate, TestScenarioRead, TestScenarioUpdate
 from app.core.executor.runners import get_runner, ExecutionContext, StepStatus
 
@@ -73,7 +74,18 @@ async def list_scenarios(
     for scenario_id, asset_id in steps_result.all():
         asset_ids_by_scenario.setdefault(scenario_id, []).append(asset_id)
 
-    return [_attach_stats(s, asset_ids_by_scenario.get(s.id, [])) for s in scenarios]
+    # 批量查询环境名,填充 environment_name(未配置执行环境的场景保持 None)
+    env_ids = [s.environment_id for s in scenarios if s.environment_id]
+    env_map = {}
+    if env_ids:
+        env_result = await db.execute(select(Environment).where(Environment.id.in_(env_ids)))
+        env_map = {e.id: e.name for e in env_result.scalars().all()}
+
+    reads = [_attach_stats(s, asset_ids_by_scenario.get(s.id, [])) for s in scenarios]
+    for read, s in zip(reads, scenarios):
+        if s.environment_id and s.environment_id in env_map:
+            read.environment_name = env_map[s.environment_id]
+    return reads
 
 
 @router.get("/{scenario_id}", response_model=TestScenarioRead)
@@ -92,7 +104,12 @@ async def get_scenario(
     if not scenario:
         raise HTTPException(status_code=404, detail="测试场景不存在")
     asset_ids = [step.asset_id for step in scenario.steps]
-    return _attach_stats(scenario, asset_ids)
+    read = _attach_stats(scenario, asset_ids)
+    if scenario.environment_id:
+        env = await db.get(Environment, scenario.environment_id)
+        if env:
+            read.environment_name = env.name
+    return read
 
 
 @router.post("", response_model=TestScenarioRead, status_code=201)

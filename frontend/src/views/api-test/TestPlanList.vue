@@ -19,7 +19,7 @@ import {
   DeleteOutlined,
   PlayCircleOutlined,
 } from '@ant-design/icons-vue'
-import { planApi } from '@/api/apiTestApi'
+import { planApi, environmentApi } from '@/api/apiTestApi'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 
 const router = useRouter()
@@ -46,6 +46,15 @@ watch(selectedEnvId, (val) => {
   else localStorage.removeItem(ENV_CACHE_KEY)
 })
 
+// 计划自配执行环境可选列表
+const environments = ref<any[]>([])
+async function fetchEnvironments() {
+  try {
+    const data: any = await environmentApi.list()
+    environments.value = data || []
+  } catch { /* ignore */ }
+}
+
 interface Plan {
   id: string
   name: string
@@ -55,6 +64,8 @@ interface Plan {
   updated_at: string
   created_by?: { username: string }
   updated_by?: { username: string }
+  environment_id?: string
+  environment_name?: string
 }
 
 const loading = ref(false)
@@ -63,13 +74,14 @@ const plans = ref<Plan[]>([])
 const modalVisible = ref(false)
 const isCreating = ref(true)
 const editingId = ref<string | null>(null)
-const editForm = ref({ name: '', description: '', enable_self_healing: false })
+const editForm = ref({ name: '', description: '', enable_self_healing: false, environment_id: undefined as string | undefined })
 const saving = ref(false)
 
 const columns = ref([
   { title: '序号', key: 'seq_id', width: 60, fixed: 'left' },
   { title: '计划名称', dataIndex: 'name', key: 'name', width: 200, resizable: true },
   { title: '描述', dataIndex: 'description', key: 'description', width: 200, resizable: true, ellipsis: true },
+  { title: '执行环境', key: 'environment', width: 140, resizable: true },
   { title: '创建人', key: 'created_by', width: 100, resizable: true },
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170, resizable: true },
   { title: '更新人', key: 'updated_by', width: 100, resizable: true },
@@ -91,19 +103,19 @@ async function fetchPlans() {
   }
 }
 
-onMounted(fetchPlans)
+onMounted(() => { fetchPlans(); fetchEnvironments() })
 
 function handleCreate() {
   isCreating.value = true
   editingId.value = null
-  editForm.value = { name: '', description: '', enable_self_healing: false }
+  editForm.value = { name: '', description: '', enable_self_healing: false, environment_id: undefined }
   modalVisible.value = true
 }
 
 function handleEdit(plan: Plan) {
   isCreating.value = false
   editingId.value = plan.id
-  editForm.value = { name: plan.name, description: plan.description || '', enable_self_healing: (plan as any).enable_self_healing || false }
+  editForm.value = { name: plan.name, description: plan.description || '', enable_self_healing: (plan as any).enable_self_healing || false, environment_id: (plan as any).environment_id || undefined }
   modalVisible.value = true
 }
 
@@ -111,7 +123,7 @@ async function handleSave() {
   if (!editForm.value.name.trim()) { message.warning('请输入计划名称'); return }
   saving.value = true
   try {
-    const payload = { ...editForm.value, plan_type: 'api' }
+    const payload = { ...editForm.value, plan_type: 'api', environment_id: editForm.value.environment_id || null }
     if (isCreating.value) {
       await planApi.create(payload)
       message.success('计划创建成功')
@@ -130,7 +142,9 @@ async function handleSave() {
 
 async function handleExecute(plan: Plan) {
   try {
-    const res: any = await planApi.execute(plan.id, selectedEnvId.value, envVariables.value)
+    const envId = (plan as any).environment_id || selectedEnvId.value
+    const vars = (plan as any).environment_id ? {} : (envVariables.value || {})
+    const res: any = await planApi.execute(plan.id, envId, vars)
     message.success(`已发起执行, execution_id: ${res.execution_id}`)
   } catch (e: any) {
     message.error('执行失败: ' + (e.response?.data?.detail || e.message))
@@ -236,6 +250,11 @@ const onResizeStart = (e: MouseEvent, column: any) => {
             {{ record.updated_at ? dayjs(record.updated_at).format('YYYY-MM-DD HH:mm:ss') : '-' }}
           </template>
 
+          <template v-if="column.key === 'environment'">
+            <a-tag v-if="record.environment_name" color="green">{{ record.environment_name }}</a-tag>
+            <span v-else style="color: #8c8c8c">跟随顶部</span>
+          </template>
+
           <template v-if="column.key === 'action'">
             <a-space>
               <a-button type="primary" size="small" ghost @click="handleExecute(record)">
@@ -268,6 +287,17 @@ const onResizeStart = (e: MouseEvent, column: any) => {
         <a-form-item label="开启执行自愈">
           <a-switch v-model:checked="editForm.enable_self_healing" />
           <span style="margin-left: 10px; color: #8c8c8c">开启后，计划内场景执行失败时会级联触发该场景的自愈诊断（需该场景本身也开启了自愈）。</span>
+        </a-form-item>
+        <a-form-item label="执行环境">
+          <a-select v-model:value="editForm.environment_id" placeholder="不配置则跟随顶部选择的环境" allow-clear show-search
+            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())">
+            <a-select-option v-for="env in environments" :key="env.id" :value="env.id" :label="env.name">
+              <div style="display: flex; justify-content: space-between">
+                <span>{{ env.name }}</span>
+                <a-tag v-if="env.is_active" color="green" size="small">当前激活</a-tag>
+              </div>
+            </a-select-option>
+          </a-select>
         </a-form-item>
       </a-form>
     </a-modal>
