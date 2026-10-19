@@ -15,11 +15,13 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiModule, ApiService
+from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetCreate,
     ApiAssetDebugResultUpdate,
+    ApiAssetDebugResultListItem,
+    ApiAssetDebugResultDetail,
     ApiAssetResponse,
     ApiAssetUpdate,
     ApiModuleCreate,
@@ -411,10 +413,48 @@ async def update_asset_debug_result(
     asset.debug_status = data.status
     asset.debug_error = data.error
     asset.last_debug_at = datetime.now(timezone.utc)
+    # 有完整结果快照(单次调试)时,追加一条历史记录;批量调试只传 status/error,不写历史
+    if data.result is not None:
+        db.add(ApiAssetDebugResult(
+            asset_id=asset.id, status=data.status, error=data.error, result=data.result,
+        ))
     db.add(asset)
     await db.commit()
     await db.refresh(asset)
     return asset
+
+
+@router.get("/assets/{asset_id}/debug-results", response_model=list[ApiAssetDebugResultListItem])
+async def list_asset_debug_results(
+    asset_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """调试结果历史列表(时间倒序,只回摘要;完整快照走单条详情接口)"""
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    stmt = (
+        select(ApiAssetDebugResult)
+        .where(ApiAssetDebugResult.asset_id == asset_id)
+        .order_by(ApiAssetDebugResult.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
+
+
+@router.get("/assets/{asset_id}/debug-results/{result_id}", response_model=ApiAssetDebugResultDetail)
+async def get_asset_debug_result(
+    asset_id: uuid.UUID,
+    result_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """单条调试结果详情(含完整 result 快照)"""
+    item = await db.get(ApiAssetDebugResult, result_id)
+    if not item or item.asset_id != asset_id:
+        raise HTTPException(status_code=404, detail="Debug result not found")
+    return item
 
 
 @router.delete("/assets/{asset_id}")

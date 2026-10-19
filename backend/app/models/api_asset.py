@@ -150,3 +150,28 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     )
     debug_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
 
+
+class ApiAssetDebugResult(BaseModel):
+    """
+    接口资产调试结果历史
+
+    每次在编辑抽屉里执行调试后,前端通过 POST /api-assets/assets/{id}/debug-result
+    在回写摘要(debug_status/debug_error/last_debug_at)的同时,把完整结果快照
+    (HTTP 响应/断言/提取变量/脚本日志/MQTT 收发消息)追加一条到本表,供「历史结果」回看。
+    仅追加、不覆盖;删除资产时由外键 CASCADE 一并清掉。
+    """
+    __tablename__ = "api_asset_debug_results"
+
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_assets.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="所属接口资产ID",
+    )
+    status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, comment="调试状态: success/failed")
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
+    result: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=True, comment="完整调试结果快照(前端 debugResponse 8 字段)"
+    )
+

@@ -182,9 +182,13 @@ export const apiAssetApi = {
     createAsset: (data: any) => http.post('/api-assets/assets', data),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
-    /** 回写接口资产最近一次调试结果(debug_status / error),时间由后端填充 */
-    saveDebugResult: (id: string, data: { status: string; error?: string | null }) =>
+    /** 回写接口资产最近一次调试结果(debug_status / error + 完整结果快照 result),时间由后端填充 */
+    saveDebugResult: (id: string, data: { status: string; error?: string | null; result?: Record<string, any> | null }) =>
         http.post(`/api-assets/assets/${id}/debug-result`, data),
+    /** 调试结果历史列表(时间倒序,仅摘要,不含大 body) */
+    getDebugResults: (id: string) => http.get(`/api-assets/assets/${id}/debug-results`),
+    /** 单条调试结果详情(含完整 result 快照) */
+    getDebugResult: (id: string, resultId: string) => http.get(`/api-assets/assets/${id}/debug-results/${resultId}`),
 }
 
 // ============== 环境 (Environment) ==============

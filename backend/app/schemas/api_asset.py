@@ -123,6 +123,20 @@ class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
 class ApiAssetDebugResultUpdate(BaseModel):
     status: str = Field(..., description="调试状态: success/failed")
     error: Optional[str] = Field(None, description="调试失败原因")
+    result: Optional[dict[str, Any]] = Field(None, description="完整调试结果快照(前端 debugResponse 8 字段)")
+
+
+class ApiAssetDebugResultListItem(BaseModel):
+    id: uuid.UUID
+    status: Optional[str] = Field(None, description="调试状态: success/failed")
+    error: Optional[str] = Field(None, description="调试失败原因")
+    created_at: Optional[datetime] = Field(None, description="执行时间")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ApiAssetDebugResultDetail(ApiAssetDebugResultListItem):
+    result: Optional[dict[str, Any]] = Field(None, description="完整调试结果快照(前端 debugResponse 8 字段)")
 
 # ==============================================================================
 # 批量同步相关的 Schemas

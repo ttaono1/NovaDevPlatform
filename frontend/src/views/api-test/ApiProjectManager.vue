@@ -1108,6 +1108,12 @@ function handleSyncDebugConfigFromEditForm() {
   debugResponse.assertionResults = []
   debugResponse.extractedVariables = {}
   debugResponse.scriptLogs = []
+  // 结果视图重置:回到「本次调试」,清空历史视图状态(历史需用户主动点「历史结果」再加载)
+  resultViewMode.value = 'current'
+  debugHistoryList.value = []
+  selectedHistoryId.value = null
+  activeHistoryResult.value = null
+  activeHistoryMeta.value = null
 }
 
 // 调试面板响应数据展示框（支持动态右下角拖动大小与重置）
@@ -1181,6 +1187,70 @@ const debugResponse = reactive({
   scriptLogs: [] as string[],
 })
 
+// 调试结果历史(编辑抽屉结果区「历史结果」视图)
+const resultViewMode = ref<'current' | 'history'>('current')
+const debugHistoryList = ref<any[]>([])
+const debugHistoryLoading = ref(false)
+const selectedHistoryId = ref<string | null>(null)
+const activeHistoryResult = ref<any | null>(null)
+const activeHistoryMeta = ref<{ status: string; created_at: string } | null>(null)
+
+// 结果展示数据源:历史视图用选中历史结果,否则用本次 debugResponse
+const displayResponse = computed(() =>
+  resultViewMode.value === 'history' && activeHistoryResult.value ? activeHistoryResult.value : debugResponse
+)
+
+function formatHistoryTime(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  return isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN', { hour12: false })
+}
+
+async function loadDebugHistory() {
+  const assetId = debugAsset.value?.id
+  if (!assetId) { debugHistoryList.value = []; return }
+  debugHistoryLoading.value = true
+  try {
+    const res: any = await apiAssetApi.getDebugResults(assetId)
+    debugHistoryList.value = res?.data ?? res ?? []
+  } catch {
+    debugHistoryList.value = []
+  } finally {
+    debugHistoryLoading.value = false
+  }
+}
+
+async function selectHistoryResult(resultId: string) {
+  const assetId = debugAsset.value?.id
+  if (!assetId) return
+  selectedHistoryId.value = resultId
+  try {
+    const res: any = await apiAssetApi.getDebugResult(assetId, resultId)
+    const detail = res?.data ?? res
+    activeHistoryResult.value = detail?.result ?? null
+    activeHistoryMeta.value = detail ? { status: detail.status, created_at: detail.created_at } : null
+  } catch {
+    activeHistoryResult.value = null
+    activeHistoryMeta.value = null
+  }
+}
+
+async function onResultViewChange() {
+  if (resultViewMode.value === 'history') {
+    selectedHistoryId.value = null
+    activeHistoryResult.value = null
+    activeHistoryMeta.value = null
+    await loadDebugHistory()
+    if (debugHistoryList.value.length) {
+      await selectHistoryResult(debugHistoryList.value[0].id)
+    }
+  } else {
+    selectedHistoryId.value = null
+    activeHistoryResult.value = null
+    activeHistoryMeta.value = null
+  }
+}
+
 function handleDebugAsset(record: any) {
   debugAsset.value = record
   debugStepName.value = record.__debugStepName || ''
@@ -1243,6 +1313,11 @@ function handleDebugAsset(record: any) {
 
 async function handleSendDebug() {
   if (!(await ensureFreshToken())) return
+  // 点「发送」自动切回「本次调试」视图(历史结果非本次,避免误读)
+  resultViewMode.value = 'current'
+  selectedHistoryId.value = null
+  activeHistoryResult.value = null
+  activeHistoryMeta.value = null
   debugSending.value = true
   try {
     const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
@@ -1476,7 +1551,11 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
 
     const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
     if (debugAsset.value?.id) {
-      const debugResult: { status: 'success' | 'failed'; error: string | null } = { status: (success && allAssertionsPassed) ? 'success' : 'failed', error: data.error || null }
+      const debugResult: { status: 'success' | 'failed'; error: string | null; result?: Record<string, any> } = {
+        status: (success && allAssertionsPassed) ? 'success' : 'failed',
+        error: data.error || null,
+        result: { ...debugResponse },
+      }
       assetDebugStatus.value[debugAsset.value.id] = { status: debugResult.status, error: data.error }
       apiAssetApi.saveDebugResult(debugAsset.value.id, debugResult).catch(() => {})
     }
@@ -2581,75 +2660,111 @@ async function handleConfirmBatchTag() {
         </div>
 
         <!-- 响应结果区（支持右下角拖拽拉伸与默认大视窗） -->
-        <div v-if="debugResponse.status" class="resizable-response-wrapper">
-          <div class="response-meta-bar">
-            <div class="meta-left">
-              <a-tag :color="debugResponse.status < 300 ? 'success' : debugResponse.status < 400 ? 'warning' : 'error'">
-                {{ debugResponse.status }} {{ debugResponse.statusText }}
-              </a-tag>
-              <span style="font-size: 12px; color: #8c8c8c">{{ debugResponse.time }}ms</span>
-            </div>
-            <div class="meta-actions">
-              <span style="color: #8c8c8c; font-size: 11px">右下角可拖拽大小 ↘</span>
-              <a-button type="link" size="small" style="padding: 0 4px; font-size: 11px; height: auto" @click="handleResetInlineResponseSize">重置</a-button>
-            </div>
+        <div style="margin-top: 4px">
+          <!-- 结果视图切换 -->
+          <a-radio-group v-model:value="resultViewMode" @change="onResultViewChange" size="small" button-style="solid" style="margin-bottom: 8px">
+            <a-radio-button value="current">本次调试</a-radio-button>
+            <a-radio-button value="history">历史结果</a-radio-button>
+          </a-radio-group>
+
+          <!-- 历史结果醒目标记 -->
+          <a-alert v-if="resultViewMode === 'history'" type="warning" show-icon banner style="margin-bottom: 8px">
+            <template #message>
+              <span v-if="activeHistoryMeta">⚠ 正在查看历史结果 · {{ formatHistoryTime(activeHistoryMeta.created_at) }} —— 非本次调试,参数可能与当前表单不一致</span>
+              <span v-else>⚠ 正在查看历史结果(非本次调试)</span>
+            </template>
+          </a-alert>
+
+          <!-- 历史结果列表(时间倒序) -->
+          <div v-if="resultViewMode === 'history'" style="margin-bottom: 8px">
+            <a-spin :spinning="debugHistoryLoading" size="small">
+              <div v-if="debugHistoryList.length" style="max-height: 140px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px">
+                <div
+                  v-for="(item, i) in debugHistoryList"
+                  :key="item.id"
+                  :style="{ padding: '6px 10px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, borderBottom: i < debugHistoryList.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none', background: item.id === selectedHistoryId ? 'rgba(24,144,255,0.12)' : 'transparent' }"
+                  @click="selectHistoryResult(item.id)"
+                >
+                  <a-tag :color="item.status === 'success' ? 'success' : 'error'" style="font-size: 11px">{{ item.status === 'success' ? '成功' : '失败' }}</a-tag>
+                  <span style="font-size: 12px; font-family: monospace">{{ formatHistoryTime(item.created_at) }}</span>
+                  <span v-if="i === 0" style="font-size: 11px; color: #faad14">(上一次)</span>
+                </div>
+              </div>
+              <a-empty v-else-if="!debugHistoryLoading" description="暂无历史调试结果" style="margin: 12px 0" />
+            </a-spin>
           </div>
 
-          <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
-            <a-tabs size="small" type="card">
-              <a-tab-pane key="body" tab="Body">
-                <pre class="response-content-scroll pre-code">{{ debugResponse.body }}</pre>
-              </a-tab-pane>
-              <a-tab-pane key="resp-headers" tab="Headers">
-                <div class="response-content-scroll">
-                  <div v-for="h in debugResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                    <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
-                    <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
-                  </div>
-                </div>
-              </a-tab-pane>
-              <a-tab-pane key="assertion-result" :tab="'断言 (' + debugResponse.assertionResults.length + ')'">
-                <div v-if="debugResponse.assertionResults.length" class="response-content-scroll">
-                  <div v-for="(ar, i) in debugResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
-                    <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
-                    <div style="font-size: 12px; font-family: monospace">
-                      <span style="color: #1890ff">{{ ar.field }}</span>
-                      <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
-                      <span style="color: #faad14">{{ ar.expected }}</span>
-                      <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+          <!-- 结果主体(当前结果 / 选中的历史结果,共用同一 5-tab 结构) -->
+          <div v-if="(resultViewMode === 'current' && debugResponse.status) || (resultViewMode === 'history' && activeHistoryResult)" class="resizable-response-wrapper">
+            <div class="response-meta-bar">
+              <div class="meta-left">
+                <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
+                  {{ displayResponse.status }} {{ displayResponse.statusText }}
+                </a-tag>
+                <span style="font-size: 12px; color: #8c8c8c">{{ displayResponse.time }}ms</span>
+              </div>
+              <div class="meta-actions">
+                <span style="color: #8c8c8c; font-size: 11px">右下角可拖拽大小 ↘</span>
+                <a-button type="link" size="small" style="padding: 0 4px; font-size: 11px; height: auto" @click="handleResetInlineResponseSize">重置</a-button>
+              </div>
+            </div>
+
+            <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
+              <a-tabs size="small" type="card">
+                <a-tab-pane key="body" tab="Body">
+                  <pre class="response-content-scroll pre-code">{{ displayResponse.body }}</pre>
+                </a-tab-pane>
+                <a-tab-pane key="resp-headers" tab="Headers">
+                  <div class="response-content-scroll">
+                    <div v-for="h in displayResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                      <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
+                      <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
                     </div>
                   </div>
-                </div>
-                <a-empty v-else description="无断言结果" style="margin: 40px 0" />
-              </a-tab-pane>
-              <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
-                <div v-if="Object.keys(debugResponse.extractedVariables).length" class="response-content-scroll">
-                  <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                    <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
-                    <span style="margin: 0 8px; color: #8c8c8c">=</span>
-                    <span style="color: #d9d9d9">{{ val }}</span>
+                </a-tab-pane>
+                <a-tab-pane key="assertion-result" :tab="'断言 (' + displayResponse.assertionResults.length + ')'">
+                  <div v-if="displayResponse.assertionResults.length" class="response-content-scroll">
+                    <div v-for="(ar, i) in displayResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
+                      <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
+                      <div style="font-size: 12px; font-family: monospace">
+                        <span style="color: #1890ff">{{ ar.field }}</span>
+                        <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                        <span style="color: #faad14">{{ ar.expected }}</span>
+                        <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+                      </div>
+                    </div>
                   </div>
-                </div>
-                <a-empty v-else description="无提取变量" style="margin: 40px 0" />
-              </a-tab-pane>
-              <a-tab-pane key="inline-console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
-                <div class="response-content-scroll" style="padding: 0">
-                  <LogViewer v-if="debugResponse.scriptLogs.length" :logs="debugResponse.scriptLogs" height="100%" title="控制台" />
-                  <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
-                </div>
-              </a-tab-pane>
-            </a-tabs>
-            <!-- 右下角拖动手柄提示图标 -->
-            <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
-              <svg viewBox="0 0 10 10" width="10" height="10">
-                <line x1="9" y1="1" x2="1" y2="9" />
-                <line x1="9" y1="5" x2="5" y2="9" />
-                <line x1="9" y1="8" x2="8" y2="9" />
-              </svg>
+                  <a-empty v-else description="无断言结果" style="margin: 40px 0" />
+                </a-tab-pane>
+                <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(displayResponse.extractedVariables).length + ')'">
+                  <div v-if="Object.keys(displayResponse.extractedVariables).length" class="response-content-scroll">
+                    <div v-for="(val, key) in displayResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                      <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                      <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                      <span style="color: #d9d9d9">{{ val }}</span>
+                    </div>
+                  </div>
+                  <a-empty v-else description="无提取变量" style="margin: 40px 0" />
+                </a-tab-pane>
+                <a-tab-pane key="inline-console" :tab="'Console (' + displayResponse.scriptLogs.length + ')'">
+                  <div class="response-content-scroll" style="padding: 0">
+                    <LogViewer v-if="displayResponse.scriptLogs.length" :logs="displayResponse.scriptLogs" height="100%" title="控制台" />
+                    <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
+                  </div>
+                </a-tab-pane>
+              </a-tabs>
+              <!-- 右下角拖动手柄提示图标 -->
+              <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
+                <svg viewBox="0 0 10 10" width="10" height="10">
+                  <line x1="9" y1="1" x2="1" y2="9" />
+                  <line x1="9" y1="5" x2="5" y2="9" />
+                  <line x1="9" y1="8" x2="8" y2="9" />
+                </svg>
+              </div>
             </div>
           </div>
+          <a-empty v-else description="点击发送查看响应" style="margin-top: 40px" />
         </div>
-        <a-empty v-else description="点击发送查看响应" style="margin-top: 40px" />
       </div><!-- end 右侧调试面板 -->
       </div><!-- end flex container -->
 
