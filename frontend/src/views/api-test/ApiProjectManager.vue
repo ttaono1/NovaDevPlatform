@@ -848,7 +848,7 @@ function handleEditAsset(asset: any) {
   }
   editDrawerVisible.value = true
   // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
-  handleSyncDebugConfigFromEditForm(asset)
+  handleSyncDebugConfigFromEditForm()
 }
 
 
@@ -1052,54 +1052,53 @@ async function handleDoSync() {
 }
 
 // ============ 资产调试 ============
-// 从编辑表单同步配置到 debugConfig（供编辑抽屉内联调试面板使用）
-function handleSyncDebugConfigFromEditForm(record?: any) {
-  const asset = record || editingAsset.value
-  if (!asset) return
-  debugAsset.value = asset
+// 从「当前编辑表单」assetForm 同步到 debugConfig（供编辑抽屉右侧内联调试面板使用）。
+// 修复:之前读的是已保存的 asset.config,导致表单里改过但未保存的字段不会反映到右侧
+// 调试面板,必须「先保存」才能用新数据调试;现在直接读 assetForm,点「发送调试」前先同步
+// 一次即可用当前页面数据调试,无需先保存。
+function handleSyncDebugConfigFromEditForm() {
+  const f = assetForm.value
+  if (!f) return
+  // debugAsset 供 handleSendDebug 判断 isMqtt / 回写调试结果;新建态无 id,回写自然跳过
+  debugAsset.value = { ...(editingAsset.value || {}), protocol_type: f.protocol_type }
   debugStepName.value = ''
-  const cfg = asset.config || {}
-  const isMqtt = asset.protocol_type === 'mqtt'
+  const isMqtt = f.protocol_type === 'mqtt'
   if (isMqtt) {
-    debugConfig.mqtt_broker = cfg.broker || ''
-    debugConfig.mqtt_client_id = cfg.client_id || ''
-    debugConfig.mqtt_username = cfg.username || ''
-    debugConfig.mqtt_password = cfg.password || ''
-    debugConfig.mqtt_tls_insecure = cfg.tls_insecure || false
-    debugConfig.mqtt_ca_cert_id = cfg.ca_cert_id || undefined
-    debugConfig.mqtt_client_cert_id = cfg.client_cert_id || undefined
-    debugConfig.mqtt_client_key_id = cfg.client_key_id || undefined
-    debugConfig.mqtt_pub_topic = cfg.pub_topic || ''
-    debugConfig.mqtt_pub_payload = cfg.pub_payload || ''
-    debugConfig.mqtt_pub_qos = cfg.pub_qos ?? 1
-    debugConfig.mqtt_pub_retain = cfg.pub_retain || false
-    debugConfig.mqtt_sub_topic = cfg.sub_topic || ''
-    debugConfig.mqtt_sub_qos = cfg.sub_qos ?? 1
-    debugConfig.mqtt_timeout_seconds = cfg.timeout_seconds ?? 10
-    debugConfig.mqtt_step_type = cfg.step_type || (cfg.pub_topic && cfg.sub_topic ? 'mqtt_pub_sub' : (cfg.sub_topic ? 'mqtt_subscribe' : 'mqtt_publish'))
+    debugConfig.mqtt_broker = f.mqtt_broker
+    debugConfig.mqtt_client_id = f.mqtt_client_id
+    debugConfig.mqtt_username = f.mqtt_username
+    debugConfig.mqtt_password = f.mqtt_password
+    debugConfig.mqtt_tls_insecure = f.mqtt_tls_insecure
+    debugConfig.mqtt_ca_cert_id = f.mqtt_ca_cert_id
+    debugConfig.mqtt_client_cert_id = f.mqtt_client_cert_id
+    debugConfig.mqtt_client_key_id = f.mqtt_client_key_id
+    debugConfig.mqtt_pub_topic = f.mqtt_pub_topic
+    debugConfig.mqtt_pub_payload = f.mqtt_pub_payload
+    debugConfig.mqtt_pub_qos = f.mqtt_pub_qos
+    debugConfig.mqtt_pub_retain = f.mqtt_pub_retain
+    debugConfig.mqtt_sub_topic = f.mqtt_sub_topic
+    debugConfig.mqtt_sub_qos = f.mqtt_sub_qos
+    debugConfig.mqtt_timeout_seconds = 10
+    debugConfig.mqtt_step_type = (f.mqtt_pub_topic && f.mqtt_sub_topic) ? 'mqtt_pub_sub' : (f.mqtt_sub_topic ? 'mqtt_subscribe' : 'mqtt_publish')
   } else {
-    debugConfig.method = cfg.method || 'GET'
-    debugConfig.url = cfg.url || ''
-    const p = cfg.params || {}
-    debugConfig.params = Object.entries(p).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    debugConfig.method = f.method
+    debugConfig.url = f.url
+    debugConfig.params = f.params.map(p => ({ key: p.key, value: p.value, enabled: true }))
     if (debugConfig.params.length === 0) debugConfig.params.push({ key: '', value: '', enabled: true })
-    const h = cfg.headers || {}
-    debugConfig.headers = Object.entries(h).map(([k, v]) => ({ key: k, value: String(v), enabled: true }))
+    debugConfig.headers = f.headers.map(h => ({ key: h.key, value: h.value, enabled: true }))
     if (debugConfig.headers.length === 0) debugConfig.headers.push({ key: '', value: '', enabled: true })
-    debugConfig.body = typeof cfg.body === 'string' ? cfg.body : JSON.stringify(cfg.body || {}, null, 2)
-    debugConfig.body_type = cfg.body_type || 'json'
-    debugConfig.body_form = (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
-      ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
-      : []
-    debugConfig.body_files = Array.isArray(cfg.body_files) && cfg.body_files.length
-      ? cfg.body_files.map((f: any) => ({ key: f.field_name, fileId: f.file_id, filename: '已选择文件' }))
+    debugConfig.body = f.body
+    debugConfig.body_type = f.body_type
+    debugConfig.body_form = f.body_form.map(v => ({ key: v.key, value: v.value }))
+    debugConfig.body_files = Array.isArray(f.body_files) && f.body_files.length
+      ? f.body_files.map((file: any) => ({ key: file.key, fileId: file.fileId, filename: file.filename }))
       : [{ key: 'file' }]
-    debugConfig.verify_ssl = cfg.verify_ssl !== false
+    debugConfig.verify_ssl = f.verify_ssl
   }
-  debugConfig.pre_script = cfg.pre_script || ''
-  debugConfig.post_script = cfg.post_script || ''
-  debugConfig.assertions = Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : []
-  debugConfig.extractors = Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : []
+  debugConfig.pre_script = f.pre_script || ''
+  debugConfig.post_script = f.post_script || ''
+  debugConfig.assertions = (f.assertions || []).map((a: any) => ({ ...a }))
+  debugConfig.extractors = (f.extractors || []).map((e: any) => ({ ...e, enabled: true }))
   // Reset response
   debugResponse.status = 0
   debugResponse.statusText = ''
@@ -1495,6 +1494,13 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
   } finally {
     debugSending.value = false
   }
+}
+
+// 编辑抽屉右侧「发送调试」:先同步当前表单到 debugConfig 再发送,这样左侧表单里
+// 改过但未保存的字段也能直接参与本次调试,无需先保存。
+async function handleEditDrawerSendDebug() {
+  handleSyncDebugConfigFromEditForm()
+  await handleSendDebug()
 }
 
 const debugSaving = ref(false)
@@ -2541,7 +2547,7 @@ async function handleConfirmBatchTag() {
         <div style="font-size: 13px; font-weight: 600; color: rgba(255,255,255,0.85); margin-bottom: 10px; display: flex; align-items: center; gap: 8px">
           <BugOutlined />
           调试面板
-          <span style="font-size: 11px; color: #8c8c8c; font-weight: normal">（保存后右侧可直接发送调试）</span>
+          <span style="font-size: 11px; color: #8c8c8c; font-weight: normal">（右侧直接使用当前表单数据发送，无需先保存）</span>
         </div>
 
         <!-- HTTP 请求行 -->
@@ -2568,7 +2574,7 @@ async function handleConfirmBatchTag() {
 
         <!-- 发送按钮行 -->
         <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap">
-          <a-button type="primary" size="small" :loading="debugSending" @click="handleSendDebug">
+          <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug">
             <SendOutlined /> {{ editingAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
           </a-button>
           <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="font-size: 12px; white-space: nowrap">执行前重新生成Token</a-checkbox>
