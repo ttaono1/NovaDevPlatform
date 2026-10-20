@@ -38,7 +38,10 @@ async def _sync_shadow_project(db: AsyncSession, item) -> None:
 @router.get("", response_model=list[ProjectRead])
 async def list_projects(
     skip: int = 0,
-    limit: int = 20,
+    # 项目选择器需要全量项目;前端多处用 {page,size} 调用,但本端点只认 skip/limit,
+    # page/size 会被 FastAPI 静默忽略,若默认 limit 太小会静默截断列表,导致「所属项目」
+    # 下拉/左侧导航对不上数据库里的项目。放大默认值以覆盖全部项目。
+    limit: int = 1000,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_session),
 ) -> list[ProjectRead]:
