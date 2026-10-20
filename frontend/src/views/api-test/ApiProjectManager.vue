@@ -89,8 +89,10 @@ function buildBodyPayload(
   bodyForm: { key: string; value: string }[],
   bodyFiles?: { key: string; fileId?: string }[]
 ): { body: any; body_files?: { field_name: string; file_id: string }[] } {
+  // json body 存原始字符串,与单条调试(handleSendDebug 直接发 debugConfig.body)保持一致,
+  // 避免前置脚本对 request.body 做字符串操作(如 .strip())时撞上 dict
   if (bodyType === 'json' && rawBody) {
-    try { return { body: JSON.parse(rawBody) } } catch { return { body: rawBody } }
+    return { body: rawBody }
   }
   if (bodyType === 'form') {
     const b: Record<string, any> = {}
