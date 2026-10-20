@@ -905,6 +905,7 @@ const assetForm = ref({
   name: '',
   case_name: '',
   case_description: '',
+  case_type: '',
   project_id: null as string | null,
   module_id: null as string | null,
   service_id: null as string | null,
@@ -949,6 +950,7 @@ function handleEditAsset(asset: any) {
   assetForm.value = {
     name: asset.name || '',
     case_name: asset.case_name || '',
+    case_type: asset.case_type || '',
     case_description: asset.description || '',
     project_id: asset.project_id || null,
     module_id: asset.module_id || null,
@@ -1044,6 +1046,7 @@ async function handleSaveAsset() {
   const payload = {
     name: f.name.trim(),
     case_name: f.case_name.trim() || null,
+    case_type: f.case_type || null,
     description: f.case_description.trim() || null,
     project_id: f.project_id,
     module_id: f.module_id,
@@ -1085,6 +1088,7 @@ function handleCreateAsset() {
     name: '',
     case_name: '',
     case_description: '',
+    case_type: '',
     project_id: defaultProjectId,
     module_id: null,
     service_id: null,
@@ -2551,11 +2555,32 @@ async function handleConfirmBatchTag() {
               />
             </a-form-item>
           </a-col>
+          <a-col :span="8">
+            <a-form-item>
+              <template #label>
+                用例类型
+                <a-tooltip title="正向/反向/边界/异常,用于分类与筛选">
+                  <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
+                </a-tooltip>
+              </template>
+              <a-select v-model:value="assetForm.case_type" allow-clear placeholder="选择用例类型">
+                <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
+                  <a-tag :color="caseTypeColor[key]">{{ label }}</a-tag>
+                </a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
         </a-row>
 
         <a-row :gutter="16">
           <a-col :span="8">
-            <a-form-item label="用例名称" help="区分同一个接口下的多条用例(正向/反向/边界/异常等),不影响接口名称本身">
+            <a-form-item>
+              <template #label>
+                用例名称
+                <a-tooltip title="区分同一个接口下的多条用例(正向/反向/边界/异常等),不影响接口名称本身">
+                  <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
+                </a-tooltip>
+              </template>
               <a-input v-model:value="assetForm.case_name" placeholder="如：反向-nickname参数类型错误" />
             </a-form-item>
           </a-col>
