@@ -3347,6 +3347,17 @@ async function handleConfirmBatchTag() {
     display: flex;
     flex-direction: column;
 
+    // a-layout-sider 的内部容器 .ant-layout-sider-children 才是 tabs/menu/footer 三者的直接父级。
+    // 之前把 flex 列布局写在 .project-sider 上只作用到这一个子容器上,菜单的 flex:1 拿不到
+    // 剩余高度,于是菜单随内容无限长高、永远不触发 overflow 滚动条。把列布局下沉到内部容器,
+    // 让「tabs 定高 + menu 占满剩余可滚动 + footer 定高」这条链真正成立。
+    :deep(.ant-layout-sider-children) {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
     .sider-tabs {
       display: flex;
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -3386,6 +3397,7 @@ async function handleConfirmBatchTag() {
 
     .project-menu {
       flex: 1;
+      min-height: 0; // flex 子项默认 min-height:auto 会拒绝收缩,必须放开才能溢出滚动
       overflow-y: auto;
       background: transparent;
       border: none;
