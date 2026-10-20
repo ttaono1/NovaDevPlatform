@@ -562,7 +562,7 @@ async function handleConfirmAssetImport() {
           // 1. 发布并等待回复 (Pub & Sub) 双向单一步骤
           const pubSubStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_pub_sub',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -608,7 +608,7 @@ async function handleConfirmAssetImport() {
           // 2. 仅发布步骤
           const pubStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_publish',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -651,7 +651,7 @@ async function handleConfirmAssetImport() {
           // 3. 仅等待/订阅消息步骤
           const waitStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_wait',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -694,7 +694,7 @@ async function handleConfirmAssetImport() {
         const cfg = asset.config || {}
         const stepPayload: any = {
           scenario_id: scenarioId.value,
-          name: asset.name,
+          name: asset.case_name || asset.name,
           step_type: 'http',
           asset_id: asset.id,
           order_index: currentStepCount,
