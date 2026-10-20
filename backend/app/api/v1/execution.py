@@ -934,9 +934,23 @@ async def debug_execute(request_data: DebuggerRequest):
                         context.set(k, v, scope="extracted")
             except Exception as e:
                 import traceback
+                import sys
                 script_logs.append(f"[ERROR] {traceback.format_exc()}")
-                # 后置脚本错误不影响请求结果，但记录错误
-                step_result.error_message = (step_result.error_message or "") + f"\n后置脚本执行错误: {str(e)}"
+                # 提取脚本内出错行号，与场景执行路径(engine.py)保持一致
+                exc_type, exc_value, exc_tb = sys.exc_info()
+                line_num = "unknown"
+                for entry in traceback.extract_tb(exc_tb):
+                    if entry.filename == "<string>":
+                        line_num = entry.lineno
+                        break
+                # 后置脚本失败要显式标记为失败并给出带行号的错误，
+                # 避免前端仍显示"成功"、误以为后置脚本没有执行
+                script_err = f"[脚本错误]\n后置脚本执行失败: (Line {line_num}) {str(e)}"
+                if step_result.error_message:
+                    step_result.error_message = f"{script_err}\n\n{step_result.error_message}"
+                else:
+                    step_result.error_message = script_err
+                step_result.status = StepStatus.FAILED
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
         # 判断整体状态：请求通过 + 断言全通过 才算 success
