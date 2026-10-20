@@ -268,6 +268,48 @@ async function saveInlineTags(record: any) {
   }
 }
 
+// === 行内编辑:所属项目 / 所属模块 / 所属服务(仿上面 tags 的行内编辑) ===
+const editingInlineCell = ref<{ rowId: string; field: 'project' | 'module' | 'service' } | null>(null)
+const editingInlineDraft = ref<string | null>(null)
+
+// 行内下拉候选项(扁平化:名字->label / id->value);projectOptions 也被抽屉里的项目下拉复用
+const projectOptions = computed(() => projects.value.map(p => ({ value: p.id, label: p.name })))
+const moduleInlineOptions = computed(() => allModules.value.map(m => ({ value: m.id, label: m.name })))
+const serviceInlineOptions = computed(() => allServices.value.map(s => ({ value: s.id, label: s.name })))
+
+function startInlineEdit(record: any, field: 'project' | 'module' | 'service') {
+  if (!userStore.hasPermission('api:asset:edit')) return
+  editingInlineCell.value = { rowId: record.id, field }
+  editingInlineDraft.value =
+    field === 'project' ? (record.project_id ?? null)
+      : field === 'module' ? (record.module_id ?? null)
+        : (record.service_id ?? null)
+}
+
+async function saveInlineEdit(record: any, field: 'project' | 'module' | 'service') {
+  if (editingInlineCell.value?.rowId !== record.id || editingInlineCell.value?.field !== field) return
+  const value = editingInlineDraft.value ?? null
+  editingInlineCell.value = null
+  const before = field === 'project' ? (record.project_id ?? null)
+    : field === 'module' ? (record.module_id ?? null)
+      : (record.service_id ?? null)
+  if (value === before) return
+  const payload: any = {}
+  if (field === 'project') payload.project_id = value
+  else if (field === 'module') payload.module_id = value
+  else payload.service_id = value
+  try {
+    const updated: any = await apiAssetApi.updateAsset(record.id, payload)
+    if (field === 'project') record.project_id = updated.project_id ?? null
+    else if (field === 'module') record.module_id = updated.module_id ?? null
+    else record.service_id = updated.service_id ?? null
+    message.success('已更新')
+    loadAssets() // 归属变化会影响侧边栏计数与当前筛选,刷新列表+计数
+  } catch (e: any) {
+    message.error('保存失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
 const assets = ref<any[]>([])
 const loadingAssets = ref(false)
 const userStore = useUserStore()
@@ -301,6 +343,7 @@ const assetColumns = ref([
   { title: '调试状态', key: 'debug_status', width: 100, resizable: true },
   { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
   { title: '请求', key: 'request', width: 300, resizable: true },
+  { title: '所属项目', dataIndex: 'project_id', key: 'project', width: 140, resizable: true },
   { title: '模块', dataIndex: 'module_id', key: 'module', width: 140, resizable: true },
   { title: '所属服务', dataIndex: 'service_id', key: 'service', width: 140, resizable: true },
   { title: '标签', dataIndex: 'tags', key: 'tags', width: 160, resizable: true },
@@ -316,7 +359,7 @@ const ASSET_COL_VISIBLE_KEY = 'asset_list_visible_columns_v1'
 const ASSET_COL_ORDER_KEY = 'asset_list_column_order_v1'
 // 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
 const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'case_type', 'debug_status', 'protocol',
-  'request', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
+  'request', 'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
 
 function loadAssetColumnOrder(): string[] {
   const baseline = [...ASSET_BUSINESS_KEYS]
@@ -343,7 +386,12 @@ function loadAssetVisibleColumns(): string[] {
     if (stored) {
       const saved = JSON.parse(stored) as string[]
       if (Array.isArray(saved) && saved.length > 0) {
-        return saved.filter(k => ASSET_BUSINESS_KEYS.includes(k))
+        // 旧缓存里没有新增的业务列(如「所属项目」),补到末尾并默认可见,
+        // 否则老用户升级后新列会被静默隐藏、跟 loadAssetColumnOrder 的 merge 行为不一致
+        const known = new Set(ASSET_BUSINESS_KEYS)
+        const merged = saved.filter(k => known.has(k))
+        ASSET_BUSINESS_KEYS.forEach(k => { if (!merged.includes(k)) merged.push(k) })
+        return merged
       }
     }
   } catch (e) {
@@ -2245,11 +2293,60 @@ async function handleConfirmBatchTag() {
                 </div>
                 <div v-else>-</div>
               </template>
+              <template v-if="column.key === 'project'">
+                <a-select
+                  v-if="editingInlineCell?.rowId === record.id && editingInlineCell?.field === 'project'"
+                  v-model:value="editingInlineDraft"
+                  :options="projectOptions"
+                  show-search
+                  option-filter-prop="label"
+                  allow-clear
+                  autofocus
+                  style="width: 100%"
+                  placeholder="全局"
+                  @blur="saveInlineEdit(record, 'project')"
+                  @keydown.enter="saveInlineEdit(record, 'project')"
+                />
+                <div v-else style="cursor: pointer; min-height: 22px" @click="startInlineEdit(record, 'project')">
+                  <span v-if="record.project_id">{{ getProjectName(record.project_id) }}</span>
+                  <span v-else style="color: #8c8c8c">全局</span>
+                </div>
+              </template>
               <template v-if="column.key === 'module'">
-                {{ getModuleNameByAsset(record) }}
+                <a-select
+                  v-if="editingInlineCell?.rowId === record.id && editingInlineCell?.field === 'module'"
+                  v-model:value="editingInlineDraft"
+                  :options="moduleInlineOptions"
+                  show-search
+                  option-filter-prop="label"
+                  allow-clear
+                  autofocus
+                  style="width: 100%"
+                  placeholder="未归类"
+                  @blur="saveInlineEdit(record, 'module')"
+                  @keydown.enter="saveInlineEdit(record, 'module')"
+                />
+                <div v-else style="cursor: pointer; min-height: 22px" @click="startInlineEdit(record, 'module')">
+                  {{ getModuleNameByAsset(record) }}
+                </div>
               </template>
               <template v-if="column.key === 'service'">
-                {{ getServiceNameByAsset(record) }}
+                <a-select
+                  v-if="editingInlineCell?.rowId === record.id && editingInlineCell?.field === 'service'"
+                  v-model:value="editingInlineDraft"
+                  :options="serviceInlineOptions"
+                  show-search
+                  option-filter-prop="label"
+                  allow-clear
+                  autofocus
+                  style="width: 100%"
+                  placeholder="未归类"
+                  @blur="saveInlineEdit(record, 'service')"
+                  @keydown.enter="saveInlineEdit(record, 'service')"
+                />
+                <div v-else style="cursor: pointer; min-height: 22px" @click="startInlineEdit(record, 'service')">
+                  {{ getServiceNameByAsset(record) }}
+                </div>
               </template>
               <template v-if="column.key === 'tags'">
                 <a-select
@@ -2416,9 +2513,14 @@ async function handleConfirmBatchTag() {
           </a-col>
           <a-col :span="8">
             <a-form-item label="所属项目">
-              <a-select v-model:value="assetForm.project_id" placeholder="不选则为全局接口" allow-clear>
-                <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
-              </a-select>
+              <a-select
+                v-model:value="assetForm.project_id"
+                :options="projectOptions"
+                show-search
+                option-filter-prop="label"
+                placeholder="不选则为全局接口"
+                allow-clear
+              />
             </a-form-item>
           </a-col>
           <a-col :span="8">
@@ -2429,6 +2531,8 @@ async function handleConfirmBatchTag() {
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属模块"
                 allow-clear
+                show-search
+                tree-node-filter-prop="name"
                 tree-default-expand-all
               />
             </a-form-item>
@@ -2441,6 +2545,8 @@ async function handleConfirmBatchTag() {
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属服务"
                 allow-clear
+                show-search
+                tree-node-filter-prop="name"
                 tree-default-expand-all
               />
             </a-form-item>
