@@ -1122,11 +1122,8 @@ async function detectAssetUsage(assetId: string) {
   try {
     const usages: any = await apiAssetApi.getAssetUsage(assetId)
     if (usages && usages.length > 0) {
-      assetUsages.value = usages
-      selectedSyncStepIds.value = usages.map((u: any) => u.step_id)
-      // 重置选项
-      Object.keys(syncOptions).forEach(k => (syncOptions as any)[k] = true)
-      syncModalVisible.value = true
+      // 保存后不弹模态框,改为轻量提示;如需同步由用户点击行内「同步」按钮主动触发
+      message.info(`该资产已被 ${usages.length} 个场景步骤引用,如需同步请点击行内「同步」按钮`)
     }
   } catch (e) {
     console.error('Failed to detect asset usage', e)
