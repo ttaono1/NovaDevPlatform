@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -418,6 +418,20 @@ async def update_asset_debug_result(
         db.add(ApiAssetDebugResult(
             asset_id=asset.id, status=data.status, error=data.error, result=data.result,
         ))
+        await db.flush()
+        # 只保留最近 20 条调试结果,删除更早的
+        keep_ids = (
+            select(ApiAssetDebugResult.id)
+            .where(ApiAssetDebugResult.asset_id == asset.id)
+            .order_by(ApiAssetDebugResult.created_at.desc())
+            .limit(20)
+        )
+        await db.execute(
+            delete(ApiAssetDebugResult).where(
+                ApiAssetDebugResult.asset_id == asset.id,
+                ApiAssetDebugResult.id.not_in(keep_ids),
+            )
+        )
     db.add(asset)
     await db.commit()
     await db.refresh(asset)
