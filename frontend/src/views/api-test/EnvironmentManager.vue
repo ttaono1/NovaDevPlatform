@@ -54,16 +54,16 @@ const selectedEnv = computed(() => environments.value.find(e => e.id === selecte
 const activeEnv = computed(() => environments.value.find(e => e.is_active && !isGlobalEnv(e)))
 
 // 将 variables 数组转为编辑用的数组 (去掉 id 字段)
-const editVars = ref<{ key: string; value: string }[]>([])
+const editVars = ref<{ key: string; value: string; description: string }[]>([])
 
 function syncVarsToEdit() {
   if (!selectedEnv.value) { editVars.value = []; return }
   const vars = selectedEnv.value.variables || []
-  editVars.value = vars.map(v => ({ key: v.key, value: v.value }))
+  editVars.value = vars.map(v => ({ key: v.key, value: v.value, description: v.description || '' }))
 }
 
-function varsToArray(): { key: string; value: string }[] {
-  return editVars.value.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value }))
+function varsToArray(): { key: string; value: string; description: string }[] {
+  return editVars.value.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, description: v.description || '' }))
 }
 
 async function fetchEnvironments() {
@@ -181,7 +181,7 @@ function handleNewCertVarUpload(file: File) {
 }
 
 function addVariable() {
-  editVars.value.push({ key: '', value: '' })
+  editVars.value.push({ key: '', value: '', description: '' })
 }
 
 function removeVariable(index: number) {
@@ -197,7 +197,7 @@ async function handleSave() {
       variables: varsToArray(),
     })
     // update local cache
-    selectedEnv.value.variables = varsToArray().map(v => ({ key: v.key, value: v.value }))
+    selectedEnv.value.variables = varsToArray().map(v => ({ key: v.key, value: v.value, description: v.description }))
     message.success('环境变量保存成功')
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
@@ -542,6 +542,11 @@ async function saveAuthConfig() {
             <a-table-column title="值" key="value">
               <template #default="{ record }">
                 <a-input v-model:value="record.value" size="small" placeholder="VALUE" style="font-family: monospace" />
+              </template>
+            </a-table-column>
+            <a-table-column title="变量说明" key="description" width="220">
+              <template #default="{ record }">
+                <a-input v-model:value="record.description" size="small" placeholder="用途说明(可选)" />
               </template>
             </a-table-column>
             <a-table-column title="操作" key="action" width="60">
