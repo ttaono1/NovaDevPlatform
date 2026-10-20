@@ -34,7 +34,11 @@ import {
   UploadOutlined,
   TagsOutlined,
   EditOutlined,
+  SettingOutlined,
+  MenuOutlined,
+  LockOutlined,
 } from '@ant-design/icons-vue'
+import draggable from 'vuedraggable'
 
 
 import { projectApi } from '@/api'
@@ -307,16 +311,110 @@ const assetColumns = ref([
   { title: '操作', key: 'action', width: 220, fixed: 'right' },
 ])
 
+// === 列配置:显示/隐藏 + 拖拽排序(localStorage 持久化,沿用 DefectList 惯例) ===
+const ASSET_COL_VISIBLE_KEY = 'asset_list_visible_columns_v1'
+const ASSET_COL_ORDER_KEY = 'asset_list_column_order_v1'
+// 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
+const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'case_type', 'debug_status', 'protocol',
+  'request', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
+
+function loadAssetColumnOrder(): string[] {
+  const baseline = [...ASSET_BUSINESS_KEYS]
+  try {
+    const stored = localStorage.getItem(ASSET_COL_ORDER_KEY)
+    if (stored) {
+      const saved = JSON.parse(stored) as string[]
+      if (Array.isArray(saved)) {
+        const known = new Set(baseline)
+        const merged = saved.filter(k => known.has(k))
+        baseline.forEach(k => { if (!merged.includes(k)) merged.push(k) })
+        return merged
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to parse asset column order:', e)
+  }
+  return baseline
+}
+
+function loadAssetVisibleColumns(): string[] {
+  try {
+    const stored = localStorage.getItem(ASSET_COL_VISIBLE_KEY)
+    if (stored) {
+      const saved = JSON.parse(stored) as string[]
+      if (Array.isArray(saved) && saved.length > 0) {
+        return saved.filter(k => ASSET_BUSINESS_KEYS.includes(k))
+      }
+    }
+  } catch (e) {
+    console.warn('Failed to parse asset visible columns:', e)
+  }
+  return [...ASSET_BUSINESS_KEYS]
+}
+
+const assetColumnOrder = ref<string[]>(loadAssetColumnOrder())
+const assetVisibleColumns = ref<string[]>(loadAssetVisibleColumns())
+
+function saveAssetColumnConfig() {
+  localStorage.setItem(ASSET_COL_VISIBLE_KEY, JSON.stringify(assetVisibleColumns.value))
+  localStorage.setItem(ASSET_COL_ORDER_KEY, JSON.stringify(assetColumnOrder.value))
+}
+
+function toggleAssetColumn(key: string, checked: boolean) {
+  if (checked) {
+    if (!assetVisibleColumns.value.includes(key)) assetVisibleColumns.value.push(key)
+  } else {
+    assetVisibleColumns.value = assetVisibleColumns.value.filter(k => k !== key)
+  }
+  saveAssetColumnConfig()
+}
+
+function onAssetColumnReorder() {
+  saveAssetColumnConfig()
+}
+
+function resetAssetColumnConfig() {
+  assetColumnOrder.value = [...ASSET_BUSINESS_KEYS]
+  assetVisibleColumns.value = [...ASSET_BUSINESS_KEYS]
+  localStorage.removeItem(ASSET_COL_VISIBLE_KEY)
+  localStorage.removeItem(ASSET_COL_ORDER_KEY)
+}
+
+// draggable 的 v-model:业务列对象数组(隐藏列也保留在弹窗里参与排序)
+const draggableAssetColumns = computed({
+  get() {
+    return assetColumnOrder.value
+      .map(k => assetColumns.value.find(c => c.key === k))
+      .filter(c => !!c) as any[]
+  },
+  set(val: any[]) {
+    assetColumnOrder.value = val.map(c => c.key)
+    saveAssetColumnConfig()
+  },
+})
+
 const computedAssetColumns = computed(() => {
-  const hasAnyActionPermission = 
-    userStore.hasPermission('api:asset:edit') || 
+  const hasAction =
+    userStore.hasPermission('api:asset:edit') ||
     userStore.hasPermission('api:asset:delete') ||
     userStore.hasPermission('api:debug:view')
-  
-  if (!hasAnyActionPermission) {
-    return assetColumns.value.filter(col => col.key !== 'action')
+
+  const byKey = (k: string) => assetColumns.value.find(c => c.key === k)
+
+  // 业务列:严格按 assetColumnOrder 排序,只保留勾选的
+  const business = assetColumnOrder.value
+    .map(k => byKey(k))
+    .filter((c): c is any => !!c && assetVisibleColumns.value.includes(c.key))
+
+  const cols: any[] = []
+  const indexCol = byKey('index')
+  if (indexCol) cols.push(indexCol)
+  cols.push(...business)
+  if (hasAction) {
+    const actionCol = byKey('action')
+    if (actionCol) cols.push(actionCol)
   }
-  return assetColumns.value
+  return cols
 })
 
 function handleResizeAssetColumn(w: number, col: any) {
@@ -2024,6 +2122,48 @@ async function handleConfirmBatchTag() {
                 </a-select-option>
               </a-select>
             </a-col>
+            <a-col :span="8" style="display: flex; justify-content: flex-end">
+              <a-popover title="自定义显示列" trigger="click" placement="bottomRight" overlayClassName="column-config-popover">
+                <template #content>
+                  <div class="column-picker-container">
+                    <div class="column-section">
+                      <div class="section-title">固定列</div>
+                      <div class="column-item fixed-item">
+                        <LockOutlined class="fixed-handle" />
+                        <a-checkbox :checked="true" disabled>序号 (固定最左)</a-checkbox>
+                      </div>
+                      <div
+                        class="column-item fixed-item"
+                        v-if="userStore.hasPermission('api:asset:edit') || userStore.hasPermission('api:asset:delete') || userStore.hasPermission('api:debug:view')"
+                      >
+                        <LockOutlined class="fixed-handle" />
+                        <a-checkbox :checked="true" disabled>操作 (固定最右)</a-checkbox>
+                      </div>
+                    </div>
+                    <a-divider style="margin: 8px 0" />
+                    <div class="column-section">
+                      <div class="section-title">业务字段 (拖拽排序)</div>
+                      <draggable v-model="draggableAssetColumns" item-key="key" handle=".drag-handle" @change="onAssetColumnReorder">
+                        <template #item="{ element }">
+                          <div class="column-item">
+                            <MenuOutlined class="drag-handle" />
+                            <a-checkbox
+                              :checked="assetVisibleColumns.includes(element.key)"
+                              @change="(e: any) => toggleAssetColumn(element.key, e.target.checked)"
+                            >
+                              {{ element.title }}
+                            </a-checkbox>
+                          </div>
+                        </template>
+                      </draggable>
+                    </div>
+                    <a-divider style="margin: 8px 0" />
+                    <a-button size="small" block @click="resetAssetColumnConfig">恢复默认</a-button>
+                  </div>
+                </template>
+                <a-button><SettingOutlined /> 列设置</a-button>
+              </a-popover>
+            </a-col>
           </a-row>
         </a-card>
 
@@ -3579,5 +3719,65 @@ async function handleConfirmBatchTag() {
       opacity: 1;
     }
   }
+}
+
+/* 列配置弹窗样式 */
+.column-config-popover :deep(.ant-popover-inner-content) {
+  padding: 8px 0;
+}
+
+.column-picker-container {
+  min-width: 220px;
+  max-height: 50vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 4px;
+}
+
+.column-picker-container::-webkit-scrollbar {
+  width: 6px;
+}
+.column-picker-container::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
+}
+.column-picker-container::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.column-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.section-title {
+  padding: 4px 16px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.35);
+  text-transform: uppercase;
+}
+
+.column-item {
+  display: flex;
+  align-items: center;
+  padding: 8px 16px;
+  gap: 10px;
+  transition: background 0.3s;
+}
+.column-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.fixed-item {
+  background: rgba(24, 144, 255, 0.02);
+}
+
+.drag-handle {
+  cursor: grab;
+  color: rgba(255, 255, 255, 0.25);
+}
+
+.fixed-handle {
+  color: rgba(255, 255, 255, 0.35);
 }
 </style>
