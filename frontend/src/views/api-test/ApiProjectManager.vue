@@ -2073,7 +2073,6 @@ async function handleConfirmBatchTag() {
               <a-tag :color="sidebarMode === 'project' ? 'blue' : sidebarMode === 'module' ? 'purple' : 'cyan'">
                 {{ sidebarMode === 'project' ? '📁 按项目筛选' : sidebarMode === 'module' ? '📂 按模块筛选' : '📡 按服务筛选' }}
               </a-tag>
-              <p class="header-desc">展示当前筛选条件下的所有接口资产</p>
             </div>
           </div>
           <div class="header-right" style="display: flex; align-items: center; gap: 12px">
