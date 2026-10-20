@@ -9,7 +9,7 @@
 -->
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import draggable from 'vuedraggable'
 import dayjs from 'dayjs'
@@ -525,6 +525,15 @@ function handleOpenAssetImport() {
   assetImportSelectedRowKeys.value = []
 }
 
+async function importCreateStep(payload: any): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    await stepApi.create(payload)
+    return { ok: true }
+  } catch (e: any) {
+    return { ok: false, reason: e?.response?.data?.detail || e?.message || '未知错误' }
+  }
+}
+
 async function handleConfirmAssetImport() {
   if (assetImportSelectedRowKeys.value.length === 0) {
     message.warning('请选择要导入的资产')
@@ -533,10 +542,18 @@ async function handleConfirmAssetImport() {
   assetImportLoading.value = true
   try {
     let currentStepCount = steps.value.length
+    const failedAssets: { id: string; name: string; reason: string }[] = []
+    const emptyExtractorAssets: { id: string; name: string }[] = []
     for (let i = 0; i < assetImportSelectedRowKeys.value.length; i++) {
       const assetId = assetImportSelectedRowKeys.value[i]
       const asset = assets.value.find(a => a.id === assetId)
       if (!asset) continue
+
+      // 检测 name/path 为空的提取器行（导入时会被 filter 自动跳过），记录下来以便提示定位
+      const _rawExtractors = ((asset.config || {}).extractors || asset.extractors || []) as any[]
+      if (_rawExtractors.some((e: any) => !(e.name && (e.path || e.expression)))) {
+        emptyExtractorAssets.push({ id: asset.id, name: asset.name })
+      }
 
       if (asset.protocol_type === 'mqtt') {
         const cfg = asset.config || {}
@@ -568,7 +585,7 @@ async function handleConfirmAssetImport() {
               client_cert_id: cfg.client_cert_id || undefined,
               client_key_id: cfg.client_key_id || undefined,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -581,8 +598,12 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(pubSubStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(pubSubStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         } else if (cfg.pub_topic) {
           // 2. 仅发布步骤
           const pubStepPayload: any = {
@@ -607,7 +628,7 @@ async function handleConfirmAssetImport() {
               qos: cfg.pub_qos || 1,
               retain: cfg.pub_retain || false,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -620,8 +641,12 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(pubStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(pubStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         } else if (cfg.sub_topic) {
           // 3. 仅等待/订阅消息步骤
           const waitStepPayload: any = {
@@ -645,7 +670,7 @@ async function handleConfirmAssetImport() {
               client_cert_id: cfg.client_cert_id || undefined,
               client_key_id: cfg.client_key_id || undefined,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -658,8 +683,12 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(waitStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(waitStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         }
       } else {
         const cfg = asset.config || {}
@@ -682,7 +711,7 @@ async function handleConfirmAssetImport() {
             verify_ssl: cfg.verify_ssl !== false,
             is_stream: cfg.is_stream || false,
           },
-          extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+          extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
             name: e.name || '',
             path: e.path || e.expression || '',
             source: e.source || 'body',
@@ -699,13 +728,41 @@ async function handleConfirmAssetImport() {
           pre_script: cfg.pre_script || asset.pre_script || undefined,
           post_script: cfg.post_script || asset.post_script || undefined,
         }
-        await stepApi.create(stepPayload)
-        currentStepCount++
+        const _res = await importCreateStep(stepPayload)
+        if (_res.ok) {
+          currentStepCount++
+        } else {
+          failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+        }
       }
     }
-    message.success(`成功导入步骤`)
-    assetImportVisible.value = false
     loadSteps()
+    const importedCount = currentStepCount - steps.value.length
+    if (failedAssets.length === 0 && emptyExtractorAssets.length === 0) {
+      message.success(`成功导入 ${importedCount} 个步骤`)
+      assetImportVisible.value = false
+    } else {
+      const lines: string[] = []
+      if (failedAssets.length > 0) {
+        lines.push(`以下 ${failedAssets.length} 个接口导入失败：`)
+        failedAssets.forEach(f => lines.push(`  · [ID: ${f.id}] ${f.name} —— ${f.reason}`))
+      }
+      if (emptyExtractorAssets.length > 0) {
+        if (lines.length) lines.push('')
+        lines.push(`以下 ${emptyExtractorAssets.length} 个接口存在空提取器（已自动跳过空行）：`)
+        emptyExtractorAssets.forEach(a => lines.push(`  · [ID: ${a.id}] ${a.name}`))
+      }
+      Modal.warning({
+        title: `导入完成：成功 ${importedCount} 个步骤`,
+        width: 640,
+        content: h('div', {
+          style: 'white-space: pre-wrap; text-align: left; max-height: 420px; overflow: auto; font-family: monospace',
+        }, lines.join('\n')),
+      })
+      if (failedAssets.length === 0) {
+        assetImportVisible.value = false
+      }
+    }
   } catch (e: any) {
     message.error('导入失败: ' + (e.response?.data?.detail || e.message))
   } finally {
