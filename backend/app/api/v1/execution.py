@@ -1556,6 +1556,11 @@ async def batch_debug_execute(
 
         try:
             cfg = copy.deepcopy(asset.config or {})
+            # 与单条调试(debug_execute)对齐:单条调试把 json body 作为原始字符串下发,
+            # 而保存资产时前端 handleSaveAsset 把它 JSON.parse 成了 dict,导致前置脚本里
+            # 对 request.body 做字符串操作(如 .strip())在批量调试里撞上 dict。这里统一回字符串。
+            if cfg.get("body_type") == "json" and isinstance(cfg.get("body"), dict):
+                cfg["body"] = json.dumps(cfg["body"], ensure_ascii=False)
             pre_script = cfg.get("pre_script")
             post_script = cfg.get("post_script")
             assertions = cfg.get("assertions", [])
@@ -1601,14 +1606,37 @@ async def batch_debug_execute(
             # 1. 执行前置脚本
             if pre_script:
                 install_script_dependencies(pre_script)
-                exec(pre_script, script_env)
-                # 同步回请求配置和变量到 context
-                cfg.update(req_wrapper.to_dict())
-                vars_snapshot = script_env.get("variables")
-                if isinstance(vars_snapshot, dict):
-                    for k, v in vars_snapshot.items():
-                        context.set(k, v, scope="extracted")
-                script_env["variables"] = context.variables
+                try:
+                    exec(pre_script, script_env)
+                    # 同步回请求配置和变量到 context
+                    cfg.update(req_wrapper.to_dict())
+                    vars_snapshot = script_env.get("variables")
+                    if isinstance(vars_snapshot, dict):
+                        for k, v in vars_snapshot.items():
+                            context.set(k, v, scope="extracted")
+                    script_env["variables"] = context.variables
+                except Exception as e:
+                    import traceback
+                    import sys
+                    script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                    # 提取脚本内出错行号，与单条调试(debug_execute)/场景执行(engine.py)保持一致
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    line_num = "unknown"
+                    for entry in traceback.extract_tb(exc_tb):
+                        if entry.filename == "<string>":
+                            line_num = entry.lineno
+                            break
+                    # 前置脚本失败要显式给出带行号的错误，避免前端把脚本错误误判成请求失败
+                    results.append(BatchDebugItemResult(
+                        asset_id=asset_id,
+                        asset_name=asset.name,
+                        case_name=asset.case_name,
+                        status="error",
+                        status_code=None,
+                        duration_ms=int((time.perf_counter() - start_time) * 1000),
+                        error=f"[脚本错误]\n前置脚本执行失败: (Line {line_num}) {str(e)}"
+                    ))
+                    continue
 
             # 2. 执行网络请求
             if protocol_val == "mqtt":
