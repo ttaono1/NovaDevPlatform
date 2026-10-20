@@ -117,6 +117,13 @@ export const aiReportApi = {
     share: (executionId: string) => http.post(`/executions/${executionId}/ai-report/share`),
     /** 撤销分享 */
     unshare: (executionId: string) => http.post(`/executions/${executionId}/ai-report/unshare`),
+    /** 读取报告 HTML 原稿(含是否已分享、是否可还原为 AI 原稿) */
+    getContent: (executionId: string) => http.get(`/executions/${executionId}/ai-report/content`),
+    /** 保存人工编辑后的报告 HTML */
+    saveContent: (executionId: string, data: { html: string }) =>
+        http.put(`/executions/${executionId}/ai-report/content`, data),
+    /** 还原为 AI 最初生成的原稿(覆盖当前编辑内容) */
+    restore: (executionId: string) => http.post(`/executions/${executionId}/ai-report/restore`),
 }
 
 // ============== 执行自愈 (Self-Healing) ==============

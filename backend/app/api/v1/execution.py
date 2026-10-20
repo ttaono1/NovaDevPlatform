@@ -16,6 +16,7 @@ import urllib.parse
 import uuid
 import os
 import secrets
+import shutil
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Callable, List
 from contextlib import asynccontextmanager
@@ -2087,6 +2088,11 @@ async def generate_ai_report_async(ai_report_id: str, execution_id: str, model_i
             file_path = os.path.join(AI_REPORT_DIR, f"{ai_report_id}.html")
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(html)
+            # AI 原稿备份:与当前文件同目录、.original.html 后缀,供「一键还原 AI 原稿」使用。
+            # 重新生成即覆盖原稿(新 AI 输出就是新原稿),不保留历史版本。
+            original_path = os.path.join(AI_REPORT_DIR, f"{ai_report_id}.original.html")
+            with open(original_path, "w", encoding="utf-8") as f:
+                f.write(html)
             ai_report.status = "completed"
             ai_report.file_path = file_path
             ai_report.error_message = None
@@ -2145,6 +2151,11 @@ def _ai_report_share_url(share_token: str) -> str:
     的点击链接"用的配置）拼好绝对地址下发，前端不用也不该再自己拼一遍。"""
     base = settings.frontend_url.rstrip("/") if settings.frontend_url else ""
     return f"{base}/api/v1/public/ai-reports/{share_token}"
+
+
+def _ai_report_original_path(ai_report_id) -> str:
+    """AI 原稿文件路径（一键还原用）：与当前文件同目录、.original.html 后缀。"""
+    return os.path.join(AI_REPORT_DIR, f"{ai_report_id}.original.html")
 
 
 @router.get("/{execution_id}/ai-report")
@@ -2215,6 +2226,92 @@ async def unshare_ai_report(
         ai_report.share_token = None
         await db.commit()
     return {"message": "已撤销分享"}
+
+
+class AiReportContentUpdate(BaseModel):
+    html: str = Field(..., description="编辑后的完整 HTML 内容")
+
+
+@router.get("/{execution_id}/ai-report/content")
+async def get_ai_report_content(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """读取 AI 报告的当前 HTML 内容(编辑用)。返回 can_restore 告诉前端当前是否可一键还原。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+    with open(ai_report.file_path, "r", encoding="utf-8") as f:
+        html = f.read()
+    return {
+        "html": html,
+        "is_shared": bool(ai_report.share_token),
+        "can_restore": os.path.exists(_ai_report_original_path(ai_report.id)),
+    }
+
+
+@router.put("/{execution_id}/ai-report/content")
+async def save_ai_report_content(
+    execution_id: str,
+    data: AiReportContentUpdate,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """人工编辑后保存:原地覆盖同一个 file_path。share_token 不变,分享链接(每次请求
+    重新读 file_path)自动看到改后内容,所以不需要改 DB,也不需要重新分享。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+
+    # 首次编辑懒备份:老报告生成时还没有原稿备份这个功能,靠这一次懒备份也能拿到原稿,
+    # 之后「一键还原」才有东西可还原。
+    original_path = _ai_report_original_path(ai_report.id)
+    if os.path.exists(ai_report.file_path) and not os.path.exists(original_path):
+        shutil.copyfile(ai_report.file_path, original_path)
+
+    with open(ai_report.file_path, "w", encoding="utf-8") as f:
+        f.write(data.html)
+    return {
+        "is_shared": bool(ai_report.share_token),
+        "can_restore": os.path.exists(original_path),
+    }
+
+
+@router.post("/{execution_id}/ai-report/restore")
+async def restore_ai_report_content(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """一键还原 AI 原稿:用 .original.html 覆盖当前文件,分享链接同样自动更新。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+
+    original_path = _ai_report_original_path(ai_report.id)
+    if not os.path.exists(original_path):
+        raise HTTPException(status_code=400, detail="没有可还原的 AI 原稿")
+    shutil.copyfile(original_path, ai_report.file_path)
+    return {"message": "已还原 AI 原稿"}
 
 
 # ============== 执行自愈 (Self-Healing) ==============
