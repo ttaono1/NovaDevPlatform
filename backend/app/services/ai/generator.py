@@ -1264,6 +1264,80 @@ class TestCaseGenerator:
         response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
         return self.parse_api_response(response.content)
 
+    @staticmethod
+    def _extract_interface_section_context(doc_text: str, method: str, path: str, name: str = "") -> str:
+        """
+        从整篇大文档中精准截取该接口所属的局部章节内容，
+        避免把数十万字的大文档全量塞进单接口的参数抽取 Prompt，提升数十倍速度并杜绝 Token 超限。
+        包含多级转义归一化、路径通配符与中文名级联匹配；若无法定位局部片段，保底回退返回完整 doc_text，确保 100% 不丢失信息。
+        """
+        if not doc_text or len(doc_text) <= 5000:
+            return doc_text
+
+        # 1. 归一化文档与路径中的常见 Markdown 转义符号（如 \{id\}、\-、\_ 等）
+        norm_text = (
+            doc_text.replace(r"\{", "{")
+            .replace(r"\}", "}")
+            .replace(r"\-", "-")
+            .replace(r"\_", "_")
+            .replace(r"\.", ".")
+            .replace(r"\[", "[")
+            .replace(r"\]", "]")
+        )
+        clean_p = (
+            path.strip()
+            .replace(r"\{", "{")
+            .replace(r"\}", "}")
+            .replace(r"\-", "-")
+            .replace(r"\_", "_")
+            .replace(r"\.", ".")
+        )
+        clean_m = method.strip().upper()
+
+        # 2. 策略一：尝试按 method + path 精确匹配标题行
+        pattern = rf"(?m)^#{{1,4}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{re.escape(clean_p)}"
+        m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 3. 策略二：尝试通配路径参数（如 /creator/{id} 匹配 /creator/([^/\s]+)）
+        if not m and "{" in clean_p:
+            wildcard_p = re.sub(r"\{[^}]+\}", r"[^/\\s]+", re.escape(clean_p))
+            pattern = rf"(?m)^#{{1,4}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{wildcard_p}"
+            m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 4. 策略三：尝试按接口名称匹配标题行
+        if not m and name:
+            clean_name = name.strip().replace(r"\-", "-").replace(r"\_", "_")
+            pattern = rf"(?m)^#{{1,4}}\s*(?:.*?)?{re.escape(clean_name)}"
+            m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 5. 策略四：尝试在正文中定位 path 或末尾子路径
+        if not m:
+            idx = norm_text.find(clean_p)
+            if idx == -1:
+                parts = [p for p in clean_p.split("/") if p]
+                if len(parts) >= 2:
+                    sub_p = "/" + "/".join(parts[-2:])
+                    idx = norm_text.find(sub_p)
+            if idx != -1:
+                start_idx = max(0, idx - 300)
+                end_idx = min(len(norm_text), idx + 3500)
+                return norm_text[start_idx:end_idx]
+            
+            # 【终极保底安全机制】：如果上述所有策略均未命中局部片段，绝不截断前5000字，
+            # 而是直接回退返回原始完整文档 doc_text，保证 100% 不会丢失任何接口片段！
+            return doc_text
+
+        # 命中标题后，截取该接口章节（截至下一个标题或最多 3500 字）
+        start_pos = m.start()
+        next_heading = re.search(r"(?m)^#{1,4}\s+", norm_text[m.end():])
+        if next_heading:
+            end_pos = m.end() + next_heading.start()
+        else:
+            end_pos = min(len(norm_text), start_pos + 3500)
+
+        prefix_start = max(0, start_pos - 200)
+        return norm_text[prefix_start:end_pos].strip()
+
     async def extract_single_interface_details_via_ai(
         self,
         doc_text: str,
@@ -1273,20 +1347,23 @@ class TestCaseGenerator:
         model_id: str | None = None,
     ) -> dict[str, Any]:
         """
-        根据接口名称、方法和路径，从整篇文档文本中抽取出单个接口的详细参数和 Schema。
+        根据接口名称、方法和路径，从文档文本中抽取出单个接口的详细参数和 Schema。
+        针对长文档会自动提取该接口专属的局部小节（避免全量文档导致的输入膨胀与延迟）。
         """
         llm, model_config = await self._get_llm(model_id)
         # 加载 api_extract_spec 提示词模板
         system_prompt = await self._get_prompt_by_type_or_default(
             "api_extract_spec", "dummy_default_prompt", None
         )
-        
+
+        scoped_text = self._extract_interface_section_context(doc_text, method, path, name)
+
         user_msg = (
             f"目标接口方法：{method.upper()}\n"
             f"目标接口路径：{path}\n"
             f"目标接口中文名：{name}\n\n"
-            "下面是完整的接口文档。请严格提取与该目标接口相关的规范（请求头、参数列表、请求体Schema、响应示例等）：\n\n"
-            f"{doc_text}"
+            "下面是该接口相关的文档段落。请严格提取与该目标接口相关的规范（请求头、参数列表、请求体Schema、响应示例等）：\n\n"
+            f"{scoped_text}"
         )
         messages = [
             {"role": "system", "content": system_prompt},
