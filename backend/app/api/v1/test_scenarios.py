@@ -21,14 +21,50 @@ from app.core.executor.runners import get_runner, ExecutionContext, StepStatus
 router = APIRouter()
 
 
-def _stats_from_asset_ids(step_count: int, asset_ids: list[UUID | None], data_table: list | None) -> dict:
+def _interface_identity(step_type, step_config: dict | None) -> tuple | None:
     """
-    按 asset_id 去重算接口数(没有 asset_id 的手动录入步骤,没有别的身份可判断,各自算一个接口),
-    用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身)。
+    从步骤类型 + 配置提取"接口身份"，用于跨用例去重；非接口步骤返回 None。
+
+    - HTTP: 身份 = (method, url)
+    - MQTT 发布 / 发布并订阅: 身份 = (broker, topic / pub_topic)
+    脚本 / 等待 / 断言 / 订阅 / 等待消息等步骤本身不是"接口"，不参与接口数统计。
     """
-    distinct_assets = {a for a in asset_ids if a is not None}
-    manual_step_count = sum(1 for a in asset_ids if a is None)
-    interface_count = len(distinct_assets) + manual_step_count
+    step_type = getattr(step_type, "value", step_type)
+    config = step_config or {}
+    if step_type == "http":
+        method = str(config.get("method", "")).upper()
+        url = str(config.get("url", "")).strip()
+        if url:
+            return ("http", method, url)
+        return None
+    if step_type == "mqtt_publish":
+        broker = str(config.get("broker", "")).strip()
+        topic = str(config.get("topic", "")).strip()
+        if broker or topic:
+            return ("mqtt", broker, topic)
+        return None
+    if step_type == "mqtt_pub_sub":
+        broker = str(config.get("broker", "")).strip()
+        topic = str(config.get("pub_topic", "")).strip()
+        if broker or topic:
+            return ("mqtt", broker, topic)
+        return None
+    return None
+
+
+def _stats_from_steps(steps: list[tuple], data_table: list | None) -> dict:
+    """
+    接口数按"接口身份"去重：同一接口的多个用例(正向/逆向)只算一个接口，
+    脚本/等待/断言等非接口步骤不计入接口数。
+    用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身)，语义保持不变。
+    """
+    step_count = len(steps)
+    identities = set()
+    for step_type, step_config in steps:
+        ident = _interface_identity(step_type, step_config)
+        if ident is not None:
+            identities.add(ident)
+    interface_count = len(identities)
     row_count = len(data_table) if data_table else 0
     estimated_case_count = step_count * max(1, row_count)
     return {
@@ -38,9 +74,9 @@ def _stats_from_asset_ids(step_count: int, asset_ids: list[UUID | None], data_ta
     }
 
 
-def _attach_stats(scenario: TestScenario, asset_ids: list[UUID | None]) -> TestScenarioRead:
+def _attach_stats(scenario: TestScenario, steps: list[tuple]) -> TestScenarioRead:
     read = TestScenarioRead.model_validate(scenario)
-    stats = _stats_from_asset_ids(len(asset_ids), asset_ids, scenario.data_table)
+    stats = _stats_from_steps(steps, scenario.data_table)
     return read.model_copy(update=stats)
 
 
@@ -68,11 +104,13 @@ async def list_scenarios(
 
     scenario_ids = [s.id for s in scenarios]
     steps_result = await db.execute(
-        select(TestStep.scenario_id, TestStep.asset_id).where(TestStep.scenario_id.in_(scenario_ids))
+        select(TestStep.scenario_id, TestStep.step_type, TestStep.step_config).where(
+            TestStep.scenario_id.in_(scenario_ids)
+        )
     )
-    asset_ids_by_scenario: dict[UUID, list[UUID | None]] = {sid: [] for sid in scenario_ids}
-    for scenario_id, asset_id in steps_result.all():
-        asset_ids_by_scenario.setdefault(scenario_id, []).append(asset_id)
+    steps_by_scenario: dict[UUID, list[tuple]] = {sid: [] for sid in scenario_ids}
+    for scenario_id, step_type, step_config in steps_result.all():
+        steps_by_scenario.setdefault(scenario_id, []).append((step_type, step_config))
 
     # 批量查询环境名,填充 environment_name(未配置执行环境的场景保持 None)
     env_ids = [s.environment_id for s in scenarios if s.environment_id]
@@ -81,7 +119,7 @@ async def list_scenarios(
         env_result = await db.execute(select(Environment).where(Environment.id.in_(env_ids)))
         env_map = {e.id: e.name for e in env_result.scalars().all()}
 
-    reads = [_attach_stats(s, asset_ids_by_scenario.get(s.id, [])) for s in scenarios]
+    reads = [_attach_stats(s, steps_by_scenario.get(s.id, [])) for s in scenarios]
     for read, s in zip(reads, scenarios):
         if s.environment_id and s.environment_id in env_map:
             read.environment_name = env_map[s.environment_id]
@@ -103,8 +141,8 @@ async def get_scenario(
     scenario = result.scalar_one_or_none()
     if not scenario:
         raise HTTPException(status_code=404, detail="测试场景不存在")
-    asset_ids = [step.asset_id for step in scenario.steps]
-    read = _attach_stats(scenario, asset_ids)
+    steps = [(step.step_type, step.step_config) for step in scenario.steps]
+    read = _attach_stats(scenario, steps)
     if scenario.environment_id:
         env = await db.get(Environment, scenario.environment_id)
         if env:
@@ -176,8 +214,8 @@ async def copy_scenario(
         await db.flush()
 
     await db.refresh(new_scenario, ["steps", "created_by", "updated_by"])
-    asset_ids = [step.asset_id for step in new_scenario.steps]
-    return _attach_stats(new_scenario, asset_ids)
+    steps = [(step.step_type, step.step_config) for step in new_scenario.steps]
+    return _attach_stats(new_scenario, steps)
 
 
 @router.put("/{scenario_id}", response_model=TestScenarioRead)

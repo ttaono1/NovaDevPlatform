@@ -116,11 +116,29 @@ const loadingSteps = ref(false)
 // 步骤列表
 const steps = ref<any[]>([])
 
-// 涉及的接口数:按 asset_id 去重,手动录入(没有 asset_id)的步骤各自算一个接口
+// 涉及的接口数:按"接口身份"(HTTP 的 method+url、MQTT 的 broker+topic)去重,
+// 同一接口的多个用例(正向/逆向)只算一个接口;脚本/等待/断言等非接口步骤不计入
 const interfaceCount = computed(() => {
-  const distinctAssetIds = new Set(steps.value.filter(s => s.asset_id).map(s => s.asset_id))
-  const manualStepCount = steps.value.filter(s => !s.asset_id).length
-  return distinctAssetIds.size + manualStepCount
+  const identities = new Set<string>()
+  for (const s of steps.value) {
+    const cfg = s.step_config || {}
+    let key = ''
+    if (s.step_type === 'http') {
+      const method = String(cfg.method || '').toUpperCase()
+      const url = String(cfg.url || '').trim()
+      if (url) key = `http|${method}|${url}`
+    } else if (s.step_type === 'mqtt_publish') {
+      const broker = String(cfg.broker || '').trim()
+      const topic = String(cfg.topic || '').trim()
+      if (broker || topic) key = `mqtt|${broker}|${topic}`
+    } else if (s.step_type === 'mqtt_pub_sub') {
+      const broker = String(cfg.broker || '').trim()
+      const topic = String(cfg.pub_topic || '').trim()
+      if (broker || topic) key = `mqtt|${broker}|${topic}`
+    }
+    if (key) identities.add(key)
+  }
+  return identities.size
 })
 
 // 预估用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身);压测模式不用这个,显示"压测模式"标签

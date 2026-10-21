@@ -243,6 +243,7 @@ const filterModuleId = ref<string | undefined>(undefined)  // 右侧模块筛选
 const filterProjectId = ref<string | undefined>(undefined) // 右侧项目筛选（仅 sidebarMode='module'）
 const activeProtocol = ref<string | undefined>(undefined)
 const searchText = ref('')
+const urlSearchText = ref('')
 const tagFilter = ref<string[]>([])
 const caseTypeFilter = ref<string | undefined>(undefined)
 
@@ -573,6 +574,7 @@ async function loadAssets() {
   loadingAssets.value = true
   try {
     const params: any = { keyword: searchText.value || undefined }
+    if (urlSearchText.value) params.url_keyword = urlSearchText.value
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
     if (caseTypeFilter.value) params.case_type = caseTypeFilter.value
 
@@ -2132,15 +2134,20 @@ async function handleConfirmBatchTag() {
             </template>
 
             <!-- 公共过滤项 -->
-            <a-col :span="5">
+            <a-col :span="4">
               <a-select v-model:value="activeProtocol" placeholder="协议类型" style="width: 100%" allow-clear>
                 <a-select-option value="http">HTTP</a-select-option>
                 <a-select-option value="mqtt">MQTT</a-select-option>
                 <a-select-option value="websocket">WebSocket</a-select-option>
               </a-select>
             </a-col>
-            <a-col :span="9">
+            <a-col :span="5">
               <a-input v-model:value="searchText" placeholder="搜索接口名称..." @pressEnter="handleSearch">
+                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
+              </a-input>
+            </a-col>
+            <a-col :span="5">
+              <a-input v-model:value="urlSearchText" placeholder="按 URL 模糊搜索..." @pressEnter="loadAssets">
                 <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
               </a-input>
             </a-col>

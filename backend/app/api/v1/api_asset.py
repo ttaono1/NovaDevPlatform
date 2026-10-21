@@ -530,6 +530,7 @@ async def list_assets(
     module_id: str | None = Query(None, description="所属模块 ID, 支持 'none' 或 UUID"),
     service_id: str | None = Query(None, description="所属服务 ID, 支持 'none' 或 UUID"),
     keyword: str | None = Query(None, description="搜索关键词"),
+    url_keyword: str | None = Query(None, description="按请求 URL 模糊搜索(config.url)"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
     db: AsyncSession = Depends(get_async_session),
@@ -577,6 +578,12 @@ async def list_assets(
 
     if keyword:
         query = query.where(ApiAsset.name.ilike(f"%{keyword}%"))
+
+    if url_keyword:
+        # 按请求 URL 模糊搜索：URL 存在 config JSONB 的 url 字段(HTTP 资产)。
+        # 用 config ->> 'url' 的 ILIKE 字面匹配，斜杠等字符是普通字符、非通配符；
+        # 无 url 字段的资产(如 MQTT)取到 NULL，自然被排除。
+        query = query.where(ApiAsset.config["url"].astext.ilike(f"%{url_keyword}%"))
 
     if tags:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
