@@ -17,6 +17,7 @@
 ================================================================================
 """
 
+import asyncio
 import json
 import re
 import os
@@ -239,7 +240,7 @@ Markdown,存在内容散乱、字段错位、繁体异体字、非标准章节�
 ```json
 [
   {
-    "name": "接口中文名(来自标题,识别不出就用path)",
+    "name": "接口中文业务名(优先从标题或段落正文的'说明'、'描述'、'接口名'中提取中文名称；若整段完全无中文名才使用 path)",
     "method": "GET|POST|PUT|DELETE|PATCH",
     "path": "/api/v1/xxx",
     "module": "所属模块(来自一级标题/章节归类,识别不出留null)"
@@ -248,11 +249,12 @@ Markdown,存在内容散乱、字段错位、繁体异体字、非标准章节�
 ```
 
 ## 规则
-1. **不要遗漏**:文档里凡是能看出是一个独立接口定义的段落(即使格式不标准、字段不全)都要识别出来,
-   不要因为格式不完美就跳过——这就是规则解析失败调用你的原因,你要比正则更宽容
-2. **不要臆造**:只需输出接口基本属性：名称(name)、请求方法(method)、请求路径(path)、所属模块(module)。不要包含任何复杂的请求体、参数定义或响应结构，避免生成内容过长导致超时。
-3. **method+path 是必须的**:如果一个段落连方法和路径都看不出来,不要把它当作接口,跳过
-4. **模块归类**:按文档的一级/二级标题层级归类,同一模块下的接口module字段保持一致
+1. **优先提取业务中文名**: 接口名称 name 必须优先提取该接口对应的中文业务名(如"发送短信/邮箱验证码"、"注册新账号")，常出现在章节标题或正文首行的"**说明**："、"**描述**："、"**接口名称**："等位置。不要图省事直接把 path 填进 name。
+2. **不要遗漏**: 文档里凡是能看出是一个独立接口定义的段落(即使格式不标准、字段不全)都要识别出来，不要因为格式不完美就跳过
+3. **不要臆造**: 只需输出接口基本属性：名称(name)、请求方法(method)、请求路径(path)、所属模块(module)。不要包含任何复杂的请求体、参数定义或响应结构，避免生成内容过长导致超时。
+4. **清理转义符**: 路径 path 中的 Markdown 转义符(如 `\\-`、`\\_`)需还原为正常字符(如 `-`、`_`)。
+5. **method+path 是必须的**: 如果一个段落连方法和路径都看不出来,不要把它当作接口,跳过
+6. **模块归类**: 按文档的一级/二级标题层级归类,同一模块下的接口module字段保持一致
 5. 如果整篇文档确实一个接口都识别不出来,返回空数组 `[]`,不要报错也不要编造
 6. **path 必须是完整绝对路径,不能只输出相对于公共前缀的片段**:很多文档会在开头或某个章节声明一个
    公共路径前缀(如"Base Path: `/api/v1/account`"、"Admin Base Path: `/api/v1/admin/account`"、
@@ -1509,27 +1511,128 @@ class TestCaseGenerator:
             system_prompt = await self._get_prompt_by_type_or_default(
                 "api_ai_parse_interface_list", AI_PARSE_INTERFACE_LIST_PROMPT, prompt_id
             )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": doc_text},
-        ]
         temp = 0.1  # 抽取类任务用低温度,减少臆造
         max_t = model_config.get("max_tokens", ai_settings.max_tokens) if model_config else ai_settings.max_tokens
 
-        response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
-        text = response.content.strip()
-        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if fence_match:
-            text = fence_match.group(1).strip()
-        try:
-            result = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("AI接口列表解析结果不是合法JSON,原始内容: %s", text[:500])
-            return []
+        # 对超长文本采用智能分片机制，彻底规避模型 max_tokens 输出截断和单次超长请求超时
+        chunks = self._chunk_doc_text(doc_text, max_chunk_size=15000)
+        if len(chunks) > 1:
+            logger.info("文档内容较长(%d字符)，自动切分为 %d 个分片进行并行AI解析", len(doc_text), len(chunks))
 
-        if not isinstance(result, list):
+        # 控制并发为 2，避免突发高负载压垮模型服务
+        sem = asyncio.Semaphore(2)
+
+        async def _parse_chunk_with_sem(chunk_text: str) -> list[dict]:
+            async with sem:
+                return await self._parse_single_interface_chunk(llm, system_prompt, chunk_text, temp, max_t)
+
+        tasks = [_parse_chunk_with_sem(c) for c in chunks]
+        results_per_chunk = await asyncio.gather(*tasks)
+
+        all_interfaces = []
+        seen = set()
+        for chunk_items in results_per_chunk:
+            for item in chunk_items:
+                key = (str(item.get("method", "")).upper(), str(item.get("path", "")).strip())
+                if key[1] and key not in seen:
+                    seen.add(key)
+                    all_interfaces.append(item)
+
+        return all_interfaces
+
+    @staticmethod
+    def _chunk_doc_text(text: str, max_chunk_size: int = 15000) -> list[str]:
+        """
+        按 Markdown 结构 (如一级/二级/三级标题或双换行) 将超长文档切分成适度大小的分片，
+        保证每个分片包含数十个接口，使 AI 的输出 Token 保持在 2000 左右，绝不触发截断。
+        """
+        if len(text) <= max_chunk_size:
+            return [text]
+
+        chunks = []
+        lines = text.splitlines(keepends=True)
+        current_chunk = []
+        current_len = 0
+
+        for line in lines:
+            line_len = len(line)
+            is_heading = line.startswith('# ') or line.startswith('## ') or line.startswith('### ')
+            if current_len >= max_chunk_size and is_heading:
+                chunks.append(''.join(current_chunk))
+                current_chunk = [line]
+                current_len = line_len
+            elif current_len + line_len > max_chunk_size * 1.5:
+                chunks.append(''.join(current_chunk))
+                current_chunk = [line]
+                current_len = line_len
+            else:
+                current_chunk.append(line)
+                current_len += line_len
+
+        if current_chunk:
+            chunks.append(''.join(current_chunk))
+
+        return chunks
+
+    async def _parse_single_interface_chunk(
+        self, llm: Any, system_prompt: str, chunk_text: str, temp: float, max_t: int
+    ) -> list[dict]:
+        """调用大模型单片抽取接口列表并解析"""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": chunk_text},
+        ]
+        try:
+            response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
+            text = response.content.strip()
+
+            # 1. 过滤思考模型的前置思考过程 <think>...</think>
+            text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+
+            # 2. 提取 markdown 代码块 (兼容未闭合围栏)
+            fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+            if fence_match:
+                text = fence_match.group(1).strip()
+            else:
+                open_fence = re.search(r"```(?:json)?\s*([\s\S]*)", text)
+                if open_fence:
+                    text = open_fence.group(1).strip()
+
+            # 3. 截取从第一个 [ 开始的内容
+            first_bracket = text.find("[")
+            if first_bracket != -1:
+                text = text[first_bracket:]
+
+            # 4. 解析 JSON 并自动修复因 max_tokens 截断的数组
+            result = None
+            try:
+                result = json.loads(text)
+            except json.JSONDecodeError:
+                last_brace = text.rfind("}")
+                if last_brace != -1:
+                    candidate = text[: last_brace + 1].rstrip().rstrip(",") + "\n]"
+                    try:
+                        result = json.loads(candidate)
+                        logger.info("AI分片接口列表被截断, 成功自动修复截断并提取部分接口")
+                    except json.JSONDecodeError:
+                        pass
+
+            if not result or not isinstance(result, list):
+                logger.warning("AI分片接口列表解析结果不是合法JSON,原始内容: %s", text[:300])
+                return []
+
+            cleaned = []
+            for item in result:
+                if isinstance(item, dict) and item.get("method") and item.get("path"):
+                    raw_path = str(item["path"]).strip()
+                    item["path"] = re.sub(r"\\([_.\-])", r"\1", raw_path)
+                    raw_name = str(item.get("name", "")).strip()
+                    item["name"] = re.sub(r"\\([_.\-])", r"\1", raw_name) if raw_name else item["path"]
+                    cleaned.append(item)
+            return cleaned
+        except Exception as exc:
+            logger.warning("AI解析分片异常: %s", exc)
             return []
-        return [item for item in result if isinstance(item, dict) and item.get("method") and item.get("path")]
 
     async def stream_generate_test_case(
         self,

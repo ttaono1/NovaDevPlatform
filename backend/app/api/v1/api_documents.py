@@ -345,11 +345,14 @@ async def _run_rule_parse(doc_id: uuid.UUID) -> None:
 
 
 async def _run_ai_parse(doc_id: uuid.UUID, model_id: str, prompt_id: str | None, prompt_override: str | None) -> None:
-    """后台执行AI兜底解析(独立DB会话)"""
+    """后台执行AI解析(独立DB会话)"""
     async with async_session_factory() as db:
         doc = await db.get(ApiDocument, doc_id)
         if not doc:
             return
+        content = ""
+        ai_error: str | None = None
+        interfaces: list[dict] = []
         try:
             with open(doc.file_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
@@ -358,20 +361,38 @@ async def _run_ai_parse(doc_id: uuid.UUID, model_id: str, prompt_id: str | None,
                 doc_text=content, model_id=model_id, prompt_id=prompt_id, prompt_override=prompt_override,
             )
             if not interfaces:
-                # 同上,失败只标记状态,不清空之前缓存的解析结果
-                doc.status = ApiDocumentStatus.FAILED
-                doc.error_message = "AI 也未能从文档中识别出任何接口,请检查文档内容是否完整,或考虑换一个模型重试"
-            else:
-                doc.status = ApiDocumentStatus.PARSED
-                doc.parsed_interface_count = len(interfaces)
-                doc.parsed_interfaces = interfaces
-                doc.error_message = None
-            await db.commit()
+                ai_error = "AI未能从文档中识别出任何有效接口定义"
         except Exception as exc:  # noqa: BLE001
             logger.error(f"接口文档 {doc_id} AI解析失败: {exc}")
-            doc.status = ApiDocumentStatus.FAILED
-            doc.error_message = f"AI解析失败: {exc}"
+            ai_error = f"AI解析异常: {exc}"
+
+        # 1. AI 自身成功解析出接口 (纯AI结果)
+        if interfaces:
+            doc.status = ApiDocumentStatus.PARSED
+            doc.parsed_interface_count = len(interfaces)
+            doc.parsed_interfaces = interfaces
+            doc.error_message = None
             await db.commit()
+            return
+
+        # 2. AI 解析失败 (抛异常或未能提取出接口)：尝试规则解析兜底，但绝对不吞掉 AI 报错！
+        rule_res = parse_document(doc.file_type, content) if content else None
+        if rule_res and rule_res.interfaces:
+            logger.warning("AI解析失败(%s)，自动通过规则解析兜底提取出 %d 个接口", ai_error, len(rule_res.interfaces))
+            doc.status = ApiDocumentStatus.PARSED
+            doc.parsed_interface_count = len(rule_res.interfaces)
+            doc.parsed_interfaces = rule_res.interfaces
+            # 保留明确的报错提示，告知用户这是规则解析兜底结果，并附带AI失败具体原因
+            doc.error_message = f"【AI解析失败，已触发规则解析兜底提取 {len(rule_res.interfaces)} 个接口】原因: {ai_error}"
+        else:
+            # 规则解析也无法提取或不存在
+            if doc.parsed_interface_count and doc.parsed_interface_count > 0:
+                doc.status = ApiDocumentStatus.FAILED
+                doc.error_message = f"{ai_error} (已保留此前成功解析的 {doc.parsed_interface_count} 个接口)"
+            else:
+                doc.status = ApiDocumentStatus.FAILED
+                doc.error_message = ai_error or "AI 未能从文档中识别出任何接口"
+        await db.commit()
 
 
 @router.post("/{doc_id}/parse", response_model=ApiDocumentRead)

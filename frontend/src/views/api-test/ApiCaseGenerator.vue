@@ -75,11 +75,16 @@ function startParsePolling() {
     if (doc.status === 'failed') {
       parseError.value = doc.error_message || '解析失败'
       parsedInterfaces.value = doc.parsed_interfaces || []
-      message.warning((kind === 'ai' ? 'AI解析仍未成功: ' : '解析失败: ') + parseError.value)
+      message.error((kind === 'ai' ? 'AI解析失败: ' : '解析失败: ') + parseError.value, 8)
     } else {
       parsedInterfaces.value = doc.parsed_interfaces || []
-      parseError.value = ''
-      message.success(`${kind === 'ai' ? 'AI ' : ''}解析完成,识别到 ${doc.parsed_interface_count} 个接口`)
+      if (doc.error_message) {
+        parseError.value = doc.error_message
+        message.warning(doc.error_message, 8)
+      } else {
+        parseError.value = ''
+        message.success(`${kind === 'ai' ? 'AI ' : ''}解析完成,识别到 ${doc.parsed_interface_count} 个接口`)
+      }
     }
   }, 2000)
 }
@@ -106,7 +111,7 @@ function handleAiParseClick() {
   if (parsedInterfaces.value.length > 0) {
     Modal.confirm({
       title: 'AI 重新解析提示',
-      content: `该文档当前已成功解析出 ${parsedInterfaces.value.length} 个接口。是否确定要使用 AI 重新解析？`,
+      content: `该文档当前已成功解析出 ${parsedInterfaces.value.length} 个接口。规范的 Markdown/OpenAPI 文档推荐直接使用规则解析结果；超大文档单次 AI 解析容易受大模型输出 Token (4096) 限制。是否仍确定要使用 AI 重新解析？`,
       okText: '确定',
       cancelText: '取消',
       onOk() {
