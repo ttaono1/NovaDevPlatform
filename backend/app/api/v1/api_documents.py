@@ -35,6 +35,7 @@ from app.schemas.api_document import (
     ApiDocumentUpdate,
 )
 from app.services.ai.generator import TestCaseGenerator
+from app.services.ai.ingestion import DocumentLoader
 from app.services.api_test.document_parser import parse_document
 
 logger = logging.getLogger("app.api.v1.api_documents")
@@ -50,8 +51,8 @@ _EXT_TO_FILE_TYPE = {
     ".json": ApiDocumentFileType.OPENAPI_JSON,
     ".md": ApiDocumentFileType.MARKDOWN,
     ".markdown": ApiDocumentFileType.MARKDOWN,
-    ".doc": ApiDocumentFileType.WORD,
     ".docx": ApiDocumentFileType.WORD,
+    ".pdf": ApiDocumentFileType.PDF,
 }
 
 _ALLOWED_EXTS = set(_EXT_TO_FILE_TYPE.keys())
@@ -67,6 +68,11 @@ def _infer_file_type(filename: str) -> ApiDocumentFileType:
 def _doc_file_path(doc: ApiDocument) -> str:
     ext = os.path.splitext(doc.filename or "")[1].lower() or ".txt"
     return os.path.join(UPLOAD_DIR, f"{doc.id}{ext}")
+
+
+def _read_doc_text(doc: ApiDocument) -> str:
+    """统一读取接口文档文本:文本类型直读,PDF/Word 走抽取(复用需求文档的 DocumentLoader)。"""
+    return DocumentLoader.load_file(doc.file_path)
 
 
 @router.get("", response_model=ApiDocumentListResponse)
@@ -281,8 +287,7 @@ async def preview_api_document(
         raise HTTPException(404, detail="接口文档不存在")
     if not doc.file_path or not os.path.exists(doc.file_path):
         raise HTTPException(404, detail="文件物理路径不存在")
-    with open(doc.file_path, "r", encoding="utf-8", errors="replace") as f:
-        return {"content": f.read()}
+    return {"content": _read_doc_text(doc)}
 
 
 @router.get("/{doc_id}/download")
@@ -323,8 +328,7 @@ async def _run_rule_parse(doc_id: uuid.UUID) -> None:
         if not doc:
             return
         try:
-            with open(doc.file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+            content = _read_doc_text(doc)
             result = parse_document(doc.file_type, content)
             if result.error_message:
                 # 只标记失败,不清空 parsed_interfaces/count —— 如果之前用AI兜底解析成功过,
@@ -354,8 +358,7 @@ async def _run_ai_parse(doc_id: uuid.UUID, model_id: str, prompt_id: str | None,
         ai_error: str | None = None
         interfaces: list[dict] = []
         try:
-            with open(doc.file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
+            content = _read_doc_text(doc)
             generator = TestCaseGenerator()
             interfaces = await generator.extract_interface_list_via_ai(
                 doc_text=content, model_id=model_id, prompt_id=prompt_id, prompt_override=prompt_override,

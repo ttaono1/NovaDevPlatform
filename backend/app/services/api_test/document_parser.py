@@ -269,6 +269,7 @@ def parse_document(file_type: str, content: str) -> ParsedInterfaceResult:
     """按文件类型分发解析逻辑"""
     if file_type in ("openapi_yaml", "openapi_json"):
         return parse_openapi(content)
-    if file_type == "markdown":
+    if file_type in ("markdown", "pdf", "word"):
+        # PDF/Word 已由 DocumentLoader 抽取为纯文本,按 Markdown 规则 best-effort 识别
         return parse_markdown(content)
     return ParsedInterfaceResult(error_message=f"暂不支持解析文件类型: {file_type}")

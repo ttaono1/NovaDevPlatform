@@ -448,7 +448,7 @@ function handleRefresh() {
         <a-upload
           :show-upload-list="false"
           :before-upload="() => false"
-          accept=".yaml,.yml,.json,.md,.markdown,.doc,.docx"
+          accept=".yaml,.yml,.json,.md,.markdown,.docx,.pdf"
           @change="handleUpload"
         >
           <a-button type="primary">

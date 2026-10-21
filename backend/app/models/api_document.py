@@ -22,6 +22,7 @@ class ApiDocumentFileType(str, enum.Enum):
     OPENAPI_JSON = "openapi_json"
     MARKDOWN = "markdown"
     WORD = "word"
+    PDF = "pdf"
 
 
 class ApiDocumentSourceType(str, enum.Enum):
@@ -69,7 +70,7 @@ class ApiDocument(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     file_type: Mapped[ApiDocumentFileType] = mapped_column(
         SQLEnum(ApiDocumentFileType, name="api_document_file_type_kw"),
         nullable=False,
-        comment="文件类型: openapi_yaml/openapi_json/markdown/word",
+        comment="文件类型: openapi_yaml/openapi_json/markdown/word/pdf",
     )
     source_type: Mapped[ApiDocumentSourceType] = mapped_column(
         SQLEnum(ApiDocumentSourceType, name="api_document_source_type_kw"),
