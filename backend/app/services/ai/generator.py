@@ -1304,7 +1304,8 @@ class TestCaseGenerator:
 
         # 3. 策略二：尝试通配路径参数（如 /creator/{id} 匹配 /creator/([^/\s]+)）
         if not m and "{" in clean_p:
-            wildcard_p = re.sub(r"\{[^}]+\}", r"[^/\\s]+", re.escape(clean_p))
+            wildcard_p = re.sub(r"\{[^}]+\}", "\x00", clean_p)
+            wildcard_p = re.escape(wildcard_p).replace("\x00", r"[^/\s]+")
             pattern = rf"(?m)^#{{1,6}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{wildcard_p}"
             m = re.search(pattern, norm_text, re.IGNORECASE)
 
@@ -1325,12 +1326,12 @@ class TestCaseGenerator:
             if idx != -1:
                 # 寻找 idx 上方最近的标题作为起始
                 prev_text = norm_text[:idx]
-                prev_headings = list(re.finditer(r"(?m)^#{1,6}\s+", prev_text))
+                prev_headings = list(re.finditer(r"(?m)^#{1,6}(?:\s+|(?=[^\s#]))", prev_text))
                 start_idx = prev_headings[-1].start() if prev_headings else max(0, idx - 500)
                 # 寻找下方下一个接口标题或大标题
                 next_part = norm_text[idx:]
                 next_cand = re.search(
-                    r"(?m)^(?:#{1,6}\s*(?:.*?[\s:：]*)?(?:GET|POST|PUT|DELETE|PATCH)\b|#{1,2}\s+)",
+                    r"(?m)^(?:#{1,6}\s*(?:.*?[\s:：]*)?(?:GET|POST|PUT|DELETE|PATCH)\b|#{1,2}(?:\s+|(?=[^\s#])))",
                     next_part[20:],
                     re.IGNORECASE,
                 )
@@ -1373,9 +1374,8 @@ class TestCaseGenerator:
             # 安全上限放宽到 15,000 字符，即使有超长复杂 JSON Schema 表格也不会被腰斩
             end_pos = min(len(norm_text), start_pos + 15000)
 
-        # 保留接口前 100 字符的背景信息（如可能存在的所属 Controller 或分组说明）
-        prefix_start = max(0, start_pos - 100)
-        return norm_text[prefix_start:end_pos].strip()
+        # 从接口标题起始点截取到结束边界，避免混入上一接口末尾内容
+        return norm_text[start_pos:end_pos].strip()
 
     async def extract_single_interface_details_via_ai(
         self,
