@@ -1269,7 +1269,11 @@ class TestCaseGenerator:
         """
         从整篇大文档中精准截取该接口所属的局部章节内容，
         避免把数十万字的大文档全量塞进单接口的参数抽取 Prompt，提升数十倍速度并杜绝 Token 超限。
-        包含多级转义归一化、路径通配符与中文名级联匹配；若无法定位局部片段，保底回退返回完整 doc_text，确保 100% 不丢失信息。
+        特别设计智能边界识别：
+        1. 绝不在接口内部的子标题（如 '#### 请求参数'、'#### 响应体'）处误截断；
+        2. 严格以'下一个接口标题'或'同级/更高级结构标题'作为结束边界；
+        3. 宽松的安全上限（最高 15,000 字符），杜绝超长 Schema/复杂表格在中间腰斩；
+        4. 若无法定位局部片段，保底回退返回完整 doc_text，确保 100% 不丢失信息。
         """
         if not doc_text or len(doc_text) <= 5000:
             return doc_text
@@ -1295,19 +1299,19 @@ class TestCaseGenerator:
         clean_m = method.strip().upper()
 
         # 2. 策略一：尝试按 method + path 精确匹配标题行
-        pattern = rf"(?m)^#{{1,4}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{re.escape(clean_p)}"
+        pattern = rf"(?m)^#{{1,6}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{re.escape(clean_p)}"
         m = re.search(pattern, norm_text, re.IGNORECASE)
 
         # 3. 策略二：尝试通配路径参数（如 /creator/{id} 匹配 /creator/([^/\s]+)）
         if not m and "{" in clean_p:
             wildcard_p = re.sub(r"\{[^}]+\}", r"[^/\\s]+", re.escape(clean_p))
-            pattern = rf"(?m)^#{{1,4}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{wildcard_p}"
+            pattern = rf"(?m)^#{{1,6}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{wildcard_p}"
             m = re.search(pattern, norm_text, re.IGNORECASE)
 
         # 4. 策略三：尝试按接口名称匹配标题行
         if not m and name:
             clean_name = name.strip().replace(r"\-", "-").replace(r"\_", "_")
-            pattern = rf"(?m)^#{{1,4}}\s*(?:.*?)?{re.escape(clean_name)}"
+            pattern = rf"(?m)^#{{1,6}}\s*(?:.*?)?{re.escape(clean_name)}"
             m = re.search(pattern, norm_text, re.IGNORECASE)
 
         # 5. 策略四：尝试在正文中定位 path 或末尾子路径
@@ -1319,23 +1323,58 @@ class TestCaseGenerator:
                     sub_p = "/" + "/".join(parts[-2:])
                     idx = norm_text.find(sub_p)
             if idx != -1:
-                start_idx = max(0, idx - 300)
-                end_idx = min(len(norm_text), idx + 3500)
+                # 寻找 idx 上方最近的标题作为起始
+                prev_text = norm_text[:idx]
+                prev_headings = list(re.finditer(r"(?m)^#{1,6}\s+", prev_text))
+                start_idx = prev_headings[-1].start() if prev_headings else max(0, idx - 500)
+                # 寻找下方下一个接口标题或大标题
+                next_part = norm_text[idx:]
+                next_cand = re.search(
+                    r"(?m)^(?:#{1,6}\s*(?:.*?[\s:：]*)?(?:GET|POST|PUT|DELETE|PATCH)\b|#{1,2}\s+)",
+                    next_part[20:],
+                    re.IGNORECASE,
+                )
+                end_idx = idx + 20 + next_cand.start() if next_cand else min(len(norm_text), idx + 15000)
                 return norm_text[start_idx:end_idx]
-            
-            # 【终极保底安全机制】：如果上述所有策略均未命中局部片段，绝不截断前5000字，
-            # 而是直接回退返回原始完整文档 doc_text，保证 100% 不会丢失任何接口片段！
+
+            # 【终极保底安全机制】：如果上述所有策略均未命中局部片段，直接回退返回原始完整文档
             return doc_text
 
-        # 命中标题后，截取该接口章节（截至下一个标题或最多 3500 字）
+        # 命中标题后，智能寻找该接口真正的结束边界：
+        # 避免在接口内部的子标题（如 #### 请求参数、#### 响应体、#### 错误码）处误截断！
         start_pos = m.start()
-        next_heading = re.search(r"(?m)^#{1,4}\s+", norm_text[m.end():])
-        if next_heading:
-            end_pos = m.end() + next_heading.start()
-        else:
-            end_pos = min(len(norm_text), start_pos + 3500)
+        heading_line = m.group(0).strip()
+        match_hashes = len(re.match(r"^#+", heading_line).group(0))
 
-        prefix_start = max(0, start_pos - 200)
+        rest = norm_text[m.end():]
+        next_match = None
+        for cand in re.finditer(r"(?m)^(#{1,6})\s*(.*)$", rest):
+            lvl = len(cand.group(1))
+            title = cand.group(2).strip()
+            # A. 遇到下一个明确声明 HTTP 方法的接口标题，必是下一个接口
+            if re.search(r"\b(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\b", title, re.IGNORECASE):
+                next_match = cand
+                break
+            # B. 遇到同级或更高级标题（即 # 数量小于或等于当前标题）
+            if lvl <= match_hashes:
+                # 排除接口内部常见子章节标题（如“#### 请求参数”、“### 响应数据”等）
+                is_sub = re.search(
+                    r"^(?:请求|入参|响应|出参|参数|返回|示例|Header|Headers|Query|Body|Response|Responses|Request|Path|数据模型|Schema)",
+                    title,
+                    re.IGNORECASE,
+                )
+                if not is_sub:
+                    next_match = cand
+                    break
+
+        if next_match:
+            end_pos = m.end() + next_match.start()
+        else:
+            # 安全上限放宽到 15,000 字符，即使有超长复杂 JSON Schema 表格也不会被腰斩
+            end_pos = min(len(norm_text), start_pos + 15000)
+
+        # 保留接口前 100 字符的背景信息（如可能存在的所属 Controller 或分组说明）
+        prefix_start = max(0, start_pos - 100)
         return norm_text[prefix_start:end_pos].strip()
 
     async def extract_single_interface_details_via_ai(
