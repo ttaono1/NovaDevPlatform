@@ -102,6 +102,9 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         String(20), nullable=True,
         comment="用例类型: positive/negative/boundary/exception,采纳AI生成用例时带过来,手工创建的接口没有这个值",
     )
+    version: Mapped[Optional[str]] = mapped_column(
+        String(100), nullable=True, comment="接口版本号(文本,便于认知是哪个版本修改的接口)"
+    )
     protocol_type: Mapped[ProtocolType] = mapped_column(
         SQLEnum(ProtocolType, name="protocol_type_kw"), 
         nullable=False, 

@@ -249,6 +249,7 @@ const selectedServiceKeys = ref<string[]>(['service-all']) // 按服务模式下
 const modules = ref<Module[]>([])           // 当 sidebarMode=project 时，右侧按模块筛选用
 const filterModuleId = ref<string | undefined>(undefined)  // 右侧模块筛选（仅 sidebarMode='project'）
 const filterProjectId = ref<string | undefined>(undefined) // 右侧项目筛选（仅 sidebarMode='module'）
+const versionFilter = ref<string | undefined>(undefined)
 const activeProtocol = ref<string | undefined>(undefined)
 const searchText = ref('')
 const urlSearchText = ref('')
@@ -351,6 +352,7 @@ const assetColumns = ref([
   { title: '接口ID', dataIndex: 'id', key: 'id', width: 100, resizable: true, ellipsis: true },
   { title: '接口名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
   { title: '用例名称', dataIndex: 'case_name', key: 'case_name', width: 180, resizable: true, ellipsis: true },
+  { title: '版本', dataIndex: 'version', key: 'version', width: 100, resizable: true, ellipsis: true },
   { title: '用例类型', key: 'case_type', width: 90, resizable: true },
   { title: '调试状态', key: 'debug_status', width: 100, resizable: true },
   { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
@@ -370,7 +372,7 @@ const assetColumns = ref([
 const ASSET_COL_VISIBLE_KEY = 'asset_list_visible_columns_v1'
 const ASSET_COL_ORDER_KEY = 'asset_list_column_order_v1'
 // 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
-const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'case_type', 'debug_status', 'protocol',
+const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'version', 'case_type', 'debug_status', 'protocol',
   'request', 'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
 
 function loadAssetColumnOrder(): string[] {
@@ -588,6 +590,7 @@ async function loadAssets() {
     if (urlSearchText.value) params.url_keyword = urlSearchText.value
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
     if (caseTypeFilter.value) params.case_type = caseTypeFilter.value
+    if (versionFilter.value) params.version = versionFilter.value
 
     if (sidebarMode.value === 'project') {
       // 左侧按项目，右侧按模块
@@ -1016,6 +1019,7 @@ const assetForm = ref({
   case_name: '',
   case_description: '',
   case_type: '',
+  version: '',
   project_id: null as string | null,
   module_id: null as string | null,
   service_id: null as string | null,
@@ -1061,6 +1065,7 @@ function handleEditAsset(asset: any) {
     name: asset.name || '',
     case_name: asset.case_name || '',
     case_type: asset.case_type || '',
+    version: asset.version || '',
     case_description: asset.description || '',
     project_id: asset.project_id || null,
     module_id: asset.module_id || null,
@@ -1157,6 +1162,7 @@ async function handleSaveAsset() {
     name: f.name.trim(),
     case_name: f.case_name.trim() || null,
     case_type: f.case_type || null,
+    version: f.version.trim() || null,
     description: f.case_description.trim() || null,
     project_id: f.project_id,
     module_id: f.module_id,
@@ -1199,6 +1205,7 @@ function handleCreateAsset() {
     case_name: '',
     case_description: '',
     case_type: '',
+    version: '',
     project_id: defaultProjectId,
     module_id: null,
     service_id: null,
@@ -2014,6 +2021,53 @@ async function handleConfirmBatchTag() {
     batchTagSaving.value = false
   }
 }
+
+// ============ 批量维护(版本/所属项目/所属服务/所属模块) ============
+const batchMaintainVisible = ref(false)
+const batchMaintainSaving = ref(false)
+const batchMaintainDraft = ref<{
+  version: string
+  project_id: string | undefined
+  module_id: string | undefined
+  service_id: string | undefined
+  clear_project: boolean
+  clear_module: boolean
+  clear_service: boolean
+}>({ version: '', project_id: undefined, module_id: undefined, service_id: undefined, clear_project: false, clear_module: false, clear_service: false })
+
+function handleOpenBatchMaintain() {
+  if (selectedAssetIds.value.length === 0) return
+  batchMaintainDraft.value = { version: '', project_id: undefined, module_id: undefined, service_id: undefined, clear_project: false, clear_module: false, clear_service: false }
+  batchMaintainVisible.value = true
+}
+
+async function handleConfirmBatchMaintain() {
+  const d = batchMaintainDraft.value
+  const payload: any = {}
+  if (d.version.trim()) payload.version = d.version.trim()
+  if (d.clear_project) payload.project_id = null
+  else if (d.project_id) payload.project_id = d.project_id
+  if (d.clear_module) payload.module_id = null
+  else if (d.module_id) payload.module_id = d.module_id
+  if (d.clear_service) payload.service_id = null
+  else if (d.service_id) payload.service_id = d.service_id
+  if (Object.keys(payload).length === 0) {
+    message.warning('请至少填写一项要维护的字段')
+    return
+  }
+  batchMaintainSaving.value = true
+  const targets = [...selectedAssetIds.value]
+  let failed = 0
+  for (const id of targets) {
+    try { await apiAssetApi.updateAsset(id, payload) }
+    catch (e: any) { failed++ }
+  }
+  batchMaintainSaving.value = false
+  batchMaintainVisible.value = false
+  if (failed === 0) message.success(`批量维护成功 (${targets.length} 个接口)`)
+  else message.warning(`批量维护完成,但有 ${failed} 个接口失败`)
+  loadAssets()
+}
 </script>
 
 <template>
@@ -2207,6 +2261,13 @@ async function handleConfirmBatchTag() {
             >
               <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
             </a-button>
+            <a-button
+              :disabled="selectedAssetIds.length === 0"
+              @click="handleOpenBatchMaintain"
+              v-if="userStore.hasPermission('api:asset:edit')"
+            >
+              <SettingOutlined /> 批量维护 ({{ selectedAssetIds.length }})
+            </a-button>
             <a-dropdown v-if="userStore.hasPermission('api:asset:delete')" :trigger="['click']">
               <a-button :disabled="selectedAssetIds.length === 0">
                 <MoreOutlined /> 更多
@@ -2286,7 +2347,7 @@ async function handleConfirmBatchTag() {
             </a-col>
           </a-row>
           <a-row :gutter="16" align="middle" style="margin-top: 12px">
-            <a-col :span="10">
+            <a-col :span="6">
               <a-select
                 v-model:value="tagFilter"
                 mode="tags"
@@ -2296,6 +2357,11 @@ async function handleConfirmBatchTag() {
                 style="width: 100%"
                 @change="loadAssets"
               />
+            </a-col>
+            <a-col :span="6">
+              <a-input v-model:value="versionFilter" placeholder="按版本筛选..." @pressEnter="loadAssets" allow-clear>
+                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
+              </a-input>
             </a-col>
             <a-col :span="6">
               <a-select
@@ -2309,7 +2375,7 @@ async function handleConfirmBatchTag() {
                 </a-select-option>
               </a-select>
             </a-col>
-            <a-col :span="8" style="display: flex; justify-content: flex-end">
+            <a-col :span="6" style="display: flex; justify-content: flex-end">
               <a-popover title="自定义显示列" trigger="click" placement="bottomRight" overlayClassName="column-config-popover">
                 <template #content>
                   <div class="column-picker-container">
@@ -2623,6 +2689,69 @@ async function handleConfirmBatchTag() {
       </a-form>
     </a-modal>
 
+    <!-- 批量维护(版本/项目/服务/模块) -->
+    <a-modal
+      v-model:open="batchMaintainVisible"
+      title="批量维护(版本/项目/服务/模块)"
+      :confirm-loading="batchMaintainSaving"
+      @ok="handleConfirmBatchMaintain"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="版本(留空则不修改)">
+          <a-input v-model:value="batchMaintainDraft.version" placeholder="如:v1.0.0" allow-clear />
+        </a-form-item>
+        <a-form-item label="所属项目">
+          <a-space style="width: 100%">
+            <a-select
+              v-model:value="batchMaintainDraft.project_id"
+              :options="projectOptions"
+              :disabled="batchMaintainDraft.clear_project"
+              show-search
+              option-filter-prop="label"
+              placeholder="留空不修改"
+              allow-clear
+              style="min-width: 260px"
+            />
+            <a-checkbox v-model:checked="batchMaintainDraft.clear_project">置空(改为全局)</a-checkbox>
+          </a-space>
+        </a-form-item>
+        <a-form-item label="所属模块">
+          <a-space style="width: 100%">
+            <a-tree-select
+              v-model:value="batchMaintainDraft.module_id"
+              :tree-data="allModules"
+              :field-names="{ label: 'name', value: 'id', children: 'children' }"
+              :disabled="batchMaintainDraft.clear_module"
+              placeholder="留空不修改"
+              allow-clear
+              show-search
+              tree-node-filter-prop="name"
+              tree-default-expand-all
+              style="min-width: 260px"
+            />
+            <a-checkbox v-model:checked="batchMaintainDraft.clear_module">置空(未分类)</a-checkbox>
+          </a-space>
+        </a-form-item>
+        <a-form-item label="所属服务">
+          <a-space style="width: 100%">
+            <a-tree-select
+              v-model:value="batchMaintainDraft.service_id"
+              :tree-data="allServices"
+              :field-names="{ label: 'name', value: 'id', children: 'children' }"
+              :disabled="batchMaintainDraft.clear_service"
+              placeholder="留空不修改"
+              allow-clear
+              show-search
+              tree-node-filter-prop="name"
+              tree-default-expand-all
+              style="min-width: 260px"
+            />
+            <a-checkbox v-model:checked="batchMaintainDraft.clear_service">置空(未分类)</a-checkbox>
+          </a-space>
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
     <!-- 批量调试结果 -->
     <a-modal v-model:open="batchResultVisible" title="批量调试结果" width="720px" :footer="null">
       <div style="margin-bottom: 16px; display: flex; gap: 16px">
@@ -2676,6 +2805,11 @@ async function handleConfirmBatchTag() {
           <a-col :span="8">
             <a-form-item label="接口名称" required>
               <a-input v-model:value="assetForm.name" placeholder="如：登录接口" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="8">
+            <a-form-item label="版本">
+              <a-input v-model:value="assetForm.version" placeholder="如:v1.0.0" allow-clear />
             </a-form-item>
           </a-col>
           <a-col :span="8">

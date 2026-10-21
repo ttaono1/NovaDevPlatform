@@ -654,6 +654,7 @@ async def list_assets(
     url_keyword: str | None = Query(None, description="按请求 URL 模糊搜索(config.url)"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
+    version: str | None = Query(None, description="按版本号模糊搜索"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -729,6 +730,9 @@ async def list_assets(
 
     if case_type:
         query = query.where(ApiAsset.case_type == case_type)
+
+    if version:
+        query = query.where(ApiAsset.version.ilike(f"%{version}%"))
 
     # 排序:sort_key(分数索引)优先、空值排最后,created_at 作次级稳定排序。
     # sort_key 默认空(新建/导入的资产排最后,保持原来的"新资产在末尾"行为);
