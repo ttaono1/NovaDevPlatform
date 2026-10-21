@@ -145,6 +145,18 @@ function onSelectChange(keys: any[]) {
   selectedInterfaceKeys.value = keys
 }
 
+// 全选/取消全选:parsedInterfaces 是全量内存数据(表格仅前端分页),
+// 全选=把所有接口的索引都勾上,避免用户一页一页勾
+const allSelected = computed(() => parsedInterfaces.value.length > 0 && selectedInterfaceKeys.value.length === parsedInterfaces.value.length)
+
+function toggleSelectAll() {
+  if (allSelected.value) {
+    selectedInterfaceKeys.value = []
+  } else {
+    selectedInterfaceKeys.value = parsedInterfaces.value.map((_, idx) => idx)
+  }
+}
+
 // ---- 步骤4: 生成配置 ----
 const caseTypeOptions = [
   { label: '正向', value: 'positive' },
@@ -363,6 +375,9 @@ async function submitGeneration() {
       <div v-else-if="currentStep === 2">
         <div style="margin-bottom: 8px; color: #595959">
           共 <b>{{ parsedInterfaces.length }}</b> 个接口,已勾选 <b :style="{ color: selectedInterfaceKeys.length ? '#1677ff' : undefined }">{{ selectedInterfaceKeys.length }}</b> 个
+          <a-button type="link" size="small" @click="toggleSelectAll" style="padding: 0 0 0 8px">
+            {{ allSelected ? '取消全选' : '全选' }}
+          </a-button>
         </div>
         <a-table
           :data-source="parsedInterfaces.map((it, idx) => ({ ...it, _idx: idx }))"
