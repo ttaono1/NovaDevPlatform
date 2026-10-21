@@ -188,6 +188,7 @@ export const apiAssetApi = {
     syncAssetSteps: (id: string, stepIds: string[], options: any) => http.post<any>(`/api-assets/assets/${id}/sync`, { step_ids: stepIds, options }),
     createAsset: (data: any) => http.post('/api-assets/assets', data),
     copy: (id: string) => http.post(`/api-assets/assets/${id}/copy`),
+    move: (id: string, data: any) => http.post(`/api-assets/assets/${id}/move`, data),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
     batchDelete: (assetIds: string[]) => http.post('/api-assets/assets/batch-delete', { asset_ids: assetIds }),

@@ -6,7 +6,8 @@ API 资产模型
 
 import uuid
 from datetime import datetime
-from sqlalchemy import Enum as SQLEnum, ForeignKey, String, Text, DateTime
+from decimal import Decimal
+from sqlalchemy import Enum as SQLEnum, ForeignKey, Numeric, String, Text, DateTime
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING, Optional, Any
@@ -149,6 +150,9 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         DateTime(timezone=True), nullable=True, comment="最近一次调试时间"
     )
     debug_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
+    sort_key: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(20, 10), nullable=True, comment="排序键(分数索引,空值排最后)"
+    )
 
 
 class ApiAssetDebugResult(BaseModel):

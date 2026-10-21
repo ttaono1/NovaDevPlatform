@@ -38,8 +38,13 @@ import {
   SettingOutlined,
   MenuOutlined,
   MoreOutlined,
+  HolderOutlined,
   DownOutlined,
   LockOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
+  VerticalAlignTopOutlined,
+  VerticalAlignBottomOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -341,6 +346,7 @@ const caseTypeColor: Record<string, string> = { positive: 'green', negative: 're
 const caseTypeLabel: Record<string, string> = { positive: '正向', negative: '反向', boundary: '边界', exception: '异常' }
 
 const assetColumns = ref([
+  { title: '', key: 'drag', width: 36, align: 'center', fixed: 'left' },
   { title: '序号', key: 'index', width: 70, align: 'center', fixed: 'left', resizable: true },
   { title: '接口ID', dataIndex: 'id', key: 'id', width: 100, resizable: true, ellipsis: true },
   { title: '接口名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
@@ -461,6 +467,8 @@ const computedAssetColumns = computed(() => {
     .filter((c): c is any => !!c && assetVisibleColumns.value.includes(c.key))
 
   const cols: any[] = []
+  const dragCol = byKey('drag')
+  if (dragCol) cols.push(dragCol)
   const indexCol = byKey('index')
   if (indexCol) cols.push(indexCol)
   cols.push(...business)
@@ -769,6 +777,68 @@ async function handleCopyAsset(asset: any) {
     loadAssets()
   } catch (e: any) {
     message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+async function moveAsset(record: any, position: 'top' | 'up' | 'down' | 'bottom') {
+  const list = assets.value
+  const idx = list.findIndex((a: any) => a.id === record.id)
+  if (idx === -1) return
+  if (position === 'top' && idx === 0) return
+  if (position === 'up' && idx === 0) return
+  if (position === 'down' && idx === list.length - 1) return
+  if (position === 'bottom' && idx === list.length - 1) return
+  const payload: { before_id?: string; after_id?: string } = {}
+  if (position === 'top') payload.before_id = list[0].id
+  else if (position === 'up') payload.before_id = list[idx - 1].id
+  else if (position === 'down') payload.after_id = list[idx + 1].id
+  else payload.after_id = list[list.length - 1].id
+  try {
+    await apiAssetApi.move(record.id, payload)
+    await loadAssets()
+  } catch (e: any) {
+    message.error('排序失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+const dragAssetId = ref<string | null>(null)
+
+function onAssetDragStart(e: DragEvent, record: any) {
+  dragAssetId.value = record.id
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', record.id) // Firefox 需要 setData 才会启动拖拽
+  }
+}
+
+function onAssetDragEnd() {
+  dragAssetId.value = null
+}
+
+function assetCustomRow(record: any) {
+  return {
+    onDragover: (e: DragEvent) => { e.preventDefault() },
+    onDragenter: (e: DragEvent) => { e.preventDefault() },
+    onDrop: (e: DragEvent) => handleAssetDrop(record, e),
+  }
+}
+
+async function handleAssetDrop(target: any, e: DragEvent) {
+  e.preventDefault()
+  const sourceId = dragAssetId.value
+  dragAssetId.value = null
+  if (!sourceId || sourceId === target.id) return
+  const rowEl = e.currentTarget as HTMLElement
+  const rect = rowEl.getBoundingClientRect()
+  const before = (e.clientY - rect.top) < rect.height / 2
+  const payload: { before_id?: string; after_id?: string } = {}
+  if (before) payload.before_id = target.id
+  else payload.after_id = target.id
+  try {
+    await apiAssetApi.move(sourceId, payload)
+    await loadAssets()
+  } catch (err: any) {
+    message.error('排序失败: ' + (err.response?.data?.detail || err.message))
   }
 }
 
@@ -2300,12 +2370,21 @@ async function handleConfirmBatchTag() {
             :data-source="assets"
             :loading="loadingAssets"
             row-key="id"
+            :custom-row="assetCustomRow"
             size="middle"
             :row-selection="rowSelection"
             :pagination="assetPagination"
             @change="handleAssetTableChange"
           >
             <template #bodyCell="{ column, record, index }">
+              <template v-if="column.key === 'drag'">
+                <HolderOutlined
+                  draggable="true"
+                  style="cursor: grab; color: #999"
+                  @dragstart="onAssetDragStart($event, record)"
+                  @dragend="onAssetDragEnd"
+                />
+              </template>
               <template v-if="column.key === 'index'">
                 {{ String(index + 1).padStart(3, '0') }}
               </template>
@@ -2457,8 +2536,19 @@ async function handleConfirmBatchTag() {
                 <a-space>
                   <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
                   <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /> 复制</a-button>
-                  <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-button>
                   <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
+                  <a-dropdown :trigger="['click']">
+                    <a-button type="link" size="small"><MoreOutlined /> 更多</a-button>
+                    <template #overlay>
+                      <a-menu>
+                        <a-menu-item key="sync" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-menu-item>
+                        <a-menu-item key="top" @click="moveAsset(record, 'top')"><VerticalAlignTopOutlined /> 置顶</a-menu-item>
+                        <a-menu-item key="up" @click="moveAsset(record, 'up')"><ArrowUpOutlined /> 上移</a-menu-item>
+                        <a-menu-item key="down" @click="moveAsset(record, 'down')"><ArrowDownOutlined /> 下移</a-menu-item>
+                        <a-menu-item key="bottom" @click="moveAsset(record, 'bottom')"><VerticalAlignBottomOutlined /> 置底</a-menu-item>
+                      </a-menu>
+                    </template>
+                  </a-dropdown>
                 </a-space>
               </template>
 

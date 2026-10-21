@@ -160,6 +160,11 @@ class ApiAssetBatchDeleteRequest(BaseModel):
     asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量删除的接口资产 ID 列表")
 
 
+class ApiAssetMoveRequest(BaseModel):
+    before_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之前(与 after_id 二选一)")
+    after_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之后(与 before_id 二选一)")
+
+
 # 处理递归类型所需
 ApiModuleTreeResponse.model_rebuild()
 ApiServiceTreeResponse.model_rebuild()

@@ -6,10 +6,11 @@ API 资产路由
 
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func, or_, delete
+from sqlalchemy import select, func, or_, delete, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +24,7 @@ from app.schemas.api_asset import (
     ApiAssetDebugResultUpdate,
     ApiAssetDebugResultListItem,
     ApiAssetDebugResultDetail,
+    ApiAssetMoveRequest,
     ApiAssetResponse,
     ApiAssetUpdate,
     ApiModuleCreate,
@@ -425,10 +427,78 @@ async def copy_asset(
     fields = {c.name for c in ApiAsset.__table__.columns if c.name not in exclude}
     new_asset = ApiAsset(**{f: getattr(asset, f) for f in fields}, created_by_id=user.id, updated_by_id=user.id)
     new_asset.name = f"{asset.name} (副本)"
+    # 副本排到源下面:sort_key 取"源"和"下一个"的中间值(分数索引,只写副本这一行,不动其它行)。
+    # 源本身没排过序(sort_key 为空,即新建/导入的资产)时,副本也保持空、排最后。
+    if asset.sort_key is None:
+        new_asset.sort_key = None
+    else:
+        nxt = (await db.execute(
+            select(ApiAsset.sort_key)
+            .where(ApiAsset.sort_key > asset.sort_key)
+            .order_by(ApiAsset.sort_key.asc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if nxt is None:
+            new_asset.sort_key = asset.sort_key + Decimal("1")
+        else:
+            new_asset.sort_key = (asset.sort_key + nxt) / Decimal("2")
     db.add(new_asset)
     await db.commit()
     await db.refresh(new_asset)
     return new_asset
+
+
+@router.post("/assets/{asset_id}/move", response_model=ApiAssetResponse)
+async def move_asset(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    move_in: ApiAssetMoveRequest,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    自定义排序:把资产移动到某锚点之前(before_id)或之后(after_id),全局重排 sort_key。
+
+    采用「锚点 + 全局重排」而非分数索引中间值:按当前全局顺序(和 list_assets 的
+    order_by 一致)取出 id 列表,把目标资产抽出来插到锚点旁,再整体重写 sort_key=1..N。
+    这样在任意筛选视图里前端只需传「相邻可见资产」的锚点,上移/下移永远按用户看到的
+    列表生效;一次 move 顺带把 NULL 的 sort_key 全部归一为具体值。
+    """
+    if (move_in.before_id is None) == (move_in.after_id is None):
+        raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
+    if move_in.before_id == asset_id or move_in.after_id == asset_id:
+        raise HTTPException(status_code=400, detail="不能以自身为排序锚点")
+
+    rows = (await db.execute(
+        select(ApiAsset.id)
+        .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all()
+    ids: list[uuid.UUID] = list(rows)
+    if asset_id not in ids:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    ids.remove(asset_id)
+    if move_in.before_id is not None:
+        anchor = move_in.before_id
+        if anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor)
+    else:
+        anchor = move_in.after_id
+        if anchor is None or anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor) + 1
+    ids.insert(insert_at, asset_id)
+
+    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .values(sort_key=case(positions, value=ApiAsset.id, else_=ApiAsset.sort_key))
+    )
+    await db.commit()
+    asset = await db.get(ApiAsset, asset_id)
+    return asset
 
 
 @router.post("/assets/{asset_id}/debug-result", response_model=ApiAssetResponse)
@@ -660,12 +730,11 @@ async def list_assets(
     if case_type:
         query = query.where(ApiAsset.case_type == case_type)
 
-    # 正序(先创建的排前面)——之前是 desc,AI 生成的接口是按生成顺序逐条 adopt 成资产的
-    # (见 ai_api_generate.py::adopt_generated_case),先生成的 created_at 更早，desc 一排
-    # 序就变成"最后生成的排最前面"，导入到场景/计划时顺序跟生成/审阅时看到的顺序倒过来，
-    # 不好对应着选。这个接口是"接口资产"主列表和场景/计划导入资产弹窗共用的同一个查询，
-    # 改成 asc 两边一起生效
-    query = query.order_by(ApiAsset.created_at.asc())
+    # 排序:sort_key(分数索引)优先、空值排最后,created_at 作次级稳定排序。
+    # sort_key 默认空(新建/导入的资产排最后,保持原来的"新资产在末尾"行为);
+    # 复制资产时给副本赋一个插在源后面的中间值(见 copy_asset)。
+    # created_at asc 继续作为 sort_key 相同(或都为空)时的稳定次序。
+    query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
     
     result = await db.execute(query)
     assets = result.scalars().all()
