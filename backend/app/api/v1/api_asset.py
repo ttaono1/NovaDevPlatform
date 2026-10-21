@@ -4,12 +4,13 @@ API 资产路由
 提供接口资产(ApiAsset)及模块(ApiModule)的 CRUD 操作
 """
 
+import json
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy import select, func, or_, delete, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -24,6 +25,8 @@ from app.schemas.api_asset import (
     ApiAssetDebugResultUpdate,
     ApiAssetDebugResultListItem,
     ApiAssetDebugResultDetail,
+    ApiAssetExportRequest,
+    ApiAssetImportItem,
     ApiAssetMoveRequest,
     ApiAssetResponse,
     ApiAssetUpdate,
@@ -331,6 +334,116 @@ async def get_asset_tags(
         "WHERE tags IS NOT NULL GROUP BY tag ORDER BY cnt DESC"
     ))).all()
     return [{"name": r.tag, "count": r.cnt} for r in rows]
+
+
+@router.post("/assets/export")
+async def export_assets(
+    request: ApiAssetExportRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    导出勾选的接口资产为 JSON 文件。只导出可移植的接口定义
+    (name/case_name/case_type/version/protocol_type/config/description/tags),
+    归属维度(project/module/service)在导入时按所选维度重新指定,不随文件迁移。
+    """
+    ids = list(dict.fromkeys(request.asset_ids))
+    result = await db.execute(select(ApiAsset).where(ApiAsset.id.in_(ids)))
+    assets = result.scalars().all()
+
+    def _serialize(a: ApiAsset) -> dict:
+        return {
+            "name": a.name,
+            "case_name": a.case_name,
+            "case_type": a.case_type,
+            "version": a.version,
+            "protocol_type": a.protocol_type.value if a.protocol_type else None,
+            "config": a.config or {},
+            "description": a.description,
+            "tags": a.tags or [],
+        }
+
+    payload = {"version": 1, "assets": [_serialize(a) for a in assets]}
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    filename = f"api_assets_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/assets/import")
+async def import_assets(
+    file: UploadFile = File(...),
+    project_id: uuid.UUID | None = Form(None),
+    module_id: uuid.UUID | None = Form(None),
+    service_id: uuid.UUID | None = Form(None),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    从 JSON 文件批量导入接口资产。归属按「所选维度」重新指定(三选一,都不传则导入为全局资产):
+    - module_id: module_id=该模块, project_id=模块所属项目(自动), service_id 清空
+    - service_id: service_id=该服务, project_id/module_id 清空
+    - project_id: project_id=该项目, module_id/service_id 清空
+    """
+    try:
+        raw = json.loads(await file.read())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败: {exc}") from exc
+
+    items = raw.get("assets") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise HTTPException(status_code=400, detail="文件内容必须为 {assets: [...]} 或 [...] 结构")
+
+    target_module = await db.get(ApiModule, module_id) if module_id else None
+    if module_id and not target_module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    target_service = await db.get(ApiService, service_id) if service_id else None
+    if service_id and not target_service:
+        raise HTTPException(status_code=404, detail="Service not found")
+
+    imported = 0
+    errors: list[str] = []
+    for idx, it in enumerate(items, start=1):
+        try:
+            item = ApiAssetImportItem.model_validate(it)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"第{idx}条校验失败: {exc}")
+            continue
+
+        if target_module:
+            final_project_id = target_module.project_id
+            final_module_id = target_module.id
+            final_service_id = None
+        elif target_service:
+            final_project_id = None
+            final_module_id = None
+            final_service_id = target_service.id
+        else:
+            final_project_id = project_id
+            final_module_id = None
+            final_service_id = None
+
+        db.add(ApiAsset(
+            name=item.name,
+            case_name=item.case_name,
+            case_type=item.case_type,
+            version=item.version,
+            protocol_type=item.protocol_type,
+            config=item.config,
+            description=item.description,
+            tags=item.tags,
+            project_id=final_project_id,
+            module_id=final_module_id,
+            service_id=final_service_id,
+            created_by_id=user.id,
+        ))
+        imported += 1
+
+    await db.commit()
+    return {"imported": imported, "skipped": len(errors), "errors": errors}
 
 
 # ==============================================================================

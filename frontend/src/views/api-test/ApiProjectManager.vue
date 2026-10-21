@@ -26,6 +26,7 @@ import {
   ThunderboltOutlined,
   DeleteOutlined,
   CopyOutlined,
+  DownloadOutlined,
   SyncOutlined,
   AppstoreOutlined,
   FolderOutlined,
@@ -1927,6 +1928,60 @@ const rowSelection = {
   onChange: (selectedKeys: string[]) => { selectedAssetIds.value = selectedKeys },
 }
 
+// 导入接口资产用的隐藏文件选择框
+const importFileInput = ref<HTMLInputElement>()
+
+// ============ 导出 / 导入接口资产 ============
+function computeImportTarget(): { project_id?: string; module_id?: string; service_id?: string } {
+  if (sidebarMode.value === 'project') {
+    const pid = selectedProjectId.value
+    return pid && !['all', 'none'].includes(pid) ? { project_id: pid } : {}
+  }
+  if (sidebarMode.value === 'module') {
+    const m = selectedModuleKeys.value[0]
+    return m && !['module-all', 'module-none'].includes(m) ? { module_id: m } : {}
+  }
+  const s = selectedServiceKeys.value[0]
+  return s && !['service-all', 'service-none'].includes(s) ? { service_id: s } : {}
+}
+
+async function handleExportAssets() {
+  if (selectedAssetIds.value.length === 0) return
+  try {
+    const blob: any = await apiAssetApi.exportAssets(selectedAssetIds.value)
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `api_assets_${Date.now()}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+    message.success(`已导出 ${selectedAssetIds.value.length} 个接口`)
+  } catch (e: any) {
+    message.error('导出失败: ' + (e.message || '未知错误'))
+  }
+}
+
+function handleImportAssets() {
+  importFileInput.value?.click()
+}
+
+async function onImportFileChange(e: any) {
+  const file: File | undefined = e.target?.files?.[0]
+  if (e.target) e.target.value = ''
+  if (!file) return
+  try {
+    const res: any = await apiAssetApi.importAssets(file, computeImportTarget())
+    if (res.skipped > 0) {
+      message.warning(`导入完成: 成功 ${res.imported} 个,跳过 ${res.skipped} 个`)
+    } else {
+      message.success(`导入完成: 成功 ${res.imported} 个`)
+    }
+    loadAssets()
+  } catch (err: any) {
+    message.error('导入失败: ' + (err.response?.data?.detail || err.message))
+  }
+}
+
 async function handleBatchDebug() {
   if (selectedAssetIds.value.length === 0) {
     message.warning('请先勾选要调试的接口')
@@ -2268,13 +2323,26 @@ async function handleConfirmBatchMaintain() {
             >
               <SettingOutlined /> 批量维护 ({{ selectedAssetIds.length }})
             </a-button>
-            <a-dropdown v-if="userStore.hasPermission('api:asset:delete')" :trigger="['click']">
-              <a-button :disabled="selectedAssetIds.length === 0">
+            <input
+              ref="importFileInput"
+              type="file"
+              accept=".json,application/json"
+              style="display: none"
+              @change="onImportFileChange"
+            />
+            <a-dropdown v-if="userStore.hasPermission('api:asset:edit') || userStore.hasPermission('api:asset:delete')" :trigger="['click']">
+              <a-button>
                 <MoreOutlined /> 更多
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item key="batch-delete" @click="handleBatchDelete">
+                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets" v-if="userStore.hasPermission('api:asset:edit')">
+                    <DownloadOutlined /> 导出 ({{ selectedAssetIds.length }})
+                  </a-menu-item>
+                  <a-menu-item key="import" @click="handleImportAssets" v-if="userStore.hasPermission('api:asset:edit')">
+                    <UploadOutlined /> 导入
+                  </a-menu-item>
+                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="userStore.hasPermission('api:asset:delete')">
                     <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
                   </a-menu-item>
                 </a-menu>
