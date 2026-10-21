@@ -25,6 +25,7 @@ import {
   SendOutlined,
   ThunderboltOutlined,
   DeleteOutlined,
+  CopyOutlined,
   SyncOutlined,
   AppstoreOutlined,
   FolderOutlined,
@@ -36,6 +37,8 @@ import {
   EditOutlined,
   SettingOutlined,
   MenuOutlined,
+  MoreOutlined,
+  DownOutlined,
   LockOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
@@ -354,7 +357,7 @@ const assetColumns = ref([
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 150, resizable: true },
   { title: '更新人', key: 'updated_by', width: 100, resizable: true },
   { title: '更新时间', dataIndex: 'updated_at', key: 'updated_at', width: 150, resizable: true },
-  { title: '操作', key: 'action', width: 220, fixed: 'right' },
+  { title: '操作', key: 'action', width: 260, fixed: 'right' },
 ])
 
 // === 列配置:显示/隐藏 + 拖拽排序(localStorage 持久化,沿用 DefectList 惯例) ===
@@ -755,6 +758,39 @@ async function handleDeleteAsset(asset: any) {
     async onOk() {
       try { await apiAssetApi.deleteAsset(asset.id); message.success('删除成功'); loadAssets() }
       catch { message.error('删除失败') }
+    },
+  })
+}
+
+async function handleCopyAsset(asset: any) {
+  try {
+    await apiAssetApi.copy(asset.id)
+    message.success('复制成功')
+    loadAssets()
+  } catch (e: any) {
+    message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+function handleBatchDelete() {
+  if (selectedAssetIds.value.length === 0) {
+    message.warning('请先勾选要删除的接口')
+    return
+  }
+  Modal.confirm({
+    title: '批量删除接口',
+    content: `确定删除已勾选的 ${selectedAssetIds.value.length} 个接口？删除后，引用这些接口的场景步骤将不再关联该资产（步骤本身保留）。`,
+    okText: '删除',
+    okType: 'danger',
+    async onOk() {
+      try {
+        await apiAssetApi.batchDelete(selectedAssetIds.value)
+        message.success(`已删除 ${selectedAssetIds.value.length} 个接口`)
+        selectedAssetIds.value = []
+        loadAssets()
+      } catch (e: any) {
+        message.error('批量删除失败: ' + (e.response?.data?.detail || e.message))
+      }
     },
   })
 }
@@ -2101,15 +2137,39 @@ async function handleConfirmBatchTag() {
             >
               <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
             </a-button>
+            <a-dropdown v-if="userStore.hasPermission('api:asset:delete')" :trigger="['click']">
+              <a-button :disabled="selectedAssetIds.length === 0">
+                <MoreOutlined /> 更多
+              </a-button>
+              <template #overlay>
+                <a-menu>
+                  <a-menu-item key="batch-delete" @click="handleBatchDelete">
+                    <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
+                  </a-menu-item>
+                </a-menu>
+              </template>
+            </a-dropdown>
             <a-button type="primary" @click="handleCreateAsset" v-if="userStore.hasPermission('api:asset:edit')">
               <PlusOutlined /> 新建接口
             </a-button>
-            <a-button type="primary" @click="handleCreateModule" v-if="userStore.hasPermission('api:module:edit')">
-              <PlusOutlined /> 新建模块
-            </a-button>
-            <a-button type="primary" @click="handleCreateService" v-if="userStore.hasPermission('api:service:edit')">
-              <PlusOutlined /> 新建服务
-            </a-button>
+            <a-dropdown
+              v-if="userStore.hasPermission('api:module:edit') || userStore.hasPermission('api:service:edit')"
+              :trigger="['click']"
+            >
+              <a-button type="primary">
+                新建 <DownOutlined />
+              </a-button>
+              <template #overlay>
+                <a-menu>
+                  <a-menu-item key="create-module" v-if="userStore.hasPermission('api:module:edit')" @click="handleCreateModule">
+                    <FolderOutlined /> 新建模块
+                  </a-menu-item>
+                  <a-menu-item key="create-service" v-if="userStore.hasPermission('api:service:edit')" @click="handleCreateService">
+                    <ClusterOutlined /> 新建服务
+                  </a-menu-item>
+                </a-menu>
+              </template>
+            </a-dropdown>
           </div>
         </div>
 
@@ -2396,6 +2456,7 @@ async function handleConfirmBatchTag() {
               <template v-if="column.key === 'action'">
                 <a-space>
                   <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
+                  <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /> 复制</a-button>
                   <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-button>
                   <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
                 </a-space>

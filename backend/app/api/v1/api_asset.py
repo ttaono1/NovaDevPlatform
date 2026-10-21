@@ -18,6 +18,7 @@ from app.core.database import get_async_session
 from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
+    ApiAssetBatchDeleteRequest,
     ApiAssetCreate,
     ApiAssetDebugResultUpdate,
     ApiAssetDebugResultListItem,
@@ -398,6 +399,38 @@ async def update_asset(
     return asset
 
 
+@router.post("/assets/{asset_id}/copy", response_model=ApiAssetResponse, status_code=201)
+async def copy_asset(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    复制接口资产:复制完整接口定义,生成名为「{原名称} (副本)」的新资产。
+
+    只复制接口定义本身(name/case_name/case_type/protocol_type/project_id/module_id/
+    service_id/config/description/tags/source_generation_id);
+    debug_status/last_debug_at/debug_error 是瞬时调试状态,不复刻,新资产视为未调试。
+    """
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    exclude = {
+        "id", "created_at", "updated_at", "created_by_id", "updated_by_id",
+        "is_deleted", "deleted_at",
+        "debug_status", "last_debug_at", "debug_error",
+    }
+    fields = {c.name for c in ApiAsset.__table__.columns if c.name not in exclude}
+    new_asset = ApiAsset(**{f: getattr(asset, f) for f in fields}, created_by_id=user.id, updated_by_id=user.id)
+    new_asset.name = f"{asset.name} (副本)"
+    db.add(new_asset)
+    await db.commit()
+    await db.refresh(new_asset)
+    return new_asset
+
+
 @router.post("/assets/{asset_id}/debug-result", response_model=ApiAssetResponse)
 async def update_asset_debug_result(
     *,
@@ -488,6 +521,24 @@ async def delete_asset(
     await db.delete(asset)
     await db.commit()
     return {"message": "Asset deleted successfully"}
+
+
+@router.post("/assets/batch-delete")
+async def batch_delete_assets(
+    request: ApiAssetBatchDeleteRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    批量删除接口资产(硬删除,与单条删除行为一致)。
+
+    引用这些资产的测试步骤 asset_id 外键为 ondelete=SET NULL,
+    删除后步骤本身保留(step_config 已含完整配置,仍可执行),仅解除关联。
+    """
+    ids = list(dict.fromkeys(request.asset_ids))  # 去重,避免同一 id 重复删除影响 rowcount
+    result = await db.execute(delete(ApiAsset).where(ApiAsset.id.in_(ids)))
+    await db.commit()
+    return {"deleted_count": result.rowcount}
 
 
 async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -> list[uuid.UUID]:

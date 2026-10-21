@@ -187,8 +187,10 @@ export const apiAssetApi = {
     getAssetUsage: (id: string) => http.get<any[]>(`/api-assets/assets/${id}/usage`),
     syncAssetSteps: (id: string, stepIds: string[], options: any) => http.post<any>(`/api-assets/assets/${id}/sync`, { step_ids: stepIds, options }),
     createAsset: (data: any) => http.post('/api-assets/assets', data),
+    copy: (id: string) => http.post(`/api-assets/assets/${id}/copy`),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
+    batchDelete: (assetIds: string[]) => http.post('/api-assets/assets/batch-delete', { asset_ids: assetIds }),
     /** 回写接口资产最近一次调试结果(debug_status / error + 完整结果快照 result),时间由后端填充 */
     saveDebugResult: (id: string, data: { status: string; error?: string | null; result?: Record<string, any> | null }) =>
         http.post(`/api-assets/assets/${id}/debug-result`, data),

@@ -155,6 +155,11 @@ class ApiAssetSyncRequest(BaseModel):
     step_ids: list[uuid.UUID] = Field(..., description="要同步的步骤 ID 列表")
     options: ApiAssetSyncOptions = Field(default_factory=ApiAssetSyncOptions, description="同步选项")
 
+
+class ApiAssetBatchDeleteRequest(BaseModel):
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量删除的接口资产 ID 列表")
+
+
 # 处理递归类型所需
 ApiModuleTreeResponse.model_rebuild()
 ApiServiceTreeResponse.model_rebuild()
