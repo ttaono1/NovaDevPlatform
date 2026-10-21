@@ -2535,13 +2535,17 @@ async function handleConfirmBatchTag() {
               <template v-if="column.key === 'action'">
                 <a-space>
                   <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
-                  <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /> 复制</a-button>
+                  <a-tooltip title="复制">
+                    <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /></a-button>
+                  </a-tooltip>
+                  <a-tooltip title="同步">
+                    <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /></a-button>
+                  </a-tooltip>
                   <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
                   <a-dropdown :trigger="['click']">
                     <a-button type="link" size="small"><MoreOutlined /> 更多</a-button>
                     <template #overlay>
                       <a-menu>
-                        <a-menu-item key="sync" @click="handleManualSync(record)"><SyncOutlined /> 同步</a-menu-item>
                         <a-menu-item key="top" @click="moveAsset(record, 'top')"><VerticalAlignTopOutlined /> 置顶</a-menu-item>
                         <a-menu-item key="up" @click="moveAsset(record, 'up')"><ArrowUpOutlined /> 上移</a-menu-item>
                         <a-menu-item key="down" @click="moveAsset(record, 'down')"><ArrowDownOutlined /> 下移</a-menu-item>
