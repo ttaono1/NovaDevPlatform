@@ -144,7 +144,7 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     
     continue_on_failure: Mapped[bool] = mapped_column(
         Boolean,
-        default=False,
+        default=True,
         nullable=False,
         comment="失败是否继续执行后续步骤",
     )

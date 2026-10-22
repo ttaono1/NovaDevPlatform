@@ -283,7 +283,7 @@ const settingsForm = ref({
   perf_stop_mode: 'iterations' as 'iterations' | 'duration',
   ramp_up_seconds: 0,
   duration_seconds: 10,
-  continue_on_failure: false,
+  continue_on_failure: true,
   enable_self_healing: false,
   self_healing_model_id: undefined as string | undefined,
   self_healing_prompt_content: undefined as string | undefined,
