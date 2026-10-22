@@ -201,8 +201,8 @@ watch(selectedEnvId, (val) => {
 })
 
 interface Project { id: string; name: string; description?: string }
-interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[] }
-interface Service { id: string; name: string; parent_id: string | null; children?: Service[] }
+interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number }
+interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
 
 // ============ 证书列表（用于下拉选择） ============
 const certificates = ref<{ id: string; name: string; cert_type: string }[]>([])
@@ -557,11 +557,11 @@ async function loadAllModules() {
   } catch { /* ignore */ }
 }
 
-function flattenModules(list: Module[]): Module[] {
+function flattenModules(list: Module[], depth = 0): Module[] {
   const result: Module[] = []
   for (const m of list) {
-    result.push(m)
-    if (m.children?.length) result.push(...flattenModules(m.children))
+    result.push({ ...m, depth })
+    if (m.children?.length) result.push(...flattenModules(m.children, depth + 1))
   }
   return result
 }
@@ -575,11 +575,11 @@ async function loadAllServices() {
   } catch { /* ignore */ }
 }
 
-function flattenServices(list: Service[]): Service[] {
+function flattenServices(list: Service[], depth = 0): Service[] {
   const result: Service[] = []
   for (const s of list) {
-    result.push(s)
-    if (s.children?.length) result.push(...flattenServices(s.children))
+    result.push({ ...s, depth })
+    if (s.children?.length) result.push(...flattenServices(s.children, depth + 1))
   }
   return result
 }
@@ -2132,7 +2132,7 @@ async function handleConfirmBatchMaintain() {
       <a-layout-sider
         v-model:collapsed="collapsed"
         theme="light"
-        width="240"
+        width="300"
         class="project-sider"
         :trigger="null"
       >
@@ -2200,8 +2200,8 @@ async function handleConfirmBatchMaintain() {
             <a-divider v-if="allServices.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
             <div v-if="allServices.length > 0" class="menu-label">所有服务</div>
             <a-menu-item v-for="s in allServices" :key="s.id" class="module-menu-item">
-              <template #icon><FolderOutlined style="color: #722ed1" /></template>
-              <div class="module-item-content">
+              <div class="module-item-content" :style="{ paddingLeft: (s.depth || 0) * 18 + 'px' }">
+                <FolderOutlined style="color: #722ed1; margin-right: 8px; flex-shrink: 0" />
                 <span class="module-name-stack">
                   <span class="module-name">{{ s.name }}</span>
                 </span>
@@ -2243,8 +2243,8 @@ async function handleConfirmBatchMaintain() {
             <a-divider v-if="allModules.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
             <div v-if="allModules.length > 0" class="menu-label">所有模块</div>
             <a-menu-item v-for="m in allModules" :key="m.id" class="module-menu-item">
-              <template #icon><FolderOutlined style="color: #722ed1" /></template>
-              <div class="module-item-content">
+              <div class="module-item-content" :style="{ paddingLeft: (m.depth || 0) * 18 + 'px' }">
+                <FolderOutlined style="color: #722ed1; margin-right: 8px; flex-shrink: 0" />
                 <span class="module-name-stack">
                   <span class="module-name">{{ m.name }}</span>
                   <!-- 不同项目下可能有同名模块,靠这行小字区分开,不是真的重复——单行拼在名字
@@ -3939,9 +3939,9 @@ async function handleConfirmBatchMaintain() {
 
             .module-name {
               font-size: 13px;
-              overflow: hidden;
-              text-overflow: ellipsis;
-              white-space: nowrap;
+              white-space: normal;
+              word-break: break-all;
+              line-height: 1.35;
             }
 
             // 不同项目下同名模块靠这行小字区分,不是真的重复的两条记录——独立一行,
