@@ -716,7 +716,7 @@ watch(selectedProjectId, () => {
 })
 
 // 监听其他过滤器
-watch([selectedModuleKeys, filterModuleId, filterProjectId, activeProtocol, caseTypeFilter, tagFilter], () => loadAssets())
+watch([selectedModuleKeys, selectedServiceKeys, filterModuleId, filterProjectId, activeProtocol, caseTypeFilter, tagFilter], () => loadAssets())
 
 function handleSearch() { loadAssets() }
 
