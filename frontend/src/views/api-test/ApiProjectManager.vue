@@ -239,11 +239,13 @@ watch(selectedProjectKeys, (keys) => {
 })
 
 // === 模块列表相关 ===
-const allModules = ref<Module[]>([])   // 按模块模式下，左侧所有模块
+const allModules = ref<Module[]>([])   // 按模块模式下，左侧所有模块(扁平化)
+const moduleTree = ref<Module[]>([])   // 树选择器用:未拍平的嵌套树(避免扁平列表的 children 在 tree-select 里重复渲染)
 const selectedModuleKeys = ref<string[]>(['module-all']) // 按模块模式下，左侧选中的模块
 
 // === 服务列表相关 ===
 const allServices = ref<Service[]>([])   // 按服务模式下，左侧所有服务(扁平化)
+const serviceTree = ref<Service[]>([])   // 树选择器用:未拍平的嵌套树(避免扁平列表的 children 在 tree-select 里重复渲染)
 const selectedServiceKeys = ref<string[]>(['service-all']) // 按服务模式下，左侧选中的服务
 
 // === 右侧过滤器（互换逻辑） ===
@@ -553,6 +555,7 @@ async function loadAllModules() {
   try {
     // 传入 'all' 返回所有模块（包含属于不同项目的）
     const data: any = await apiAssetApi.getModuleTree('all')
+    moduleTree.value = data || []
     allModules.value = flattenModules(data || [])
   } catch { /* ignore */ }
 }
@@ -571,6 +574,7 @@ async function loadAllServices() {
   try {
     // 服务是全局的,不需要传 project_id
     const data: any = await apiAssetApi.getServiceTree()
+    serviceTree.value = data || []
     allServices.value = flattenServices(data || [])
   } catch { /* ignore */ }
 }
@@ -744,16 +748,16 @@ async function handleSaveModule() {
     return
   }
   try {
-    const pid = sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value)
-      ? selectedProjectId.value
-      : null
-    const payload: any = { name: moduleForm.value.name.trim(), project_id: pid }
-    if (moduleForm.value.parent_id) payload.parent_id = moduleForm.value.parent_id
+    const payload: any = { name: moduleForm.value.name.trim(), parent_id: moduleForm.value.parent_id || null }
     if (isCreatingModule.value) {
+      const pid = sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value)
+        ? selectedProjectId.value
+        : null
+      payload.project_id = pid
       await apiAssetApi.createModule(payload)
       message.success('创建成功')
     } else if (selectedModule.value) {
-      await apiAssetApi.updateModule(selectedModule.value.id, { name: payload.name })
+      await apiAssetApi.updateModule(selectedModule.value.id, payload)
       message.success('更新成功')
     }
     moduleModalVisible.value = false
@@ -919,13 +923,12 @@ async function handleSaveService() {
     return
   }
   try {
-    const payload: any = { name: serviceForm.value.name.trim() }
-    if (serviceForm.value.parent_id) payload.parent_id = serviceForm.value.parent_id
+    const payload: any = { name: serviceForm.value.name.trim(), parent_id: serviceForm.value.parent_id || null }
     if (isCreatingService.value) {
       await apiAssetApi.createService(payload)
       message.success('创建成功')
     } else if (selectedService.value) {
-      await apiAssetApi.updateService(selectedService.value.id, { name: payload.name })
+      await apiAssetApi.updateService(selectedService.value.id, payload)
       message.success('更新成功')
     }
     serviceModalVisible.value = false
@@ -997,18 +1000,18 @@ function getModuleNameByAsset(asset: any): string {
 
 function getServiceNameByAsset(asset: any): string {
   if (!asset.service_id) return '-'
-  // 递归寻找
-  const findName = (nodes: Service[], id: string): string | null => {
-    for (const node of nodes) {
-      if (node.id === id) return node.name
-      if (node.children && node.children.length) {
-        const found = findName(node.children, id)
-        if (found) return found
-      }
-    }
-    return null
+  // 服务是父子层级,只显示子名看不出父是谁;沿 parent_id 往上拼成「父 / 子」全路径
+  const byId = new Map<string, Service>()
+  for (const s of allServices.value) byId.set(s.id, s)
+  const names: string[] = []
+  let cur = byId.get(asset.service_id)
+  let guard = 0
+  while (cur && guard < allServices.value.length) {
+    names.unshift(cur.name)
+    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined
+    guard++
   }
-  return findName(allServices.value, asset.service_id) || asset.service_id
+  return names.length ? names.join(' / ') : asset.service_id
 }
 
 // ============ 编辑资产 ============
@@ -2787,7 +2790,7 @@ async function handleConfirmBatchMaintain() {
           <a-space style="width: 100%">
             <a-tree-select
               v-model:value="batchMaintainDraft.module_id"
-              :tree-data="allModules"
+              :tree-data="moduleTree"
               :field-names="{ label: 'name', value: 'id', children: 'children' }"
               :disabled="batchMaintainDraft.clear_module"
               placeholder="留空不修改"
@@ -2804,7 +2807,7 @@ async function handleConfirmBatchMaintain() {
           <a-space style="width: 100%">
             <a-tree-select
               v-model:value="batchMaintainDraft.service_id"
-              :tree-data="allServices"
+              :tree-data="serviceTree"
               :field-names="{ label: 'name', value: 'id', children: 'children' }"
               :disabled="batchMaintainDraft.clear_service"
               placeholder="留空不修改"
@@ -2896,7 +2899,7 @@ async function handleConfirmBatchMaintain() {
             <a-form-item label="所属模块">
               <a-tree-select
                 v-model:value="assetForm.module_id"
-                :tree-data="allModules"
+                :tree-data="moduleTree"
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属模块"
                 allow-clear
@@ -2910,7 +2913,7 @@ async function handleConfirmBatchMaintain() {
             <a-form-item label="所属服务">
               <a-tree-select
                 v-model:value="assetForm.service_id"
-                :tree-data="allServices"
+                :tree-data="serviceTree"
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属服务"
                 allow-clear
