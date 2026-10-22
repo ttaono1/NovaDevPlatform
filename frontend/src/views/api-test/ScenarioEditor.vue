@@ -41,7 +41,7 @@ function normalizeAssertionToForm(a: any) {
   return {
     field: field,
     operator: a.operator || 'eq',
-    expected: a.expected !== undefined ? String(a.expected) : '',
+    expected: a.expected === null ? null : (a.expected !== undefined ? String(a.expected) : ''),
     enabled: a.enabled !== false,
   }
 }
@@ -1637,8 +1637,12 @@ const methodColors: Record<string, string> = {
                 <a-select-option value="not_contains">不包含</a-select-option>
                 <a-select-option value="gt">大于</a-select-option>
                 <a-select-option value="lt">小于</a-select-option>
+                <a-select-option value="exists">存在</a-select-option>
+                <a-select-option value="not_exists">不存在</a-select-option>
+                <a-select-option value="is_null">为null</a-select-option>
+                <a-select-option value="not_null">非null</a-select-option>
               </a-select>
-              <a-input v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
+              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
               <a-button type="text" danger size="small" @click="stepForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
             </div>
             <a-button size="small" @click="stepForm.assertions.push({ field: stepForm.step_type === 'http' ? 'status_code' : '$.payload', operator: 'eq', expected: '', enabled: true })">

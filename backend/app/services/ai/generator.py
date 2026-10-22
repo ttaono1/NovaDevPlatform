@@ -93,8 +93,8 @@ API_SYSTEM_PROMPT = """你是一个专业的接口自动化测试工程师 AI �
 - 断言只有 `field`/`operator`/`expected` 三个字段,没有单独的 type/path 字段:
   - 断言 HTTP 状态码:`field` 填字面量 `"status_code"`
   - 断言响应体字段:`field` 填 JSONPath,必须以 `$.` 开头,如 `"$.data.id"`
-- `operator` 只能是以下八种之一:`eq`(等于)/`ne`(不等于,注意不是neq)/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`
-- **字段存在性断言**:没有 `exists`/`not_exists` 算子,"字段存在/非空"一律写成 `{"field": "$.xxx", "operator": "ne", "expected": null}`
+- `operator` 只能是以下十二种之一:`eq`(等于)/`ne`(不等于,注意不是neq)/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`/`exists`/`not_exists`/`is_null`/`not_null`
+- **字段存在性/为null断言**:四个算子都无需填 `expected`——`exists`(字段存在,含值为 null 的情况)、`not_exists`(字段不存在)、`is_null`(字段存在且值为 null)、`not_null`(字段存在且值非 null),如 `{"field": "$.data", "operator": "exists"}`
 - 不要凭空假设业务成功码是 0,如果提供了"项目生成配置"里的 success_code,严格使用该值
 - 很多接口 HTTP 状态码恒为 200,真正的业务错误通过响应体里的业务码字段区分,不要想当然按 HTTP 语义断言状态码
 - 如果提供了响应壳结构(response_envelope),断言的JSONPath要基于这个结构
@@ -104,7 +104,7 @@ API_SYSTEM_PROMPT = """你是一个专业的接口自动化测试工程师 AI �
 部分查询类接口(list/detail)对非法ID(0/负数/不存在的ID/字符串)不返回4xx,而是200+空数据——
 如果不确定后端行为,**不要**默认写 `status_code eq 4xx`,按下面优先级选断言方式:
 1. 优先断言业务码非成功(如`field: "$.code", operator: "ne", expected: <success_code>`)
-2. 其次断言响应data为空(如`field: "$.data", operator: "eq", expected: null`)
+2. 其次断言响应data为空(如`field: "$.data", operator: "not_exists"`)
 3. 实在无法判断,用状态码但操作符改用更宽松的判断,并在 case 的 `interface_name` 末尾追加"(后端实际行为待确认)"提示人工复核
 
 ## 请求构造原则(公共请求头/签名 —— 如果"项目生成配置"里提供了以下内容,必须体现在request里,不能只是知道、不落地)
@@ -164,8 +164,8 @@ API_GENERATE_SINGLE_POSITIVE_PROMPT = """你是一个专业的接口自动化测
 - 只有 `field`/`operator`/`expected` 三个字段,没有单独的 type/path 字段
   - 状态码断言:`field` 填字面量 `"status_code"`
   - 响应体字段断言:`field` 填 JSONPath,必须以 `$.` 开头,如 `"$.data.id"`
-- `operator` 只能是:`eq`/`ne`/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`
-- **字段存在性断言**:没有 `exists`/`not_exists` 算子,"字段存在/非空"一律写成 `{"field": "$.xxx", "operator": "ne", "expected": null}`
+- `operator` 只能是:`eq`/`ne`/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`/`exists`/`not_exists`/`is_null`/`not_null`
+- **字段存在性/为null断言**:四个算子都无需填 `expected`——`exists`(字段存在,含值为 null 的情况)、`not_exists`(字段不存在)、`is_null`(字段存在且值为 null)、`not_null`(字段存在且值非 null),如 `{"field": "$.data", "operator": "exists"}`
 
 ## 输出格式(必须是合法JSON,不要输出多余解释文字)
 ```json

@@ -154,8 +154,17 @@ class BaseRunner(ABC):
                 
                 elif assertion_type == "jsonpath" or (isinstance(assertion_type, str) and assertion_type.startswith("$.")):
                     body = response_data.get("body", {})
-                    actual = extractor.extract_jsonpath(body, path)
-                    passed = self._compare(actual, expected, operator)
+                    matched, actual = extractor.extract_jsonpath_with_match(body, path)
+                    # 字段存在性/为null 断言:expected 不参与,按"路径是否命中 + 值是否为 null"判断
+                    if operator in ("exists", "not_exists", "is_null", "not_null"):
+                        passed = {
+                            "exists": matched,
+                            "not_exists": not matched,
+                            "is_null": matched and actual is None,
+                            "not_null": matched and actual is not None,
+                        }[operator]
+                    else:
+                        passed = self._compare(actual, expected, operator)
                 
                 elif assertion_type == "contains":
                     body = response_data.get("body", {})
@@ -189,6 +198,11 @@ class BaseRunner(ABC):
     
     def _compare(self, actual: Any, expected: Any, operator: str) -> bool:
         """比较操作"""
+        # 兼容老数据:历史版本前端把 expected:null 用 String(null) 写成了字符串 "null",
+        # 这里在 eq/ne 下兜底归一成 None,保证 ne null / eq null 语义不变
+        if operator in ("eq", "ne") and isinstance(expected, str) and expected.strip().lower() == "null":
+            expected = None
+
         # 类型转换尝试
         if isinstance(actual, (int, float)) and isinstance(expected, str):
             try:

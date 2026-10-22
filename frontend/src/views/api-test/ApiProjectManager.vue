@@ -74,7 +74,7 @@ function normalizeAssertionToForm(a: any) {
   return {
     field,
     operator: a.operator || 'eq',
-    expected: a.expected !== undefined ? String(a.expected) : '',
+    expected: a.expected === null ? null : (a.expected !== undefined ? String(a.expected) : ''),
     enabled: a.enabled !== false,
   }
 }
@@ -145,6 +145,7 @@ const regenerateTokenBeforeRun = ref(false)
 const ASSERTION_OPERATOR_LABELS: Record<string, string> = {
   eq: '等于', ne: '不等于', gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于',
   contains: '包含', not_contains: '不包含', regex: '正则匹配',
+  exists: '存在', not_exists: '不存在', is_null: '为null', not_null: '非null',
 }
 function operatorLabel(op: string) {
   return ASSERTION_OPERATOR_LABELS[op] || op
@@ -3077,8 +3078,12 @@ async function handleConfirmBatchMaintain() {
                   <a-select-option value="not_contains">不包含</a-select-option>
                   <a-select-option value="gt">大于</a-select-option>
                   <a-select-option value="lt">小于</a-select-option>
+                  <a-select-option value="exists">存在</a-select-option>
+                  <a-select-option value="not_exists">不存在</a-select-option>
+                  <a-select-option value="is_null">为null</a-select-option>
+                  <a-select-option value="not_null">非null</a-select-option>
                 </a-select>
-                <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+                <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
                 <a-button type="text" danger size="small" @click="assetForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
               </div>
               <a-button size="small" @click="assetForm.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
@@ -3674,8 +3679,12 @@ async function handleConfirmBatchMaintain() {
                 <a-select-option value="not_contains">不包含</a-select-option>
                 <a-select-option value="gt">大于</a-select-option>
                 <a-select-option value="lt">小于</a-select-option>
+                <a-select-option value="exists">存在</a-select-option>
+                <a-select-option value="not_exists">不存在</a-select-option>
+                <a-select-option value="is_null">为null</a-select-option>
+                <a-select-option value="not_null">非null</a-select-option>
               </a-select>
-              <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
               <a-button type="text" danger size="small" @click="debugConfig.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
             </div>
             <a-button size="small" @click="debugConfig.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>

@@ -328,7 +328,6 @@ class ExecutionContext:
 
         target = scope_map.get(scope, self.extracted_vars)
         target[key] = value
-
     # ============== 数据驱动支持 ==============
 
     def inject_data_row(self, row: dict[str, Any] | None) -> None:
@@ -496,6 +495,34 @@ class VariableExtractor:
 
         except Exception:
             return None
+
+    @staticmethod
+    def extract_jsonpath_with_match(data: dict | list, path: str) -> tuple[bool, Any]:
+        """
+        使用 JSONPath 从数据中提取值，并返回路径是否命中
+
+        Args:
+            data: JSON 数据（dict 或 list）
+            path: JSONPath 表达式 (e.g., "$.data.token", "$.items[0].id")
+
+        Returns:
+            (是否命中, 提取的值)。命中=JSONPath 至少匹配到一个节点（即字段存在，
+            即使值为 null）；值语义与 extract_jsonpath 完全一致。
+        """
+        try:
+            jsonpath_expr = jsonpath_parse(path)
+            matches = jsonpath_expr.find(data)
+
+            if not matches:
+                return False, None
+
+            if len(matches) == 1:
+                return True, matches[0].value
+
+            return True, [match.value for match in matches]
+
+        except Exception:
+            return False, None
 
     @staticmethod
     def extract_regex(text: str, pattern: str, group: int = 1) -> str | None:
