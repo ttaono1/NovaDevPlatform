@@ -25,10 +25,16 @@
 from typing import Annotated, Any, Literal, Union
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.models.test_step import StepType
 from app.schemas.base import BaseSchema, IDMixin, TimestampMixin
+
+
+# ============== 字段值别名归一化 ==============
+# 资产表单/AI 生成路径里的历史别名,统一收敛到 Schema 的 Literal 白名单
+_EXTRACTOR_TYPE_ALIASES = {"json_path": "jsonpath", "xml_path": "xpath"}
+_BODY_TYPE_ALIASES = {"raw": "text"}
 
 
 # ============== Step Config Schemas (多态配置) ==============
@@ -45,11 +51,21 @@ class HttpStepConfig(BaseSchema):
     headers: dict[str, str] | None = Field(None, description="请求头")
     params: dict[str, Any] | None = Field(None, description="查询参数")
     body: Any | None = Field(None, description="请求体（JSON/Form/Text）")
-    body_type: Literal["json", "form", "text", "none"] = Field(default="json", description="请求体类型")
+    body_type: Literal["json", "form", "text", "none", "multipart"] = Field(default="json", description="请求体类型")
+    body_files: list[dict[str, Any]] | None = Field(None, description="multipart 文件字段（[{field_name, file_id}]）")
     timeout: int = Field(default=30, ge=1, le=300, description="请求超时（秒）")
     follow_redirects: bool = Field(default=True, description="是否跟随重定向")
     verify_ssl: bool = Field(default=True, description="是否验证 SSL 证书")
     is_stream: bool = Field(default=False, description="是否为流式响应(SSE/Stream)，压测时记录TTFB与出字速度")
+
+    @field_validator("body_type", mode="before")
+    @classmethod
+    def _normalize_body_type(cls, v: Any) -> Any:
+        """归一化 body_type 历史别名:raw→text(资产表单用 raw 表示裸文本)"""
+        if isinstance(v, str):
+            v = v.strip().lower()
+            return _BODY_TYPE_ALIASES.get(v, v)
+        return v
 
 
 class MqttPublishStepConfig(BaseSchema):
@@ -272,6 +288,15 @@ class ExtractorConfig(BaseSchema):
     )
     default: Any | None = Field(None, description="默认值")
 
+    @field_validator("extractor_type", mode="before")
+    @classmethod
+    def _normalize_extractor_type(cls, v: Any) -> Any:
+        """归一化提取器类型历史别名:json_path→jsonpath、xml_path→xpath(含大小写)"""
+        if isinstance(v, str):
+            v = v.strip().lower()
+            return _EXTRACTOR_TYPE_ALIASES.get(v, v)
+        return v
+
 
 class AssertionConfig(BaseSchema):
     """断言配置"""
@@ -279,7 +304,7 @@ class AssertionConfig(BaseSchema):
         "status_code", "jsonpath", "contains", "regex", "range", "script"
     ] = Field(..., description="断言类型")
     path: str | None = Field(None, description="断言路径（jsonpath 类型需要）")
-    operator: Literal["eq", "ne", "gt", "lt", "gte", "lte", "contains", "not_contains", "regex"] = Field(
+    operator: Literal["eq", "ne", "gt", "lt", "gte", "lte", "contains", "not_contains", "regex", "exists", "not_exists", "is_null", "not_null"] = Field(
         default="eq", description="比较操作符"
     )
     expected: Any = Field(..., description="期望值")
