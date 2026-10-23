@@ -4,22 +4,30 @@ API 资产路由
 提供接口资产(ApiAsset)及模块(ApiModule)的 CRUD 操作
 """
 
+import json
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select, func, or_
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from sqlalchemy import select, func, or_, delete, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiModule, ApiService
+from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
+    ApiAssetBatchDeleteRequest,
     ApiAssetCreate,
     ApiAssetDebugResultUpdate,
+    ApiAssetDebugResultListItem,
+    ApiAssetDebugResultDetail,
+    ApiAssetExportRequest,
+    ApiAssetImportItem,
+    ApiAssetMoveRequest,
     ApiAssetResponse,
     ApiAssetUpdate,
     ApiModuleCreate,
@@ -328,6 +336,116 @@ async def get_asset_tags(
     return [{"name": r.tag, "count": r.cnt} for r in rows]
 
 
+@router.post("/assets/export")
+async def export_assets(
+    request: ApiAssetExportRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    导出勾选的接口资产为 JSON 文件。只导出可移植的接口定义
+    (name/case_name/case_type/version/protocol_type/config/description/tags),
+    归属维度(project/module/service)在导入时按所选维度重新指定,不随文件迁移。
+    """
+    ids = list(dict.fromkeys(request.asset_ids))
+    result = await db.execute(select(ApiAsset).where(ApiAsset.id.in_(ids)))
+    assets = result.scalars().all()
+
+    def _serialize(a: ApiAsset) -> dict:
+        return {
+            "name": a.name,
+            "case_name": a.case_name,
+            "case_type": a.case_type,
+            "version": a.version,
+            "protocol_type": a.protocol_type.value if a.protocol_type else None,
+            "config": a.config or {},
+            "description": a.description,
+            "tags": a.tags or [],
+        }
+
+    payload = {"version": 1, "assets": [_serialize(a) for a in assets]}
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    filename = f"api_assets_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/assets/import")
+async def import_assets(
+    file: UploadFile = File(...),
+    project_id: uuid.UUID | None = Form(None),
+    module_id: uuid.UUID | None = Form(None),
+    service_id: uuid.UUID | None = Form(None),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    从 JSON 文件批量导入接口资产。归属按「所选维度」重新指定(三选一,都不传则导入为全局资产):
+    - module_id: module_id=该模块, project_id=模块所属项目(自动), service_id 清空
+    - service_id: service_id=该服务, project_id/module_id 清空
+    - project_id: project_id=该项目, module_id/service_id 清空
+    """
+    try:
+        raw = json.loads(await file.read())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败: {exc}") from exc
+
+    items = raw.get("assets") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise HTTPException(status_code=400, detail="文件内容必须为 {assets: [...]} 或 [...] 结构")
+
+    target_module = await db.get(ApiModule, module_id) if module_id else None
+    if module_id and not target_module:
+        raise HTTPException(status_code=404, detail="Module not found")
+    target_service = await db.get(ApiService, service_id) if service_id else None
+    if service_id and not target_service:
+        raise HTTPException(status_code=404, detail="Service not found")
+
+    imported = 0
+    errors: list[str] = []
+    for idx, it in enumerate(items, start=1):
+        try:
+            item = ApiAssetImportItem.model_validate(it)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"第{idx}条校验失败: {exc}")
+            continue
+
+        if target_module:
+            final_project_id = target_module.project_id
+            final_module_id = target_module.id
+            final_service_id = None
+        elif target_service:
+            final_project_id = None
+            final_module_id = None
+            final_service_id = target_service.id
+        else:
+            final_project_id = project_id
+            final_module_id = None
+            final_service_id = None
+
+        db.add(ApiAsset(
+            name=item.name,
+            case_name=item.case_name,
+            case_type=item.case_type,
+            version=item.version,
+            protocol_type=item.protocol_type,
+            config=item.config,
+            description=item.description,
+            tags=item.tags,
+            project_id=final_project_id,
+            module_id=final_module_id,
+            service_id=final_service_id,
+            created_by_id=user.id,
+        ))
+        imported += 1
+
+    await db.commit()
+    return {"imported": imported, "skipped": len(errors), "errors": errors}
+
+
 # ==============================================================================
 # ApiAsset (接口资产) 路由
 # ==============================================================================
@@ -396,6 +514,106 @@ async def update_asset(
     return asset
 
 
+@router.post("/assets/{asset_id}/copy", response_model=ApiAssetResponse, status_code=201)
+async def copy_asset(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    复制接口资产:复制完整接口定义,生成名为「{原名称} (副本)」的新资产。
+
+    只复制接口定义本身(name/case_name/case_type/protocol_type/project_id/module_id/
+    service_id/config/description/tags/source_generation_id);
+    debug_status/last_debug_at/debug_error 是瞬时调试状态,不复刻,新资产视为未调试。
+    """
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    exclude = {
+        "id", "created_at", "updated_at", "created_by_id", "updated_by_id",
+        "is_deleted", "deleted_at",
+        "debug_status", "last_debug_at", "debug_error",
+    }
+    fields = {c.name for c in ApiAsset.__table__.columns if c.name not in exclude}
+    new_asset = ApiAsset(**{f: getattr(asset, f) for f in fields}, created_by_id=user.id, updated_by_id=user.id)
+    new_asset.name = f"{asset.name} (副本)"
+    # 副本排到源下面:sort_key 取"源"和"下一个"的中间值(分数索引,只写副本这一行,不动其它行)。
+    # 源本身没排过序(sort_key 为空,即新建/导入的资产)时,副本也保持空、排最后。
+    if asset.sort_key is None:
+        new_asset.sort_key = None
+    else:
+        nxt = (await db.execute(
+            select(ApiAsset.sort_key)
+            .where(ApiAsset.sort_key > asset.sort_key)
+            .order_by(ApiAsset.sort_key.asc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if nxt is None:
+            new_asset.sort_key = asset.sort_key + Decimal("1")
+        else:
+            new_asset.sort_key = (asset.sort_key + nxt) / Decimal("2")
+    db.add(new_asset)
+    await db.commit()
+    await db.refresh(new_asset)
+    return new_asset
+
+
+@router.post("/assets/{asset_id}/move", response_model=ApiAssetResponse)
+async def move_asset(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    move_in: ApiAssetMoveRequest,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    自定义排序:把资产移动到某锚点之前(before_id)或之后(after_id),全局重排 sort_key。
+
+    采用「锚点 + 全局重排」而非分数索引中间值:按当前全局顺序(和 list_assets 的
+    order_by 一致)取出 id 列表,把目标资产抽出来插到锚点旁,再整体重写 sort_key=1..N。
+    这样在任意筛选视图里前端只需传「相邻可见资产」的锚点,上移/下移永远按用户看到的
+    列表生效;一次 move 顺带把 NULL 的 sort_key 全部归一为具体值。
+    """
+    if (move_in.before_id is None) == (move_in.after_id is None):
+        raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
+    if move_in.before_id == asset_id or move_in.after_id == asset_id:
+        raise HTTPException(status_code=400, detail="不能以自身为排序锚点")
+
+    rows = (await db.execute(
+        select(ApiAsset.id)
+        .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all()
+    ids: list[uuid.UUID] = list(rows)
+    if asset_id not in ids:
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    ids.remove(asset_id)
+    if move_in.before_id is not None:
+        anchor = move_in.before_id
+        if anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor)
+    else:
+        anchor = move_in.after_id
+        if anchor is None or anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor) + 1
+    ids.insert(insert_at, asset_id)
+
+    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .values(sort_key=case(positions, value=ApiAsset.id, else_=ApiAsset.sort_key))
+    )
+    await db.commit()
+    asset = await db.get(ApiAsset, asset_id)
+    return asset
+
+
 @router.post("/assets/{asset_id}/debug-result", response_model=ApiAssetResponse)
 async def update_asset_debug_result(
     *,
@@ -411,10 +629,62 @@ async def update_asset_debug_result(
     asset.debug_status = data.status
     asset.debug_error = data.error
     asset.last_debug_at = datetime.now(timezone.utc)
+    # 有完整结果快照(单次调试)时,追加一条历史记录;批量调试只传 status/error,不写历史
+    if data.result is not None:
+        db.add(ApiAssetDebugResult(
+            asset_id=asset.id, status=data.status, error=data.error, result=data.result,
+        ))
+        await db.flush()
+        # 只保留最近 20 条调试结果,删除更早的
+        keep_ids = (
+            select(ApiAssetDebugResult.id)
+            .where(ApiAssetDebugResult.asset_id == asset.id)
+            .order_by(ApiAssetDebugResult.created_at.desc())
+            .limit(20)
+        )
+        await db.execute(
+            delete(ApiAssetDebugResult).where(
+                ApiAssetDebugResult.asset_id == asset.id,
+                ApiAssetDebugResult.id.not_in(keep_ids),
+            )
+        )
     db.add(asset)
     await db.commit()
     await db.refresh(asset)
     return asset
+
+
+@router.get("/assets/{asset_id}/debug-results", response_model=list[ApiAssetDebugResultListItem])
+async def list_asset_debug_results(
+    asset_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """调试结果历史列表(时间倒序,只回摘要;完整快照走单条详情接口)"""
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    stmt = (
+        select(ApiAssetDebugResult)
+        .where(ApiAssetDebugResult.asset_id == asset_id)
+        .order_by(ApiAssetDebugResult.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
+
+
+@router.get("/assets/{asset_id}/debug-results/{result_id}", response_model=ApiAssetDebugResultDetail)
+async def get_asset_debug_result(
+    asset_id: uuid.UUID,
+    result_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """单条调试结果详情(含完整 result 快照)"""
+    item = await db.get(ApiAssetDebugResult, result_id)
+    if not item or item.asset_id != asset_id:
+        raise HTTPException(status_code=404, detail="Debug result not found")
+    return item
 
 
 @router.delete("/assets/{asset_id}")
@@ -434,6 +704,24 @@ async def delete_asset(
     await db.delete(asset)
     await db.commit()
     return {"message": "Asset deleted successfully"}
+
+
+@router.post("/assets/batch-delete")
+async def batch_delete_assets(
+    request: ApiAssetBatchDeleteRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    批量删除接口资产(硬删除,与单条删除行为一致)。
+
+    引用这些资产的测试步骤 asset_id 外键为 ondelete=SET NULL,
+    删除后步骤本身保留(step_config 已含完整配置,仍可执行),仅解除关联。
+    """
+    ids = list(dict.fromkeys(request.asset_ids))  # 去重,避免同一 id 重复删除影响 rowcount
+    result = await db.execute(delete(ApiAsset).where(ApiAsset.id.in_(ids)))
+    await db.commit()
+    return {"deleted_count": result.rowcount}
 
 
 async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -> list[uuid.UUID]:
@@ -476,8 +764,10 @@ async def list_assets(
     module_id: str | None = Query(None, description="所属模块 ID, 支持 'none' 或 UUID"),
     service_id: str | None = Query(None, description="所属服务 ID, 支持 'none' 或 UUID"),
     keyword: str | None = Query(None, description="搜索关键词"),
+    url_keyword: str | None = Query(None, description="按请求 URL 模糊搜索(config.url)"),
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
+    version: str | None = Query(None, description="按版本号模糊搜索"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -524,6 +814,12 @@ async def list_assets(
     if keyword:
         query = query.where(ApiAsset.name.ilike(f"%{keyword}%"))
 
+    if url_keyword:
+        # 按请求 URL 模糊搜索：URL 存在 config JSONB 的 url 字段(HTTP 资产)。
+        # 用 config ->> 'url' 的 ILIKE 字面匹配，斜杠等字符是普通字符、非通配符；
+        # 无 url 字段的资产(如 MQTT)取到 NULL，自然被排除。
+        query = query.where(ApiAsset.config["url"].astext.ilike(f"%{url_keyword}%"))
+
     if tags:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
         if tag_list:
@@ -548,12 +844,14 @@ async def list_assets(
     if case_type:
         query = query.where(ApiAsset.case_type == case_type)
 
-    # 正序(先创建的排前面)——之前是 desc,AI 生成的接口是按生成顺序逐条 adopt 成资产的
-    # (见 ai_api_generate.py::adopt_generated_case),先生成的 created_at 更早，desc 一排
-    # 序就变成"最后生成的排最前面"，导入到场景/计划时顺序跟生成/审阅时看到的顺序倒过来，
-    # 不好对应着选。这个接口是"接口资产"主列表和场景/计划导入资产弹窗共用的同一个查询，
-    # 改成 asc 两边一起生效
-    query = query.order_by(ApiAsset.created_at.asc())
+    if version:
+        query = query.where(ApiAsset.version.ilike(f"%{version}%"))
+
+    # 排序:sort_key(分数索引)优先、空值排最后,created_at 作次级稳定排序。
+    # sort_key 默认空(新建/导入的资产排最后,保持原来的"新资产在末尾"行为);
+    # 复制资产时给副本赋一个插在源后面的中间值(见 copy_asset)。
+    # created_at asc 继续作为 sort_key 相同(或都为空)时的稳定次序。
+    query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
     
     result = await db.execute(query)
     assets = result.scalars().all()

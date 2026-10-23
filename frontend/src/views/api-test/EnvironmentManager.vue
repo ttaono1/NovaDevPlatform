@@ -54,16 +54,16 @@ const selectedEnv = computed(() => environments.value.find(e => e.id === selecte
 const activeEnv = computed(() => environments.value.find(e => e.is_active && !isGlobalEnv(e)))
 
 // 将 variables 数组转为编辑用的数组 (去掉 id 字段)
-const editVars = ref<{ key: string; value: string }[]>([])
+const editVars = ref<{ key: string; value: string; description: string }[]>([])
 
 function syncVarsToEdit() {
   if (!selectedEnv.value) { editVars.value = []; return }
   const vars = selectedEnv.value.variables || []
-  editVars.value = vars.map(v => ({ key: v.key, value: v.value }))
+  editVars.value = vars.map(v => ({ key: v.key, value: v.value, description: v.description || '' }))
 }
 
-function varsToArray(): { key: string; value: string }[] {
-  return editVars.value.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value }))
+function varsToArray(): { key: string; value: string; description: string }[] {
+  return editVars.value.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, description: v.description || '' }))
 }
 
 async function fetchEnvironments() {
@@ -181,7 +181,7 @@ function handleNewCertVarUpload(file: File) {
 }
 
 function addVariable() {
-  editVars.value.push({ key: '', value: '' })
+  editVars.value.push({ key: '', value: '', description: '' })
 }
 
 function removeVariable(index: number) {
@@ -197,7 +197,7 @@ async function handleSave() {
       variables: varsToArray(),
     })
     // update local cache
-    selectedEnv.value.variables = varsToArray().map(v => ({ key: v.key, value: v.value }))
+    selectedEnv.value.variables = varsToArray().map(v => ({ key: v.key, value: v.value, description: v.description }))
     message.success('环境变量保存成功')
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
@@ -453,9 +453,9 @@ async function saveAuthConfig() {
       </a-space>
     </div>
 
-    <a-row :gutter="16">
+    <a-row :gutter="16" class="env-content-row">
       <!-- 左侧环境列表 -->
-      <a-col :span="6">
+      <a-col :span="6" class="env-left-col">
         <a-card title="🌐 环境列表" size="small" class="env-list-card">
           <a-spin :spinning="loading">
             <div class="env-list">
@@ -505,7 +505,7 @@ async function saveAuthConfig() {
       </a-col>
 
       <!-- 右侧变量编辑 -->
-      <a-col :span="18">
+      <a-col :span="18" class="env-right-col">
         <a-card v-if="selectedEnv" size="small" class="var-card">
           <template #title>
             <span>📝 {{ selectedEnv.name }} - 变量编辑</span>
@@ -542,6 +542,11 @@ async function saveAuthConfig() {
             <a-table-column title="值" key="value">
               <template #default="{ record }">
                 <a-input v-model:value="record.value" size="small" placeholder="VALUE" style="font-family: monospace" />
+              </template>
+            </a-table-column>
+            <a-table-column title="变量说明" key="description" width="220">
+              <template #default="{ record }">
+                <a-input v-model:value="record.description" size="small" placeholder="用途说明(可选)" />
               </template>
             </a-table-column>
             <a-table-column title="操作" key="action" width="60">
@@ -751,13 +756,44 @@ async function saveAuthConfig() {
 
 <style lang="less" scoped>
 .env-manager {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
   .page-header {
+    flex-shrink: 0;
     display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px;
     .header-title {
       display: flex; align-items: center; gap: 12px;
       .header-icon { font-size: 28px; color: #722ed1; background: rgba(114, 46, 209, 0.1); padding: 10px; border-radius: 10px; }
       h2 { margin: 0; font-size: 20px; font-weight: 600; }
       .header-desc { margin: 2px 0 0; color: #8c8c8c; font-size: 13px; code { background: rgba(255,255,255,0.06); padding: 2px 6px; border-radius: 3px; } }
+    }
+  }
+
+  .env-content-row {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .env-left-col,
+  .env-right-col {
+    height: 100%;
+    overflow-y: auto;
+
+    &::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.15);
+      border-radius: 3px;
+    }
+
+    &::-webkit-scrollbar-track {
+      background: transparent;
     }
   }
 

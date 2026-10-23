@@ -117,6 +117,13 @@ export const aiReportApi = {
     share: (executionId: string) => http.post(`/executions/${executionId}/ai-report/share`),
     /** 撤销分享 */
     unshare: (executionId: string) => http.post(`/executions/${executionId}/ai-report/unshare`),
+    /** 读取报告 HTML 原稿(含是否已分享、是否可还原为 AI 原稿) */
+    getContent: (executionId: string) => http.get(`/executions/${executionId}/ai-report/content`),
+    /** 保存人工编辑后的报告 HTML */
+    saveContent: (executionId: string, data: { html: string }) =>
+        http.put(`/executions/${executionId}/ai-report/content`, data),
+    /** 还原为 AI 最初生成的原稿(覆盖当前编辑内容) */
+    restore: (executionId: string) => http.post(`/executions/${executionId}/ai-report/restore`),
 }
 
 // ============== 执行自愈 (Self-Healing) ==============
@@ -180,11 +187,33 @@ export const apiAssetApi = {
     getAssetUsage: (id: string) => http.get<any[]>(`/api-assets/assets/${id}/usage`),
     syncAssetSteps: (id: string, stepIds: string[], options: any) => http.post<any>(`/api-assets/assets/${id}/sync`, { step_ids: stepIds, options }),
     createAsset: (data: any) => http.post('/api-assets/assets', data),
+    copy: (id: string) => http.post(`/api-assets/assets/${id}/copy`),
+    move: (id: string, data: any) => http.post(`/api-assets/assets/${id}/move`, data),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
-    /** 回写接口资产最近一次调试结果(debug_status / error),时间由后端填充 */
-    saveDebugResult: (id: string, data: { status: string; error?: string | null }) =>
+    batchDelete: (assetIds: string[]) => http.post('/api-assets/assets/batch-delete', { asset_ids: assetIds }),
+    /** 导出勾选的接口资产为 JSON 文件(后端返回附件流 blob) */
+    exportAssets: (assetIds: string[]) =>
+        http.post('/api-assets/assets/export', { asset_ids: assetIds }, { responseType: 'blob' }),
+    /** 导入接口资产 JSON 文件,按所选维度(project_id/module_id/service_id 三选一)归类 */
+    importAssets: (file: File, target: { project_id?: string; module_id?: string; service_id?: string }) => {
+        const fd = new FormData()
+        fd.append('file', file)
+        if (target.project_id) fd.append('project_id', target.project_id)
+        if (target.module_id) fd.append('module_id', target.module_id)
+        if (target.service_id) fd.append('service_id', target.service_id)
+        // 全局 http 默认 Content-Type: application/json,FormData 必须显式覆盖(见 environmentApi.uploadCert)
+        return http.post('/api-assets/assets/import', fd, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+        })
+    },
+    /** 回写接口资产最近一次调试结果(debug_status / error + 完整结果快照 result),时间由后端填充 */
+    saveDebugResult: (id: string, data: { status: string; error?: string | null; result?: Record<string, any> | null }) =>
         http.post(`/api-assets/assets/${id}/debug-result`, data),
+    /** 调试结果历史列表(时间倒序,仅摘要,不含大 body) */
+    getDebugResults: (id: string) => http.get(`/api-assets/assets/${id}/debug-results`),
+    /** 单条调试结果详情(含完整 result 快照) */
+    getDebugResult: (id: string, resultId: string) => http.get(`/api-assets/assets/${id}/debug-results/${resultId}`),
 }
 
 // ============== 环境 (Environment) ==============

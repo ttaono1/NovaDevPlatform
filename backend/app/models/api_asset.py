@@ -6,7 +6,8 @@ API 资产模型
 
 import uuid
 from datetime import datetime
-from sqlalchemy import Enum as SQLEnum, ForeignKey, String, Text, DateTime
+from decimal import Decimal
+from sqlalchemy import Enum as SQLEnum, ForeignKey, Numeric, String, Text, DateTime
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING, Optional, Any
@@ -101,6 +102,9 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         String(20), nullable=True,
         comment="用例类型: positive/negative/boundary/exception,采纳AI生成用例时带过来,手工创建的接口没有这个值",
     )
+    version: Mapped[Optional[str]] = mapped_column(
+        String(100), nullable=True, comment="接口版本号(文本,便于认知是哪个版本修改的接口)"
+    )
     protocol_type: Mapped[ProtocolType] = mapped_column(
         SQLEnum(ProtocolType, name="protocol_type_kw"), 
         nullable=False, 
@@ -149,4 +153,32 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         DateTime(timezone=True), nullable=True, comment="最近一次调试时间"
     )
     debug_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
+    sort_key: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(20, 10), nullable=True, comment="排序键(分数索引,空值排最后)"
+    )
+
+
+class ApiAssetDebugResult(BaseModel):
+    """
+    接口资产调试结果历史
+
+    每次在编辑抽屉里执行调试后,前端通过 POST /api-assets/assets/{id}/debug-result
+    在回写摘要(debug_status/debug_error/last_debug_at)的同时,把完整结果快照
+    (HTTP 响应/断言/提取变量/脚本日志/MQTT 收发消息)追加一条到本表,供「历史结果」回看。
+    仅追加、不覆盖;删除资产时由外键 CASCADE 一并清掉。
+    """
+    __tablename__ = "api_asset_debug_results"
+
+    asset_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_assets.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="所属接口资产ID",
+    )
+    status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, comment="调试状态: success/failed")
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
+    result: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=True, comment="完整调试结果快照(前端 debugResponse 8 字段)"
+    )
 

@@ -16,6 +16,7 @@ import urllib.parse
 import uuid
 import os
 import secrets
+import shutil
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Callable, List
 from contextlib import asynccontextmanager
@@ -934,9 +935,23 @@ async def debug_execute(request_data: DebuggerRequest):
                         context.set(k, v, scope="extracted")
             except Exception as e:
                 import traceback
+                import sys
                 script_logs.append(f"[ERROR] {traceback.format_exc()}")
-                # 后置脚本错误不影响请求结果，但记录错误
-                step_result.error_message = (step_result.error_message or "") + f"\n后置脚本执行错误: {str(e)}"
+                # 提取脚本内出错行号，与场景执行路径(engine.py)保持一致
+                exc_type, exc_value, exc_tb = sys.exc_info()
+                line_num = "unknown"
+                for entry in traceback.extract_tb(exc_tb):
+                    if entry.filename == "<string>":
+                        line_num = entry.lineno
+                        break
+                # 后置脚本失败要显式标记为失败并给出带行号的错误，
+                # 避免前端仍显示"成功"、误以为后置脚本没有执行
+                script_err = f"[脚本错误]\n后置脚本执行失败: (Line {line_num}) {str(e)}"
+                if step_result.error_message:
+                    step_result.error_message = f"{script_err}\n\n{step_result.error_message}"
+                else:
+                    step_result.error_message = script_err
+                step_result.status = StepStatus.FAILED
 
         duration_ms = int((time.perf_counter() - start_time) * 1000)
         # 判断整体状态：请求通过 + 断言全通过 才算 success
@@ -1542,6 +1557,11 @@ async def batch_debug_execute(
 
         try:
             cfg = copy.deepcopy(asset.config or {})
+            # 与单条调试(debug_execute)对齐:单条调试把 json body 作为原始字符串下发,
+            # 而保存资产时前端 handleSaveAsset 把它 JSON.parse 成了 dict,导致前置脚本里
+            # 对 request.body 做字符串操作(如 .strip())在批量调试里撞上 dict。这里统一回字符串。
+            if cfg.get("body_type") == "json" and isinstance(cfg.get("body"), dict):
+                cfg["body"] = json.dumps(cfg["body"], ensure_ascii=False)
             pre_script = cfg.get("pre_script")
             post_script = cfg.get("post_script")
             assertions = cfg.get("assertions", [])
@@ -1587,14 +1607,37 @@ async def batch_debug_execute(
             # 1. 执行前置脚本
             if pre_script:
                 install_script_dependencies(pre_script)
-                exec(pre_script, script_env)
-                # 同步回请求配置和变量到 context
-                cfg.update(req_wrapper.to_dict())
-                vars_snapshot = script_env.get("variables")
-                if isinstance(vars_snapshot, dict):
-                    for k, v in vars_snapshot.items():
-                        context.set(k, v, scope="extracted")
-                script_env["variables"] = context.variables
+                try:
+                    exec(pre_script, script_env)
+                    # 同步回请求配置和变量到 context
+                    cfg.update(req_wrapper.to_dict())
+                    vars_snapshot = script_env.get("variables")
+                    if isinstance(vars_snapshot, dict):
+                        for k, v in vars_snapshot.items():
+                            context.set(k, v, scope="extracted")
+                    script_env["variables"] = context.variables
+                except Exception as e:
+                    import traceback
+                    import sys
+                    script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                    # 提取脚本内出错行号，与单条调试(debug_execute)/场景执行(engine.py)保持一致
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    line_num = "unknown"
+                    for entry in traceback.extract_tb(exc_tb):
+                        if entry.filename == "<string>":
+                            line_num = entry.lineno
+                            break
+                    # 前置脚本失败要显式给出带行号的错误，避免前端把脚本错误误判成请求失败
+                    results.append(BatchDebugItemResult(
+                        asset_id=asset_id,
+                        asset_name=asset.name,
+                        case_name=asset.case_name,
+                        status="error",
+                        status_code=None,
+                        duration_ms=int((time.perf_counter() - start_time) * 1000),
+                        error=f"[脚本错误]\n前置脚本执行失败: (Line {line_num}) {str(e)}"
+                    ))
+                    continue
 
             # 2. 执行网络请求
             if protocol_val == "mqtt":
@@ -2045,6 +2088,11 @@ async def generate_ai_report_async(ai_report_id: str, execution_id: str, model_i
             file_path = os.path.join(AI_REPORT_DIR, f"{ai_report_id}.html")
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(html)
+            # AI 原稿备份:与当前文件同目录、.original.html 后缀,供「一键还原 AI 原稿」使用。
+            # 重新生成即覆盖原稿(新 AI 输出就是新原稿),不保留历史版本。
+            original_path = os.path.join(AI_REPORT_DIR, f"{ai_report_id}.original.html")
+            with open(original_path, "w", encoding="utf-8") as f:
+                f.write(html)
             ai_report.status = "completed"
             ai_report.file_path = file_path
             ai_report.error_message = None
@@ -2103,6 +2151,11 @@ def _ai_report_share_url(share_token: str) -> str:
     的点击链接"用的配置）拼好绝对地址下发，前端不用也不该再自己拼一遍。"""
     base = settings.frontend_url.rstrip("/") if settings.frontend_url else ""
     return f"{base}/api/v1/public/ai-reports/{share_token}"
+
+
+def _ai_report_original_path(ai_report_id) -> str:
+    """AI 原稿文件路径（一键还原用）：与当前文件同目录、.original.html 后缀。"""
+    return os.path.join(AI_REPORT_DIR, f"{ai_report_id}.original.html")
 
 
 @router.get("/{execution_id}/ai-report")
@@ -2173,6 +2226,92 @@ async def unshare_ai_report(
         ai_report.share_token = None
         await db.commit()
     return {"message": "已撤销分享"}
+
+
+class AiReportContentUpdate(BaseModel):
+    html: str = Field(..., description="编辑后的完整 HTML 内容")
+
+
+@router.get("/{execution_id}/ai-report/content")
+async def get_ai_report_content(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """读取 AI 报告的当前 HTML 内容(编辑用)。返回 can_restore 告诉前端当前是否可一键还原。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+    with open(ai_report.file_path, "r", encoding="utf-8") as f:
+        html = f.read()
+    return {
+        "html": html,
+        "is_shared": bool(ai_report.share_token),
+        "can_restore": os.path.exists(_ai_report_original_path(ai_report.id)),
+    }
+
+
+@router.put("/{execution_id}/ai-report/content")
+async def save_ai_report_content(
+    execution_id: str,
+    data: AiReportContentUpdate,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """人工编辑后保存:原地覆盖同一个 file_path。share_token 不变,分享链接(每次请求
+    重新读 file_path)自动看到改后内容,所以不需要改 DB,也不需要重新分享。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+
+    # 首次编辑懒备份:老报告生成时还没有原稿备份这个功能,靠这一次懒备份也能拿到原稿,
+    # 之后「一键还原」才有东西可还原。
+    original_path = _ai_report_original_path(ai_report.id)
+    if os.path.exists(ai_report.file_path) and not os.path.exists(original_path):
+        shutil.copyfile(ai_report.file_path, original_path)
+
+    with open(ai_report.file_path, "w", encoding="utf-8") as f:
+        f.write(data.html)
+    return {
+        "is_shared": bool(ai_report.share_token),
+        "can_restore": os.path.exists(original_path),
+    }
+
+
+@router.post("/{execution_id}/ai-report/restore")
+async def restore_ai_report_content(
+    execution_id: str,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """一键还原 AI 原稿:用 .original.html 覆盖当前文件,分享链接同样自动更新。"""
+    result = await db.execute(select(AiReport).where(AiReport.execution_id == uuid.UUID(execution_id)))
+    ai_report = result.scalar_one_or_none()
+    if (
+        not ai_report
+        or ai_report.status != "completed"
+        or not ai_report.file_path
+        or not os.path.exists(ai_report.file_path)
+    ):
+        raise HTTPException(status_code=404, detail="报告不存在或尚未生成完成")
+
+    original_path = _ai_report_original_path(ai_report.id)
+    if not os.path.exists(original_path):
+        raise HTTPException(status_code=400, detail="没有可还原的 AI 原稿")
+    shutil.copyfile(original_path, ai_report.file_path)
+    return {"message": "已还原 AI 原稿"}
 
 
 # ============== 执行自愈 (Self-Healing) ==============

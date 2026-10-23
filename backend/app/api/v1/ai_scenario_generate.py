@@ -192,14 +192,12 @@ def _build_messages(
 
 
 _VALID_ASSERTION_TYPES = {"status_code", "jsonpath", "contains", "regex", "range", "script"}
-_VALID_OPERATORS = {"eq", "ne", "gt", "lt", "gte", "lte", "contains", "not_contains", "regex"}
-# LLM 偶尔会用更符合直觉但平台不支持的 operator（比如 exists/not_exists），
-# 这里按等价语义改写，而不是让创建场景时报一堆用户看不懂的字段路径校验错误
+_VALID_OPERATORS = {"eq", "ne", "gt", "lt", "gte", "lte", "contains", "not_contains", "regex", "exists", "not_exists", "is_null", "not_null"}
+# LLM 偶尔会用更符合直觉但平台不支持的 operator（比如 is_not_null），
+# 这里按等价语义改写，而不是让创建场景时报一堆用户看不懂的字段路径校验错误。
+# exists/not_exists/is_null/not_null 已是平台一等公民算子，不再改写，直接用。
 _OPERATOR_ALIASES: dict[str, tuple[str, Any]] = {
-    "exists": ("ne", None),
-    "is_not_null": ("ne", None),
-    "not_exists": ("eq", None),
-    "is_null": ("eq", None),
+    "is_not_null": ("not_null", None),
 }
 
 

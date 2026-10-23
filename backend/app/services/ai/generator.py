@@ -17,6 +17,7 @@
 ================================================================================
 """
 
+import asyncio
 import json
 import re
 import os
@@ -92,8 +93,8 @@ API_SYSTEM_PROMPT = """你是一个专业的接口自动化测试工程师 AI �
 - 断言只有 `field`/`operator`/`expected` 三个字段,没有单独的 type/path 字段:
   - 断言 HTTP 状态码:`field` 填字面量 `"status_code"`
   - 断言响应体字段:`field` 填 JSONPath,必须以 `$.` 开头,如 `"$.data.id"`
-- `operator` 只能是以下八种之一:`eq`(等于)/`ne`(不等于,注意不是neq)/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`
-- **字段存在性断言**:没有 `exists`/`not_exists` 算子,"字段存在/非空"一律写成 `{"field": "$.xxx", "operator": "ne", "expected": null}`
+- `operator` 只能是以下十二种之一:`eq`(等于)/`ne`(不等于,注意不是neq)/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`/`exists`/`not_exists`/`is_null`/`not_null`
+- **字段存在性/为null断言**:四个算子都无需填 `expected`——`exists`(字段存在,含值为 null 的情况)、`not_exists`(字段不存在)、`is_null`(字段存在且值为 null)、`not_null`(字段存在且值非 null),如 `{"field": "$.data", "operator": "exists"}`
 - 不要凭空假设业务成功码是 0,如果提供了"项目生成配置"里的 success_code,严格使用该值
 - 很多接口 HTTP 状态码恒为 200,真正的业务错误通过响应体里的业务码字段区分,不要想当然按 HTTP 语义断言状态码
 - 如果提供了响应壳结构(response_envelope),断言的JSONPath要基于这个结构
@@ -103,7 +104,7 @@ API_SYSTEM_PROMPT = """你是一个专业的接口自动化测试工程师 AI �
 部分查询类接口(list/detail)对非法ID(0/负数/不存在的ID/字符串)不返回4xx,而是200+空数据——
 如果不确定后端行为,**不要**默认写 `status_code eq 4xx`,按下面优先级选断言方式:
 1. 优先断言业务码非成功(如`field: "$.code", operator: "ne", expected: <success_code>`)
-2. 其次断言响应data为空(如`field: "$.data", operator: "eq", expected: null`)
+2. 其次断言响应data为空(如`field: "$.data", operator: "not_exists"`)
 3. 实在无法判断,用状态码但操作符改用更宽松的判断,并在 case 的 `interface_name` 末尾追加"(后端实际行为待确认)"提示人工复核
 
 ## 请求构造原则(公共请求头/签名 —— 如果"项目生成配置"里提供了以下内容,必须体现在request里,不能只是知道、不落地)
@@ -163,8 +164,8 @@ API_GENERATE_SINGLE_POSITIVE_PROMPT = """你是一个专业的接口自动化测
 - 只有 `field`/`operator`/`expected` 三个字段,没有单独的 type/path 字段
   - 状态码断言:`field` 填字面量 `"status_code"`
   - 响应体字段断言:`field` 填 JSONPath,必须以 `$.` 开头,如 `"$.data.id"`
-- `operator` 只能是:`eq`/`ne`/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`
-- **字段存在性断言**:没有 `exists`/`not_exists` 算子,"字段存在/非空"一律写成 `{"field": "$.xxx", "operator": "ne", "expected": null}`
+- `operator` 只能是:`eq`/`ne`/`gt`/`lt`/`gte`/`lte`/`contains`/`not_contains`/`exists`/`not_exists`/`is_null`/`not_null`
+- **字段存在性/为null断言**:四个算子都无需填 `expected`——`exists`(字段存在,含值为 null 的情况)、`not_exists`(字段不存在)、`is_null`(字段存在且值为 null)、`not_null`(字段存在且值非 null),如 `{"field": "$.data", "operator": "exists"}`
 
 ## 输出格式(必须是合法JSON,不要输出多余解释文字)
 ```json
@@ -239,7 +240,7 @@ Markdown,存在内容散乱、字段错位、繁体异体字、非标准章节�
 ```json
 [
   {
-    "name": "接口中文名(来自标题,识别不出就用path)",
+    "name": "接口中文业务名(优先从标题或段落正文的'说明'、'描述'、'接口名'中提取中文名称；若整段完全无中文名才使用 path)",
     "method": "GET|POST|PUT|DELETE|PATCH",
     "path": "/api/v1/xxx",
     "module": "所属模块(来自一级标题/章节归类,识别不出留null)"
@@ -248,11 +249,12 @@ Markdown,存在内容散乱、字段错位、繁体异体字、非标准章节�
 ```
 
 ## 规则
-1. **不要遗漏**:文档里凡是能看出是一个独立接口定义的段落(即使格式不标准、字段不全)都要识别出来,
-   不要因为格式不完美就跳过——这就是规则解析失败调用你的原因,你要比正则更宽容
-2. **不要臆造**:只需输出接口基本属性：名称(name)、请求方法(method)、请求路径(path)、所属模块(module)。不要包含任何复杂的请求体、参数定义或响应结构，避免生成内容过长导致超时。
-3. **method+path 是必须的**:如果一个段落连方法和路径都看不出来,不要把它当作接口,跳过
-4. **模块归类**:按文档的一级/二级标题层级归类,同一模块下的接口module字段保持一致
+1. **优先提取业务中文名**: 接口名称 name 必须优先提取该接口对应的中文业务名(如"发送短信/邮箱验证码"、"注册新账号")，常出现在章节标题或正文首行的"**说明**："、"**描述**："、"**接口名称**："等位置。不要图省事直接把 path 填进 name。
+2. **不要遗漏**: 文档里凡是能看出是一个独立接口定义的段落(即使格式不标准、字段不全)都要识别出来，不要因为格式不完美就跳过
+3. **不要臆造**: 只需输出接口基本属性：名称(name)、请求方法(method)、请求路径(path)、所属模块(module)。不要包含任何复杂的请求体、参数定义或响应结构，避免生成内容过长导致超时。
+4. **清理转义符**: 路径 path 中的 Markdown 转义符(如 `\\-`、`\\_`)需还原为正常字符(如 `-`、`_`)。
+5. **method+path 是必须的**: 如果一个段落连方法和路径都看不出来,不要把它当作接口,跳过
+6. **模块归类**: 按文档的一级/二级标题层级归类,同一模块下的接口module字段保持一致
 5. 如果整篇文档确实一个接口都识别不出来,返回空数组 `[]`,不要报错也不要编造
 6. **path 必须是完整绝对路径,不能只输出相对于公共前缀的片段**:很多文档会在开头或某个章节声明一个
    公共路径前缀(如"Base Path: `/api/v1/account`"、"Admin Base Path: `/api/v1/admin/account`"、
@@ -1262,6 +1264,119 @@ class TestCaseGenerator:
         response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
         return self.parse_api_response(response.content)
 
+    @staticmethod
+    def _extract_interface_section_context(doc_text: str, method: str, path: str, name: str = "") -> str:
+        """
+        从整篇大文档中精准截取该接口所属的局部章节内容，
+        避免把数十万字的大文档全量塞进单接口的参数抽取 Prompt，提升数十倍速度并杜绝 Token 超限。
+        特别设计智能边界识别：
+        1. 绝不在接口内部的子标题（如 '#### 请求参数'、'#### 响应体'）处误截断；
+        2. 严格以'下一个接口标题'或'同级/更高级结构标题'作为结束边界；
+        3. 宽松的安全上限（最高 15,000 字符），杜绝超长 Schema/复杂表格在中间腰斩；
+        4. 若无法定位局部片段，保底回退返回完整 doc_text，确保 100% 不丢失信息。
+        """
+        if not doc_text or len(doc_text) <= 5000:
+            return doc_text
+
+        # 1. 归一化文档与路径中的常见 Markdown 转义符号（如 \{id\}、\-、\_ 等）
+        norm_text = (
+            doc_text.replace(r"\{", "{")
+            .replace(r"\}", "}")
+            .replace(r"\-", "-")
+            .replace(r"\_", "_")
+            .replace(r"\.", ".")
+            .replace(r"\[", "[")
+            .replace(r"\]", "]")
+        )
+        clean_p = (
+            path.strip()
+            .replace(r"\{", "{")
+            .replace(r"\}", "}")
+            .replace(r"\-", "-")
+            .replace(r"\_", "_")
+            .replace(r"\.", ".")
+        )
+        clean_m = method.strip().upper()
+
+        # 2. 策略一：尝试按 method + path 精确匹配标题行
+        pattern = rf"(?m)^#{{1,6}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{re.escape(clean_p)}"
+        m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 3. 策略二：尝试通配路径参数（如 /creator/{id} 匹配 /creator/([^/\s]+)）
+        if not m and "{" in clean_p:
+            wildcard_p = re.sub(r"\{[^}]+\}", "\x00", clean_p)
+            wildcard_p = re.escape(wildcard_p).replace("\x00", r"[^/\s]+")
+            pattern = rf"(?m)^#{{1,6}}\s*(?:.*?[\s:：]*)?{re.escape(clean_m)}\s+{wildcard_p}"
+            m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 4. 策略三：尝试按接口名称匹配标题行
+        if not m and name:
+            clean_name = name.strip().replace(r"\-", "-").replace(r"\_", "_")
+            pattern = rf"(?m)^#{{1,6}}\s*(?:.*?)?{re.escape(clean_name)}"
+            m = re.search(pattern, norm_text, re.IGNORECASE)
+
+        # 5. 策略四：尝试在正文中定位 path 或末尾子路径
+        if not m:
+            idx = norm_text.find(clean_p)
+            if idx == -1:
+                parts = [p for p in clean_p.split("/") if p]
+                if len(parts) >= 2:
+                    sub_p = "/" + "/".join(parts[-2:])
+                    idx = norm_text.find(sub_p)
+            if idx != -1:
+                # 寻找 idx 上方最近的标题作为起始
+                prev_text = norm_text[:idx]
+                prev_headings = list(re.finditer(r"(?m)^#{1,6}(?:\s+|(?=[^\s#]))", prev_text))
+                start_idx = prev_headings[-1].start() if prev_headings else max(0, idx - 500)
+                # 寻找下方下一个接口标题或大标题
+                next_part = norm_text[idx:]
+                next_cand = re.search(
+                    r"(?m)^(?:#{1,6}\s*(?:.*?[\s:：]*)?(?:GET|POST|PUT|DELETE|PATCH)\b|#{1,2}(?:\s+|(?=[^\s#])))",
+                    next_part[20:],
+                    re.IGNORECASE,
+                )
+                end_idx = idx + 20 + next_cand.start() if next_cand else min(len(norm_text), idx + 15000)
+                return norm_text[start_idx:end_idx]
+
+            # 【终极保底安全机制】：如果上述所有策略均未命中局部片段，直接回退返回原始完整文档
+            return doc_text
+
+        # 命中标题后，智能寻找该接口真正的结束边界：
+        # 避免在接口内部的子标题（如 #### 请求参数、#### 响应体、#### 错误码）处误截断！
+        start_pos = m.start()
+        heading_line = m.group(0).strip()
+        match_hashes = len(re.match(r"^#+", heading_line).group(0))
+
+        rest = norm_text[m.end():]
+        next_match = None
+        for cand in re.finditer(r"(?m)^(#{1,6})\s*(.*)$", rest):
+            lvl = len(cand.group(1))
+            title = cand.group(2).strip()
+            # A. 遇到下一个明确声明 HTTP 方法的接口标题，必是下一个接口
+            if re.search(r"\b(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\b", title, re.IGNORECASE):
+                next_match = cand
+                break
+            # B. 遇到同级或更高级标题（即 # 数量小于或等于当前标题）
+            if lvl <= match_hashes:
+                # 排除接口内部常见子章节标题（如“#### 请求参数”、“### 响应数据”等）
+                is_sub = re.search(
+                    r"^(?:请求|入参|响应|出参|参数|返回|示例|Header|Headers|Query|Body|Response|Responses|Request|Path|数据模型|Schema)",
+                    title,
+                    re.IGNORECASE,
+                )
+                if not is_sub:
+                    next_match = cand
+                    break
+
+        if next_match:
+            end_pos = m.end() + next_match.start()
+        else:
+            # 安全上限放宽到 15,000 字符，即使有超长复杂 JSON Schema 表格也不会被腰斩
+            end_pos = min(len(norm_text), start_pos + 15000)
+
+        # 从接口标题起始点截取到结束边界，避免混入上一接口末尾内容
+        return norm_text[start_pos:end_pos].strip()
+
     async def extract_single_interface_details_via_ai(
         self,
         doc_text: str,
@@ -1271,20 +1386,23 @@ class TestCaseGenerator:
         model_id: str | None = None,
     ) -> dict[str, Any]:
         """
-        根据接口名称、方法和路径，从整篇文档文本中抽取出单个接口的详细参数和 Schema。
+        根据接口名称、方法和路径，从文档文本中抽取出单个接口的详细参数和 Schema。
+        针对长文档会自动提取该接口专属的局部小节（避免全量文档导致的输入膨胀与延迟）。
         """
         llm, model_config = await self._get_llm(model_id)
         # 加载 api_extract_spec 提示词模板
         system_prompt = await self._get_prompt_by_type_or_default(
             "api_extract_spec", "dummy_default_prompt", None
         )
-        
+
+        scoped_text = self._extract_interface_section_context(doc_text, method, path, name)
+
         user_msg = (
             f"目标接口方法：{method.upper()}\n"
             f"目标接口路径：{path}\n"
             f"目标接口中文名：{name}\n\n"
-            "下面是完整的接口文档。请严格提取与该目标接口相关的规范（请求头、参数列表、请求体Schema、响应示例等）：\n\n"
-            f"{doc_text}"
+            "下面是该接口相关的文档段落。请严格提取与该目标接口相关的规范（请求头、参数列表、请求体Schema、响应示例等）：\n\n"
+            f"{scoped_text}"
         )
         messages = [
             {"role": "system", "content": system_prompt},
@@ -1509,27 +1627,128 @@ class TestCaseGenerator:
             system_prompt = await self._get_prompt_by_type_or_default(
                 "api_ai_parse_interface_list", AI_PARSE_INTERFACE_LIST_PROMPT, prompt_id
             )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": doc_text},
-        ]
         temp = 0.1  # 抽取类任务用低温度,减少臆造
         max_t = model_config.get("max_tokens", ai_settings.max_tokens) if model_config else ai_settings.max_tokens
 
-        response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
-        text = response.content.strip()
-        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if fence_match:
-            text = fence_match.group(1).strip()
-        try:
-            result = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("AI接口列表解析结果不是合法JSON,原始内容: %s", text[:500])
-            return []
+        # 对超长文本采用智能分片机制，彻底规避模型 max_tokens 输出截断和单次超长请求超时
+        chunks = self._chunk_doc_text(doc_text, max_chunk_size=15000)
+        if len(chunks) > 1:
+            logger.info("文档内容较长(%d字符)，自动切分为 %d 个分片进行并行AI解析", len(doc_text), len(chunks))
 
-        if not isinstance(result, list):
+        # 控制并发为 2，避免突发高负载压垮模型服务
+        sem = asyncio.Semaphore(2)
+
+        async def _parse_chunk_with_sem(chunk_text: str) -> list[dict]:
+            async with sem:
+                return await self._parse_single_interface_chunk(llm, system_prompt, chunk_text, temp, max_t)
+
+        tasks = [_parse_chunk_with_sem(c) for c in chunks]
+        results_per_chunk = await asyncio.gather(*tasks)
+
+        all_interfaces = []
+        seen = set()
+        for chunk_items in results_per_chunk:
+            for item in chunk_items:
+                key = (str(item.get("method", "")).upper(), str(item.get("path", "")).strip())
+                if key[1] and key not in seen:
+                    seen.add(key)
+                    all_interfaces.append(item)
+
+        return all_interfaces
+
+    @staticmethod
+    def _chunk_doc_text(text: str, max_chunk_size: int = 15000) -> list[str]:
+        """
+        按 Markdown 结构 (如一级/二级/三级标题或双换行) 将超长文档切分成适度大小的分片，
+        保证每个分片包含数十个接口，使 AI 的输出 Token 保持在 2000 左右，绝不触发截断。
+        """
+        if len(text) <= max_chunk_size:
+            return [text]
+
+        chunks = []
+        lines = text.splitlines(keepends=True)
+        current_chunk = []
+        current_len = 0
+
+        for line in lines:
+            line_len = len(line)
+            is_heading = line.startswith('# ') or line.startswith('## ') or line.startswith('### ')
+            if current_len >= max_chunk_size and is_heading:
+                chunks.append(''.join(current_chunk))
+                current_chunk = [line]
+                current_len = line_len
+            elif current_len + line_len > max_chunk_size * 1.5:
+                chunks.append(''.join(current_chunk))
+                current_chunk = [line]
+                current_len = line_len
+            else:
+                current_chunk.append(line)
+                current_len += line_len
+
+        if current_chunk:
+            chunks.append(''.join(current_chunk))
+
+        return chunks
+
+    async def _parse_single_interface_chunk(
+        self, llm: Any, system_prompt: str, chunk_text: str, temp: float, max_t: int
+    ) -> list[dict]:
+        """调用大模型单片抽取接口列表并解析"""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": chunk_text},
+        ]
+        try:
+            response = await llm.generate(messages=messages, temperature=temp, max_tokens=max_t)
+            text = response.content.strip()
+
+            # 1. 过滤思考模型的前置思考过程 <think>...</think>
+            text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+
+            # 2. 提取 markdown 代码块 (兼容未闭合围栏)
+            fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+            if fence_match:
+                text = fence_match.group(1).strip()
+            else:
+                open_fence = re.search(r"```(?:json)?\s*([\s\S]*)", text)
+                if open_fence:
+                    text = open_fence.group(1).strip()
+
+            # 3. 截取从第一个 [ 开始的内容
+            first_bracket = text.find("[")
+            if first_bracket != -1:
+                text = text[first_bracket:]
+
+            # 4. 解析 JSON 并自动修复因 max_tokens 截断的数组
+            result = None
+            try:
+                result = json.loads(text)
+            except json.JSONDecodeError:
+                last_brace = text.rfind("}")
+                if last_brace != -1:
+                    candidate = text[: last_brace + 1].rstrip().rstrip(",") + "\n]"
+                    try:
+                        result = json.loads(candidate)
+                        logger.info("AI分片接口列表被截断, 成功自动修复截断并提取部分接口")
+                    except json.JSONDecodeError:
+                        pass
+
+            if not result or not isinstance(result, list):
+                logger.warning("AI分片接口列表解析结果不是合法JSON,原始内容: %s", text[:300])
+                return []
+
+            cleaned = []
+            for item in result:
+                if isinstance(item, dict) and item.get("method") and item.get("path"):
+                    raw_path = str(item["path"]).strip()
+                    item["path"] = re.sub(r"\\([_.\-])", r"\1", raw_path)
+                    raw_name = str(item.get("name", "")).strip()
+                    item["name"] = re.sub(r"\\([_.\-])", r"\1", raw_name) if raw_name else item["path"]
+                    cleaned.append(item)
+            return cleaned
+        except Exception as exc:
+            logger.warning("AI解析分片异常: %s", exc)
             return []
-        return [item for item in result if isinstance(item, dict) and item.get("method") and item.get("path")]
 
     async def stream_generate_test_case(
         self,

@@ -31,6 +31,7 @@ import {
 import { executionDrillApi, aiReportApi } from '@/api/apiTestApi'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
 import SelfHealingPanel from '@/components/api-test/SelfHealingPanel.vue'
+import AiReportEditor from '@/components/api-test/AiReportEditor.vue'
 
 interface Execution {
   id: string; plan_name?: string; scenario_name?: string; status: string;
@@ -221,6 +222,8 @@ async function handleViewReport(exec: Execution) {
 const currentExecutionId = ref<string>('')
 const aiReportStatus = ref<any>(null) // { exists, status, error_message, share_token, share_url }
 const aiReportModalOpen = ref(false)
+// 编辑 AI 报告 HTML 原稿弹窗
+const aiReportEditorOpen = ref(false)
 let aiReportPollTimer: ReturnType<typeof setInterval> | null = null
 
 async function refreshAiReportStatus() {
@@ -859,6 +862,7 @@ const getStepTypeInfo = (stepType?: string) => {
               <LoadingOutlined /> AI 报告生成中...
             </a-tag>
             <a-space v-else-if="aiReportStatus.status === 'completed'">
+              <a-button size="small" @click="aiReportEditorOpen = true">编辑报告</a-button>
               <a-button size="small" @click="handleDownloadAiReport">下载报告</a-button>
               <a-button v-if="!aiReportStatus.share_token" size="small" @click="handleShareAiReport">生成分享链接</a-button>
               <template v-else>
@@ -986,6 +990,8 @@ const getStepTypeInfo = (stepType?: string) => {
           </template>
         </template>
       </a-spin>
+
+      <AiReportEditor v-model:open="aiReportEditorOpen" :execution-id="currentExecutionId" />
     </a-drawer>
   </div>
 </template>

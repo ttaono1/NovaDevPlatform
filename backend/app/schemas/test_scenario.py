@@ -17,7 +17,7 @@ class TestScenarioBase(BaseSchema):
     description: str | None = Field(None, description="场景描述")
     timeout_seconds: int = Field(default=300, ge=1, le=3600, description="超时时间（秒）")
     retry_count: int = Field(default=0, ge=0, le=5, description="失败重试次数")
-    continue_on_failure: bool = Field(default=False, description="失败是否继续执行")
+    continue_on_failure: bool = Field(default=True, description="失败是否继续执行")
     category: str = Field("api", description="场景类别: api/ui")
     # UI 自动化多端配置（category=ui 时生效），对应模型层同名字段（见
     # app/models/test_scenario.py）——当初加数据库列时漏了同步这几个 schema 类，

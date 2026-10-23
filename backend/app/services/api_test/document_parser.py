@@ -168,11 +168,19 @@ def parse_markdown(content: str) -> ParsedInterfaceResult:
     _BODY_METHOD_RE = re.compile(r"\b(GET|POST|PUT|DELETE|PATCH|OPTIONS)\b", re.IGNORECASE)
     _BODY_PATH_RE = re.compile(r"(?:接口地址|请求地址|Path|URL)?[\s:：`\"]*(?P<path>/[a-zA-Z0-9_\-\.\{\}/%]+)", re.IGNORECASE)
 
+    _DESC_RE = re.compile(r'\*\*(?:说明|接口名称|接口说明|描述|功能|name|summary)\*\*[\s:：]*(.+)', re.IGNORECASE)
+
     def _clean_name(raw: str) -> str:
-        # 飞书转义点号还原 1\.1\.1 -> 1.1.1
-        name = re.sub(r'\\.', '.', raw.strip())
+        # 还原转义符号 1\.1\.1 -> 1.1.1, \- -> -
+        name = re.sub(r'\\([_.\-])', r'\1', raw.strip())
         # 过滤 Markdown 格式标记
-        return re.sub(r'[*_#`]+', '', name).strip()
+        name = re.sub(r'[*_#`]+', '', name).strip()
+        # 过滤开头可能的冒号、连字符
+        return re.sub(r'^[:：\-—\s]+', '', name).strip()
+
+    def _clean_path(raw_path: str) -> str:
+        # 清理路径中可能存在的 Markdown 转义字符 (如 verify\-code -> verify-code)
+        return re.sub(r'\\([_.\-])', r'\1', raw_path.strip())
 
     def _flush_section():
         nonlocal current_heading, current_body_lines
@@ -183,25 +191,37 @@ def parse_markdown(content: str) -> ParsedInterfaceResult:
         title_match = _METHOD_TITLE_RE.match(current_heading)
         if title_match:
             name = _clean_name(title_match.group("name"))
+            # 如果标题行没有接口名，从正文描述中提取说明/接口名称
+            if not name:
+                desc_m = _DESC_RE.search(body_text)
+                if desc_m:
+                    name = _clean_name(desc_m.group(1))
+
+            clean_p = _clean_path(title_match.group("path"))
             interfaces.append({
-                "name": name or title_match.group("path"),
+                "name": name or clean_p,
                 "method": title_match.group("method").upper(),
-                "path": _apply_base_path(title_match.group("path"), base_paths),
+                "path": _apply_base_path(clean_p, base_paths),
                 "module": current_module
             })
         else:
             normal_match = _NORMAL_TITLE_RE.match(current_heading)
             if normal_match:
                 name = _clean_name(normal_match.group("name"))
+                if not name:
+                    desc_m = _DESC_RE.search(body_text)
+                    if desc_m:
+                        name = _clean_name(desc_m.group(1))
 
                 method_m = _BODY_METHOD_RE.search(body_text)
                 path_m = _BODY_PATH_RE.search(body_text)
 
                 if method_m and path_m:
+                    clean_p = _clean_path(path_m.group("path"))
                     interfaces.append({
-                        "name": name or path_m.group("path"),
+                        "name": name or clean_p,
                         "method": method_m.group(1).upper(),
-                        "path": _apply_base_path(path_m.group("path"), base_paths),
+                        "path": _apply_base_path(clean_p, base_paths),
                         "module": current_module
                     })
 
@@ -217,6 +237,7 @@ def parse_markdown(content: str) -> ParsedInterfaceResult:
                 raw_mod = mod_match.group("module").strip()
                 # 去除 Markdown 格式标记
                 raw_mod = re.sub(r'[*_#`]+', '', raw_mod).strip()
+                raw_mod = re.sub(r'\\([_.\-])', r'\1', raw_mod)
                 # 去除中文序号前缀，如 "一、验证接口" -> "验证接口"
                 raw_mod = re.sub(r'^[一二三四五六七八九十百]+[、.]\s*', '', raw_mod).strip()
                 # 去除数字序号前缀，如 "1. 用户管理" -> "用户管理"
@@ -248,6 +269,7 @@ def parse_document(file_type: str, content: str) -> ParsedInterfaceResult:
     """按文件类型分发解析逻辑"""
     if file_type in ("openapi_yaml", "openapi_json"):
         return parse_openapi(content)
-    if file_type == "markdown":
+    if file_type in ("markdown", "pdf", "word"):
+        # PDF/Word 已由 DocumentLoader 抽取为纯文本,按 Markdown 规则 best-effort 识别
         return parse_markdown(content)
     return ParsedInterfaceResult(error_message=f"暂不支持解析文件类型: {file_type}")

@@ -82,6 +82,7 @@ class ApiAssetBase(BaseModel):
     name: str = Field(..., max_length=200, description="资产名称(接口名称)")
     case_name: Optional[str] = Field(None, max_length=255, description="用例名称,区分同一接口下的多条采纳用例")
     case_type: Optional[str] = Field(None, max_length=20, description="用例类型: positive/negative/boundary/exception")
+    version: Optional[str] = Field(None, max_length=100, description="接口版本号(文本)")
     protocol_type: ProtocolType = Field(..., description="协议类型 (http/mqtt/websocket)")
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID")
     module_id: Optional[uuid.UUID] = Field(None, description="所属模块ID")
@@ -97,6 +98,7 @@ class ApiAssetUpdate(BaseModel):
     name: Optional[str] = Field(None, max_length=200)
     case_name: Optional[str] = Field(None, max_length=255)
     case_type: Optional[str] = Field(None, max_length=20)
+    version: Optional[str] = Field(None, max_length=100, description="接口版本号(文本)")
     protocol_type: Optional[ProtocolType] = Field(None)
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID,传 null 可改回全局接口")
     module_id: Optional[uuid.UUID] = Field(None)
@@ -123,6 +125,20 @@ class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
 class ApiAssetDebugResultUpdate(BaseModel):
     status: str = Field(..., description="调试状态: success/failed")
     error: Optional[str] = Field(None, description="调试失败原因")
+    result: Optional[dict[str, Any]] = Field(None, description="完整调试结果快照(前端 debugResponse 8 字段)")
+
+
+class ApiAssetDebugResultListItem(BaseModel):
+    id: uuid.UUID
+    status: Optional[str] = Field(None, description="调试状态: success/failed")
+    error: Optional[str] = Field(None, description="调试失败原因")
+    created_at: Optional[datetime] = Field(None, description="执行时间")
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ApiAssetDebugResultDetail(ApiAssetDebugResultListItem):
+    result: Optional[dict[str, Any]] = Field(None, description="完整调试结果快照(前端 debugResponse 8 字段)")
 
 # ==============================================================================
 # 批量同步相关的 Schemas
@@ -140,6 +156,32 @@ class ApiAssetSyncOptions(BaseModel):
 class ApiAssetSyncRequest(BaseModel):
     step_ids: list[uuid.UUID] = Field(..., description="要同步的步骤 ID 列表")
     options: ApiAssetSyncOptions = Field(default_factory=ApiAssetSyncOptions, description="同步选项")
+
+
+class ApiAssetBatchDeleteRequest(BaseModel):
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量删除的接口资产 ID 列表")
+
+
+class ApiAssetMoveRequest(BaseModel):
+    before_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之前(与 after_id 二选一)")
+    after_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之后(与 before_id 二选一)")
+
+
+class ApiAssetExportRequest(BaseModel):
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要导出的接口资产 ID 列表")
+
+
+class ApiAssetImportItem(BaseModel):
+    """导出/导入文件中单条接口资产的可移植定义(不含 id/时间戳/调试状态/归属维度)"""
+    name: str = Field(..., max_length=200)
+    case_name: Optional[str] = Field(None, max_length=255)
+    case_type: Optional[str] = Field(None, max_length=20)
+    version: Optional[str] = Field(None, max_length=100)
+    protocol_type: ProtocolType = Field(..., description="协议类型 (http/mqtt/websocket)")
+    config: dict[str, Any] = Field(default_factory=dict)
+    description: Optional[str] = Field(None)
+    tags: Optional[list[str]] = Field(default_factory=list)
+
 
 # 处理递归类型所需
 ApiModuleTreeResponse.model_rebuild()

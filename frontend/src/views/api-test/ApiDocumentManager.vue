@@ -146,7 +146,11 @@ function startPolling() {
       const kind = watchedParses.value[docId]
       delete watchedParses.value[docId]
       if (doc.status === 'parsed') {
-        message.success(`「${doc.name}」解析完成,识别到 ${doc.parsedInterfaceCount} 个接口`)
+        if (doc.errorMessage) {
+          message.warning(`「${doc.name}」${doc.errorMessage}`, 8)
+        } else {
+          message.success(`「${doc.name}」解析完成,识别到 ${doc.parsedInterfaceCount} 个接口`)
+        }
       } else if (doc.status === 'failed') {
         if (kind === 'rule') {
           aiParseErrorMessage.value = doc.errorMessage || '解析失败'
@@ -444,7 +448,7 @@ function handleRefresh() {
         <a-upload
           :show-upload-list="false"
           :before-upload="() => false"
-          accept=".yaml,.yml,.json,.md,.markdown,.doc,.docx"
+          accept=".yaml,.yml,.json,.md,.markdown,.docx,.pdf"
           @change="handleUpload"
         >
           <a-button type="primary">

@@ -9,7 +9,7 @@
 -->
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, computed, watch, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import draggable from 'vuedraggable'
 import dayjs from 'dayjs'
@@ -41,7 +41,7 @@ function normalizeAssertionToForm(a: any) {
   return {
     field: field,
     operator: a.operator || 'eq',
-    expected: a.expected !== undefined ? String(a.expected) : '',
+    expected: a.expected === null ? null : (a.expected !== undefined ? String(a.expected) : ''),
     enabled: a.enabled !== false,
   }
 }
@@ -116,11 +116,29 @@ const loadingSteps = ref(false)
 // 步骤列表
 const steps = ref<any[]>([])
 
-// 涉及的接口数:按 asset_id 去重,手动录入(没有 asset_id)的步骤各自算一个接口
+// 涉及的接口数:按"接口身份"(HTTP 的 method+url、MQTT 的 broker+topic)去重,
+// 同一接口的多个用例(正向/逆向)只算一个接口;脚本/等待/断言等非接口步骤不计入
 const interfaceCount = computed(() => {
-  const distinctAssetIds = new Set(steps.value.filter(s => s.asset_id).map(s => s.asset_id))
-  const manualStepCount = steps.value.filter(s => !s.asset_id).length
-  return distinctAssetIds.size + manualStepCount
+  const identities = new Set<string>()
+  for (const s of steps.value) {
+    const cfg = s.step_config || {}
+    let key = ''
+    if (s.step_type === 'http') {
+      const method = String(cfg.method || '').toUpperCase()
+      const url = String(cfg.url || '').trim()
+      if (url) key = `http|${method}|${url}`
+    } else if (s.step_type === 'mqtt_publish') {
+      const broker = String(cfg.broker || '').trim()
+      const topic = String(cfg.topic || '').trim()
+      if (broker || topic) key = `mqtt|${broker}|${topic}`
+    } else if (s.step_type === 'mqtt_pub_sub') {
+      const broker = String(cfg.broker || '').trim()
+      const topic = String(cfg.pub_topic || '').trim()
+      if (broker || topic) key = `mqtt|${broker}|${topic}`
+    }
+    if (key) identities.add(key)
+  }
+  return identities.size
 })
 
 // 预估用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身);压测模式不用这个,显示"压测模式"标签
@@ -265,7 +283,7 @@ const settingsForm = ref({
   perf_stop_mode: 'iterations' as 'iterations' | 'duration',
   ramp_up_seconds: 0,
   duration_seconds: 10,
-  continue_on_failure: false,
+  continue_on_failure: true,
   enable_self_healing: false,
   self_healing_model_id: undefined as string | undefined,
   self_healing_prompt_content: undefined as string | undefined,
@@ -525,6 +543,15 @@ function handleOpenAssetImport() {
   assetImportSelectedRowKeys.value = []
 }
 
+async function importCreateStep(payload: any): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    await stepApi.create(payload)
+    return { ok: true }
+  } catch (e: any) {
+    return { ok: false, reason: e?.response?.data?.detail || e?.message || '未知错误' }
+  }
+}
+
 async function handleConfirmAssetImport() {
   if (assetImportSelectedRowKeys.value.length === 0) {
     message.warning('请选择要导入的资产')
@@ -533,10 +560,18 @@ async function handleConfirmAssetImport() {
   assetImportLoading.value = true
   try {
     let currentStepCount = steps.value.length
+    const failedAssets: { id: string; name: string; reason: string }[] = []
+    const emptyExtractorAssets: { id: string; name: string }[] = []
     for (let i = 0; i < assetImportSelectedRowKeys.value.length; i++) {
       const assetId = assetImportSelectedRowKeys.value[i]
       const asset = assets.value.find(a => a.id === assetId)
       if (!asset) continue
+
+      // 检测 name/path 为空的提取器行（导入时会被 filter 自动跳过），记录下来以便提示定位
+      const _rawExtractors = ((asset.config || {}).extractors || asset.extractors || []) as any[]
+      if (_rawExtractors.some((e: any) => !(e.name && (e.path || e.expression)))) {
+        emptyExtractorAssets.push({ id: asset.id, name: asset.name })
+      }
 
       if (asset.protocol_type === 'mqtt') {
         const cfg = asset.config || {}
@@ -545,7 +580,7 @@ async function handleConfirmAssetImport() {
           // 1. 发布并等待回复 (Pub & Sub) 双向单一步骤
           const pubSubStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_pub_sub',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -568,7 +603,7 @@ async function handleConfirmAssetImport() {
               client_cert_id: cfg.client_cert_id || undefined,
               client_key_id: cfg.client_key_id || undefined,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -581,13 +616,17 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(pubSubStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(pubSubStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         } else if (cfg.pub_topic) {
           // 2. 仅发布步骤
           const pubStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_publish',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -607,7 +646,7 @@ async function handleConfirmAssetImport() {
               qos: cfg.pub_qos || 1,
               retain: cfg.pub_retain || false,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -620,13 +659,17 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(pubStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(pubStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         } else if (cfg.sub_topic) {
           // 3. 仅等待/订阅消息步骤
           const waitStepPayload: any = {
             scenario_id: scenarioId.value,
-            name: asset.name,
+            name: asset.case_name || asset.name,
             step_type: 'mqtt_wait',
             asset_id: asset.id,
             order_index: currentStepCount,
@@ -645,7 +688,7 @@ async function handleConfirmAssetImport() {
               client_cert_id: cfg.client_cert_id || undefined,
               client_key_id: cfg.client_key_id || undefined,
             },
-            extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+            extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
               name: e.name || '',
               path: e.path || e.expression || '',
               source: e.source || 'body',
@@ -658,14 +701,18 @@ async function handleConfirmAssetImport() {
             pre_script: cfg.pre_script || asset.pre_script || undefined,
             post_script: cfg.post_script || asset.post_script || undefined,
           }
-          await stepApi.create(waitStepPayload)
-          currentStepCount++
+          const _res = await importCreateStep(waitStepPayload)
+          if (_res.ok) {
+            currentStepCount++
+          } else {
+            failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+          }
         }
       } else {
         const cfg = asset.config || {}
         const stepPayload: any = {
           scenario_id: scenarioId.value,
-          name: asset.name,
+          name: asset.case_name || asset.name,
           step_type: 'http',
           asset_id: asset.id,
           order_index: currentStepCount,
@@ -682,7 +729,7 @@ async function handleConfirmAssetImport() {
             verify_ssl: cfg.verify_ssl !== false,
             is_stream: cfg.is_stream || false,
           },
-          extractors: (cfg.extractors || asset.extractors || []).map((e: any) => ({
+          extractors: (cfg.extractors || asset.extractors || []).filter((e: any) => e.name && (e.path || e.expression)).map((e: any) => ({
             name: e.name || '',
             path: e.path || e.expression || '',
             source: e.source || 'body',
@@ -699,13 +746,41 @@ async function handleConfirmAssetImport() {
           pre_script: cfg.pre_script || asset.pre_script || undefined,
           post_script: cfg.post_script || asset.post_script || undefined,
         }
-        await stepApi.create(stepPayload)
-        currentStepCount++
+        const _res = await importCreateStep(stepPayload)
+        if (_res.ok) {
+          currentStepCount++
+        } else {
+          failedAssets.push({ id: asset.id, name: asset.name, reason: _res.reason || '未知错误' })
+        }
       }
     }
-    message.success(`成功导入步骤`)
-    assetImportVisible.value = false
     loadSteps()
+    const importedCount = currentStepCount - steps.value.length
+    if (failedAssets.length === 0 && emptyExtractorAssets.length === 0) {
+      message.success(`成功导入 ${importedCount} 个步骤`)
+      assetImportVisible.value = false
+    } else {
+      const lines: string[] = []
+      if (failedAssets.length > 0) {
+        lines.push(`以下 ${failedAssets.length} 个接口导入失败：`)
+        failedAssets.forEach(f => lines.push(`  · [ID: ${f.id}] ${f.name} —— ${f.reason}`))
+      }
+      if (emptyExtractorAssets.length > 0) {
+        if (lines.length) lines.push('')
+        lines.push(`以下 ${emptyExtractorAssets.length} 个接口存在空提取器（已自动跳过空行）：`)
+        emptyExtractorAssets.forEach(a => lines.push(`  · [ID: ${a.id}] ${a.name}`))
+      }
+      Modal.warning({
+        title: `导入完成：成功 ${importedCount} 个步骤`,
+        width: 640,
+        content: h('div', {
+          style: 'white-space: pre-wrap; text-align: left; max-height: 420px; overflow: auto; font-family: monospace',
+        }, lines.join('\n')),
+      })
+      if (failedAssets.length === 0) {
+        assetImportVisible.value = false
+      }
+    }
   } catch (e: any) {
     message.error('导入失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -1562,8 +1637,12 @@ const methodColors: Record<string, string> = {
                 <a-select-option value="not_contains">不包含</a-select-option>
                 <a-select-option value="gt">大于</a-select-option>
                 <a-select-option value="lt">小于</a-select-option>
+                <a-select-option value="exists">存在</a-select-option>
+                <a-select-option value="not_exists">不存在</a-select-option>
+                <a-select-option value="is_null">为null</a-select-option>
+                <a-select-option value="not_null">非null</a-select-option>
               </a-select>
-              <a-input v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
+              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
               <a-button type="text" danger size="small" @click="stepForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
             </div>
             <a-button size="small" @click="stepForm.assertions.push({ field: stepForm.step_type === 'http' ? 'status_code' : '$.payload', operator: 'eq', expected: '', enabled: true })">
