@@ -138,6 +138,7 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="完整的请求配置 (URL/method/headers/body 等)"
     )
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="描述说明")
+    remark: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="备注说明(依赖关系、调试注意事项等)")
     tags: Mapped[Optional[list[str]]] = mapped_column(JSONB, nullable=True, default=[], comment="标签数组")
     source_generation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),

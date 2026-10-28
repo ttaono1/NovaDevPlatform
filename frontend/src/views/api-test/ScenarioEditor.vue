@@ -292,6 +292,10 @@ function stepCaseName(step: any): string {
   const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
   return asset ? (asset.case_name || '') : ''
 }
+function stepRemark(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.remark || '') : ''
+}
 
 // 场景设置
 const settingsDrawerVisible = ref(false)
@@ -1297,6 +1301,7 @@ const methodColors: Record<string, string> = {
               <div class="step-name">
                 <span class="step-interface-name">接口名称</span>
                 <span class="step-case-name">用例名称</span>
+                <span class="step-remark">备注</span>
               </div>
             </div>
             <span class="hdr-actions"></span>
@@ -1324,6 +1329,7 @@ const methodColors: Record<string, string> = {
                   <div class="step-name">
                     <span class="step-interface-name" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</span>
                     <span class="step-case-name" :title="stepCaseName(step)">{{ stepCaseName(step) || '-' }}</span>
+                    <span class="step-remark" :title="stepRemark(step)">{{ stepRemark(step) || '-' }}</span>
                   </div>
                   <div class="step-meta">
                     <template v-if="step.step_type === 'mqtt_publish'">
@@ -2190,6 +2196,12 @@ const methodColors: Record<string, string> = {
           color: rgba(255,255,255,0.45); font-weight: 400;
           white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         }
+        .step-remark {
+          flex: 1;
+          min-width: 0;
+          color: rgba(255,255,255,0.45); font-weight: 400;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
       }
       .step-meta {
         display: flex;
@@ -2228,7 +2240,7 @@ const methodColors: Record<string, string> = {
       &:hover { border-color: transparent; background: transparent; }
       .step-name {
         font-size: 12px; font-weight: 400; color: rgba(255,255,255,0.4);
-        .step-interface-name, .step-case-name { color: rgba(255,255,255,0.4); font-weight: 400; }
+        .step-interface-name, .step-case-name, .step-remark { color: rgba(255,255,255,0.4); font-weight: 400; }
       }
     }
   }

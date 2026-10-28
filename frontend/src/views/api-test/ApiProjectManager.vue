@@ -359,6 +359,7 @@ const assetColumns = ref([
   { title: '接口名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
   { title: '用例名称', dataIndex: 'case_name', key: 'case_name', width: 180, resizable: true, ellipsis: true },
   { title: '版本', dataIndex: 'version', key: 'version', width: 100, resizable: true, ellipsis: true },
+  { title: '备注', dataIndex: 'remark', key: 'remark', width: 200, resizable: true },
   { title: '用例类型', key: 'case_type', width: 90, resizable: true },
   { title: '调试状态', key: 'debug_status', width: 100, resizable: true },
   { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
@@ -378,7 +379,7 @@ const assetColumns = ref([
 const ASSET_COL_VISIBLE_KEY = 'asset_list_visible_columns_v1'
 const ASSET_COL_ORDER_KEY = 'asset_list_column_order_v1'
 // 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
-const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'version', 'case_type', 'debug_status', 'protocol',
+const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'version', 'remark', 'case_type', 'debug_status', 'protocol',
   'request', 'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
 
 function loadAssetColumnOrder(): string[] {
@@ -1090,6 +1091,7 @@ const assetForm = ref({
   case_description: '',
   case_type: '',
   version: '',
+  remark: '',
   project_id: null as string | null,
   module_id: null as string | null,
   service_id: null as string | null,
@@ -1136,6 +1138,7 @@ function handleEditAsset(asset: any) {
     case_name: asset.case_name || '',
     case_type: asset.case_type || '',
     version: asset.version || '',
+    remark: asset.remark || '',
     case_description: asset.description || '',
     project_id: asset.project_id || null,
     module_id: asset.module_id || null,
@@ -1233,6 +1236,7 @@ async function handleSaveAsset() {
     case_name: f.case_name.trim() || null,
     case_type: f.case_type || null,
     version: f.version.trim() || null,
+    remark: f.remark.trim() || null,
     description: f.case_description.trim() || null,
     project_id: f.project_id,
     module_id: f.module_id,
@@ -1276,6 +1280,7 @@ function handleCreateAsset() {
     case_description: '',
     case_type: '',
     version: '',
+    remark: '',
     project_id: defaultProjectId,
     module_id: null,
     service_id: null,
@@ -2616,6 +2621,12 @@ async function handleConfirmBatchMaintain() {
                 <span v-if="record.case_name">{{ record.case_name }}</span>
                 <span v-else style="color: #8c8c8c">-</span>
               </template>
+              <template v-if="column.key === 'remark'">
+                <a-tooltip v-if="record.remark" :title="record.remark" placement="topLeft">
+                  <span style="display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ record.remark }}</span>
+                </a-tooltip>
+                <span v-else style="color: #8c8c8c">-</span>
+              </template>
               <template v-if="column.key === 'case_type'">
                 <a-tag v-if="record.case_type" :color="caseTypeColor[record.case_type]">{{ caseTypeLabel[record.case_type] || record.case_type }}</a-tag>
                 <span v-else style="color: #8c8c8c">-</span>
@@ -3040,6 +3051,10 @@ async function handleConfirmBatchMaintain() {
             </a-form-item>
           </a-col>
         </a-row>
+
+        <a-form-item label="备注" help="补充接口的依赖关系、调试注意事项等说明,方便后续维护人员了解接口上下文">
+          <a-textarea v-model:value="assetForm.remark" :rows="3" placeholder="如：依赖登录接口返回的 token；需先在 XX 环境准备 XX 数据" allow-clear />
+        </a-form-item>
 
         <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
           <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入后回车添加标签" style="width: 100%" />

@@ -89,6 +89,7 @@ class ApiAssetBase(BaseModel):
     service_id: Optional[uuid.UUID] = Field(None, description="所属服务ID")
     config: dict[str, Any] = Field(default_factory=dict, description="接口配置")
     description: Optional[str] = Field(None, description="用例描述")
+    remark: Optional[str] = Field(None, description="备注说明(依赖关系、调试注意事项等)")
     tags: Optional[list[str]] = Field(default_factory=list, description="标签列表")
 
 class ApiAssetCreate(ApiAssetBase):
@@ -105,6 +106,7 @@ class ApiAssetUpdate(BaseModel):
     service_id: Optional[uuid.UUID] = Field(None)
     config: Optional[dict[str, Any]] = Field(None)
     description: Optional[str] = Field(None)
+    remark: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(None)
 
 class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
@@ -180,6 +182,7 @@ class ApiAssetImportItem(BaseModel):
     protocol_type: ProtocolType = Field(..., description="协议类型 (http/mqtt/websocket)")
     config: dict[str, Any] = Field(default_factory=dict)
     description: Optional[str] = Field(None)
+    remark: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(default_factory=list)
 
 

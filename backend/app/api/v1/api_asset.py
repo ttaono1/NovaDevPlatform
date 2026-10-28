@@ -344,7 +344,7 @@ async def export_assets(
 ) -> Any:
     """
     导出勾选的接口资产为 JSON 文件。只导出可移植的接口定义
-    (name/case_name/case_type/version/protocol_type/config/description/tags),
+    (name/case_name/case_type/version/protocol_type/config/description/remark/tags),
     归属维度(project/module/service)在导入时按所选维度重新指定,不随文件迁移。
     """
     ids = list(dict.fromkeys(request.asset_ids))
@@ -364,6 +364,7 @@ async def export_assets(
             "protocol_type": a.protocol_type.value if a.protocol_type else None,
             "config": a.config or {},
             "description": a.description,
+            "remark": a.remark,
             "tags": a.tags or [],
         }
 
@@ -447,6 +448,7 @@ async def import_assets(
             protocol_type=item.protocol_type,
             config=item.config,
             description=item.description,
+            remark=item.remark,
             tags=item.tags,
             project_id=final_project_id,
             module_id=final_module_id,
