@@ -22,6 +22,8 @@ import {
   ClusterOutlined,
   InboxOutlined,
   BugOutlined,
+  CaretDownOutlined,
+  CaretRightOutlined,
   SendOutlined,
   ThunderboltOutlined,
   DeleteOutlined,
@@ -587,6 +589,69 @@ function flattenServices(list: Service[], depth = 0): Service[] {
     if (s.children?.length) result.push(...flattenServices(s.children, depth + 1))
   }
   return result
+}
+
+// === 模块/服务树的收缩/展开 ===
+// 默认全部收起(只显示顶层),避免「按模块/按服务」全部铺开时数据太多。
+// expanded* 存的是「被展开的父节点 id」集合;不在集合里的父节点,其子节点不渲染。
+const expandedModuleKeys = ref<string[]>([])
+const expandedServiceKeys = ref<string[]>([])
+
+/** 递归收集「有子节点」的节点 id,供「全部展开」使用 */
+function collectParentIds<T extends { id: string; children?: T[] }>(tree: T[]): string[] {
+  const ids: string[] = []
+  for (const n of tree) {
+    if (n.children?.length) {
+      ids.push(n.id)
+      ids.push(...collectParentIds(n.children))
+    }
+  }
+  return ids
+}
+
+/** 按展开状态递归拍平为可见列表(带 depth),取代全量拍平 */
+function buildVisibleList<T extends { id: string; children?: T[] }>(tree: T[], expanded: string[], depth = 0): (T & { depth: number })[] {
+  const result: (T & { depth: number })[] = []
+  for (const n of tree) {
+    result.push({ ...n, depth })
+    if (n.children?.length && expanded.includes(n.id)) {
+      result.push(...buildVisibleList(n.children, expanded, depth + 1))
+    }
+  }
+  return result
+}
+
+const visibleModules = computed(() => buildVisibleList(moduleTree.value, expandedModuleKeys.value))
+const visibleServices = computed(() => buildVisibleList(serviceTree.value, expandedServiceKeys.value))
+
+const isModuleExpanded = (id: string) => expandedModuleKeys.value.includes(id)
+const isServiceExpanded = (id: string) => expandedServiceKeys.value.includes(id)
+
+function toggleModuleExpand(id: string) {
+  const i = expandedModuleKeys.value.indexOf(id)
+  if (i >= 0) expandedModuleKeys.value.splice(i, 1)
+  else expandedModuleKeys.value.push(id)
+}
+function toggleServiceExpand(id: string) {
+  const i = expandedServiceKeys.value.indexOf(id)
+  if (i >= 0) expandedServiceKeys.value.splice(i, 1)
+  else expandedServiceKeys.value.push(id)
+}
+
+const allModulesExpanded = computed(() => {
+  const parents = collectParentIds(moduleTree.value)
+  return parents.length > 0 && parents.every(id => expandedModuleKeys.value.includes(id))
+})
+const allServicesExpanded = computed(() => {
+  const parents = collectParentIds(serviceTree.value)
+  return parents.length > 0 && parents.every(id => expandedServiceKeys.value.includes(id))
+})
+
+function toggleAllModules() {
+  expandedModuleKeys.value = allModulesExpanded.value ? [] : collectParentIds(moduleTree.value)
+}
+function toggleAllServices() {
+  expandedServiceKeys.value = allServicesExpanded.value ? [] : collectParentIds(serviceTree.value)
 }
 
 async function loadAssets() {
@@ -2202,9 +2267,17 @@ async function handleConfirmBatchMaintain() {
               <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_service['none'] || 0 }}</span></span>
             </a-menu-item>
             <a-divider v-if="allServices.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div v-if="allServices.length > 0" class="menu-label">所有服务</div>
-            <a-menu-item v-for="s in allServices" :key="s.id" class="module-menu-item">
+            <div v-if="allServices.length > 0" class="menu-label menu-label--row">
+              <span>所有服务</span>
+              <a-button type="link" size="small" @click="toggleAllServices">{{ allServicesExpanded ? '收起全部' : '展开全部' }}</a-button>
+            </div>
+            <a-menu-item v-for="s in visibleServices" :key="s.id" class="module-menu-item">
               <div class="module-item-content" :style="{ paddingLeft: (s.depth || 0) * 18 + 'px' }">
+                <span v-if="s.children && s.children.length" class="tree-caret" @click.stop="toggleServiceExpand(s.id)">
+                  <CaretDownOutlined v-if="isServiceExpanded(s.id)" />
+                  <CaretRightOutlined v-else />
+                </span>
+                <span v-else class="tree-caret-placeholder" />
                 <FolderOutlined style="color: #722ed1; margin-right: 8px; flex-shrink: 0" />
                 <span class="module-name-stack">
                   <span class="module-name">{{ s.name }}</span>
@@ -2245,9 +2318,17 @@ async function handleConfirmBatchMaintain() {
               <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_module['none'] || 0 }}</span></span>
             </a-menu-item>
             <a-divider v-if="allModules.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div v-if="allModules.length > 0" class="menu-label">所有模块</div>
-            <a-menu-item v-for="m in allModules" :key="m.id" class="module-menu-item">
+            <div v-if="allModules.length > 0" class="menu-label menu-label--row">
+              <span>所有模块</span>
+              <a-button type="link" size="small" @click="toggleAllModules">{{ allModulesExpanded ? '收起全部' : '展开全部' }}</a-button>
+            </div>
+            <a-menu-item v-for="m in visibleModules" :key="m.id" class="module-menu-item">
               <div class="module-item-content" :style="{ paddingLeft: (m.depth || 0) * 18 + 'px' }">
+                <span v-if="m.children && m.children.length" class="tree-caret" @click.stop="toggleModuleExpand(m.id)">
+                  <CaretDownOutlined v-if="isModuleExpanded(m.id)" />
+                  <CaretRightOutlined v-else />
+                </span>
+                <span v-else class="tree-caret-placeholder" />
                 <FolderOutlined style="color: #722ed1; margin-right: 8px; flex-shrink: 0" />
                 <span class="module-name-stack">
                   <span class="module-name">{{ m.name }}</span>
@@ -3998,6 +4079,33 @@ async function handleConfirmBatchMaintain() {
       letter-spacing: 0.5px;
       color: rgba(255, 255, 255, 0.3);
       font-weight: 600;
+    }
+
+    .menu-label--row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-right: 8px;
+    }
+
+    .tree-caret {
+      flex-shrink: 0;
+      width: 14px;
+      margin-right: 2px;
+      padding-top: 2px;
+      color: rgba(255, 255, 255, 0.45);
+      cursor: pointer;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      &:hover { color: #1890ff; }
+    }
+
+    .tree-caret-placeholder {
+      flex-shrink: 0;
+      width: 14px;
+      margin-right: 2px;
+      display: inline-block;
     }
 
     .sider-footer {
