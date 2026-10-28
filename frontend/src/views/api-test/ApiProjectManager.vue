@@ -1128,78 +1128,13 @@ const assetForm = ref({
   extractors: [] as any[],
   tags: [] as string[],
 })
+const editViewMode = ref<'form' | 'json'>('form')
+const jsonText = ref('')
+const jsonError = ref('')
 
-function handleEditAsset(asset: any) {
-  editingAsset.value = asset
-  const cfg = asset.config || {}
-  const isMqtt = asset.protocol_type === 'mqtt'
-  assetForm.value = {
-    name: asset.name || '',
-    case_name: asset.case_name || '',
-    case_type: asset.case_type || '',
-    version: asset.version || '',
-    remark: asset.remark || '',
-    case_description: asset.description || '',
-    project_id: asset.project_id || null,
-    module_id: asset.module_id || null,
-    service_id: asset.service_id || null,
-    protocol_type: asset.protocol_type || 'http',
-    // HTTP
-    method: cfg.method || 'GET',
-    url: cfg.url || '',
-    headers: Object.entries(cfg.headers || {}).map(([k, v]) => ({ key: k, value: v as string })),
-    params: Object.entries(cfg.params || {}).map(([k, v]) => ({ key: k, value: v as string })),
-    body: typeof cfg.body === 'object' ? JSON.stringify(cfg.body, null, 2) : (cfg.body || ''),
-    body_type: cfg.body_type || 'none',
-    body_form: (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
-      ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
-      : [],
-    // 已保存的 body_files 只存了 field_name/file_id,没存文件名,重新打开编辑时先显示"已选择文件"
-    // 占位,用户想换文件的话重新上传一个覆盖即可,不强求回显原文件名
-    body_files: Array.isArray(cfg.body_files) && cfg.body_files.length
-      ? cfg.body_files.map((f: any) => ({ key: f.field_name, fileId: f.file_id, filename: '已选择文件' }))
-      : [{ key: 'file' }],
-    verify_ssl: cfg.verify_ssl !== false,
-    // MQTT
-    mqtt_broker: isMqtt ? (cfg.broker || '') : '',
-    mqtt_client_id: isMqtt ? (cfg.client_id || '') : '',
-    mqtt_username: isMqtt ? (cfg.username || '') : '',
-    mqtt_password: isMqtt ? (cfg.password || '') : '',
-    mqtt_tls_insecure: isMqtt ? (cfg.tls_insecure || false) : false,
-    mqtt_ca_cert_id: isMqtt ? (cfg.ca_cert_id || undefined) : undefined,
-    mqtt_client_cert_id: isMqtt ? (cfg.client_cert_id || undefined) : undefined,
-    mqtt_client_key_id: isMqtt ? (cfg.client_key_id || undefined) : undefined,
-    mqtt_pub_topic: isMqtt ? (cfg.pub_topic || '') : '',
-    mqtt_pub_payload: isMqtt ? (cfg.pub_payload || '') : '',
-    mqtt_pub_qos: isMqtt ? (cfg.pub_qos ?? 1) : 1,
-    mqtt_pub_retain: isMqtt ? (cfg.pub_retain || false) : false,
-    mqtt_sub_topic: isMqtt ? (cfg.sub_topic || '') : '',
-    mqtt_sub_qos: isMqtt ? (cfg.sub_qos ?? 1) : 1,
-    // shared
-    pre_script: cfg.pre_script || '',
-    post_script: cfg.post_script || '',
-    assertions: Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : [],
-    extractors: Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : [],
-    tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
-  }
-  editDrawerVisible.value = true
-  // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
-  handleSyncDebugConfigFromEditForm()
-  // 进入编辑抽屉即自动加载并展示「历史结果」(无需手动切换到历史视图)
-  resultViewMode.value = 'history'
-  onResultViewChange()
-}
-
-
-async function handleSaveAsset() {
-  if (!assetForm.value.name.trim()) return message.warning('请输入接口名称')
-  editingSaving.value = true
-
-  let config: any = {}
-  const f = assetForm.value
-
+function buildConfigFromForm(f: any): any {
   if (f.protocol_type === 'mqtt') {
-    config = {
+    return {
       broker: f.mqtt_broker,
       client_id: f.mqtt_client_id,
       username: f.mqtt_username || undefined,
@@ -1216,23 +1151,173 @@ async function handleSaveAsset() {
       sub_qos: f.mqtt_sub_qos,
       pre_script: f.pre_script || undefined,
       post_script: f.post_script || undefined,
-      assertions: f.assertions.filter(a => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
-      extractors: f.extractors.filter(e => e.enabled !== false).map(({ enabled, ...rest }) => rest),
-    }
-  } else {
-    const h: Record<string, string> = {}
-    f.headers.forEach(v => { if (v.key) h[v.key] = v.value })
-    const p: Record<string, string> = {}
-    f.params.forEach(v => { if (v.key) p[v.key] = v.value })
-    config = {
-      method: f.method, url: f.url, headers: h, params: p,
-      ...buildBodyPayload(f.body_type, f.body, f.body_form, f.body_files),
-      body_type: f.body_type, verify_ssl: f.verify_ssl,
-      pre_script: f.pre_script, post_script: f.post_script,
-      assertions: f.assertions.filter(a => a.enabled !== false).map(a => normalizeAssertionToPayload(a)),
-      extractors: f.extractors.filter(e => e.enabled !== false).map(({ enabled, ...rest }) => rest),
+      assertions: f.assertions.filter((a: any) => a.enabled !== false).map((a: any) => normalizeAssertionToPayload(a)),
+      extractors: f.extractors.filter((e: any) => e.enabled !== false).map(({ enabled, ...rest }: any) => rest),
     }
   }
+  const h: Record<string, string> = {}
+  f.headers.forEach((v: any) => { if (v.key) h[v.key] = v.value })
+  const p: Record<string, string> = {}
+  f.params.forEach((v: any) => { if (v.key) p[v.key] = v.value })
+  return {
+    method: f.method, url: f.url, headers: h, params: p,
+    ...buildBodyPayload(f.body_type, f.body, f.body_form, f.body_files),
+    body_type: f.body_type, verify_ssl: f.verify_ssl,
+    pre_script: f.pre_script, post_script: f.post_script,
+    assertions: f.assertions.filter((a: any) => a.enabled !== false).map((a: any) => normalizeAssertionToPayload(a)),
+    extractors: f.extractors.filter((e: any) => e.enabled !== false).map(({ enabled, ...rest }: any) => rest),
+  }
+}
+
+function applyConfigToForm(cfg: any, f: any): void {
+  const isMqtt = f.protocol_type === 'mqtt'
+  f.method = cfg.method || 'GET'
+  f.url = cfg.url || ''
+  f.headers = Object.entries(cfg.headers || {}).map(([k, v]) => ({ key: k, value: v as string }))
+  f.params = Object.entries(cfg.params || {}).map(([k, v]) => ({ key: k, value: v as string }))
+  f.body = typeof cfg.body === 'object' ? JSON.stringify(cfg.body, null, 2) : (cfg.body || '')
+  f.body_type = cfg.body_type || 'none'
+  f.body_form = (cfg.body_type === 'form' || cfg.body_type === 'multipart') && typeof cfg.body === 'object'
+    ? Object.entries(cfg.body).map(([k, v]) => ({ key: k, value: v as string }))
+    : []
+  f.body_files = Array.isArray(cfg.body_files) && cfg.body_files.length
+    ? cfg.body_files.map((bf: any) => ({ key: bf.field_name, fileId: bf.file_id, filename: '已选择文件' }))
+    : [{ key: 'file' }]
+  f.verify_ssl = cfg.verify_ssl !== false
+  f.mqtt_broker = isMqtt ? (cfg.broker || '') : ''
+  f.mqtt_client_id = isMqtt ? (cfg.client_id || '') : ''
+  f.mqtt_username = isMqtt ? (cfg.username || '') : ''
+  f.mqtt_password = isMqtt ? (cfg.password || '') : ''
+  f.mqtt_tls_insecure = isMqtt ? (cfg.tls_insecure || false) : false
+  f.mqtt_ca_cert_id = isMqtt ? (cfg.ca_cert_id || undefined) : undefined
+  f.mqtt_client_cert_id = isMqtt ? (cfg.client_cert_id || undefined) : undefined
+  f.mqtt_client_key_id = isMqtt ? (cfg.client_key_id || undefined) : undefined
+  f.mqtt_pub_topic = isMqtt ? (cfg.pub_topic || '') : ''
+  f.mqtt_pub_payload = isMqtt ? (cfg.pub_payload || '') : ''
+  f.mqtt_pub_qos = isMqtt ? (cfg.pub_qos ?? 1) : 1
+  f.mqtt_pub_retain = isMqtt ? (cfg.pub_retain || false) : false
+  f.mqtt_sub_topic = isMqtt ? (cfg.sub_topic || '') : ''
+  f.mqtt_sub_qos = isMqtt ? (cfg.sub_qos ?? 1) : 1
+  f.pre_script = cfg.pre_script || ''
+  f.post_script = cfg.post_script || ''
+  f.assertions = Array.isArray(cfg.assertions) ? cfg.assertions.map((a: any) => normalizeAssertionToForm(a)) : []
+  f.extractors = Array.isArray(cfg.extractors) ? cfg.extractors.map((e: any) => ({ ...e, enabled: true })) : []
+}
+
+// —— JSON 视图:表单 ↔ 导出同构 JSON ——
+function buildExportObject(f: any): any {
+  return {
+    name: f.name,
+    case_name: f.case_name || null,
+    case_type: f.case_type || null,
+    version: f.version || null,
+    protocol_type: f.protocol_type,
+    config: buildConfigFromForm(f),
+    description: f.case_description || null,
+    remark: f.remark || null,
+    tags: Array.isArray(f.tags) ? f.tags.map((t: any) => String(t)) : [],
+  }
+}
+
+function formToJson() {
+  jsonText.value = JSON.stringify(buildExportObject(assetForm.value), null, 2)
+}
+
+function onEditViewModeChange() {
+  if (editViewMode.value === 'json') {
+    jsonError.value = ''
+    formToJson()
+  }
+}
+
+function resetJsonFromForm() {
+  jsonError.value = ''
+  formToJson()
+}
+
+function applyAssetDefinitionToForm(obj: any) {
+  const f = assetForm.value
+  f.name = obj.name || ''
+  f.case_name = obj.case_name || ''
+  f.case_type = obj.case_type || ''
+  f.version = obj.version || ''
+  f.remark = obj.remark || ''
+  f.case_description = obj.description || ''
+  f.protocol_type = obj.protocol_type || 'http'
+  f.tags = Array.isArray(obj.tags) ? obj.tags.map((t: any) => String(t)) : []
+  applyConfigToForm(obj.config || {}, f)
+}
+
+function applyJsonToForm() {
+  jsonError.value = ''
+  let obj: any
+  try {
+    obj = JSON.parse(jsonText.value)
+  } catch (e: any) {
+    jsonError.value = 'JSON 解析失败: ' + e.message
+    message.error('JSON 解析失败')
+    return
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    jsonError.value = 'JSON 必须是单个接口对象(与导出结构一致)'
+    message.error('JSON 必须是单个接口对象')
+    return
+  }
+  if (!obj.name || typeof obj.name !== 'string' || !obj.name.trim()) {
+    jsonError.value = '缺少接口名称 name'
+    message.error('缺少接口名称 name')
+    return
+  }
+  if (obj.config != null && (typeof obj.config !== 'object' || Array.isArray(obj.config))) {
+    jsonError.value = 'config 必须是对象'
+    message.error('config 必须是对象')
+    return
+  }
+  applyAssetDefinitionToForm(obj)
+  editViewMode.value = 'form'
+  message.success('JSON 已应用到表单')
+}
+
+function handleEditAsset(asset: any) {
+  editingAsset.value = asset
+  const cfg = asset.config || {}
+  assetForm.value = {
+    name: asset.name || '',
+    case_name: asset.case_name || '',
+    case_type: asset.case_type || '',
+    version: asset.version || '',
+    remark: asset.remark || '',
+    case_description: asset.description || '',
+    project_id: asset.project_id || null,
+    module_id: asset.module_id || null,
+    service_id: asset.service_id || null,
+    protocol_type: asset.protocol_type || 'http',
+    tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
+    method: 'GET', url: '', headers: [], params: [], body: '', body_type: 'none',
+    body_form: [], body_files: [{ key: 'file' }], verify_ssl: true,
+    mqtt_broker: '', mqtt_client_id: '', mqtt_username: '', mqtt_password: '',
+    mqtt_tls_insecure: false, mqtt_ca_cert_id: undefined, mqtt_client_cert_id: undefined, mqtt_client_key_id: undefined,
+    mqtt_pub_topic: '', mqtt_pub_payload: '', mqtt_pub_qos: 1, mqtt_pub_retain: false,
+    mqtt_sub_topic: '', mqtt_sub_qos: 1,
+    pre_script: '', post_script: '', assertions: [], extractors: [],
+  }
+  applyConfigToForm(cfg, assetForm.value)
+  editViewMode.value = 'form'
+  editDrawerVisible.value = true
+  // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
+  handleSyncDebugConfigFromEditForm()
+  // 进入编辑抽屉即自动加载并展示「历史结果」(无需手动切换到历史视图)
+  resultViewMode.value = 'history'
+  onResultViewChange()
+}
+
+
+async function handleSaveAsset() {
+  if (!assetForm.value.name.trim()) return message.warning('请输入接口名称')
+  editingSaving.value = true
+
+  const f = assetForm.value
+  const config = buildConfigFromForm(f)
 
   const payload = {
     name: f.name.trim(),
@@ -1317,6 +1402,7 @@ function handleCreateAsset() {
     extractors: [],
     tags: [],
   }
+  editViewMode.value = 'form'
   editDrawerVisible.value = true
 }
 
@@ -2966,7 +3052,14 @@ async function handleConfirmBatchMaintain() {
       <div style="display: flex; gap: 16px; height: 100%; overflow: hidden">
       <!-- 左侧：编辑表单 -->
       <div style="flex: 1; min-width: 0; overflow-y: auto; padding-right: 8px">
-      <a-form layout="vertical">
+      <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px">
+        <a-radio-group v-model:value="editViewMode" @change="onEditViewModeChange" size="small" button-style="solid">
+          <a-radio-button value="form">表单</a-radio-button>
+          <a-radio-button value="json">JSON</a-radio-button>
+        </a-radio-group>
+        <span style="font-size: 11px; color: #8c8c8c">JSON 与「导出」结构一致,不含归属(id/项目/模块/服务)</span>
+      </div>
+      <a-form v-if="editViewMode === 'form'" layout="vertical">
 
         <a-row :gutter="16">
           <a-col :span="8">
@@ -3359,6 +3452,19 @@ async function handleConfirmBatchMaintain() {
           </a-tabs>
         </template>
       </a-form>
+      <div v-else style="display: flex; flex-direction: column; gap: 12px">
+        <a-textarea
+          v-model:value="jsonText"
+          :rows="24"
+          style="font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 12px; line-height: 1.6"
+          placeholder="在此编辑接口 JSON,与「导出」结构一致"
+        />
+        <a-alert v-if="jsonError" type="error" show-icon :message="jsonError" />
+        <a-space>
+          <a-button type="primary" @click="applyJsonToForm">应用 JSON 到表单</a-button>
+          <a-button @click="resetJsonFromForm">从表单重新生成</a-button>
+        </a-space>
+      </div>
       </div><!-- end 左侧编辑表单 -->
 
       <!-- 右侧：调试面板 -->
