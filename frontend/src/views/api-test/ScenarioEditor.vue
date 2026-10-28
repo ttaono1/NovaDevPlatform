@@ -199,6 +199,11 @@ const stepFormMode = ref<'asset' | 'manual'>('manual')
 const assetFilterProjectId = ref<string | undefined>(undefined)
 const assetFilterModuleId = ref<string | undefined>(undefined)
 const assetFilterTag = ref<string[]>([])
+const assetFilterCaseType = ref<string | undefined>(undefined)
+// 用例类型值域/文案/颜色,与 ApiProjectManager.vue 保持一致
+const caseTypeLabel: Record<string, string> = { positive: '正向', negative: '反向', boundary: '边界', exception: '异常' }
+const caseTypeColor: Record<string, string> = { positive: 'green', negative: 'red', boundary: 'gold', exception: 'orange' }
+const caseTypeOptions = Object.entries(caseTypeLabel).map(([value, label]) => ({ value, label }))
 const filterProjects = ref<{ id: string; name: string }[]>([])
 const filterModules = ref<any[]>([])
 
@@ -254,6 +259,7 @@ const filteredAssets = computed(() => {
     if (assetFilterProjectId.value && a.project_id !== assetFilterProjectId.value) return false
     if (assetFilterModuleId.value && a.module_id !== assetFilterModuleId.value) return false
     if (assetFilterTag.value.length && !assetFilterTag.value.every(t => a.tags?.includes(t))) return false
+    if (assetFilterCaseType.value && a.case_type !== assetFilterCaseType.value) return false
     return true
   })
 })
@@ -518,6 +524,7 @@ const assetImportLoading = ref(false)
 const assetColumns = [
   { title: '接口名称', dataIndex: 'name', key: 'name' },
   { title: '用例名称', dataIndex: 'case_name', key: 'case_name', ellipsis: true },
+  { title: '用例类型', key: 'case_type', width: 80 },
   { title: '请求方式', key: 'method', width: 90 },
   { title: '路径', key: 'url', ellipsis: true },
 ]
@@ -1321,6 +1328,9 @@ const methodColors: Record<string, string> = {
               style="width: 160px"
               size="small"
             />
+            <a-select v-model:value="assetFilterCaseType" placeholder="按用例类型筛选" allow-clear style="width: 140px" size="small">
+              <a-select-option v-for="opt in caseTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+            </a-select>
           </a-space>
           <a-select
             v-model:value="stepForm.asset_id"
@@ -1924,6 +1934,9 @@ const methodColors: Record<string, string> = {
           style="width: 180px"
           size="small"
         />
+        <a-select v-model:value="assetFilterCaseType" placeholder="按用例类型筛选" allow-clear style="width: 140px" size="small">
+          <a-select-option v-for="opt in caseTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+        </a-select>
       </a-space>
       <a-table
         :columns="assetColumns"
@@ -1955,6 +1968,10 @@ const methodColors: Record<string, string> = {
             <span v-else style="font-family: monospace; font-size: 12px;">
               {{ record.config?.url || '' }}
             </span>
+          </template>
+          <template v-else-if="column.key === 'case_type'">
+            <a-tag v-if="record.case_type" :color="caseTypeColor[record.case_type]">{{ caseTypeLabel[record.case_type] || record.case_type }}</a-tag>
+            <span v-else style="color: #8c8c8c">-</span>
           </template>
         </template>
       </a-table>
