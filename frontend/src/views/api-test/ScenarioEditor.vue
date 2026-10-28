@@ -116,6 +116,9 @@ const loadingSteps = ref(false)
 // 步骤列表
 const steps = ref<any[]>([])
 
+// 批量删除：勾选的步骤 id 集合（后端暂无批量删除接口，前端逐个调单条删除）
+const selectedStepIds = ref<string[]>([])
+
 // 涉及的接口数:按"接口身份"(HTTP 的 method+url、MQTT 的 broker+topic)去重,
 // 同一接口的多个用例(正向/逆向)只算一个接口;脚本/等待/断言等非接口步骤不计入
 const interfaceCount = computed(() => {
@@ -272,6 +275,24 @@ function assetDisplayLabel(a: any): string {
   return a.case_name ? `${a.case_name}（${a.name}）` : a.name
 }
 
+// 步骤列表同时展示「接口名称」和「用例名称」：步骤本身只存 asset_id 和 name
+// （name 在导入资产时被写成 case_name || name，分不清是接口名还是用例名），
+// 所以从已加载的 assets 里反查关联资产的 name（接口名称）/ case_name（用例名称）。
+// 手动录入（无 asset_id）或资产已被删除的步骤没有接口/用例之分，退回用步骤名展示。
+const assetMap = computed<Record<string, any>>(() => {
+  const m: Record<string, any> = {}
+  for (const a of assets.value) m[a.id] = a
+  return m
+})
+function stepInterfaceName(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.name || step.name || '') : (step.name || '')
+}
+function stepCaseName(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.case_name || '') : ''
+}
+
 // 场景设置
 const settingsDrawerVisible = ref(false)
 const settingsSaving = ref(false)
@@ -382,6 +403,8 @@ async function loadSteps(preserveScroll = false) {
   try {
     const data: any = await stepApi.list(scenarioId.value)
     steps.value = data || []
+    const stepIds = new Set((data || []).map((s: any) => s.id))
+    selectedStepIds.value = selectedStepIds.value.filter(id => stepIds.has(id))
   } catch {
     message.error('加载步骤失败')
   } finally {
@@ -1146,6 +1169,39 @@ function handleDeleteStep(step: any) {
   })
 }
 
+// ============== 批量删除步骤 ==============
+function toggleStepSelected(id: string, checked: boolean) {
+  selectedStepIds.value = checked
+    ? Array.from(new Set([...selectedStepIds.value, id]))
+    : selectedStepIds.value.filter(x => x !== id)
+}
+function toggleSelectAll(checked?: boolean) {
+  const allIds = steps.value.map((s: any) => s.id)
+  const wantAll = checked !== undefined ? checked : selectedStepIds.value.length !== allIds.length
+  selectedStepIds.value = wantAll ? allIds : []
+}
+function handleBatchDeleteSteps() {
+  const count = selectedStepIds.value.length
+  if (count === 0) return
+  Modal.confirm({
+    title: '批量删除步骤',
+    content: `确定删除选中的 ${count} 个步骤？删除后不可恢复。`,
+    okType: 'danger',
+    async onOk() {
+      const ids = [...selectedStepIds.value]
+      const failed: string[] = []
+      for (const id of ids) {
+        try { await stepApi.delete(id) } catch { failed.push(id) }
+      }
+      const deleted = ids.length - failed.length
+      selectedStepIds.value = []
+      await loadSteps(true)
+      if (failed.length === 0) message.success(`已删除 ${deleted} 个步骤`)
+      else message.warning(`已删除 ${deleted} 个步骤，${failed.length} 个删除失败`)
+    },
+  })
+}
+
 async function handleRun() {
   running.value = true
   executionStatus.value = 'running'
@@ -1218,7 +1274,33 @@ const methodColors: Record<string, string> = {
       <!-- 左侧步骤列表 -->
       <div class="steps-panel">
         <a-card title="📋 步骤列表" :loading="loadingSteps" class="steps-card">
+          <template #extra>
+            <a-space v-if="steps.length > 0" size="small">
+              <a-checkbox
+                :checked="selectedStepIds.length > 0 && selectedStepIds.length === steps.length"
+                :indeterminate="selectedStepIds.length > 0 && selectedStepIds.length < steps.length"
+                @change="(e: any) => toggleSelectAll(e.target.checked)"
+              >全选</a-checkbox>
+              <a-button v-if="selectedStepIds.length > 0" size="small" danger @click="handleBatchDeleteSteps">
+                <DeleteOutlined /> 批量删除({{ selectedStepIds.length }})
+              </a-button>
+            </a-space>
+          </template>
           <a-empty v-if="steps.length === 0" description="暂无步骤，点击「添加步骤」开始编排" />
+
+          <!-- 步骤列头：接口名称 / 用例名称（复用 .step-item 的 flex 结构保证列宽对齐） -->
+          <div v-if="steps.length > 0" class="step-item step-column-header">
+            <span class="hdr-checkbox"></span>
+            <span class="hdr-drag"></span>
+            <span class="hdr-index"></span>
+            <div class="step-info">
+              <div class="step-name">
+                <span class="step-interface-name">接口名称</span>
+                <span class="step-case-name">用例名称</span>
+              </div>
+            </div>
+            <span class="hdr-actions"></span>
+          </div>
 
           <draggable
             v-model="steps"
@@ -1229,12 +1311,20 @@ const methodColors: Record<string, string> = {
           >
             <template #item="{ element: step, index: idx }">
               <div class="step-item">
+                <a-checkbox
+                  class="step-checkbox"
+                  :checked="selectedStepIds.includes(step.id)"
+                  @change="(e: any) => toggleStepSelected(step.id, e.target.checked)"
+                />
                 <div class="drag-handle" title="按住拖动以排序" style="cursor: move; padding: 0 4px; color: rgba(255,255,255,0.3); font-size: 14px;">
                   ☰
                 </div>
                 <div class="step-index">{{ idx + 1 }}</div>
                 <div class="step-info">
-                  <div class="step-name">{{ step.name }}</div>
+                  <div class="step-name">
+                    <span class="step-interface-name" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</span>
+                    <span class="step-case-name" :title="stepCaseName(step)">{{ stepCaseName(step) || '-' }}</span>
+                  </div>
                   <div class="step-meta">
                     <template v-if="step.step_type === 'mqtt_publish'">
                       <a-tag color="cyan" style="font-size:11px;padding:0 5px">PUBLISH</a-tag>
@@ -2040,6 +2130,14 @@ const methodColors: Record<string, string> = {
 
     &:hover { border-color: #1890ff; background: rgba(24,144,255,0.04); }
 
+    .step-checkbox { flex-shrink: 0; width: 16px; }
+
+    // 列头占位：与 checkbox / drag-handle / step-index / step-actions 等宽，保证列头对齐
+    .hdr-checkbox { flex-shrink: 0; width: 16px; }
+    .hdr-drag { flex-shrink: 0; width: 16px; }
+    .hdr-index { flex-shrink: 0; width: 28px; }
+    .hdr-actions { flex-shrink: 0; width: 60px; }
+
     .drag-handle {
       display: flex;
       align-items: center;
@@ -2076,7 +2174,23 @@ const methodColors: Record<string, string> = {
       flex: 1;
       min-width: 0;
 
-      .step-name { font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.85); }
+      .step-name {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.85);
+        .step-interface-name {
+          flex: 2;
+          min-width: 0;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .step-case-name {
+          flex: 1;
+          min-width: 0;
+          color: rgba(255,255,255,0.45); font-weight: 400;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+      }
       .step-meta {
         display: flex;
         align-items: center;
@@ -2096,11 +2210,27 @@ const methodColors: Record<string, string> = {
     .step-actions {
       display: flex;
       gap: 2px;
+      width: 60px;
+      flex-shrink: 0;
       opacity: 0;
       transition: opacity 0.2s;
     }
 
     &:hover .step-actions { opacity: 1; }
+
+    &.step-column-header {
+      cursor: default;
+      margin-bottom: 2px;
+      padding-top: 2px;
+      padding-bottom: 2px;
+      border: none;
+      background: transparent;
+      &:hover { border-color: transparent; background: transparent; }
+      .step-name {
+        font-size: 12px; font-weight: 400; color: rgba(255,255,255,0.4);
+        .step-interface-name, .step-case-name { color: rgba(255,255,255,0.4); font-weight: 400; }
+      }
+    }
   }
 }
 
