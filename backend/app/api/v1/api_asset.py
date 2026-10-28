@@ -348,7 +348,11 @@ async def export_assets(
     归属维度(project/module/service)在导入时按所选维度重新指定,不随文件迁移。
     """
     ids = list(dict.fromkeys(request.asset_ids))
-    result = await db.execute(select(ApiAsset).where(ApiAsset.id.in_(ids)))
+    result = await db.execute(
+        select(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    )
     assets = result.scalars().all()
 
     def _serialize(a: ApiAsset) -> dict:
@@ -404,6 +408,14 @@ async def import_assets(
     if service_id and not target_service:
         raise HTTPException(status_code=404, detail="Service not found")
 
+    # 导入顺序:按文件中的接口顺序,排到当前全局顺序末尾。
+    # 取现有最大 sort_key 作基准,按文件顺序依次 +1 赋值,保证导入后列表按文件顺序展示;
+    # 不依赖 created_at 微秒先后(同批多条插入时不稳定)。
+    max_sort_key = (
+        await db.execute(select(func.max(ApiAsset.sort_key)))
+    ).scalar_one_or_none()
+    next_sort_key = Decimal(max_sort_key) if max_sort_key is not None else Decimal(0)
+
     imported = 0
     errors: list[str] = []
     for idx, it in enumerate(items, start=1):
@@ -426,6 +438,7 @@ async def import_assets(
             final_module_id = None
             final_service_id = None
 
+        next_sort_key += 1
         db.add(ApiAsset(
             name=item.name,
             case_name=item.case_name,
@@ -439,6 +452,7 @@ async def import_assets(
             module_id=final_module_id,
             service_id=final_service_id,
             created_by_id=user.id,
+            sort_key=next_sort_key,
         ))
         imported += 1
 
