@@ -1185,6 +1185,9 @@ function handleEditAsset(asset: any) {
   editDrawerVisible.value = true
   // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
   handleSyncDebugConfigFromEditForm()
+  // 进入编辑抽屉即自动加载并展示「历史结果」(无需手动切换到历史视图)
+  resultViewMode.value = 'history'
+  onResultViewChange()
 }
 
 
@@ -2442,7 +2445,7 @@ async function handleConfirmBatchMaintain() {
               <PlusOutlined /> 新建接口
             </a-button>
             <a-dropdown
-              v-if="userStore.hasPermission('api:module:edit') || userStore.hasPermission('api:service:edit')"
+              v-if="userStore.hasPermission('api:asset:edit')"
               :trigger="['click']"
             >
               <a-button type="primary">
@@ -2450,10 +2453,10 @@ async function handleConfirmBatchMaintain() {
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item key="create-module" v-if="userStore.hasPermission('api:module:edit')" @click="handleCreateModule">
+                  <a-menu-item key="create-module" v-if="userStore.hasPermission('api:asset:edit')" @click="handleCreateModule">
                     <FolderOutlined /> 新建模块
                   </a-menu-item>
-                  <a-menu-item key="create-service" v-if="userStore.hasPermission('api:service:edit')" @click="handleCreateService">
+                  <a-menu-item key="create-service" v-if="userStore.hasPermission('api:asset:edit')" @click="handleCreateService">
                     <ClusterOutlined /> 新建服务
                   </a-menu-item>
                 </a-menu>
