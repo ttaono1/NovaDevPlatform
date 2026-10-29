@@ -16,11 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
+from app.services.api_test.space import (
+    get_or_create_default_folder,
+    require_space_write as _require_space_write,
+)
 from app.core.database import get_async_session
 from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
+    ApiAssetBrief,
     ApiAssetCopySpaceRequest,
     ApiAssetCreate,
     ApiAssetDebugResultUpdate,
@@ -334,6 +339,36 @@ async def get_personal_folder_tree(
     result = await db.execute(query)
     folders = result.scalars().all()
 
+    # 开发空间首次进入时,若本人还没有默认文件夹,惰性创建一个,保证「复制到开发空间」始终有落点。
+    # 并发安全由 get_or_create_default_folder + 部分唯一索引兜底。
+    if scope == "my" and not any(f.is_default for f in folders):
+        default_folder = await get_or_create_default_folder(db, user.id)
+        await db.commit()
+        await db.refresh(default_folder)
+        if default_folder.id not in {f.id for f in folders}:
+            folders = [default_folder] + list(folders)
+
+    # 一次查出这些文件夹下直接挂的接口资产(dev 空间),只取摘要列(不拉 config 等大字段),
+    # 按 folder_id 分组,稍后填到对应节点;点击资产时前端再按 id 取完整资产
+    folder_ids = [f.id for f in folders]
+    assets_by_folder: dict[uuid.UUID, list[ApiAssetBrief]] = {}
+    if folder_ids:
+        assets_result = await db.execute(
+            select(
+                ApiAsset.id, ApiAsset.name, ApiAsset.case_name, ApiAsset.protocol_type,
+                ApiAsset.space, ApiAsset.folder_id, ApiAsset.owner_id,
+            ).where(
+                ApiAsset.space == "dev",
+                ApiAsset.folder_id.in_(folder_ids),
+            ).order_by(ApiAsset.name.asc())
+        )
+        for row in assets_result.all():
+            assets_by_folder.setdefault(row.folder_id, []).append(ApiAssetBrief(
+                id=row.id, name=row.name, case_name=row.case_name,
+                protocol_type=row.protocol_type, space=row.space,
+                folder_id=row.folder_id, owner_id=row.owner_id,
+            ))
+
     folder_dict = {
         f.id: ApiPersonalFolderTreeResponse(**ApiPersonalFolderResponse.model_validate(f).model_dump())
         for f in folders
@@ -341,6 +376,7 @@ async def get_personal_folder_tree(
     tree: list[ApiPersonalFolderTreeResponse] = []
     for f in folders:
         node = folder_dict[f.id]
+        node.assets = assets_by_folder.get(f.id, [])
         if f.parent_id and f.parent_id in folder_dict:
             folder_dict[f.parent_id].children.append(node)
         else:
@@ -364,6 +400,9 @@ async def update_personal_folder(
         raise HTTPException(status_code=403, detail="只能修改本人的文件夹")
 
     update_data = folder_in.model_dump(exclude_unset=True)
+    # 默认文件夹是「复制到开发空间」的固定落点,必须留在顶层,不允许被挂到别的文件夹下
+    if folder.is_default and update_data.get("parent_id") is not None:
+        raise HTTPException(status_code=400, detail="默认文件夹不能移动到其他文件夹下")
     if "parent_id" in update_data and update_data["parent_id"] is not None:
         if update_data["parent_id"] == folder_id:
             raise HTTPException(status_code=400, detail="Cannot set parent to self")
@@ -372,6 +411,20 @@ async def update_personal_folder(
             raise HTTPException(status_code=404, detail="Parent folder not found")
         if parent.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能挂到本人的文件夹下")
+        # 防止成环:沿新 parent 的 parent_id 链向上回溯,若链上出现当前文件夹则说明
+        # 新 parent 是自己的子孙,挂过去会形成环。
+        ancestor_id = parent.parent_id
+        visited: set[uuid.UUID] = set()
+        while ancestor_id is not None:
+            if ancestor_id == folder.id:
+                raise HTTPException(status_code=400, detail="Cannot move folder into its own descendant")
+            if ancestor_id in visited:
+                break
+            visited.add(ancestor_id)
+            ancestor = await db.get(ApiPersonalFolder, ancestor_id)
+            if not ancestor:
+                break
+            ancestor_id = ancestor.parent_id
 
     for field, value in update_data.items():
         setattr(folder, field, value)
@@ -388,12 +441,32 @@ async def delete_personal_folder(
     folder_id: uuid.UUID,
     user: User = Depends(get_current_active_user),
 ) -> Any:
-    """删除个人文件夹(仅本人;级联删除子文件夹,挂其下的资产 folder_id 由外键 SET NULL 置空)"""
+    """删除个人文件夹(仅本人;级联删除子文件夹,其下(含子文件夹下)的资产移入所有者的默认文件夹)"""
     folder = await db.get(ApiPersonalFolder, folder_id)
     if not folder:
         raise HTTPException(status_code=404, detail="Folder not found")
     if folder.owner_id != user.id and not user.is_superuser:
         raise HTTPException(status_code=403, detail="只能删除本人的文件夹")
+    if folder.is_default:
+        raise HTTPException(status_code=400, detail="默认文件夹不可删除")
+
+    # 收集本文件夹及所有子孙文件夹 id(BFS),这些文件夹随删除一起消失
+    doomed_ids: list[uuid.UUID] = [folder.id]
+    frontier = [folder.id]
+    while frontier:
+        child_ids = (await db.execute(
+            select(ApiPersonalFolder.id).where(ApiPersonalFolder.parent_id.in_(frontier))
+        )).scalars().all()
+        frontier = [c for c in child_ids if c not in doomed_ids]
+        doomed_ids.extend(frontier)
+
+    # 其下的资产不能变成「无文件夹的开发资产」(dev 空间只通过文件夹浏览),先挪进所有者的默认文件夹
+    default_folder = await get_or_create_default_folder(db, folder.owner_id)
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.folder_id.in_(doomed_ids))
+        .values(folder_id=default_folder.id)
+    )
 
     await db.delete(folder)
     await db.commit()
@@ -402,6 +475,7 @@ async def delete_personal_folder(
 
 @router.get("/assets/counts")
 async def get_asset_counts(
+    space: str = Query("baseline", description="统计哪个空间:baseline/dev/test"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -409,24 +483,32 @@ async def get_asset_counts(
     按项目/按模块分别统计接口资产数量,给侧边栏每一行展示用。用数据库 GROUP BY 直接算,
     不是把全部资产拉到前端再数(资产多了会很慢)。project_id/module_id 为空的分别
     统一归到 "none" 这个 key 下,和 list_assets 里 project_id='none'/module_id='none'
-    的筛选语义对上。
+    的筛选语义对上。所有计数都只看 space 指定的那一个空间。
     """
     from sqlalchemy import func
 
-    total = (await db.execute(select(func.count()).select_from(ApiAsset))).scalar_one()
+    total = (await db.execute(
+        select(func.count()).select_from(ApiAsset).where(ApiAsset.space == space)
+    )).scalar_one()
 
     project_rows = (await db.execute(
-        select(ApiAsset.project_id, func.count()).group_by(ApiAsset.project_id)
+        select(ApiAsset.project_id, func.count())
+        .where(ApiAsset.space == space)
+        .group_by(ApiAsset.project_id)
     )).all()
     by_project = {(str(pid) if pid else "none"): c for pid, c in project_rows}
 
     module_rows = (await db.execute(
-        select(ApiAsset.module_id, func.count()).group_by(ApiAsset.module_id)
+        select(ApiAsset.module_id, func.count())
+        .where(ApiAsset.space == space)
+        .group_by(ApiAsset.module_id)
     )).all()
     by_module = {(str(mid) if mid else "none"): c for mid, c in module_rows}
 
     service_rows = (await db.execute(
-        select(ApiAsset.service_id, func.count()).group_by(ApiAsset.service_id)
+        select(ApiAsset.service_id, func.count())
+        .where(ApiAsset.space == space)
+        .group_by(ApiAsset.service_id)
     )).all()
     by_service = {(str(sid) if sid else "none"): c for sid, c in service_rows}
 
@@ -435,11 +517,12 @@ async def get_asset_counts(
 
 @router.get("/assets/tags")
 async def get_asset_tags(
+    space: str = Query("baseline", description="统计哪个空间:baseline/dev/test"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
     """
-    聚合当前所有接口资产已使用过的标签(去重+使用次数),用于前端下拉预设候选。
+    聚合当前空间下接口资产已使用过的标签(去重+使用次数),用于前端下拉预设候选。
     不是独立的标签库表,纯粹从 ApiAsset.tags 里统计出来,按使用频率降序,
     常用标签排前面,减少用户重复造近义词标签。必须注册在 /assets/{asset_id}
     之前,否则 "tags" 会被当成 asset_id 去解析 UUID 报错。
@@ -449,8 +532,8 @@ async def get_asset_tags(
     rows = (await db.execute(text(
         "SELECT tag, COUNT(*) AS cnt FROM api_assets, "
         "jsonb_array_elements_text(tags) AS tag "
-        "WHERE tags IS NOT NULL GROUP BY tag ORDER BY cnt DESC"
-    ))).all()
+        "WHERE tags IS NOT NULL AND space = :space GROUP BY tag ORDER BY cnt DESC"
+    ), {"space": space})).all()
     return [{"name": r.tag, "count": r.cnt} for r in rows]
 
 
@@ -587,29 +670,6 @@ async def import_assets(
     return {"imported": imported, "skipped": len(errors), "errors": errors}
 
 
-def _require_space_write(user: User, space: str, owner_id: uuid.UUID | None = None) -> None:
-    """接口测试空间写权限校验(内联 helper)。
-
-    baseline/test 走权限点(baseline -> api:asset:baseline:edit,test -> api:asset:test:edit);
-    dev 空间走 owner 归属(仅本人 owner_id 可写);superuser 直通。
-    """
-    if user.is_superuser:
-        return
-    if space == "dev":
-        if owner_id is None or owner_id != user.id:
-            raise HTTPException(
-                status_code=403,
-                detail="RBAC_ERROR: 只能编辑本人开发空间资产",
-            )
-        return
-    required = "api:asset:baseline:edit" if space == "baseline" else "api:asset:test:edit"
-    if required not in user.all_permissions:
-        raise HTTPException(
-            status_code=403,
-            detail=f"RBAC_ERROR: 无 {space} 空间编辑权限",
-        )
-
-
 # ==============================================================================
 # ApiAsset (接口资产) 路由
 # ==============================================================================
@@ -716,10 +776,28 @@ async def copy_asset(
         "id", "created_at", "updated_at", "created_by_id", "updated_by_id",
         "is_deleted", "deleted_at",
         "debug_status", "last_debug_at", "debug_error",
+        # 归属/溯源字段不复刻:副本不应继承原 owner、原个人文件夹、原溯源指向
+        "owner_id", "folder_id", "source_asset_id",
     }
     fields = {c.name for c in ApiAsset.__table__.columns if c.name not in exclude}
     new_asset = ApiAsset(**{f: getattr(asset, f) for f in fields}, created_by_id=user.id, updated_by_id=user.id)
     new_asset.name = f"{asset.name} (副本)"
+    if asset.space == "dev":
+        new_asset.owner_id = user.id
+        if asset.folder_id:
+            folder = await db.get(ApiPersonalFolder, asset.folder_id)
+            if folder and folder.owner_id == user.id:
+                new_asset.folder_id = folder.id
+            else:
+                def_f = await get_or_create_default_folder(db, user.id)
+                new_asset.folder_id = def_f.id
+        else:
+            def_f = await get_or_create_default_folder(db, user.id)
+            new_asset.folder_id = def_f.id
+    else:
+        new_asset.owner_id = None
+        new_asset.folder_id = None
+    new_asset.source_asset_id = None
     # 副本排到源下面:sort_key 取"源"和"下一个"的中间值(分数索引,只写副本这一行,不动其它行)。
     # 源本身没排过序(sort_key 为空,即新建/导入的资产)时,副本也保持空、排最后。
     if asset.sort_key is None:
@@ -762,10 +840,17 @@ async def copy_assets_across_space(
     # 目标空间写权限:dev 传 owner_id=本人(恒过),baseline/test 走权限点 api:asset:{space}:edit
     _require_space_write(user, target_space, owner_id=user.id)
 
-    if target_space == "dev" and request.folder_id:
-        folder = await db.get(ApiPersonalFolder, request.folder_id)
-        if not folder or folder.owner_id != user.id:
-            raise HTTPException(status_code=403, detail="只能复制到本人的文件夹")
+    resolved_folder_id = None
+    if target_space == "dev":
+        if request.folder_id:
+            folder = await db.get(ApiPersonalFolder, request.folder_id)
+            if not folder or folder.owner_id != user.id:
+                raise HTTPException(status_code=403, detail="只能复制到本人的文件夹")
+            resolved_folder_id = folder.id
+        else:
+            # 未选文件夹时自动落到本人的默认文件夹(不存在则惰性创建),保证 dev 空间资产都有归属文件夹
+            def_folder = await get_or_create_default_folder(db, user.id)
+            resolved_folder_id = def_folder.id
 
     if request.module_id and not await db.get(ApiModule, request.module_id):
         raise HTTPException(status_code=404, detail="Module not found")
@@ -792,7 +877,7 @@ async def copy_assets_across_space(
             module_id=request.module_id if request.module_id is not None else src.module_id,
             service_id=request.service_id if request.service_id is not None else src.service_id,
             space=target_space,
-            folder_id=request.folder_id,
+            folder_id=resolved_folder_id,
             owner_id=user.id if target_space == "dev" else None,
             source_asset_id=src.id,
             created_by_id=user.id,
@@ -902,26 +987,34 @@ async def move_asset(
     user: User = Depends(get_current_active_user),
 ) -> Any:
     """
-    自定义排序:把资产移动到某锚点之前(before_id)或之后(after_id),全局重排 sort_key。
+    自定义排序:把资产移动到某锚点之前(before_id)或之后(after_id),同空间内重排 sort_key。
 
-    采用「锚点 + 全局重排」而非分数索引中间值:按当前全局顺序(和 list_assets 的
+    采用「锚点 + 重排」而非分数索引中间值:按当前该空间内的顺序(和 list_assets 的
     order_by 一致)取出 id 列表,把目标资产抽出来插到锚点旁,再整体重写 sort_key=1..N。
-    这样在任意筛选视图里前端只需传「相邻可见资产」的锚点,上移/下移永远按用户看到的
-    列表生效;一次 move 顺带把 NULL 的 sort_key 全部归一为具体值。
+    只重排资产所在空间,跨空间的 sort_key 互不影响;锚点也必须属于同一空间。这样在任意
+    筛选视图里前端只需传「相邻可见资产」的锚点,上移/下移永远按用户看到的列表生效;
+    一次 move 顺带把该空间内 NULL 的 sort_key 全部归一为具体值。
     """
     if (move_in.before_id is None) == (move_in.after_id is None):
         raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
     if move_in.before_id == asset_id or move_in.after_id == asset_id:
         raise HTTPException(status_code=400, detail="不能以自身为排序锚点")
 
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    _require_space_write(user, asset.space, asset.owner_id)
+
+    q = select(ApiAsset.id).where(ApiAsset.space == asset.space)
+    if asset.space == "dev":
+        q = q.where(ApiAsset.owner_id == asset.owner_id)
     rows = (await db.execute(
-        select(ApiAsset.id)
-        .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+        q.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
     )).scalars().all()
     ids: list[uuid.UUID] = list(rows)
-    if asset_id not in ids:
-        raise HTTPException(status_code=404, detail="Asset not found")
 
+    if asset_id not in ids:
+        raise HTTPException(status_code=404, detail="Asset not found in current space")
     ids.remove(asset_id)
     if move_in.before_id is not None:
         anchor = move_in.before_id
@@ -1094,6 +1187,23 @@ async def _get_all_sub_service_ids(db: AsyncSession, root_service_id: uuid.UUID)
     return service_ids
 
 
+async def _get_all_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUID) -> list[uuid.UUID]:
+    """获取指定个人文件夹及其所有下级子孙文件夹的 ID 列表"""
+    folder_ids = [root_folder_id]
+    current_parents = [root_folder_id]
+
+    while current_parents:
+        stmt = select(ApiPersonalFolder.id).where(ApiPersonalFolder.parent_id.in_(current_parents))
+        result = await db.execute(stmt)
+        children = result.scalars().all()
+        if not children:
+            break
+        folder_ids.extend(children)
+        current_parents = children
+
+    return folder_ids
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
@@ -1114,7 +1224,8 @@ async def list_assets(
     """
     query = select(ApiAsset).where(ApiAsset.space == space)
     if folder_id:
-        query = query.where(ApiAsset.folder_id == folder_id)
+        all_folder_ids = await _get_all_sub_folder_ids(db, folder_id)
+        query = query.where(ApiAsset.folder_id.in_(all_folder_ids))
     
     if project_id == "all" or project_id is None:
         # 不限制 project_id
@@ -1258,16 +1369,20 @@ async def sync_asset_to_steps(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-    
-    # 获取最新资产配置
-    new_config = asset.config
-    step_ids = request.step_ids
-    opts = request.options
-    
+
     # 批量更新步骤
-    query = select(TestStep).where(TestStep.id.in_(step_ids), TestStep.asset_id == asset_id)
+    query = select(TestStep).where(TestStep.id.in_(request.step_ids), TestStep.asset_id == asset_id)
     result = await db.execute(query)
     steps = result.scalars().all()
+    if not steps:
+        return {"updated_count": 0}
+
+    # 同步是修改目标步骤,校验对目标场景所在空间的写权限
+    from app.models.test_scenario import TestScenario
+    scenario_ids = {s.scenario_id for s in steps}
+    scenarios = (await db.execute(select(TestScenario).where(TestScenario.id.in_(scenario_ids)))).scalars().all()
+    for sc in scenarios:
+        _require_space_write(user, sc.space)
     
     updated_count = 0
     for step in steps:

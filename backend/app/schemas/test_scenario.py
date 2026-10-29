@@ -19,6 +19,8 @@ class TestScenarioBase(BaseSchema):
     retry_count: int = Field(default=0, ge=0, le=5, description="失败重试次数")
     continue_on_failure: bool = Field(default=True, description="失败是否继续执行")
     category: str = Field("api", description="场景类别: api/ui")
+    # 空间: 场景只能使用同空间的数据(baseline/test,没有 dev)
+    space: str = Field("baseline", description="空间: baseline/test")
     # UI 自动化多端配置（category=ui 时生效），对应模型层同名字段（见
     # app/models/test_scenario.py）——当初加数据库列时漏了同步这几个 schema 类，
     # 导致 platform/device_requirement 一直存不进去、也读不出来，这里补上
@@ -80,6 +82,7 @@ class TestScenarioUpdate(BaseSchema):
     retry_count: int | None = Field(None, ge=0, le=5)
     continue_on_failure: bool | None = None
     category: str | None = None
+    space: str | None = None
     platform: str | None = None
     device_requirement: dict | None = None
     app_launch_policy: dict | None = None

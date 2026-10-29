@@ -21,7 +21,7 @@ import {
   ApartmentOutlined,
   ClusterOutlined,
   InboxOutlined,
-  BugOutlined,
+  PlayCircleOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
   SendOutlined,
@@ -44,7 +44,6 @@ import {
   MenuOutlined,
   MoreOutlined,
   HolderOutlined,
-  DownOutlined,
   LockOutlined,
   ArrowUpOutlined,
   ArrowDownOutlined,
@@ -205,10 +204,12 @@ watch(selectedEnvId, (val) => {
   else localStorage.removeItem(ENV_CACHE_KEY)
 })
 
-interface Project { id: string; name: string; description?: string }
-interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number }
+interface Project { id: string; name: string; description?: string; webtmux_project_id?: string | null }
+interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number; isGroup?: boolean }
 interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
-interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; children?: PersonalFolder[]; depth?: number }
+interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; children?: PersonalFolder[]; depth?: number; assets?: any[]; is_default?: boolean }
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 // ============ 证书列表（用于下拉选择） ============
 const certificates = ref<{ id: string; name: string; cert_type: string }[]>([])
@@ -230,15 +231,36 @@ const clientKeys = computed(() => certificates.value.filter(c => c.cert_type ===
 // === 侧边栏状态 ===
 const SIDEBAR_MODE_CACHE_KEY = 'api_asset_sidebar_mode'
 const collapsed = ref(false)
-// 默认按项目展示,但记住用户上一次的选择(localStorage),下次进入直接用上次的
-const sidebarMode = ref<'project' | 'module' | 'service' | 'folder' | 'other-folder'>(
-  (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module' | 'service') || 'project'
-)
+
+// 侧栏宽度拖拽
+const siderWidth = ref(300)
+function startResizeSider(e: MouseEvent) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startWidth = siderWidth.value
+  const onMove = (ev: MouseEvent) => {
+    const w = startWidth + (ev.clientX - startX)
+    if (w >= 240 && w <= 640) siderWidth.value = w
+  }
+  const onUp = () => {
+    document.removeEventListener('mousemove', onMove)
+    document.removeEventListener('mouseup', onUp)
+  }
+  document.addEventListener('mousemove', onMove)
+  document.addEventListener('mouseup', onUp)
+}
 
 // === 空间切换状态 ===
 const SPACE_CACHE_KEY = 'api_asset_space'
 const space = ref<'baseline' | 'dev' | 'test'>(
   (localStorage.getItem(SPACE_CACHE_KEY) as 'baseline' | 'dev' | 'test') || 'baseline'
+)
+
+// 默认按项目展示,但记住用户上一次选择(localStorage);dev 空间只保留 我的文件夹/他人文件夹/按服务,
+// 若缓存还停在被隐藏的 按项目/按模块,落到「我的文件夹」
+const _cachedMode = (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module' | 'service' | 'folder' | 'other-folder') || 'project'
+const sidebarMode = ref<'project' | 'module' | 'service' | 'folder' | 'other-folder'>(
+  space.value === 'dev' && (_cachedMode === 'project' || _cachedMode === 'module') ? 'folder' : _cachedMode
 )
 
 // === 项目列表相关 ===
@@ -272,24 +294,172 @@ function toggleFolderExpand(id: string) {
   if (i >= 0) expandedFolderKeys.value.splice(i, 1)
   else expandedFolderKeys.value.push(id)
 }
+function onSelectAllMyFolders() {
+  selectedFolderKey.value = 'folder-all'
+  loadAssets()
+}
+function onSelectAllOtherFolders() {
+  selectedOtherFolderKey.value = 'other-all'
+  loadAssets()
+}
 function onFolderMenuClick(info: any) {
+  if (!info.key || String(info.key).startsWith('asset-') || String(info.key).startsWith('other-asset-')) {
+    return
+  }
   selectedFolderKey.value = info.key
+  if (info.key !== 'folder-all') {
+    if (!expandedFolderKeys.value.includes(info.key)) {
+      expandedFolderKeys.value.push(info.key)
+    }
+  }
   loadAssets()
 }
 function onOtherFolderMenuClick(info: any) {
+  if (!info.key || String(info.key).startsWith('asset-') || String(info.key).startsWith('other-asset-')) {
+    return
+  }
   selectedOtherFolderKey.value = info.key
+  if (info.key !== 'other-all') {
+    if (!expandedFolderKeys.value.includes(info.key)) {
+      expandedFolderKeys.value.push(info.key)
+    }
+  }
   loadAssets()
 }
+function onFolderItemClick(f: PersonalFolder) {
+  selectedFolderKey.value = f.id
+  if (!expandedFolderKeys.value.includes(f.id)) {
+    expandedFolderKeys.value.push(f.id)
+  }
+  loadAssets()
+}
+function onOtherFolderItemClick(f: PersonalFolder) {
+  selectedOtherFolderKey.value = f.id
+  if (!expandedFolderKeys.value.includes(f.id)) {
+    expandedFolderKeys.value.push(f.id)
+  }
+  loadAssets()
+}
+
+function countTreeAssets(nodes: PersonalFolder[]): number {
+  let count = 0
+  for (const node of nodes) {
+    count += (node.assets ? node.assets.length : 0)
+    if (node.children && node.children.length) {
+      count += countTreeAssets(node.children)
+    }
+  }
+  return count
+}
+const myTotalAssetCount = computed(() => countTreeAssets(myFolderTree.value))
+const otherTotalAssetCount = computed(() => countTreeAssets(otherFolderTree.value))
+
+// 递归计算每个文件夹下的接口总数(包含所有层级的子文件夹)
+const folderAssetCountsMap = computed(() => {
+  const map = new Map<string, number>()
+  function calc(f: PersonalFolder): number {
+    let count = f.assets ? f.assets.length : 0
+    if (f.children && f.children.length) {
+      for (const child of f.children) {
+        count += calc(child)
+      }
+    }
+    map.set(f.id, count)
+    return count
+  }
+  for (const root of myFolderTree.value) {
+    calc(root)
+  }
+  for (const root of otherFolderTree.value) {
+    calc(root)
+  }
+  return map
+})
+
+function getFolderAssetCount(folderId: string): number {
+  return folderAssetCountsMap.value.get(folderId) ?? 0
+}
+
+interface FolderMenuItem {
+  key: string
+  type: 'folder' | 'asset'
+  folder: PersonalFolder
+  asset?: any
+}
+
 const visibleMyFolders = computed(() => buildVisibleList<PersonalFolder>(myFolderTree.value, expandedFolderKeys.value))
 const visibleOtherFolders = computed(() => buildVisibleList<PersonalFolder>(otherFolderTree.value, expandedFolderKeys.value))
 
+const visibleMyFolderItems = computed<FolderMenuItem[]>(() => {
+  const items: FolderMenuItem[] = []
+  for (const f of visibleMyFolders.value) {
+    items.push({
+      key: f.id,
+      type: 'folder',
+      folder: f,
+    })
+    if (isFolderExpanded(f.id) && f.assets && f.assets.length) {
+      for (const a of f.assets) {
+        items.push({
+          key: 'asset-' + a.id,
+          type: 'asset',
+          folder: f,
+          asset: a,
+        })
+      }
+    }
+  }
+  return items
+})
+
+const visibleOtherFolderItems = computed<FolderMenuItem[]>(() => {
+  const items: FolderMenuItem[] = []
+  for (const f of visibleOtherFolders.value) {
+    items.push({
+      key: f.id,
+      type: 'folder',
+      folder: f,
+    })
+    if (isFolderExpanded(f.id) && f.assets && f.assets.length) {
+      for (const a of f.assets) {
+        items.push({
+          key: 'other-asset-' + a.id,
+          type: 'asset',
+          folder: f,
+          asset: a,
+        })
+      }
+    }
+  }
+  return items
+})
+
 async function loadMyFolders() {
-  try { myFolderTree.value = (await apiAssetApi.getPersonalFolderTree('my')) as any || [] }
-  catch (e: any) { message.error('获取我的文件夹失败: ' + (e.response?.data?.detail || e.message)) }
+  try {
+    const list = ((await apiAssetApi.getPersonalFolderTree('my')) as any) || []
+    myFolderTree.value = list
+    // 默认展开顶层及有内容的文件夹
+    if (expandedFolderKeys.value.length === 0) {
+      const initKeys: string[] = []
+      for (const f of list) {
+        initKeys.push(f.id)
+        if (f.children && f.children.length) {
+          for (const c of f.children) initKeys.push(c.id)
+        }
+      }
+      expandedFolderKeys.value = initKeys
+    }
+  } catch (e: any) {
+    message.error('获取我的文件夹失败: ' + (e.response?.data?.detail || e.message))
+  }
 }
 async function loadOtherFolders() {
-  try { otherFolderTree.value = (await apiAssetApi.getPersonalFolderTree('others')) as any || [] }
-  catch (e: any) { message.error('获取他人文件夹失败: ' + (e.response?.data?.detail || e.message)) }
+  try {
+    const list = ((await apiAssetApi.getPersonalFolderTree('others')) as any) || []
+    otherFolderTree.value = list
+  } catch (e: any) {
+    message.error('获取他人文件夹失败: ' + (e.response?.data?.detail || e.message))
+  }
 }
 
 // === 右侧过滤器（互换逻辑） ===
@@ -402,22 +572,26 @@ const copySpaceSaving = ref(false)
 // 目标测试空间需要 api:asset:test:edit(角色 test 或 admin)
 const canCopyToTest = computed(() => userStore.role === 'test' || userStore.role === 'admin')
 
-function openCopySpace(record: any) {
+async function openCopySpace(record: any) {
   copySpaceSourceIds.value = [record.id]
   copySpaceTarget.value = 'dev'
   copySpaceFolderId.value = null
   copySpaceProjectId.value = null
   copySpaceModuleId.value = null
   copySpaceServiceId.value = null
+  await loadMyFolders()
+  copySpaceFolderId.value = myFolderTree.value.find(f => f.is_default)?.id || null
   copySpaceModalVisible.value = true
 }
-function openCopySpaceMulti() {
+async function openCopySpaceMulti() {
   copySpaceSourceIds.value = [...selectedAssetIds.value]
   copySpaceTarget.value = 'dev'
   copySpaceFolderId.value = null
   copySpaceProjectId.value = null
   copySpaceModuleId.value = null
   copySpaceServiceId.value = null
+  await loadMyFolders()
+  copySpaceFolderId.value = myFolderTree.value.find(f => f.is_default)?.id || null
   copySpaceModalVisible.value = true
 }
 async function handleCopySpace() {
@@ -529,17 +703,24 @@ const assetColumns = ref([
   { title: '操作', key: 'action', width: 260, fixed: 'right' },
 ])
 
-// === 列配置:显示/隐藏 + 拖拽排序(localStorage 持久化,沿用 DefectList 惯例) ===
-const ASSET_COL_VISIBLE_KEY = 'asset_list_visible_columns_v1'
-const ASSET_COL_ORDER_KEY = 'asset_list_column_order_v1'
+// === 列配置:显示/隐藏 + 拖拽排序(localStorage 持久化,沿用 DefectList 惯例,按空间分别保存) ===
 // 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
 const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'version', 'remark', 'case_type', 'debug_status', 'protocol',
   'request', 'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
 
-function loadAssetColumnOrder(): string[] {
+const assetColVisibleKey = (s: string) => `asset_list_visible_columns_v1_${s}`
+const assetColOrderKey = (s: string) => `asset_list_column_order_v1_${s}`
+
+// dev 空间默认不展示「所属项目」「模块」两列(用户可在列配置里勾选回来);其它空间默认全显
+function defaultAssetVisibleColumns(s: string): string[] {
+  if (s === 'dev') return ASSET_BUSINESS_KEYS.filter(k => k !== 'project' && k !== 'module')
+  return [...ASSET_BUSINESS_KEYS]
+}
+
+function loadAssetColumnOrder(s: string): string[] {
   const baseline = [...ASSET_BUSINESS_KEYS]
   try {
-    const stored = localStorage.getItem(ASSET_COL_ORDER_KEY)
+    const stored = localStorage.getItem(assetColOrderKey(s))
     if (stored) {
       const saved = JSON.parse(stored) as string[]
       if (Array.isArray(saved)) {
@@ -555,9 +736,9 @@ function loadAssetColumnOrder(): string[] {
   return baseline
 }
 
-function loadAssetVisibleColumns(): string[] {
+function loadAssetVisibleColumns(s: string): string[] {
   try {
-    const stored = localStorage.getItem(ASSET_COL_VISIBLE_KEY)
+    const stored = localStorage.getItem(assetColVisibleKey(s))
     if (stored) {
       const saved = JSON.parse(stored) as string[]
       if (Array.isArray(saved) && saved.length > 0) {
@@ -572,15 +753,15 @@ function loadAssetVisibleColumns(): string[] {
   } catch (e) {
     console.warn('Failed to parse asset visible columns:', e)
   }
-  return [...ASSET_BUSINESS_KEYS]
+  return defaultAssetVisibleColumns(s)
 }
 
-const assetColumnOrder = ref<string[]>(loadAssetColumnOrder())
-const assetVisibleColumns = ref<string[]>(loadAssetVisibleColumns())
+const assetColumnOrder = ref<string[]>(loadAssetColumnOrder(space.value))
+const assetVisibleColumns = ref<string[]>(loadAssetVisibleColumns(space.value))
 
 function saveAssetColumnConfig() {
-  localStorage.setItem(ASSET_COL_VISIBLE_KEY, JSON.stringify(assetVisibleColumns.value))
-  localStorage.setItem(ASSET_COL_ORDER_KEY, JSON.stringify(assetColumnOrder.value))
+  localStorage.setItem(assetColVisibleKey(space.value), JSON.stringify(assetVisibleColumns.value))
+  localStorage.setItem(assetColOrderKey(space.value), JSON.stringify(assetColumnOrder.value))
 }
 
 function toggleAssetColumn(key: string, checked: boolean) {
@@ -598,9 +779,9 @@ function onAssetColumnReorder() {
 
 function resetAssetColumnConfig() {
   assetColumnOrder.value = [...ASSET_BUSINESS_KEYS]
-  assetVisibleColumns.value = [...ASSET_BUSINESS_KEYS]
-  localStorage.removeItem(ASSET_COL_VISIBLE_KEY)
-  localStorage.removeItem(ASSET_COL_ORDER_KEY)
+  assetVisibleColumns.value = defaultAssetVisibleColumns(space.value)
+  localStorage.removeItem(assetColVisibleKey(space.value))
+  localStorage.removeItem(assetColOrderKey(space.value))
 }
 
 // draggable 的 v-model:业务列对象数组(隐藏列也保留在弹窗里参与排序)
@@ -663,6 +844,33 @@ const isCreatingFolder = ref(true)
 const folderForm = ref({ name: '', parent_id: null as string | null })
 const selectedFolder = ref<PersonalFolder | null>(null)
 
+// === 新建项目弹窗 ===
+const projectModalVisible = ref(false)
+const projectForm = ref({ name: '', code: '', description: '' })
+function handleCreateProject() {
+  projectForm.value = { name: '', code: '', description: '' }
+  projectModalVisible.value = true
+}
+async function handleSaveProject() {
+  if (!projectForm.value.name.trim()) return message.warning('请输入项目名称')
+  if (!projectForm.value.code.trim()) return message.warning('请输入项目编码')
+  if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(projectForm.value.code.trim()))
+    return message.warning('项目编码需以字母开头,仅含字母/数字/下划线/中划线')
+  try {
+    await projectApi.create({
+      name: projectForm.value.name.trim(),
+      code: projectForm.value.code.trim(),
+      description: projectForm.value.description.trim() || undefined,
+    })
+    message.success('创建成功')
+    projectModalVisible.value = false
+    loadProjects()
+    loadAssetCounts()   // 新项目接口数为 0,但它是本地项目不会被隐藏
+  } catch (e: any) {
+    message.error('创建失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
 function handleCreateFolder() {
   isCreatingFolder.value = true
   selectedFolder.value = null
@@ -706,6 +914,14 @@ async function loadProjects() {
   try {
     const res: any = await projectApi.list({ page: 1, size: 100 })
     projects.value = res.items || res
+    if (moduleTree.value?.length) {
+      for (const g of moduleTree.value) {
+        if (g.isGroup && g.project_id) {
+          const p = projects.value.find(p => String(p.id) === String(g.project_id))
+          if (p?.name) g.name = p.name
+        }
+      }
+    }
   } catch { message.error('加载项目失败') }
   finally { loadingProjects.value = false }
 }
@@ -730,10 +946,17 @@ async function loadModulesForFilter() {
 const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>({ total: 0, by_project: {}, by_module: {}, by_service: {} })
 async function loadAssetCounts() {
   try {
-    const data: any = await apiAssetApi.getCounts()
+    const data: any = await apiAssetApi.getCounts(space.value)
     assetCounts.value = { total: data.total || 0, by_project: data.by_project || {}, by_module: data.by_module || {}, by_service: data.by_service || {} }
   } catch { /* 统计加载失败不影响主功能,侧边栏数字就先不显示 */ }
 }
+
+// 「按项目」侧栏:影子同步项目(webtmux_project_id 非空)若接口数为 0 则默认隐藏;
+// 本地自建项目(webtmux_project_id 为空)即使接口数为 0 也显示。
+const visibleProjects = computed(() => projects.value.filter(p => {
+  if (!p.webtmux_project_id) return true
+  return (assetCounts.value.by_project[p.id] || 0) > 0
+}))
 
 // 预设标签候选,来自现有接口资产已用过的标签,按使用频率降序聚合(非独立标签库表)。
 // 打字筛选时常用标签排前面,减少用户重复造近义词标签;标签保存成功后会重新拉一次
@@ -745,7 +968,7 @@ const presetTagOptions = computed(() => [
 ])
 async function loadPresetTags() {
   try {
-    const data: any = await apiAssetApi.getTags()
+    const data: any = await apiAssetApi.getTags(space.value)
     presetTags.value = (data || []).map((t: any) => t.name)
   } catch { /* 加载失败不影响主功能,退化为纯自由输入 */ }
 }
@@ -755,9 +978,57 @@ async function loadAllModules() {
   try {
     // 传入 'all' 返回所有模块（包含属于不同项目的）
     const data: any = await apiAssetApi.getModuleTree('all')
-    moduleTree.value = data || []
-    allModules.value = flattenModules(data || [])
+    // 模块按 project_id 分组：最上级挂所属项目，项目节点下再挂模块父子树（全局模块归「全局」）
+    moduleTree.value = groupModulesByProject(data || [])
+    allModules.value = flattenModules(moduleTree.value)
+    // 默认展开所有项目分组，让用户直接看到项目下的模块
+    if (expandedModuleKeys.value.length === 0 && moduleTree.value.length > 0) {
+      expandedModuleKeys.value = moduleTree.value.map(g => g.id)
+    }
   } catch { /* ignore */ }
+}
+
+function getProjectGroupName(m: any): string {
+  if (!m.project_id || m.project_id === '__global__') return '全局公共模块'
+  const p = projects.value.find(p => String(p.id) === String(m.project_id))
+  return p?.name || (m.name && m.name !== '' ? m.name : '未命名项目')
+}
+
+function getProjectGroupAssetCount(group: any): number {
+  let count = 0
+  const countModule = (mods: Module[]) => {
+    for (const mod of mods) {
+      count += (assetCounts.value.by_module[mod.id] || 0)
+      if (mod.children?.length) countModule(mod.children)
+    }
+  }
+  if (group.children?.length) countModule(group.children)
+  return count
+}
+
+/** 把按 parent_id 建好的模块森林，改造成「项目分组 → 模块树」两级结构（最上级挂所属项目） */
+function groupModulesByProject(rawTree: Module[]): Module[] {
+  const groups = new Map<string, Module[]>()
+  const order: string[] = []
+  for (const top of rawTree) {
+    const pid = top.project_id != null ? String(top.project_id) : '__global__'
+    if (!groups.has(pid)) {
+      groups.set(pid, [])
+      order.push(pid)
+    }
+    groups.get(pid)!.push(top)
+  }
+  return order.map(pid => {
+    const proj = pid === '__global__' ? null : projects.value.find(p => String(p.id) === pid)
+    return {
+      id: `group:${pid}`,
+      name: proj?.name || (pid === '__global__' ? '全局公共模块' : ''),
+      parent_id: null,
+      project_id: pid === '__global__' ? null : pid,
+      isGroup: true,
+      children: groups.get(pid) || [],
+    }
+  })
 }
 
 function flattenModules(list: Module[], depth = 0): Module[] {
@@ -854,13 +1125,17 @@ function toggleAllServices() {
 async function loadAssets() {
   loadingAssets.value = true
   try {
-    const params: any = { keyword: searchText.value || undefined }
-    params.space = space.value
+    const params: any = { keyword: searchText.value || undefined, space: space.value }
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
     if (sidebarMode.value === 'folder') {
       // 我的文件夹:只显示我自己的 dev 资产,选中具体文件夹时按 folder_id 过滤
-      if (selectedFolderKey.value && selectedFolderKey.value !== 'folder-all') params.folder_id = selectedFolderKey.value
+      if (selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value)) {
+        params.folder_id = selectedFolderKey.value
+      }
     } else if (sidebarMode.value === 'other-folder') {
-      if (selectedOtherFolderKey.value && selectedOtherFolderKey.value !== 'other-all') params.folder_id = selectedOtherFolderKey.value
+      if (selectedOtherFolderKey.value && UUID_REGEX.test(selectedOtherFolderKey.value)) {
+        params.folder_id = selectedOtherFolderKey.value
+      }
     }
     if (urlSearchText.value) params.url_keyword = urlSearchText.value
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
@@ -967,6 +1242,11 @@ async function consumeDebugHandoff() {
 
 onMounted(async () => {
   await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadAllServices(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
+  if (space.value === 'dev') {
+    // 刷新直接进入 dev 空间时(space 从 localStorage 读、watch 不触发),补一次文件夹加载
+    loadMyFolders()
+    loadOtherFolders()
+  }
   loadAssets()
   consumeDebugHandoff()
 })
@@ -991,12 +1271,18 @@ watch(sidebarMode, () => {
 // 监听空间切换:记住选择并重新加载资产(分类树共享,无需重建侧栏)
 watch(space, () => {
   localStorage.setItem(SPACE_CACHE_KEY, space.value)
-  if (space.value !== 'dev' && (sidebarMode.value === 'folder' || sidebarMode.value === 'other-folder')) {
-    sidebarMode.value = 'project'
-  }
+  // 列配置按空间分别持久化,切换空间时重载对应空间的列配置
+  assetColumnOrder.value = loadAssetColumnOrder(space.value)
+  assetVisibleColumns.value = loadAssetVisibleColumns(space.value)
   if (space.value === 'dev') {
+    // dev 空间隐藏 按项目/按模块,当前停在它们上面时落到「我的文件夹」
+    if (sidebarMode.value === 'project' || sidebarMode.value === 'module') {
+      sidebarMode.value = 'folder'
+    }
     loadMyFolders()
     loadOtherFolders()
+  } else if (sidebarMode.value === 'folder' || sidebarMode.value === 'other-folder') {
+    sidebarMode.value = 'project'
   }
   loadAssets()
 })
@@ -1250,7 +1536,8 @@ async function handleDeleteService(service: any) {
   })
 }
 
-const getProjectName = (id: string) => {
+const getProjectName = (id?: string | null) => {
+  if (!id) return ''
   if (id === 'all') return '全部接口'
   if (id === 'none') return '未归类 (空项目)'
   return projects.value.find(p => p.id === id)?.name || '未知项目'
@@ -1277,7 +1564,8 @@ const headerTitle = () =>
           : '他人文件夹'
 
 function getModuleNameByAsset(asset: any): string {
-  if (!asset.module_id) return '-'
+  const target = asset?.value ? asset.value : asset
+  if (!target || !target.module_id) return '-'
   // 递归寻找
   const findName = (nodes: Module[], id: string): string | null => {
     for (const node of nodes) {
@@ -1289,29 +1577,56 @@ function getModuleNameByAsset(asset: any): string {
     }
     return null
   }
-  return findName(allModules.value, asset.module_id) || asset.module_id
+  return findName(allModules.value, target.module_id) || target.module_id
 }
 
 function getServiceNameByAsset(asset: any): string {
-  if (!asset.service_id) return '-'
+  const target = asset?.value ? asset.value : asset
+  if (!target || !target.service_id) return '-'
   // 服务是父子层级,只显示子名看不出父是谁;沿 parent_id 往上拼成「父 / 子」全路径
   const byId = new Map<string, Service>()
   for (const s of allServices.value) byId.set(s.id, s)
   const names: string[] = []
-  let cur = byId.get(asset.service_id)
+  let cur = byId.get(target.service_id)
   let guard = 0
   while (cur && guard < allServices.value.length) {
     names.unshift(cur.name)
     cur = cur.parent_id ? byId.get(cur.parent_id) : undefined
     guard++
   }
-  return names.length ? names.join(' / ') : asset.service_id
+  return names.length ? names.join(' / ') : target.service_id
+}
+
+function getFolderName(folderId: string | null | undefined): string {
+  if (!folderId) return '未归类'
+  const findFolder = (list: PersonalFolder[]): string | null => {
+    for (const f of list) {
+      if (f.id === folderId) return f.name
+      if (f.children && f.children.length) {
+        const found = findFolder(f.children)
+        if (found) return found
+      }
+    }
+    return null
+  }
+  return findFolder(myFolderTree.value) || findFolder(otherFolderTree.value) || '默认文件夹'
+}
+
+const showDevMetaEdit = ref(false)
+
+function handleCopyResponseBody() {
+  const body = displayResponse.value?.body
+  if (!body) return message.warning('暂无响应体数据')
+  navigator.clipboard.writeText(body)
+  message.success('响应体已复制到剪贴板')
 }
 
 // ============ 编辑资产 ============
 const editDrawerVisible = ref(false)
 const editingAsset = ref<any>(null)
 const editingSaving = ref(false)
+const devMetaPopoverOpen = ref(false)
+const getBodyEl = () => document.body as HTMLElement
 const assetForm = ref({
   name: '',
   case_name: '',
@@ -1506,22 +1821,32 @@ function applyJsonToForm() {
   message.success('JSON 已应用到表单')
 }
 
-function handleEditAsset(asset: any) {
-  editingAsset.value = asset
-  const cfg = asset.config || {}
+async function handleEditAsset(asset: any) {
+  let target = asset
+  if (!target.config && target.id) {
+    try {
+      target = await apiAssetApi.getAsset(target.id)
+    } catch (e: any) {
+      message.error('获取接口详情失败')
+      return
+    }
+  }
+  editingAsset.value = target
+  showDevMetaEdit.value = false
+  const cfg = target.config || {}
   assetForm.value = {
-    name: asset.name || '',
-    case_name: asset.case_name || '',
-    case_type: asset.case_type || '',
-    version: asset.version || '',
-    remark: asset.remark || '',
-    case_description: asset.description || '',
-    project_id: asset.project_id || null,
-    module_id: asset.module_id || null,
-    service_id: asset.service_id || null,
-    folder_id: asset.folder_id || null,
-    protocol_type: asset.protocol_type || 'http',
-    tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
+    name: target.name || '',
+    case_name: target.case_name || '',
+    case_type: target.case_type || '',
+    version: target.version || '',
+    remark: target.remark || '',
+    case_description: target.description || '',
+    project_id: target.project_id || null,
+    module_id: target.module_id || null,
+    service_id: target.service_id || null,
+    folder_id: target.folder_id || null,
+    protocol_type: target.protocol_type || 'http',
+    tags: Array.isArray(target.tags) ? [...target.tags] : [],
     method: 'GET', url: '', headers: [], params: [], body: '', body_type: 'none',
     body_form: [], body_files: [{ key: 'file' }], verify_ssl: true,
     mqtt_broker: '', mqtt_client_id: '', mqtt_username: '', mqtt_password: '',
@@ -1535,9 +1860,12 @@ function handleEditAsset(asset: any) {
   editDrawerVisible.value = true
   // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
   handleSyncDebugConfigFromEditForm()
-  // 进入编辑抽屉即自动加载并展示「历史结果」(无需手动切换到历史视图)
-  resultViewMode.value = 'history'
-  onResultViewChange()
+  // 默认进入「本次调试」保持清爽就绪状态，后台预拉取历史记录
+  resultViewMode.value = 'current'
+  selectedHistoryId.value = null
+  activeHistoryResult.value = null
+  activeHistoryMeta.value = null
+  loadDebugHistory()
 }
 
 
@@ -1592,10 +1920,14 @@ async function handleSaveAsset() {
 
 function handleCreateAsset() {
   editingAsset.value = null
+  showDevMetaEdit.value = space.value !== 'dev'
   // 在按项目筛选的场景下,新建接口默认归到当前正在看的项目,仍可在表单里改
   const defaultProjectId = (sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value))
     ? selectedProjectId.value
     : null
+  const defaultFolderId = (space.value === 'dev' && selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value))
+    ? selectedFolderKey.value
+    : (myFolderTree.value.find(f => f.is_default)?.id || null)
   assetForm.value = {
     name: '',
     case_name: '',
@@ -1606,7 +1938,7 @@ function handleCreateAsset() {
     project_id: defaultProjectId,
     module_id: null,
     service_id: null,
-    folder_id: null,
+    folder_id: defaultFolderId,
     protocol_type: 'http',
     method: 'GET',
     url: '',
@@ -1639,6 +1971,12 @@ function handleCreateAsset() {
   }
   editViewMode.value = 'form'
   editDrawerVisible.value = true
+  handleSyncDebugConfigFromEditForm()
+  resultViewMode.value = 'current'
+  selectedHistoryId.value = null
+  activeHistoryResult.value = null
+  activeHistoryMeta.value = null
+  debugHistoryList.value = []
 }
 
 // ============ 批量同步 ============
@@ -1914,11 +2252,20 @@ async function onResultViewChange() {
   }
 }
 
-function handleDebugAsset(record: any) {
-  debugAsset.value = record
-  debugStepName.value = record.__debugStepName || ''
-  const cfg = record.config || {}
-  const isMqtt = record.protocol_type === 'mqtt'
+async function handleDebugAsset(record: any) {
+  let target = record
+  if (!target.config && target.id) {
+    try {
+      target = await apiAssetApi.getAsset(target.id)
+    } catch (e: any) {
+      message.error('获取接口详情失败')
+      return
+    }
+  }
+  debugAsset.value = target
+  debugStepName.value = target.__debugStepName || ''
+  const cfg = target.config || {}
+  const isMqtt = target.protocol_type === 'mqtt'
 
   if (isMqtt) {
     debugConfig.mqtt_broker = cfg.broker || ''
@@ -2530,48 +2877,57 @@ async function handleConfirmBatchMaintain() {
       <a-layout-sider
         v-model:collapsed="collapsed"
         theme="light"
-        width="300"
+        :width="siderWidth"
         class="project-sider"
         :trigger="null"
       >
         <!-- Tab 切换 -->
-        <div class="sider-tabs" v-if="!collapsed">
-          <div
-            class="sider-tab"
-            :class="{ active: sidebarMode === 'project' }"
-            @click="sidebarMode = 'project'"
-          >
-            <ProjectOutlined /> 按项目
-          </div>
-          <div
-            class="sider-tab"
-            :class="{ active: sidebarMode === 'module' }"
-            @click="sidebarMode = 'module'"
-          >
-            <ApartmentOutlined /> 按模块
-          </div>
-          <div
-            class="sider-tab"
-            :class="{ active: sidebarMode === 'service' }"
-            @click="sidebarMode = 'service'"
-          >
-            <ClusterOutlined /> 按服务
-          </div>
-          <div
-            v-if="space === 'dev'"
-            class="sider-tab"
-            :class="{ active: sidebarMode === 'folder' }"
-            @click="sidebarMode = 'folder'"
-          >
-            <FolderOpenOutlined /> 我的文件夹
-          </div>
-          <div
-            v-if="space === 'dev'"
-            class="sider-tab"
-            :class="{ active: sidebarMode === 'other-folder' }"
-            @click="sidebarMode = 'other-folder'"
-          >
-            <TeamOutlined /> 他人文件夹
+        <div class="sider-tabs-wrapper" v-if="!collapsed">
+          <div class="sider-tabs">
+            <div
+              v-if="space === 'dev'"
+              class="sider-tab"
+              :class="{ active: sidebarMode === 'folder' }"
+              @click="sidebarMode = 'folder'"
+            >
+              <FolderOpenOutlined class="tab-icon" />
+              <span>我的文件夹</span>
+            </div>
+            <div
+              v-if="space === 'dev'"
+              class="sider-tab"
+              :class="{ active: sidebarMode === 'other-folder' }"
+              @click="sidebarMode = 'other-folder'"
+            >
+              <TeamOutlined class="tab-icon" />
+              <span>他人文件夹</span>
+            </div>
+            <div
+              v-if="space !== 'dev'"
+              class="sider-tab"
+              :class="{ active: sidebarMode === 'project' }"
+              @click="sidebarMode = 'project'"
+            >
+              <ProjectOutlined class="tab-icon" />
+              <span>按项目</span>
+            </div>
+            <div
+              v-if="space !== 'dev'"
+              class="sider-tab"
+              :class="{ active: sidebarMode === 'module' }"
+              @click="sidebarMode = 'module'"
+            >
+              <ApartmentOutlined class="tab-icon" />
+              <span>按模块</span>
+            </div>
+            <div
+              class="sider-tab"
+              :class="{ active: sidebarMode === 'service' }"
+              @click="sidebarMode = 'service'"
+            >
+              <ClusterOutlined class="tab-icon" />
+              <span>按服务</span>
+            </div>
           </div>
         </div>
         <div class="sider-tabs-collapsed" v-else @click="collapsed = false">
@@ -2594,10 +2950,13 @@ async function handleConfirmBatchMaintain() {
               <span class="module-item-content"><span>未归类 (空项目)</span><span class="asset-count">{{ assetCounts.by_project['none'] || 0 }}</span></span>
             </a-menu-item>
             <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div class="menu-label">所属项目</div>
-            <a-menu-item v-for="p in projects" :key="p.id">
+            <div class="menu-label menu-label--row">
+              <span>所属项目</span>
+              <a-button type="link" size="small" @click.stop="handleCreateProject"><PlusOutlined /> 新建</a-button>
+            </div>
+            <a-menu-item v-for="p in visibleProjects" :key="p.id">
               <template #icon><FolderOutlined style="color: #52c41a" /></template>
-              <span class="module-item-content"><span>{{ p.name }}</span><span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span></span>
+              <span class="module-item-content"><span>{{ p.name }}<a-tag v-if="p.webtmux_project_id" color="default" style="margin-left: 6px; font-size: 11px; line-height: 18px">同步</a-tag></span><span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span></span>
             </a-menu-item>
           </a-menu>
         </template>
@@ -2613,10 +2972,13 @@ async function handleConfirmBatchMaintain() {
               <template #icon><InboxOutlined style="color: #faad14" /></template>
               <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_service['none'] || 0 }}</span></span>
             </a-menu-item>
-            <a-divider v-if="allServices.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div v-if="allServices.length > 0" class="menu-label menu-label--row">
+            <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div class="menu-label menu-label--row">
               <span>所有服务</span>
-              <a-button type="link" size="small" @click="toggleAllServices">{{ allServicesExpanded ? '收起全部' : '展开全部' }}</a-button>
+              <span style="display: inline-flex; align-items: center; gap: 4px">
+                <a-button v-if="allServices.length > 0" type="link" size="small" @click="toggleAllServices">{{ allServicesExpanded ? '收起全部' : '展开全部' }}</a-button>
+                <a-button v-if="canEditSpace" type="link" size="small" @click.stop="handleCreateService"><PlusOutlined /> 新建</a-button>
+              </span>
             </div>
             <a-menu-item v-for="s in visibleServices" :key="s.id" class="module-menu-item">
               <div class="module-item-content" :style="{ paddingLeft: (s.depth || 0) * 18 + 'px' }">
@@ -2655,7 +3017,7 @@ async function handleConfirmBatchMaintain() {
 
         <!-- 按模块模式的列表 -->
         <template v-else-if="sidebarMode === 'module'">
-          <a-menu v-model:selectedKeys="selectedModuleKeys" mode="inline" class="project-menu">
+          <a-menu v-model:selectedKeys="selectedModuleKeys" mode="inline" theme="dark" class="project-menu module-tree-menu">
             <a-menu-item key="module-all">
               <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
               <span class="module-item-content"><span>全部模块</span><span class="asset-count">{{ assetCounts.total ?? 0 }}</span></span>
@@ -2664,103 +3026,277 @@ async function handleConfirmBatchMaintain() {
               <template #icon><InboxOutlined style="color: #faad14" /></template>
               <span class="module-item-content"><span>未归类接口</span><span class="asset-count">{{ assetCounts.by_module['none'] || 0 }}</span></span>
             </a-menu-item>
-            <a-divider v-if="allModules.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div v-if="allModules.length > 0" class="menu-label menu-label--row">
+            <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div class="menu-label menu-label--row">
               <span>所有模块</span>
-              <a-button type="link" size="small" @click="toggleAllModules">{{ allModulesExpanded ? '收起全部' : '展开全部' }}</a-button>
+              <span style="display: inline-flex; align-items: center; gap: 4px">
+                <a-button v-if="allModules.length > 0" type="link" size="small" @click="toggleAllModules">{{ allModulesExpanded ? '收起全部' : '展开全部' }}</a-button>
+                <a-button v-if="canEditSpace" type="link" size="small" @click.stop="handleCreateModule"><PlusOutlined /> 新建</a-button>
+              </span>
             </div>
-            <a-menu-item v-for="m in visibleModules" :key="m.id" class="module-menu-item">
-              <div class="module-item-content" :style="{ paddingLeft: (m.depth || 0) * 18 + 'px' }">
-                <span v-if="m.children && m.children.length" class="tree-caret" @click.stop="toggleModuleExpand(m.id)">
-                  <CaretDownOutlined v-if="isModuleExpanded(m.id)" />
-                  <CaretRightOutlined v-else />
-                </span>
-                <span v-else class="tree-caret-placeholder" />
-                <FolderOutlined style="color: #722ed1; margin-right: 8px; flex-shrink: 0" />
-                <span class="module-name-stack">
-                  <span class="module-name">{{ m.name }}</span>
-                  <!-- 不同项目下可能有同名模块,靠这行小字区分开,不是真的重复——单行拼在名字
-                  后面在名字长的时候会被省略号截掉整个看不见,换成模块名下面单独一行 -->
-                  <span v-if="m.project_id" class="module-project-tag">{{ getProjectName(m.project_id) }}</span>
-                  <span v-else class="module-project-tag module-project-tag--global">全局</span>
-                </span>
-                <span class="asset-count">{{ assetCounts.by_module[m.id] || 0 }}</span>
-                <a-button
-                  type="text"
-                  size="small"
-                  class="edit-icon"
-                  @click.stop="handleEditModule(m)"
-                >
-                  <template #icon><span style="font-size: 12px">✎</span></template>
-                </a-button>
-                <a-button
-                  type="text"
-                  size="small"
-                  danger
-                  class="delete-icon"
-                  @click.stop="handleDeleteModule(m)"
-                >
-                  <DeleteOutlined />
-                </a-button>
+            <template v-for="m in visibleModules" :key="m.id">
+              <!-- 项目分组节点：清晰展示项目名称、模块数与接口统计，支持展开/收起 -->
+              <div
+                v-if="m.isGroup"
+                class="project-group-node-row"
+                @click.stop="toggleModuleExpand(m.id)"
+              >
+                <div class="project-group-left">
+                  <span class="tree-caret" @click.stop="toggleModuleExpand(m.id)">
+                    <CaretDownOutlined v-if="isModuleExpanded(m.id)" />
+                    <CaretRightOutlined v-else />
+                  </span>
+                  <ProjectOutlined class="project-icon" />
+                  <span class="project-name" :title="getProjectGroupName(m)">
+                    {{ getProjectGroupName(m) }}
+                  </span>
+                </div>
+                <div class="project-group-right">
+                  <span class="group-stats-badge" :title="`${m.children?.length || 0} 个模块，共 ${getProjectGroupAssetCount(m)} 个接口`">
+                    <span class="count-tag">{{ m.children?.length || 0 }} 模块</span>
+                    <span v-if="getProjectGroupAssetCount(m) > 0" class="asset-count-tag">{{ getProjectGroupAssetCount(m) }} 接口</span>
+                  </span>
+                </div>
               </div>
-            </a-menu-item>
+
+              <!-- 模块节点：统一单行省略防撑破，悬浮平滑展示编辑与删除操作 -->
+              <a-menu-item v-else :key="m.id" class="module-node-menu-item">
+                <div
+                  class="module-node-row"
+                  :style="{ paddingLeft: ((m.depth || 1) * 16 + 6) + 'px' }"
+                >
+                  <span
+                    v-if="m.children && m.children.length"
+                    class="tree-caret"
+                    @click.stop="toggleModuleExpand(m.id)"
+                  >
+                    <CaretDownOutlined v-if="isModuleExpanded(m.id)" />
+                    <CaretRightOutlined v-else />
+                  </span>
+                  <span v-else class="tree-caret-placeholder" />
+
+                  <FolderOpenOutlined
+                    v-if="isModuleExpanded(m.id)"
+                    class="node-icon module-icon"
+                  />
+                  <FolderOutlined
+                    v-else
+                    class="node-icon module-icon"
+                  />
+
+                  <span class="node-title module-title" :title="m.name">{{ m.name }}</span>
+
+                  <div class="node-tail">
+                    <span class="asset-count" :title="`${assetCounts.by_module[m.id] || 0} 个接口`">
+                      {{ assetCounts.by_module[m.id] || 0 }}
+                    </span>
+                    <div v-if="canEditSpace" class="node-actions" @click.stop>
+                      <a-tooltip title="编辑模块">
+                        <a-button type="text" size="small" class="action-btn" @click.stop="handleEditModule(m)">
+                          <EditOutlined style="font-size: 11px" />
+                        </a-button>
+                      </a-tooltip>
+                      <a-popconfirm
+                        title="删除该模块? 其下接口将变为未归类"
+                        ok-text="删除"
+                        cancel-text="取消"
+                        @confirm="handleDeleteModule(m)"
+                      >
+                        <a-button type="text" size="small" danger class="action-btn delete" @click.stop>
+                          <DeleteOutlined style="font-size: 11px" />
+                        </a-button>
+                      </a-popconfirm>
+                    </div>
+                  </div>
+                </div>
+              </a-menu-item>
+            </template>
             <a-empty v-if="allModules.length === 0" :image-size="40" description="暂无模块" style="margin: 16px 0" />
           </a-menu>
         </template>
 
         <!-- 我的文件夹(开发空间,仅本人可增删改) -->
         <template v-else-if="sidebarMode === 'folder'">
-          <a-menu :selectedKeys="[selectedFolderKey]" mode="inline" class="project-menu" @click="onFolderMenuClick">
-            <a-menu-item key="folder-all">
-              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
-              <span class="module-item-content"><span>全部我的接口</span></span>
-            </a-menu-item>
-            <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div class="menu-label menu-label--row">
+          <div class="folder-section-header">
+            <div class="section-title">
+              <FolderOpenOutlined class="section-icon" />
               <span>我的文件夹</span>
-              <a-button type="link" size="small" @click.stop="handleCreateFolder"><PlusOutlined /> 新建</a-button>
+              <span class="folder-count-badge">{{ myFolderTree.length }}</span>
             </div>
-            <a-menu-item v-for="f in visibleMyFolders" :key="f.id" class="module-menu-item">
-              <div class="module-item-content" :style="{ paddingLeft: (f.depth || 0) * 18 + 'px' }">
-                <span v-if="f.children && f.children.length" class="tree-caret" @click.stop="toggleFolderExpand(f.id)">
-                  <CaretDownOutlined v-if="isFolderExpanded(f.id)" />
+            <a-button type="link" size="small" class="create-folder-btn" @click.stop="handleCreateFolder">
+              <PlusOutlined style="font-size: 11px" /> 新建文件夹
+            </a-button>
+          </div>
+
+          <a-menu :selectedKeys="[selectedFolderKey]" mode="inline" class="project-menu folder-tree-menu" @click="onFolderMenuClick">
+            <a-menu-item key="folder-all" class="folder-all-item" @click.stop="onSelectAllMyFolders">
+              <div class="folder-node-row">
+                <AppstoreOutlined class="node-icon" style="color: #38bdf8" />
+                <span class="node-title">全部我的接口</span>
+                <div class="node-tail">
+                  <span class="asset-count">{{ myTotalAssetCount }}</span>
+                </div>
+              </div>
+            </a-menu-item>
+            <a-divider style="margin: 6px 10px; min-width: auto; width: calc(100% - 20px); border-color: rgba(255,255,255,0.06)" />
+
+            <a-menu-item
+              v-for="item in visibleMyFolderItems"
+              :key="item.key"
+              :class="item.type === 'folder' ? 'folder-tree-menu-item' : 'folder-asset-menu-item'"
+              @click.stop="item.type === 'folder' ? onFolderItemClick(item.folder) : handleEditAsset(item.asset!)"
+            >
+              <!-- 文件夹节点 -->
+              <div
+                v-if="item.type === 'folder'"
+                class="folder-node-row"
+                :style="{ paddingLeft: (item.folder.depth || 0) * 16 + 'px' }"
+              >
+                <span
+                  v-if="(item.folder.children && item.folder.children.length) || (item.folder.assets && item.folder.assets.length)"
+                  class="tree-caret"
+                  @click.stop="toggleFolderExpand(item.folder.id)"
+                >
+                  <CaretDownOutlined v-if="isFolderExpanded(item.folder.id)" />
                   <CaretRightOutlined v-else />
                 </span>
                 <span v-else class="tree-caret-placeholder" />
-                <FolderOutlined style="color: #1890ff; margin-right: 8px; flex-shrink: 0" />
-                <span class="module-name">{{ f.name }}</span>
-                <a-button type="text" size="small" class="edit-icon" @click.stop="handleEditFolder(f)">
-                  <template #icon><span style="font-size: 12px">✎</span></template>
-                </a-button>
-                <a-popconfirm title="删除该文件夹?其下接口将变为未归类" @confirm="handleDeleteFolder(f)">
-                  <a-button type="text" size="small" danger class="delete-icon" @click.stop><DeleteOutlined /></a-button>
-                </a-popconfirm>
+
+                <FolderOpenOutlined
+                  v-if="isFolderExpanded(item.folder.id)"
+                  class="node-icon folder-icon"
+                />
+                <FolderOutlined
+                  v-else
+                  class="node-icon folder-icon"
+                />
+
+                <span class="node-title" :title="item.folder.name">{{ item.folder.name }}</span>
+                <span v-if="item.folder.is_default" class="default-folder-tag">默认</span>
+
+                <div class="node-tail">
+                  <span class="asset-count" :title="`${getFolderAssetCount(item.folder.id)} 个接口(含子目录)`">
+                    {{ getFolderAssetCount(item.folder.id) }}
+                  </span>
+                  <div class="node-actions" @click.stop>
+                    <a-tooltip title="编辑名称">
+                      <a-button type="text" size="small" class="action-btn" @click.stop="handleEditFolder(item.folder)">
+                        <EditOutlined style="font-size: 11px" />
+                      </a-button>
+                    </a-tooltip>
+                    <a-popconfirm
+                      v-if="!item.folder.is_default"
+                      title="删除该文件夹? 其下接口将移入默认文件夹"
+                      ok-text="删除"
+                      cancel-text="取消"
+                      @confirm="handleDeleteFolder(item.folder)"
+                    >
+                      <a-button type="text" size="small" danger class="action-btn delete" @click.stop>
+                        <DeleteOutlined style="font-size: 11px" />
+                      </a-button>
+                    </a-popconfirm>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 接口节点 -->
+              <div
+                v-else-if="item.asset"
+                class="folder-node-row folder-asset-row"
+                :style="{ paddingLeft: ((item.folder.depth || 0) + 1) * 16 + 'px' }"
+              >
+                <span class="tree-caret-placeholder" />
+                <ThunderboltOutlined class="node-icon asset-icon" style="color: #10b981" />
+                <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
+                <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
+                <div class="node-tail">
+                  <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
+                </div>
               </div>
             </a-menu-item>
-            <a-empty v-if="myFolderTree.length === 0" :image-size="40" description="暂无文件夹" style="margin: 16px 0" />
+            <a-empty v-if="myFolderTree.length === 0" :image-size="40" description="暂无文件夹" style="margin: 20px 0" />
           </a-menu>
         </template>
 
         <!-- 他人文件夹(开发空间,只读) -->
         <template v-else-if="sidebarMode === 'other-folder'">
-          <a-menu :selectedKeys="[selectedOtherFolderKey]" mode="inline" class="project-menu" @click="onOtherFolderMenuClick">
-            <a-menu-item key="other-all">
-              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
-              <span class="module-item-content"><span>全部他人接口</span></span>
+          <div class="folder-section-header">
+            <div class="section-title">
+              <TeamOutlined class="section-icon" style="color: #a855f7" />
+              <span>他人文件夹(只读)</span>
+              <span class="folder-count-badge">{{ otherFolderTree.length }}</span>
+            </div>
+          </div>
+
+          <a-menu :selectedKeys="[selectedOtherFolderKey]" mode="inline" class="project-menu folder-tree-menu" @click="onOtherFolderMenuClick">
+            <a-menu-item key="other-all" class="folder-all-item" @click.stop="onSelectAllOtherFolders">
+              <div class="folder-node-row">
+                <AppstoreOutlined class="node-icon" style="color: #a855f7" />
+                <span class="node-title">全部他人接口</span>
+                <div class="node-tail">
+                  <span class="asset-count">{{ otherTotalAssetCount }}</span>
+                </div>
+              </div>
             </a-menu-item>
-            <a-divider v-if="otherFolderTree.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
-            <div v-if="otherFolderTree.length > 0" class="menu-label">他人文件夹(只读)</div>
-            <a-menu-item v-for="f in visibleOtherFolders" :key="f.id" class="module-menu-item">
-              <div class="module-item-content" :style="{ paddingLeft: (f.depth || 0) * 18 + 'px' }">
-                <span v-if="f.children && f.children.length" class="tree-caret" @click.stop="toggleFolderExpand(f.id)">
-                  <CaretDownOutlined v-if="isFolderExpanded(f.id)" />
+            <a-divider v-if="otherFolderTree.length > 0" style="margin: 6px 10px; min-width: auto; width: calc(100% - 20px); border-color: rgba(255,255,255,0.06)" />
+
+            <a-menu-item
+              v-for="item in visibleOtherFolderItems"
+              :key="item.key"
+              :class="item.type === 'folder' ? 'folder-tree-menu-item' : 'folder-asset-menu-item'"
+              @click.stop="item.type === 'folder' ? onOtherFolderItemClick(item.folder) : handleEditAsset(item.asset!)"
+            >
+              <!-- 文件夹节点 -->
+              <div
+                v-if="item.type === 'folder'"
+                class="folder-node-row"
+                :style="{ paddingLeft: (item.folder.depth || 0) * 16 + 'px' }"
+              >
+                <span
+                  v-if="(item.folder.children && item.folder.children.length) || (item.folder.assets && item.folder.assets.length)"
+                  class="tree-caret"
+                  @click.stop="toggleFolderExpand(item.folder.id)"
+                >
+                  <CaretDownOutlined v-if="isFolderExpanded(item.folder.id)" />
                   <CaretRightOutlined v-else />
                 </span>
                 <span v-else class="tree-caret-placeholder" />
-                <FolderOutlined style="color: #8c8c8c; margin-right: 8px; flex-shrink: 0" />
-                <span class="module-name">{{ f.name }}</span>
+
+                <FolderOpenOutlined
+                  v-if="isFolderExpanded(item.folder.id)"
+                  class="node-icon folder-icon other-folder-icon"
+                />
+                <FolderOutlined
+                  v-else
+                  class="node-icon folder-icon other-folder-icon"
+                />
+
+                <span class="node-title" :title="item.folder.name">{{ item.folder.name }}</span>
+                <span v-if="item.folder.is_default" class="default-folder-tag">默认</span>
+
+                <div class="node-tail">
+                  <span class="asset-count" :title="`${getFolderAssetCount(item.folder.id)} 个接口(含子目录)`">
+                    {{ getFolderAssetCount(item.folder.id) }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- 接口节点 -->
+              <div
+                v-else-if="item.asset"
+                class="folder-node-row folder-asset-row"
+                :style="{ paddingLeft: ((item.folder.depth || 0) + 1) * 16 + 'px' }"
+              >
+                <span class="tree-caret-placeholder" />
+                <ThunderboltOutlined class="node-icon asset-icon" style="color: #a855f7" />
+                <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
+                <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
+                <div class="node-tail">
+                  <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
+                </div>
               </div>
             </a-menu-item>
+            <a-empty v-if="otherFolderTree.length === 0" :image-size="40" description="暂无他人文件夹" style="margin: 20px 0" />
           </a-menu>
         </template>
 
@@ -2769,6 +3305,9 @@ async function handleConfirmBatchMaintain() {
           <MenuUnfoldOutlined v-if="collapsed" />
           <MenuFoldOutlined v-else />
         </div>
+
+        <!-- 宽度拖拽手柄 -->
+        <div v-if="!collapsed" class="sider-resizer" @mousedown="startResizeSider" />
       </a-layout-sider>
 
       <!-- 右侧内容 -->
@@ -2857,24 +3396,6 @@ async function handleConfirmBatchMaintain() {
             <a-button type="primary" @click="handleCreateAsset" v-if="canEditSpace || space === 'dev'">
               <PlusOutlined /> 新建接口
             </a-button>
-            <a-dropdown
-              v-if="canEditSpace"
-              :trigger="['click']"
-            >
-              <a-button type="primary">
-                新建 <DownOutlined />
-              </a-button>
-              <template #overlay>
-                <a-menu>
-                  <a-menu-item key="create-module" v-if="canEditSpace" @click="handleCreateModule">
-                    <FolderOutlined /> 新建模块
-                  </a-menu-item>
-                  <a-menu-item key="create-service" v-if="canEditSpace" @click="handleCreateService">
-                    <ClusterOutlined /> 新建服务
-                  </a-menu-item>
-                </a-menu>
-              </template>
-            </a-dropdown>
           </div>
         </div>
 
@@ -3033,6 +3554,15 @@ async function handleConfirmBatchMaintain() {
                   {{ record.id.substring(0, 8) }}
                 </a-typography-text>
               </template>
+              <template v-if="column.key === 'name'">
+                <a
+                  style="font-weight: 500; color: #38bdf8; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-block;"
+                  :title="'点击进入编辑/调试: ' + record.name"
+                  @click.stop="handleEditAsset(record)"
+                >
+                  {{ record.name }}
+                </a>
+              </template>
               <template v-if="column.key === 'case_name'">
                 <span v-if="record.case_name">{{ record.case_name }}</span>
                 <span v-else style="color: #8c8c8c">-</span>
@@ -3185,9 +3715,9 @@ async function handleConfirmBatchMaintain() {
                     <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /></a-button>
                   </a-tooltip>
                   <a-tooltip title="复制到我的开发文件夹 / 测试空间">
-                    <a-button type="link" size="small" @click="openCopySpace(record)"><SendOutlined /> 复制到</a-button>
+                    <a-button type="link" size="small" @click="openCopySpace(record)"><SendOutlined /></a-button>
                   </a-tooltip>
-                  <a-tooltip title="同步">
+                  <a-tooltip title="同步" v-if="space !== 'dev'">
                     <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /></a-button>
                   </a-tooltip>
                   <a-button type="link" size="small" danger v-if="canEditRow(record)" @click="handleDeleteAsset(record)">删除</a-button>
@@ -3260,6 +3790,21 @@ async function handleConfirmBatchMaintain() {
       </a-form>
     </a-modal>
 
+    <!-- 新建项目弹窗(本地自建,webtmux_project_id 为空) -->
+    <a-modal v-model:open="projectModalVisible" title="新建项目" @ok="handleSaveProject">
+      <a-form layout="vertical">
+        <a-form-item label="项目名称" required>
+          <a-input v-model:value="projectForm.name" placeholder="请输入项目名称" :maxlength="100" />
+        </a-form-item>
+        <a-form-item label="项目编码" required>
+          <a-input v-model:value="projectForm.code" placeholder="字母开头,如 my-project" :maxlength="50" />
+        </a-form-item>
+        <a-form-item label="项目描述">
+          <a-textarea v-model:value="projectForm.description" placeholder="可选" :rows="3" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
     <!-- 跨空间复制(复制到我的开发文件夹 / 复制到测试空间) -->
     <a-modal
       v-model:open="copySpaceModalVisible"
@@ -3274,13 +3819,12 @@ async function handleConfirmBatchMaintain() {
             <a-radio-button value="test" v-if="canCopyToTest">测试空间</a-radio-button>
           </a-radio-group>
         </a-form-item>
-        <a-form-item v-if="copySpaceTarget === 'dev'" label="目标文件夹(不选则为未归类)">
+        <a-form-item v-if="copySpaceTarget === 'dev'" label="目标文件夹">
           <a-tree-select
             v-model:value="copySpaceFolderId"
             :tree-data="myFolderTree"
             :field-names="{ label: 'name', value: 'id', children: 'children' }"
-            placeholder="不选则复制到我的顶层"
-            allow-clear
+            placeholder="请选择文件夹"
             show-search
             tree-node-filter-prop="name"
             tree-default-expand-all
@@ -3457,9 +4001,9 @@ async function handleConfirmBatchMaintain() {
     <!-- 编辑/调试一体抽屉 -->
     <a-drawer
       v-model:open="editDrawerVisible"
-      :title="(editingAsset ? '编辑 / 调试：' + editingAsset.name : '新建接口') + (editingAsset?.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
+      :title="(editingAsset ? (space === 'dev' ? '接口调试：' : '编辑 / 调试：') + (assetForm.name || editingAsset.name) : '新建接口') + (assetForm.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
-      :width="1220"
+      :width="1320"
       :maskClosable="false"
       @close="editDrawerVisible = false"
     >
@@ -3475,146 +4019,284 @@ async function handleConfirmBatchMaintain() {
       </div>
       <a-form v-if="editViewMode === 'form'" layout="vertical">
 
-        <a-row :gutter="16">
-          <a-col :span="8">
-            <a-form-item label="接口名称" required>
-              <a-input v-model:value="assetForm.name" placeholder="如：登录接口" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="版本">
-              <a-input v-model:value="assetForm.version" placeholder="如:v1.0.0" allow-clear />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="所属项目">
-              <a-select
-                v-model:value="assetForm.project_id"
-                :options="projectOptions"
-                show-search
-                option-filter-prop="label"
-                placeholder="不选则为全局接口"
-                allow-clear
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="所属模块">
-              <a-tree-select
-                v-model:value="assetForm.module_id"
-                :tree-data="moduleTree"
-                :field-names="{ label: 'name', value: 'id', children: 'children' }"
-                placeholder="选择所属模块"
-                allow-clear
-                show-search
-                tree-node-filter-prop="name"
-                tree-default-expand-all
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="所属服务">
-              <a-tree-select
-                v-model:value="assetForm.service_id"
-                :tree-data="serviceTree"
-                :field-names="{ label: 'name', value: 'id', children: 'children' }"
-                placeholder="选择所属服务"
-                allow-clear
-                show-search
-                tree-node-filter-prop="name"
-                tree-default-expand-all
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8" v-if="space === 'dev'">
-            <a-form-item label="所属文件夹">
-              <a-tree-select
-                v-model:value="assetForm.folder_id"
-                :tree-data="myFolderTree"
-                :field-names="{ label: 'name', value: 'id', children: 'children' }"
-                placeholder="不选则为未归类"
-                allow-clear
-                show-search
-                tree-node-filter-prop="name"
-                tree-default-expand-all
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item>
-              <template #label>
-                用例类型
-                <a-tooltip title="正向/反向/边界/异常,用于分类与筛选">
-                  <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
-                </a-tooltip>
-              </template>
-              <a-select v-model:value="assetForm.case_type" allow-clear placeholder="选择用例类型">
-                <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
-                  <a-tag :color="caseTypeColor[key]">{{ label }}</a-tag>
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-        </a-row>
+        <!-- 开发空间：元数据提示栏（极简、不占调试空间，支持 Hover 气泡查看与展开编辑） -->
+        <div v-if="space === 'dev'" class="dev-meta-bar">
+          <div class="dev-meta-main">
+            <div class="dev-meta-name-box">
+              <span class="dev-meta-label">接口名称:</span>
+              <a-input v-model:value="assetForm.name" placeholder="如：登录接口" size="small" style="font-weight: 600; width: 220px" />
+            </div>
+            <div class="dev-meta-badges">
+              <a-tag v-if="assetForm.case_type" :color="caseTypeColor[assetForm.case_type]" style="margin: 0">
+                {{ caseTypeLabel[assetForm.case_type] }}
+              </a-tag>
+              <a-tag v-if="assetForm.case_name" color="blue" :title="'用例: ' + assetForm.case_name" style="margin: 0; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                {{ assetForm.case_name }}
+              </a-tag>
+              <a-tag v-if="assetForm.version" color="cyan" :title="'版本: ' + assetForm.version" style="margin: 0">
+                {{ assetForm.version }}
+              </a-tag>
+              <a-tag v-if="assetForm.folder_id" color="orange" :title="'所属文件夹: ' + getFolderName(assetForm.folder_id)" style="margin: 0">
+                📁 {{ getFolderName(assetForm.folder_id) }}
+              </a-tag>
 
-        <a-row :gutter="16">
-          <a-col :span="8">
-            <a-form-item>
-              <template #label>
-                用例名称
-                <a-tooltip title="区分同一个接口下的多条用例(正向/反向/边界/异常等),不影响接口名称本身">
-                  <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
-                </a-tooltip>
-              </template>
-              <a-input v-model:value="assetForm.case_name" placeholder="如：反向-nickname参数类型错误" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="16">
-            <a-form-item label="用例描述">
-              <a-input v-model:value="assetForm.case_description" placeholder="补充说明这条用例测的是什么场景" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-form-item label="备注" help="补充接口的依赖关系、调试注意事项等说明,方便后续维护人员了解接口上下文">
-          <a-textarea v-model:value="assetForm.remark" :rows="3" placeholder="如：依赖登录接口返回的 token；需先在 XX 环境准备 XX 数据" allow-clear />
-        </a-form-item>
-
-        <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
-          <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入后回车添加标签" style="width: 100%" />
-        </a-form-item>
-
-        <a-row :gutter="16">
-          <a-col :span="6">
-            <a-form-item label="协议">
-              <a-select v-model:value="assetForm.protocol_type">
-                <a-select-option value="http">HTTP</a-select-option>
-                <a-select-option value="mqtt" disabled>MQTT (暂未支持)</a-select-option>
-                <a-select-option value="websocket" disabled>WebSocket</a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="4" v-if="assetForm.protocol_type === 'http'">
-            <a-form-item label="Method">
-              <a-select v-model:value="assetForm.method">
-                <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">{{ m }}</a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="14" v-if="assetForm.protocol_type === 'http'">
-            <a-form-item label="URL">
-              <a-input v-model:value="assetForm.url" placeholder="https://api.example.com/endpoint">
-                <template #suffix>
-                  <a-checkbox v-model:checked="assetForm.verify_ssl">SSL 校验</a-checkbox>
+              <!-- 元数据信息提示 Popover -->
+              <a-popover
+                v-model:open="devMetaPopoverOpen"
+                trigger="hover"
+                placement="bottomLeft"
+                overlayClassName="dev-meta-popover"
+                :getPopupContainer="getBodyEl"
+                :mouseEnterDelay="0.08"
+                :mouseLeaveDelay="0.2"
+              >
+                <template #content>
+                  <div class="dev-meta-card" @click.stop>
+                    <div class="dev-meta-card-header">
+                      <InfoCircleOutlined style="color: #38bdf8" />
+                      <span class="dev-meta-card-title">接口元数据提示 (开发调试参考)</span>
+                    </div>
+                    <div class="dev-meta-detail-grid">
+                      <div class="meta-item"><span class="meta-k">版本:</span><span class="meta-v">{{ assetForm.version || '未设置' }}</span></div>
+                      <div class="meta-item"><span class="meta-k">所属项目:</span><span class="meta-v">{{ getProjectName(assetForm.project_id) || '全局接口' }}</span></div>
+                      <div class="meta-item"><span class="meta-k">所属模块:</span><span class="meta-v">{{ getModuleNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
+                      <div class="meta-item"><span class="meta-k">所属服务:</span><span class="meta-v">{{ getServiceNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
+                      <div class="meta-item" v-if="space === 'dev'"><span class="meta-k">所属文件夹:</span><span class="meta-v">{{ getFolderName(assetForm.folder_id) }}</span></div>
+                      <div class="meta-item"><span class="meta-k">用例类型:</span><span class="meta-v">{{ caseTypeLabel[assetForm.case_type] || '未设置' }}</span></div>
+                      <div class="meta-item"><span class="meta-k">用例名称:</span><span class="meta-v">{{ assetForm.case_name || '未设置' }}</span></div>
+                      <div class="meta-item full"><span class="meta-k">用例描述:</span><span class="meta-v">{{ assetForm.case_description || '无描述' }}</span></div>
+                      <div class="meta-item full" v-if="assetForm.tags?.length">
+                        <span class="meta-k">标签:</span>
+                        <span class="meta-v">
+                          <a-tag v-for="t in assetForm.tags" :key="t" color="purple" size="small">{{ t }}</a-tag>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
                 </template>
-              </a-input>
-            </a-form-item>
-          </a-col>
-        </a-row>
+                <span
+                  class="dev-meta-info-trigger"
+                  @click.stop="devMetaPopoverOpen = !devMetaPopoverOpen"
+                >
+                  <InfoCircleOutlined style="color: #38bdf8" />
+                  <span>元数据提示</span>
+                </span>
+              </a-popover>
+
+              <a-button type="link" size="small" class="dev-meta-edit-btn" @click="showDevMetaEdit = !showDevMetaEdit">
+                {{ showDevMetaEdit ? '收起属性 ▴' : '修改属性 ▾' }}
+              </a-button>
+            </div>
+          </div>
+
+          <!-- 备注输入行（直接外显，方便开发记录描述与调试笔记） -->
+          <div class="dev-remark-row">
+            <span class="dev-remark-label">备注:</span>
+            <a-textarea
+              v-model:value="assetForm.remark"
+              :auto-size="{ minRows: 1, maxRows: 3 }"
+              placeholder="记录接口调试说明、依赖关系、测试上下文等备注描述..."
+              size="small"
+              allow-clear
+              class="dev-remark-input"
+            />
+          </div>
+
+          <!-- 可折叠编辑面板 (默认收起，不含备注，因为备注已直接外显) -->
+          <div v-show="showDevMetaEdit" class="dev-meta-drawer-edit-panel">
+            <a-row :gutter="12">
+              <a-col :span="8">
+                <a-form-item label="版本" size="small">
+                  <a-input v-model:value="assetForm.version" placeholder="如:v1.0.0" size="small" allow-clear />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="所属项目" size="small">
+                  <a-select v-model:value="assetForm.project_id" :options="projectOptions" show-search option-filter-prop="label" placeholder="全局接口" allow-clear size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="所属模块" size="small">
+                  <a-tree-select v-model:value="assetForm.module_id" :tree-data="moduleTree" :field-names="{ label: 'name', value: 'id', children: 'children' }" placeholder="选择模块" allow-clear show-search tree-node-filter-prop="name" tree-default-expand-all size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="所属服务" size="small">
+                  <a-tree-select v-model:value="assetForm.service_id" :tree-data="serviceTree" :field-names="{ label: 'name', value: 'id', children: 'children' }" placeholder="选择服务" allow-clear show-search tree-node-filter-prop="name" tree-default-expand-all size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="所属文件夹" size="small">
+                  <a-tree-select v-model:value="assetForm.folder_id" :tree-data="myFolderTree" :field-names="{ label: 'name', value: 'id', children: 'children' }" placeholder="未归类" allow-clear show-search tree-node-filter-prop="name" tree-default-expand-all size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="用例类型" size="small">
+                  <a-select v-model:value="assetForm.case_type" allow-clear placeholder="用例类型" size="small">
+                    <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
+                      <a-tag :color="caseTypeColor[key]">{{ label }}</a-tag>
+                    </a-select-option>
+                  </a-select>
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="用例名称" size="small">
+                  <a-input v-model:value="assetForm.case_name" placeholder="用例名称" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="16">
+                <a-form-item label="用例描述" size="small">
+                  <a-input v-model:value="assetForm.case_description" placeholder="用例测试场景说明" size="small" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="24">
+                <a-form-item label="标签" size="small">
+                  <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入标签" size="small" style="width: 100%" />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </div>
+        </div>
+
+        <!-- 非开发空间（测试空间、基线等）：完整直接展示元数据表单 -->
+        <template v-else>
+          <a-row :gutter="16">
+            <a-col :span="8">
+              <a-form-item label="接口名称" required>
+                <a-input v-model:value="assetForm.name" placeholder="如：登录接口" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="版本">
+                <a-input v-model:value="assetForm.version" placeholder="如:v1.0.0" allow-clear />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="所属项目">
+                <a-select
+                  v-model:value="assetForm.project_id"
+                  :options="projectOptions"
+                  show-search
+                  option-filter-prop="label"
+                  placeholder="不选则为全局接口"
+                  allow-clear
+                />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="所属模块">
+                <a-tree-select
+                  v-model:value="assetForm.module_id"
+                  :tree-data="moduleTree"
+                  :field-names="{ label: 'name', value: 'id', children: 'children' }"
+                  placeholder="选择所属模块"
+                  allow-clear
+                  show-search
+                  tree-node-filter-prop="name"
+                  tree-default-expand-all
+                />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="所属服务">
+                <a-tree-select
+                  v-model:value="assetForm.service_id"
+                  :tree-data="serviceTree"
+                  :field-names="{ label: 'name', value: 'id', children: 'children' }"
+                  placeholder="选择所属服务"
+                  allow-clear
+                  show-search
+                  tree-node-filter-prop="name"
+                  tree-default-expand-all
+                />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item>
+                <template #label>
+                  用例类型
+                  <a-tooltip title="正向/反向/边界/异常,用于分类与筛选">
+                    <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
+                  </a-tooltip>
+                </template>
+                <a-select v-model:value="assetForm.case_type" allow-clear placeholder="选择用例类型">
+                  <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
+                    <a-tag :color="caseTypeColor[key]">{{ label }}</a-tag>
+                  </a-select-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
+
+          <a-row :gutter="16">
+            <a-col :span="8">
+              <a-form-item>
+                <template #label>
+                  用例名称
+                  <a-tooltip title="区分同一个接口下的多条用例(正向/反向/边界/异常等),不影响接口名称本身">
+                    <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px" />
+                  </a-tooltip>
+                </template>
+                <a-input v-model:value="assetForm.case_name" placeholder="如：反向-nickname参数类型错误" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="16">
+              <a-form-item label="用例描述">
+                <a-input v-model:value="assetForm.case_description" placeholder="补充说明这条用例测的是什么场景" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+
+          <a-form-item label="备注" help="补充接口的依赖关系、调试注意事项等说明,方便后续维护人员了解接口上下文">
+            <a-textarea v-model:value="assetForm.remark" :rows="3" placeholder="如：依赖登录接口返回的 token；需先在 XX 环境准备 XX 数据" allow-clear />
+          </a-form-item>
+
+          <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
+            <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入后回车添加标签" style="width: 100%" />
+          </a-form-item>
+        </template>
+
+        <!-- 一体化请求地址栏 (Postman / Apifox 风格) -->
+        <div v-if="assetForm.protocol_type === 'http'" class="unified-request-bar">
+          <div class="req-protocol-tag">HTTP</div>
+          <a-select v-model:value="assetForm.method" class="req-method-select">
+            <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">
+              <span class="method-badge-option" :class="'method-text-' + m.toLowerCase()">{{ m }}</span>
+            </a-select-option>
+          </a-select>
+          <a-input
+            v-model:value="assetForm.url"
+            class="req-url-input"
+            placeholder="https://api.example.com/endpoint"
+            allow-clear
+          >
+            <template #suffix>
+              <a-checkbox v-model:checked="assetForm.verify_ssl" class="req-ssl-checkbox">SSL 校验</a-checkbox>
+            </template>
+          </a-input>
+          <a-button type="primary" class="req-send-btn" :loading="debugSending" @click="handleEditDrawerSendDebug">
+            <SendOutlined /> 发送
+          </a-button>
+        </div>
+        <div v-else class="unified-request-bar">
+          <div class="req-protocol-tag">MQTT</div>
+          <div style="flex: 1; font-size: 12px; color: rgba(255,255,255,0.65); display: flex; align-items: center; padding-left: 8px">
+            MQTT 物联网协议（请在下方配置 Broker 地址、Topic 及 Payload）
+          </div>
+          <a-button type="primary" class="req-send-btn" :loading="debugSending" @click="handleEditDrawerSendDebug">
+            <SendOutlined /> 执行
+          </a-button>
+        </div>
 
         <!-- 请求配置 Tabs -->
-        <a-tabs size="small" v-if="assetForm.protocol_type === 'http'">
-          <a-tab-pane key="headers" tab="Headers">
+        <a-tabs size="small" v-if="assetForm.protocol_type === 'http'" class="req-config-tabs">
+          <a-tab-pane key="headers">
+            <template #tab>
+              <span>Headers</span>
+              <span v-if="assetForm.headers.filter(h => h.key).length" class="req-tab-badge">
+                {{ assetForm.headers.filter(h => h.key).length }}
+              </span>
+            </template>
             <div v-for="(p, i) in assetForm.headers" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
               <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
               <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
@@ -3623,7 +4305,13 @@ async function handleConfirmBatchMaintain() {
             <a-button size="small" @click="assetForm.headers.push({ key: '', value: '' })"><PlusOutlined /> 添加 Header</a-button>
           </a-tab-pane>
 
-          <a-tab-pane key="params" tab="Query Params">
+          <a-tab-pane key="params">
+            <template #tab>
+              <span>Query Params</span>
+              <span v-if="assetForm.params.filter(p => p.key).length" class="req-tab-badge">
+                {{ assetForm.params.filter(p => p.key).length }}
+              </span>
+            </template>
             <div v-for="(p, i) in assetForm.params" :key="i" style="display:flex;gap:8px;margin-bottom:6px">
               <a-input v-model:value="p.key" placeholder="Key" style="flex:1" size="small" />
               <a-input v-model:value="p.value" placeholder="Value" style="flex:1" size="small" />
@@ -3632,7 +4320,11 @@ async function handleConfirmBatchMaintain() {
             <a-button size="small" @click="assetForm.params.push({ key: '', value: '' })"><PlusOutlined /> 添加 Param</a-button>
           </a-tab-pane>
 
-          <a-tab-pane key="body" tab="Body">
+          <a-tab-pane key="body">
+            <template #tab>
+              <span>Body</span>
+              <span v-if="assetForm.body_type !== 'none'" class="req-tab-dot"></span>
+            </template>
             <a-radio-group v-model:value="assetForm.body_type" size="small" style="margin-bottom: 8px">
               <a-radio-button value="none">none</a-radio-button>
               <a-radio-button value="form">form-data</a-radio-button>
@@ -3682,11 +4374,21 @@ async function handleConfirmBatchMaintain() {
             </template>
           </a-tab-pane>
 
-          <a-tab-pane key="pre-script" tab="前置脚本">
+          <a-tab-pane key="pre-script">
+            <template #tab>
+              <span>前置脚本</span>
+              <span v-if="assetForm.pre_script && assetForm.pre_script.trim()" class="req-tab-dot"></span>
+            </template>
             <a-textarea v-model:value="assetForm.pre_script" :rows="8" placeholder="# 例如：生成时间戳\nimport time\nvariables['timestamp'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
 
-          <a-tab-pane key="assertions" tab="断言">
+          <a-tab-pane key="assertions">
+            <template #tab>
+              <span>断言</span>
+              <span v-if="assetForm.assertions.length" class="req-tab-badge">
+                {{ assetForm.assertions.length }}
+              </span>
+            </template>
             <div class="kv-editor">
               <div v-for="(a, i) in assetForm.assertions" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
                 <a-checkbox v-model:checked="a.enabled" />
@@ -3710,7 +4412,13 @@ async function handleConfirmBatchMaintain() {
             </div>
           </a-tab-pane>
 
-          <a-tab-pane key="extractors" tab="变量提取">
+          <a-tab-pane key="extractors">
+            <template #tab>
+              <span>变量提取</span>
+              <span v-if="assetForm.extractors.length" class="req-tab-badge">
+                {{ assetForm.extractors.length }}
+              </span>
+            </template>
             <div class="kv-editor">
               <div v-for="(e, i) in assetForm.extractors" :key="i" style="display:flex;gap:8px;margin-bottom:6px;align-items:center">
                 <a-checkbox v-model:checked="e.enabled" />
@@ -3727,7 +4435,11 @@ async function handleConfirmBatchMaintain() {
             </div>
           </a-tab-pane>
 
-          <a-tab-pane key="post-script" tab="后置脚本">
+          <a-tab-pane key="post-script">
+            <template #tab>
+              <span>后置脚本</span>
+              <span v-if="assetForm.post_script && assetForm.post_script.trim()" class="req-tab-dot"></span>
+            </template>
             <a-textarea v-model:value="assetForm.post_script" :rows="8" placeholder="# 例如：处理响应数据\nprint(response)" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
         </a-tabs>
@@ -3896,148 +4608,175 @@ async function handleConfirmBatchMaintain() {
       </div><!-- end 左侧编辑表单 -->
 
       <!-- 右侧：调试面板 -->
-      <div style="width: 530px; min-width: 480px; border-left: 1px solid rgba(255,255,255,0.08); padding-left: 16px; display: flex; flex-direction: column; overflow-y: auto">
-        <div style="font-size: 13px; font-weight: 600; color: rgba(255,255,255,0.85); margin-bottom: 10px; display: flex; align-items: center; gap: 8px">
-          <BugOutlined />
-          调试面板
-          <span style="font-size: 11px; color: #8c8c8c; font-weight: normal">（右侧直接使用当前表单数据发送，无需先保存）</span>
+      <div class="debug-runner-panel">
+        <!-- 顶部操作栏 -->
+        <div class="debug-panel-top">
+          <div class="panel-header-left">
+            <span class="panel-title">
+              <ThunderboltOutlined style="color: #38bdf8" />
+              <span>调试响应</span>
+            </span>
+            <span class="panel-sub-hint">使用当前表单实时发送</span>
+          </div>
+          <div class="panel-header-actions">
+            <a-checkbox v-model:checked="regenerateTokenBeforeRun" class="token-checkbox" title="调试前调用环境预置规则重新生成并注入 Token">
+              重新生成 Token
+            </a-checkbox>
+            <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug" class="quick-send-btn">
+              <SendOutlined /> {{ (editingAsset?.protocol_type === 'mqtt' || assetForm.protocol_type === 'mqtt') ? '执行' : '发送' }}
+            </a-button>
+          </div>
         </div>
 
-        <!-- HTTP 请求行 -->
-        <template v-if="editingAsset?.protocol_type !== 'mqtt'">
-          <div style="display: flex; gap: 8px; margin-bottom: 8px">
-            <a-select v-model:value="debugConfig.method" style="width: 110px" size="small">
-              <a-select-option v-for="m in ['GET','POST','PUT','DELETE','PATCH']" :key="m" :value="m">{{ m }}</a-select-option>
-            </a-select>
-            <a-input v-model:value="debugConfig.url" placeholder="URL" size="small" style="flex: 1">
-              <template #suffix>
-                <a-checkbox v-model:checked="debugConfig.verify_ssl" style="font-size:11px">SSL</a-checkbox>
-              </template>
-            </a-input>
-          </div>
-        </template>
-        <!-- MQTT 步骤类型 -->
-        <template v-else>
-          <a-select v-model:value="debugConfig.mqtt_step_type" size="small" style="width: 200px; margin-bottom: 8px">
-            <a-select-option value="mqtt_publish">📤 仅发布 (Publish)</a-select-option>
-            <a-select-option value="mqtt_subscribe">📥 仅订阅 (Subscribe)</a-select-option>
-            <a-select-option value="mqtt_pub_sub">🔄 发布+订阅 (Pub &amp; Sub)</a-select-option>
+        <!-- 当前请求目标（与左侧表单实时联动） -->
+        <div class="runner-target-chip">
+          <span class="chip-method" :class="'method-text-' + (assetForm.method || 'GET').toLowerCase()">
+            {{ assetForm.protocol_type === 'mqtt' ? 'MQTT' : (assetForm.method || 'GET') }}
+          </span>
+          <span class="chip-url" :title="assetForm.protocol_type === 'mqtt' ? (assetForm.mqtt_broker || '未设置 Broker') : (assetForm.url || '未配置 URL')">
+            {{ assetForm.protocol_type === 'mqtt' ? (assetForm.mqtt_broker || '未设置 Broker') : (assetForm.url || '未配置 URL') }}
+          </span>
+          <a-tag v-if="assetForm.protocol_type !== 'mqtt' && assetForm.verify_ssl" color="green" size="small" class="chip-ssl">SSL</a-tag>
+          <a-select v-if="assetForm.protocol_type === 'mqtt'" v-model:value="debugConfig.mqtt_step_type" size="small" style="width: 140px; margin-left: auto">
+            <a-select-option value="mqtt_publish">📤 仅发布</a-select-option>
+            <a-select-option value="mqtt_subscribe">📥 仅订阅</a-select-option>
+            <a-select-option value="mqtt_pub_sub">🔄 发布+订阅</a-select-option>
           </a-select>
-        </template>
-
-        <!-- 发送按钮行 -->
-        <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap">
-          <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug">
-            <SendOutlined /> {{ editingAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
-          </a-button>
-          <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="font-size: 12px; white-space: nowrap">执行前重新生成Token</a-checkbox>
         </div>
 
-        <!-- 响应结果区（支持右下角拖拽拉伸与默认大视窗） -->
-        <div style="margin-top: 4px">
-          <!-- 结果视图切换 -->
-          <a-radio-group v-model:value="resultViewMode" @change="onResultViewChange" size="small" button-style="solid" style="margin-bottom: 8px">
+        <!-- 结果视图切换 (本次调试 vs 历史结果) -->
+        <div class="result-nav-bar">
+          <a-radio-group v-model:value="resultViewMode" @change="onResultViewChange" size="small" button-style="solid">
             <a-radio-button value="current">本次调试</a-radio-button>
-            <a-radio-button value="history">历史结果</a-radio-button>
+            <a-radio-button value="history">
+              历史结果
+              <span v-if="debugHistoryList.length" class="history-count-badge">({{ debugHistoryList.length }})</span>
+            </a-radio-button>
           </a-radio-group>
-
-          <!-- 历史结果醒目标记 -->
-          <a-alert v-if="resultViewMode === 'history'" type="warning" show-icon banner style="margin-bottom: 8px">
-            <template #message>
-              <span v-if="activeHistoryMeta">⚠ 正在查看历史结果 · {{ formatHistoryTime(activeHistoryMeta.created_at) }} —— 非本次调试,参数可能与当前表单不一致</span>
-              <span v-else>⚠ 正在查看历史结果(非本次调试)</span>
-            </template>
-          </a-alert>
-
-          <!-- 历史结果列表(时间倒序) -->
-          <div v-if="resultViewMode === 'history'" style="margin-bottom: 8px">
-            <a-spin :spinning="debugHistoryLoading" size="small">
-              <div v-if="debugHistoryList.length" style="max-height: 140px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.08); border-radius: 4px">
-                <div
-                  v-for="(item, i) in debugHistoryList"
-                  :key="item.id"
-                  :style="{ padding: '6px 10px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, borderBottom: i < debugHistoryList.length - 1 ? '1px solid rgba(255,255,255,0.05)' : 'none', background: item.id === selectedHistoryId ? 'rgba(24,144,255,0.12)' : 'transparent' }"
-                  @click="selectHistoryResult(item.id)"
-                >
-                  <a-tag :color="item.status === 'success' ? 'success' : 'error'" style="font-size: 11px">{{ item.status === 'success' ? '成功' : '失败' }}</a-tag>
-                  <span style="font-size: 12px; font-family: monospace">{{ formatHistoryTime(item.created_at) }}</span>
-                  <span v-if="i === 0" style="font-size: 11px; color: #faad14">(上一次)</span>
-                </div>
-              </div>
-              <a-empty v-else-if="!debugHistoryLoading" description="暂无历史调试结果" style="margin: 12px 0" />
-            </a-spin>
+          <div v-if="resultViewMode === 'current' && debugResponse.status" class="response-status-quick">
+            <span class="status-dot" :class="debugResponse.status < 400 ? 'dot-success' : 'dot-error'"></span>
+            <span>{{ debugResponse.status }} {{ debugResponse.statusText }}</span>
+            <span class="time-text">⏱️ {{ debugResponse.time }}ms</span>
           </div>
+        </div>
 
-          <!-- 结果主体(当前结果 / 选中的历史结果,共用同一 5-tab 结构) -->
-          <div v-if="(resultViewMode === 'current' && debugResponse.status) || (resultViewMode === 'history' && activeHistoryResult)" class="resizable-response-wrapper">
-            <div class="response-meta-bar">
-              <div class="meta-left">
-                <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
-                  {{ displayResponse.status }} {{ displayResponse.statusText }}
+        <!-- 历史结果醒目标记 (仅在历史模式且有选中快照时提示) -->
+        <a-alert v-if="resultViewMode === 'history' && activeHistoryMeta" type="warning" show-icon banner style="margin-bottom: 8px; border-radius: 4px; font-size: 11.5px">
+          <template #message>
+            <span>⚠ 正在查看历史调试快照 · {{ formatHistoryTime(activeHistoryMeta.created_at) }}（非本次调试）</span>
+          </template>
+        </a-alert>
+
+        <!-- 历史结果列表(时间倒序) -->
+        <div v-if="resultViewMode === 'history'" class="history-list-container">
+          <a-spin :spinning="debugHistoryLoading" size="small">
+            <div v-if="debugHistoryList.length" class="history-scroll-list">
+              <div
+                v-for="(item, i) in debugHistoryList"
+                :key="item.id"
+                class="history-list-item"
+                :class="{ active: item.id === selectedHistoryId }"
+                @click="selectHistoryResult(item.id)"
+              >
+                <a-tag :color="item.status === 'success' ? 'success' : 'error'" style="font-size: 11px">
+                  {{ item.status === 'success' ? '成功' : '失败' }}
                 </a-tag>
-                <span style="font-size: 12px; color: #8c8c8c">{{ displayResponse.time }}ms</span>
-              </div>
-              <div class="meta-actions">
-                <span style="color: #8c8c8c; font-size: 11px">右下角可拖拽大小 ↘</span>
-                <a-button type="link" size="small" style="padding: 0 4px; font-size: 11px; height: auto" @click="handleResetInlineResponseSize">重置</a-button>
+                <span class="history-item-time">{{ formatHistoryTime(item.created_at) }}</span>
+                <span v-if="i === 0" class="history-latest-pill">最新</span>
               </div>
             </div>
+            <div v-else-if="!debugHistoryLoading" class="history-empty-inline">
+              <InboxOutlined style="font-size: 20px; color: rgba(255,255,255,0.25)" />
+              <span>该接口暂无历史调试快照</span>
+            </div>
+          </a-spin>
+        </div>
 
-            <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
-              <a-tabs size="small" type="card">
-                <a-tab-pane key="body" tab="Body">
-                  <pre class="response-content-scroll pre-code">{{ displayResponse.body }}</pre>
-                </a-tab-pane>
-                <a-tab-pane key="resp-headers" tab="Headers">
-                  <div class="response-content-scroll">
-                    <div v-for="h in displayResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                      <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
-                      <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
-                    </div>
-                  </div>
-                </a-tab-pane>
-                <a-tab-pane key="assertion-result" :tab="'断言 (' + displayResponse.assertionResults.length + ')'">
-                  <div v-if="displayResponse.assertionResults.length" class="response-content-scroll">
-                    <div v-for="(ar, i) in displayResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
-                      <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
-                      <div style="font-size: 12px; font-family: monospace">
-                        <span style="color: #1890ff">{{ ar.field }}</span>
-                        <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
-                        <span style="color: #faad14">{{ ar.expected }}</span>
-                        <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
-                      </div>
-                    </div>
-                  </div>
-                  <a-empty v-else description="无断言结果" style="margin: 40px 0" />
-                </a-tab-pane>
-                <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(displayResponse.extractedVariables).length + ')'">
-                  <div v-if="Object.keys(displayResponse.extractedVariables).length" class="response-content-scroll">
-                    <div v-for="(val, key) in displayResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                      <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
-                      <span style="margin: 0 8px; color: #8c8c8c">=</span>
-                      <span style="color: #d9d9d9">{{ val }}</span>
-                    </div>
-                  </div>
-                  <a-empty v-else description="无提取变量" style="margin: 40px 0" />
-                </a-tab-pane>
-                <a-tab-pane key="inline-console" :tab="'Console (' + displayResponse.scriptLogs.length + ')'">
-                  <div class="response-content-scroll" style="padding: 0">
-                    <LogViewer v-if="displayResponse.scriptLogs.length" :logs="displayResponse.scriptLogs" height="100%" title="控制台" />
-                    <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
-                  </div>
-                </a-tab-pane>
-              </a-tabs>
-              <!-- 右下角拖动手柄提示图标 -->
-              <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
-                <svg viewBox="0 0 10 10" width="10" height="10">
-                  <line x1="9" y1="1" x2="1" y2="9" />
-                  <line x1="9" y1="5" x2="5" y2="9" />
-                  <line x1="9" y1="8" x2="8" y2="9" />
-                </svg>
-              </div>
+        <!-- 响应主体（支持拖拽拉伸） -->
+        <div v-if="(resultViewMode === 'current' && debugResponse.status) || (resultViewMode === 'history' && activeHistoryResult)" class="resizable-response-wrapper">
+          <div class="response-meta-bar">
+            <div class="meta-left">
+              <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
+                {{ displayResponse.status }} {{ displayResponse.statusText }}
+              </a-tag>
+              <span style="font-size: 12px; color: #8c8c8c">⏱️ {{ displayResponse.time }}ms</span>
+            </div>
+            <div class="meta-actions">
+              <a-button type="link" size="small" class="meta-action-btn" @click="handleCopyResponseBody" title="复制 Body 到剪贴板">
+                <CopyOutlined /> 复制 Body
+              </a-button>
+              <span style="color: #8c8c8c; font-size: 11px">右下角拖拽 ↘</span>
+              <a-button type="link" size="small" class="meta-action-btn" @click="handleResetInlineResponseSize">重置</a-button>
             </div>
           </div>
-          <a-empty v-else description="点击发送查看响应" style="margin-top: 40px" />
+
+          <div ref="inlineResponseBoxRef" class="resizable-response-box" title="右下角可拖拽调整尺寸，双击恢复默认" @dblclick.self="handleResetInlineResponseSize">
+            <a-tabs size="small" type="card">
+              <a-tab-pane key="body" tab="Body">
+                <pre class="response-content-scroll pre-code">{{ displayResponse.body }}</pre>
+              </a-tab-pane>
+              <a-tab-pane key="resp-headers" tab="Headers">
+                <div class="response-content-scroll">
+                  <div v-for="h in displayResponse.headers" :key="h.key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ h.key }}:</span>
+                    <span style="color: #d9d9d9; margin-left: 8px">{{ h.value }}</span>
+                  </div>
+                </div>
+              </a-tab-pane>
+              <a-tab-pane key="assertion-result" :tab="'断言 (' + displayResponse.assertionResults.length + ')'">
+                <div v-if="displayResponse.assertionResults.length" class="response-content-scroll">
+                  <div v-for="(ar, i) in displayResponse.assertionResults" :key="i" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px">
+                    <a-tag :color="ar.passed ? 'success' : 'error'" style="min-width: 54px; text-align: center; font-size: 11px">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
+                    <div style="font-size: 12px; font-family: monospace">
+                      <span style="color: #1890ff">{{ ar.field }}</span>
+                      <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                      <span style="color: #faad14">{{ ar.expected }}</span>
+                      <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
+                    </div>
+                  </div>
+                </div>
+                <a-empty v-else description="无断言结果" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(displayResponse.extractedVariables).length + ')'">
+                <div v-if="Object.keys(displayResponse.extractedVariables).length" class="response-content-scroll">
+                  <div v-for="(val, key) in displayResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                    <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                    <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                    <span style="color: #d9d9d9">{{ val }}</span>
+                  </div>
+                </div>
+                <a-empty v-else description="无提取变量" style="margin: 40px 0" />
+              </a-tab-pane>
+              <a-tab-pane key="inline-console" :tab="'Console (' + displayResponse.scriptLogs.length + ')'">
+                <div class="response-content-scroll" style="padding: 0">
+                  <LogViewer v-if="displayResponse.scriptLogs.length" :logs="displayResponse.scriptLogs" height="100%" title="控制台" />
+                  <a-empty v-else description="无脚本输出" style="margin: 40px 0" />
+                </div>
+              </a-tab-pane>
+            </a-tabs>
+            <!-- 右下角拖动手柄提示图标 -->
+            <div class="resize-corner-handle" title="按住右下角可拖拽调整宽高">
+              <svg viewBox="0 0 10 10" width="10" height="10">
+                <line x1="9" y1="1" x2="1" y2="9" />
+                <line x1="9" y1="5" x2="5" y2="9" />
+                <line x1="9" y1="8" x2="8" y2="9" />
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 单个清爽高质感的就绪空状态（避免两个 empty 图片堆叠） -->
+        <div v-else class="debug-empty-state">
+          <div class="empty-icon-wrap">
+            <ThunderboltOutlined class="empty-bolt-icon" />
+          </div>
+          <div class="empty-title">调试面板已就绪</div>
+          <div class="empty-desc">
+            {{ resultViewMode === 'history' ? '暂无可查看的历史快照，点击下方立即发起调试' : '配置左侧请求参数后，点击「发送」即可在此查看实时响应与断言结果' }}
+          </div>
+          <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug" style="margin-top: 14px">
+            <SendOutlined /> 立即发起调试
+          </a-button>
         </div>
       </div><!-- end 右侧调试面板 -->
       </div><!-- end flex container -->
@@ -4499,30 +5238,50 @@ async function handleConfirmBatchMaintain() {
       overflow: hidden;
     }
 
+    .sider-tabs-wrapper {
+      padding: 10px 10px 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      background: rgba(0, 0, 0, 0.15);
+    }
+
     .sider-tabs {
       display: flex;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(255, 255, 255, 0.04);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
 
       .sider-tab {
         flex: 1;
-        padding: 12px 8px;
-        text-align: center;
-        font-size: 13px;
+        padding: 6px 4px;
+        border-radius: 6px;
+        font-size: 12px;
         font-weight: 500;
-        color: rgba(255, 255, 255, 0.45);
+        color: rgba(255, 255, 255, 0.55);
         cursor: pointer;
-        transition: all 0.2s;
+        transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
         white-space: nowrap;
         display: flex;
         align-items: center;
         justify-content: center;
         gap: 5px;
 
-        &:hover { color: rgba(255, 255, 255, 0.75); background: rgba(255, 255, 255, 0.04); }
+        .tab-icon {
+          font-size: 13px;
+        }
+
+        &:hover {
+          color: rgba(255, 255, 255, 0.9);
+          background: rgba(255, 255, 255, 0.04);
+        }
+
         &.active {
-          color: #1890ff;
-          border-bottom: 2px solid #1890ff;
-          background: rgba(24, 144, 255, 0.07);
+          color: #38bdf8;
+          background: rgba(56, 189, 248, 0.12);
+          border: 1px solid rgba(56, 189, 248, 0.28);
+          font-weight: 600;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
         }
       }
     }
@@ -4536,6 +5295,220 @@ async function handleConfirmBatchMaintain() {
       cursor: pointer;
     }
 
+    .folder-section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px 6px;
+
+      .section-title {
+        display: flex;
+        align-items: center;
+        font-size: 12px;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.65);
+        letter-spacing: 0.3px;
+
+        .section-icon {
+          margin-right: 6px;
+          font-size: 13px;
+          color: #38bdf8;
+        }
+
+        .folder-count-badge {
+          margin-left: 6px;
+          font-size: 11px;
+          line-height: 16px;
+          padding: 0 6px;
+          border-radius: 10px;
+          background: rgba(255, 255, 255, 0.08);
+          color: rgba(255, 255, 255, 0.45);
+          font-weight: 400;
+        }
+      }
+
+      .create-folder-btn {
+        padding: 0 8px;
+        height: 24px;
+        line-height: 24px;
+        font-size: 12px;
+        color: #38bdf8;
+        border-radius: 4px;
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        transition: all 0.2s;
+
+        &:hover {
+          background: rgba(56, 189, 248, 0.12);
+          color: #7dd3fc;
+        }
+      }
+    }
+
+    .folder-node-row {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      min-width: 0;
+      gap: 6px;
+
+      .tree-caret {
+        flex-shrink: 0;
+        width: 16px;
+        height: 16px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.45);
+        border-radius: 3px;
+        transition: all 0.15s ease;
+
+        &:hover {
+          color: #38bdf8;
+          background: rgba(255, 255, 255, 0.08);
+        }
+      }
+
+      .tree-caret-placeholder {
+        flex-shrink: 0;
+        width: 16px;
+        height: 16px;
+      }
+
+      .node-icon {
+        flex-shrink: 0;
+        font-size: 14px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+
+        &.folder-icon {
+          color: #eab308;
+          transition: color 0.15s ease;
+        }
+
+        &.other-folder-icon {
+          color: #a855f7;
+        }
+      }
+
+      .node-title {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        text-align: left;
+        font-size: 13px;
+        color: rgba(255, 255, 255, 0.85);
+        transition: color 0.15s ease;
+      }
+
+      .asset-title {
+        font-size: 12.5px;
+        color: rgba(255, 255, 255, 0.75);
+      }
+
+      .default-folder-tag {
+        flex-shrink: 0;
+        font-size: 10px;
+        line-height: 15px;
+        padding: 0 4px;
+        border-radius: 3px;
+        color: #eab308;
+        background: rgba(234, 179, 8, 0.12);
+        border: 1px solid rgba(234, 179, 8, 0.3);
+        font-weight: 500;
+      }
+
+      .asset-case-badge {
+        flex-shrink: 0;
+        max-width: 75px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 10px;
+        line-height: 15px;
+        padding: 0 4px;
+        border-radius: 3px;
+        color: rgba(255, 255, 255, 0.45);
+        background: rgba(255, 255, 255, 0.05);
+      }
+
+      .node-tail {
+        margin-left: auto;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        position: relative;
+        min-width: 28px;
+        height: 24px;
+
+        .asset-count {
+          flex-shrink: 0;
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.4);
+          background: rgba(255, 255, 255, 0.06);
+          border-radius: 10px;
+          padding: 0 6px;
+          line-height: 16px;
+          min-width: 18px;
+          text-align: center;
+          transition: opacity 0.15s ease;
+        }
+
+        .node-actions {
+          position: absolute;
+          right: 0;
+          top: 50%;
+          transform: translateY(-50%);
+          display: flex;
+          align-items: center;
+          gap: 2px;
+          opacity: 0;
+          pointer-events: none;
+          transition: opacity 0.15s ease;
+          background: #1f1f1f;
+          padding-left: 4px;
+          border-radius: 4px;
+
+          .action-btn {
+            padding: 0;
+            height: 22px;
+            line-height: 22px;
+            width: 22px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            color: rgba(255, 255, 255, 0.45);
+            border-radius: 4px;
+
+            &:hover {
+              color: #38bdf8;
+              background: rgba(255, 255, 255, 0.08);
+            }
+
+            &.delete:hover {
+              color: #ff4d4f;
+              background: rgba(255, 77, 79, 0.12);
+            }
+          }
+        }
+
+        .debug-hint-icon {
+          opacity: 0;
+          color: #10b981;
+          font-size: 13px;
+          transition: opacity 0.15s ease;
+          display: inline-flex;
+          align-items: center;
+        }
+      }
+    }
+
     .project-menu {
       flex: 1;
       min-height: 0; // flex 子项默认 min-height:auto 会拒绝收缩,必须放开才能溢出滚动
@@ -4544,6 +5517,119 @@ async function handleConfirmBatchMaintain() {
       border: none;
 
       :deep(.ant-menu-item) {
+        &.folder-tree-menu-item,
+        &.folder-asset-menu-item,
+        &.folder-all-item,
+        &.module-node-menu-item {
+          height: 36px !important;
+          line-height: 36px !important;
+          margin: 2px 8px !important;
+          padding: 0 8px !important;
+          border-radius: 6px;
+          width: calc(100% - 16px) !important;
+          transition: all 0.15s ease;
+
+          &:hover {
+            background: rgba(255, 255, 255, 0.05) !important;
+            .node-tail {
+              .node-actions {
+                opacity: 1;
+                pointer-events: auto;
+              }
+              .asset-count {
+                opacity: 0;
+              }
+              .debug-hint-icon {
+                opacity: 0.9;
+              }
+            }
+          }
+
+          &.ant-menu-item-selected {
+            background: rgba(56, 189, 248, 0.12) !important;
+            color: #38bdf8 !important;
+
+            .node-title {
+              color: #38bdf8 !important;
+              font-weight: 500;
+            }
+            .folder-icon,
+            .module-icon {
+              color: #38bdf8 !important;
+            }
+            .node-tail .asset-count {
+              background: rgba(56, 189, 248, 0.2);
+              color: #7dd3fc;
+            }
+          }
+        }
+
+        .module-node-row {
+          display: flex;
+          align-items: center;
+          width: 100%;
+          min-width: 0;
+
+          .tree-caret {
+            width: 14px;
+            height: 14px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-right: 4px;
+            color: rgba(255, 255, 255, 0.45);
+            font-size: 11px;
+            flex-shrink: 0;
+            transition: color 0.15s ease;
+            &:hover {
+              color: #38bdf8;
+            }
+          }
+
+          .tree-caret-placeholder {
+            width: 14px;
+            margin-right: 4px;
+            flex-shrink: 0;
+            display: inline-block;
+          }
+
+          .node-icon.module-icon {
+            font-size: 14px;
+            color: #eab308;
+            margin-right: 8px;
+            flex-shrink: 0;
+            transition: color 0.15s ease;
+          }
+
+          .module-title {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.85);
+          }
+        }
+
+        &.folder-asset-menu-item {
+          height: 32px !important;
+          line-height: 32px !important;
+          opacity: 0.9;
+
+          &:hover {
+            opacity: 1;
+            background: rgba(16, 185, 129, 0.08) !important;
+          }
+
+          &.ant-menu-item-selected {
+            background: rgba(16, 185, 129, 0.15) !important;
+            color: #34d399 !important;
+            .node-title {
+              color: #34d399 !important;
+            }
+          }
+        }
         // 项目行和模块行都用这个类实现"名字左边、数量右边"的布局,不只是模块行专用
         .module-item-content {
           display: flex;
@@ -4638,6 +5724,101 @@ async function handleConfirmBatchMaintain() {
       align-items: center;
       justify-content: space-between;
       padding-right: 8px;
+    }
+
+    // 模块树的项目分组头（最上级挂所属项目），展示项目名称、模块数与接口统计
+    .project-group-node-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 36px;
+      margin: 8px 8px 3px 8px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.15s ease;
+
+      &:hover {
+        background: rgba(56, 189, 248, 0.08);
+        border-color: rgba(56, 189, 248, 0.25);
+        .project-group-left .project-name {
+          color: #38bdf8;
+        }
+      }
+
+      .project-group-left {
+        display: flex;
+        align-items: center;
+        min-width: 0;
+        flex: 1;
+
+        .tree-caret {
+          width: 16px;
+          height: 16px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          margin-right: 4px;
+          color: rgba(255, 255, 255, 0.45);
+          font-size: 11px;
+          flex-shrink: 0;
+          transition: color 0.15s ease;
+          &:hover {
+            color: #38bdf8;
+          }
+        }
+
+        .project-icon {
+          font-size: 14px;
+          color: #38bdf8;
+          margin-right: 8px;
+          flex-shrink: 0;
+        }
+
+        .project-name {
+          font-size: 12.5px;
+          font-weight: 600;
+          color: rgba(255, 255, 255, 0.9);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          letter-spacing: 0.2px;
+          transition: color 0.15s ease;
+        }
+      }
+
+      .project-group-right {
+        display: flex;
+        align-items: center;
+        flex-shrink: 0;
+        margin-left: 8px;
+
+        .group-stats-badge {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          font-size: 11px;
+
+          .count-tag {
+            color: rgba(255, 255, 255, 0.45);
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 4px;
+            padding: 1px 6px;
+            line-height: 16px;
+          }
+
+          .asset-count-tag {
+            color: #38bdf8;
+            background: rgba(56, 189, 248, 0.1);
+            border-radius: 4px;
+            padding: 1px 6px;
+            line-height: 16px;
+          }
+        }
+      }
     }
 
     .tree-caret {
@@ -4762,6 +5943,19 @@ async function handleConfirmBatchMaintain() {
     }
   }
 }
+
+// 侧栏宽度拖拽手柄
+.sider-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 5px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 10;
+  user-select: none;
+}
+.project-sider { position: relative; }
 
 // 可拉伸响应结果展示容器（默认大视窗 + 支持右下角动态拖动改变大小）
 .resizable-response-wrapper {
@@ -4956,5 +6150,589 @@ async function handleConfirmBatchMaintain() {
 
 .fixed-handle {
   color: rgba(255, 255, 255, 0.35);
+}
+
+/* 开发空间：元数据提示栏与 Popover 样式 */
+.dev-meta-bar {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+
+  .dev-meta-main {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .dev-meta-name-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+
+    .dev-meta-label {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.65);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+  }
+
+  .dev-meta-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+
+    .dev-meta-info-btn {
+      font-size: 11px;
+      height: 22px;
+      line-height: 20px;
+      padding: 0 8px;
+      color: #38bdf8;
+      border-color: rgba(56, 189, 248, 0.4);
+      background: rgba(56, 189, 248, 0.06);
+
+      &:hover {
+        color: #7dd3fc;
+        border-color: #38bdf8;
+        background: rgba(56, 189, 248, 0.12);
+      }
+    }
+
+    .dev-meta-edit-btn {
+      font-size: 11px;
+      height: 22px;
+      line-height: 22px;
+      padding: 0 4px;
+      color: rgba(255, 255, 255, 0.45);
+
+      &:hover {
+        color: #38bdf8;
+      }
+    }
+  }
+
+  .dev-remark-row {
+    margin-top: 8px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+
+    .dev-remark-label {
+      flex-shrink: 0;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.65);
+      font-weight: 500;
+      line-height: 24px;
+      white-space: nowrap;
+    }
+
+    .dev-remark-input {
+      flex: 1;
+      min-width: 0;
+      font-size: 12px;
+      line-height: 1.5;
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(255, 255, 255, 0.12);
+      border-radius: 4px;
+      color: rgba(255, 255, 255, 0.85);
+
+      &:focus, &:hover {
+        border-color: #38bdf8;
+      }
+    }
+  }
+
+  .dev-meta-drawer-edit-panel {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  }
+}
+
+.table-meta-hint-wrapper {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  transition: all 0.2s;
+  flex-shrink: 0;
+
+  &:hover {
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.18);
+    border-color: #38bdf8;
+  }
+
+  .table-meta-hint-icon {
+    font-size: 13px;
+  }
+}
+
+.dev-meta-info-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  height: 22px;
+  line-height: 20px;
+  padding: 0 8px;
+  color: #38bdf8;
+  border: 1px dashed rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.06);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.2s;
+  user-select: none;
+
+  &:hover {
+    color: #7dd3fc;
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.15);
+  }
+}
+
+:global(.dev-meta-popover) {
+  z-index: 3000 !important;
+  max-width: 460px !important;
+  pointer-events: auto !important;
+}
+
+:global(.dev-meta-popover .ant-popover-inner) {
+  border-radius: 8px !important;
+  background: #1c2030 !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6) !important;
+  padding: 0 !important;
+}
+
+:global(.dev-meta-popover .ant-popover-inner-content) {
+  padding: 0 !important;
+}
+
+:global(.dev-meta-popover .ant-popover-arrow) {
+  display: none !important;
+}
+
+.dev-meta-card {
+  width: 440px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+
+  .dev-meta-card-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.95);
+    padding-bottom: 8px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+
+    .dev-meta-card-title {
+      color: rgba(255, 255, 255, 0.95);
+      font-size: 13px;
+    }
+  }
+}
+
+.dev-meta-detail-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+
+  .meta-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+
+    .meta-k {
+      flex-shrink: 0;
+      color: rgba(255, 255, 255, 0.45);
+      font-size: 11.5px;
+    }
+
+    .meta-v {
+      flex: 1;
+      min-width: 0;
+      color: rgba(255, 255, 255, 0.85);
+      word-break: break-all;
+    }
+
+    &.full {
+      grid-column: span 2;
+    }
+  }
+}
+
+/* ================= 一体化请求地址栏 (Unified Request Bar) ================= */
+.unified-request-bar {
+  display: flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  padding: 4px 6px;
+  margin-bottom: 12px;
+  gap: 8px;
+  transition: border-color 0.2s;
+
+  &:hover, &:focus-within {
+    border-color: #38bdf8;
+  }
+
+  .req-protocol-tag {
+    padding: 0 10px;
+    height: 28px;
+    line-height: 28px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.1);
+    border-radius: 4px;
+    letter-spacing: 0.5px;
+    flex-shrink: 0;
+  }
+
+  .req-method-select {
+    width: 105px;
+    flex-shrink: 0;
+
+    :deep(.ant-select-selector) {
+      border: none !important;
+      background: rgba(255, 255, 255, 0.06) !important;
+      border-radius: 4px !important;
+      font-weight: 700;
+      font-size: 12px;
+    }
+  }
+
+  .req-url-input {
+    flex: 1;
+    font-family: 'JetBrains Mono', Consolas, Menlo, Monaco, monospace;
+    font-size: 12.5px;
+
+    :deep(input) {
+      background: transparent;
+      border: none;
+      color: rgba(255, 255, 255, 0.9);
+    }
+
+    .req-ssl-checkbox {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.65);
+      white-space: nowrap;
+      margin-left: 6px;
+    }
+  }
+
+  .req-send-btn {
+    border-radius: 4px;
+    font-weight: 600;
+    padding: 0 16px;
+    height: 30px;
+    box-shadow: 0 2px 6px rgba(24, 144, 255, 0.35);
+    flex-shrink: 0;
+  }
+}
+
+/* Method badge option colors */
+.method-badge-option {
+  font-weight: 700;
+  font-size: 12px;
+}
+.method-text-get { color: #52c41a !important; }
+.method-text-post { color: #1890ff !important; }
+.method-text-put { color: #fa8c16 !important; }
+.method-text-delete { color: #ff4d4f !important; }
+.method-text-patch { color: #722ed1 !important; }
+.method-text-mqtt { color: #13c2c2 !important; }
+
+/* ================= 请求 Tabs 计数与高亮徽标 ================= */
+.req-config-tabs {
+  :deep(.ant-tabs-nav) {
+    margin-bottom: 12px;
+  }
+
+  .req-tab-badge {
+    display: inline-block;
+    padding: 0 5px;
+    height: 16px;
+    line-height: 16px;
+    font-size: 10px;
+    font-weight: 600;
+    border-radius: 8px;
+    background: rgba(24, 144, 255, 0.2);
+    color: #38bdf8;
+    margin-left: 4px;
+  }
+
+  .req-tab-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #38bdf8;
+    margin-left: 4px;
+    vertical-align: middle;
+  }
+}
+
+/* ================= 右侧调试面板 (Debug Runner Panel) ================= */
+.debug-runner-panel {
+  width: 530px;
+  min-width: 480px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+
+  .debug-panel-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+
+    .panel-header-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+
+      .panel-title {
+        font-size: 13.5px;
+        font-weight: 700;
+        color: rgba(255, 255, 255, 0.9);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .panel-sub-hint {
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.45);
+      }
+    }
+
+    .panel-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+
+      .token-checkbox {
+        font-size: 11.5px;
+        color: rgba(255, 255, 255, 0.65);
+        white-space: nowrap;
+      }
+
+      .quick-send-btn {
+        border-radius: 4px;
+        font-weight: 600;
+      }
+    }
+  }
+
+  .runner-target-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #141414;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 6px 10px;
+    margin-bottom: 10px;
+
+    .chip-method {
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      padding: 1px 6px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .chip-url {
+      flex: 1;
+      font-family: 'JetBrains Mono', Consolas, Menlo, Monaco, monospace;
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.85);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .chip-ssl {
+      font-size: 10px;
+      padding: 0 4px;
+      height: 18px;
+      line-height: 16px;
+      margin-left: auto;
+    }
+  }
+
+  .result-nav-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+
+    .history-count-badge {
+      font-size: 11px;
+      opacity: 0.75;
+      margin-left: 2px;
+    }
+
+    .response-status-quick {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.75);
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+
+        &.dot-success { background: #52c41a; box-shadow: 0 0 6px rgba(82, 196, 26, 0.6); }
+        &.dot-error { background: #ff4d4f; box-shadow: 0 0 6px rgba(255, 77, 79, 0.6); }
+      }
+
+      .time-text {
+        color: rgba(255, 255, 255, 0.45);
+        font-size: 11px;
+      }
+    }
+  }
+
+  .history-list-container {
+    margin-bottom: 8px;
+
+    .history-scroll-list {
+      max-height: 140px;
+      overflow-y: auto;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.2);
+
+      .history-list-item {
+        padding: 6px 10px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        transition: background 0.2s;
+
+        &:last-child {
+          border-bottom: none;
+        }
+
+        &:hover {
+          background: rgba(255, 255, 255, 0.04);
+        }
+
+        &.active {
+          background: rgba(24, 144, 255, 0.15);
+          border-left: 2px solid #1890ff;
+        }
+
+        .history-item-time {
+          font-size: 11.5px;
+          font-family: monospace;
+          color: rgba(255, 255, 255, 0.75);
+        }
+
+        .history-latest-pill {
+          font-size: 10px;
+          color: #faad14;
+          background: rgba(250, 173, 20, 0.12);
+          padding: 0 4px;
+          border-radius: 3px;
+        }
+      }
+    }
+
+    .history-empty-inline {
+      padding: 16px;
+      text-align: center;
+      color: rgba(255, 255, 255, 0.45);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      border: 1px dashed rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+    }
+  }
+
+  .meta-action-btn {
+    padding: 0 4px;
+    font-size: 11px;
+    height: auto;
+    color: #38bdf8;
+
+    &:hover {
+      color: #7dd3fc;
+    }
+  }
+
+  .debug-empty-state {
+    margin-top: 36px;
+    padding: 24px 16px;
+    text-align: center;
+    border: 1px dashed rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.015);
+
+    .empty-icon-wrap {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      background: rgba(56, 189, 248, 0.1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 12px;
+
+      .empty-bolt-icon {
+        font-size: 20px;
+        color: #38bdf8;
+      }
+    }
+
+    .empty-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.85);
+      margin-bottom: 6px;
+    }
+
+    .empty-desc {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.45);
+      max-width: 320px;
+      margin: 0 auto;
+      line-height: 1.5;
+    }
+  }
 }
 </style>

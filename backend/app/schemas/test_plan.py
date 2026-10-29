@@ -38,6 +38,8 @@ class TestPlanBase(BaseSchema):
     name: str = Field(..., min_length=1, max_length=200, description="计划名称")
     description: str | None = Field(None, description="计划描述")
     plan_type: PlanType = Field(..., description="计划类型")
+    # 空间: 计划只能使用同空间的数据(baseline/test,没有 dev)
+    space: str = Field("baseline", description="空间: baseline/test")
 
 
 class TestPlanCreate(TestPlanBase):
@@ -60,6 +62,7 @@ class TestPlanUpdate(BaseSchema):
     name: str | None = Field(None, min_length=1, max_length=200)
     description: str | None = None
     project_id: UUID | None = None
+    space: str | None = None
     status: PlanStatus | None = None
     trigger_type: TriggerType | None = None
     cron_expression: str | None = None

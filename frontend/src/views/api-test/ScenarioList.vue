@@ -61,6 +61,7 @@ interface Scenario {
   estimated_case_count?: number
   environment_id?: string
   environment_name?: string
+  space?: string
   created_at: string
   updated_at: string
   created_by?: { username: string }
@@ -81,12 +82,13 @@ async function fetchEnvironments() {
 const modalVisible = ref(false)
 const isCreating = ref(true)
 const editingId = ref<string | null>(null)
-const editForm = ref({ name: '', description: '', environment_id: undefined as string | undefined })
+const editForm = ref({ name: '', description: '', environment_id: undefined as string | undefined, space: 'baseline' })
 const saving = ref(false)
 
 const columns = ref([
   { title: '序号', key: 'seq_id', width: 60, fixed: 'left' },
   { title: '场景名称', dataIndex: 'name', key: 'name', width: 200, resizable: true },
+  { title: '空间', key: 'space', width: 90 },
   { title: '描述', dataIndex: 'description', key: 'description', width: 200, resizable: true, ellipsis: true },
   { title: '数据源', key: 'data_source', width: 80, resizable: true },
   { title: '接口/用例', key: 'coverage', width: 140, resizable: true },
@@ -117,7 +119,7 @@ onMounted(() => { fetchScenarios(); fetchEnvironments() })
 function handleCreate() {
   isCreating.value = true
   editingId.value = null
-  editForm.value = { name: '', description: '', environment_id: undefined }
+  editForm.value = { name: '', description: '', environment_id: undefined, space: 'baseline' }
   modalVisible.value = true
 }
 
@@ -132,7 +134,7 @@ function handleAIGenerated(scenarioId: string) {
 function handleEdit(scenario: Scenario) {
   isCreating.value = false
   editingId.value = scenario.id
-  editForm.value = { name: scenario.name, description: scenario.description || '', environment_id: (scenario as any).environment_id || undefined }
+  editForm.value = { name: scenario.name, description: scenario.description || '', environment_id: (scenario as any).environment_id || undefined, space: (scenario as any).space || 'baseline' }
   modalVisible.value = true
 }
 
@@ -290,6 +292,10 @@ const onResizeStart = (e: MouseEvent, column: any) => {
             <div v-else style="font-size: 12px; color: #8c8c8c">{{ record.estimated_case_count ?? 0 }} 个用例</div>
           </template>
 
+          <template v-if="column.key === 'space'">
+            <a-tag :color="record.space === 'test' ? 'green' : 'blue'">{{ record.space === 'test' ? '测试' : '基线' }}</a-tag>
+          </template>
+
           <template v-if="column.key === 'environment'">
             <a-tag v-if="record.environment_name" color="green">{{ record.environment_name }}</a-tag>
             <span v-else style="color: #8c8c8c">跟随顶部</span>
@@ -326,6 +332,12 @@ const onResizeStart = (e: MouseEvent, column: any) => {
         </a-form-item>
         <a-form-item label="描述">
           <a-textarea v-model:value="editForm.description" :rows="3" placeholder="场景描述（可选）" />
+        </a-form-item>
+        <a-form-item label="空间">
+          <a-select v-model:value="editForm.space">
+            <a-select-option value="baseline">基线空间</a-select-option>
+            <a-select-option value="test">测试空间</a-select-option>
+          </a-select>
         </a-form-item>
         <a-form-item label="执行环境">
           <a-select v-model:value="editForm.environment_id" placeholder="不配置则跟随顶部选择的环境" allow-clear show-search

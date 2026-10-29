@@ -7,7 +7,7 @@ API 资产模型
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from sqlalchemy import Enum as SQLEnum, ForeignKey, Numeric, String, Text, DateTime
+from sqlalchemy import Enum as SQLEnum, ForeignKey, Index, Numeric, String, Text, DateTime, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING, Optional, Any
@@ -92,6 +92,15 @@ class ApiPersonalFolder(BaseModel, SoftDeleteMixin):
     每个开发拥有私有的多层级文件夹树,类 Postman;他人只读可见、可复制。
     """
     __tablename__ = "api_personal_folders"
+    __table_args__ = (
+        # 每个用户最多一个默认文件夹(并发惰性创建时靠它兜底去重)
+        Index(
+            "uq_api_personal_folders_default_owner",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("is_default"),
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(100), nullable=False, comment="文件夹名称")
     owner_id: Mapped[uuid.UUID] = mapped_column(
@@ -108,6 +117,7 @@ class ApiPersonalFolder(BaseModel, SoftDeleteMixin):
         comment="父文件夹ID",
     )
     sort_order: Mapped[int] = mapped_column(default=0, comment="排序序号")
+    is_default: Mapped[bool] = mapped_column(default=False, server_default="false", comment="是否默认文件夹")
 
     children: Mapped[list["ApiPersonalFolder"]] = relationship(
         "ApiPersonalFolder",

@@ -97,11 +97,26 @@ class ApiPersonalFolderResponse(ApiPersonalFolderBase):
     created_at: datetime
     updated_at: datetime
     tenant_id: uuid.UUID
+    is_default: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
+class ApiAssetBrief(BaseModel):
+    """文件夹树里挂的接口资产摘要(不含 config 等大字段,点击时再按 id 取完整资产)"""
+    id: uuid.UUID
+    name: str
+    case_name: Optional[str] = None
+    protocol_type: Optional[ProtocolType] = None
+    space: str = "dev"
+    folder_id: Optional[uuid.UUID] = None
+    owner_id: Optional[uuid.UUID] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class ApiPersonalFolderTreeResponse(ApiPersonalFolderResponse):
     children: list["ApiPersonalFolderTreeResponse"] = []
+    assets: list[ApiAssetBrief] = []
 
     model_config = ConfigDict(from_attributes=True)
 

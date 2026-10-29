@@ -69,6 +69,8 @@ class ProjectRead(ProjectBase, IDMixin, TimestampMixin):
     code: str = Field(..., description="项目编码")
     status: ProjectStatus | None = None
     owner_id: UUID | None = None  # 改为可空，支持无认证模式
+    # webtmux 影子同步的项目此列非空,本地自建项目为 None(见 app/models/project.py 同名字段)
+    webtmux_project_id: str | None = None
     tenant_id: UUID | None = None
     created_by_id: UUID | None = None
     updated_by_id: UUID | None = None

@@ -66,6 +66,7 @@ interface Plan {
   updated_by?: { username: string }
   environment_id?: string
   environment_name?: string
+  space?: string
 }
 
 const loading = ref(false)
@@ -74,12 +75,13 @@ const plans = ref<Plan[]>([])
 const modalVisible = ref(false)
 const isCreating = ref(true)
 const editingId = ref<string | null>(null)
-const editForm = ref({ name: '', description: '', enable_self_healing: false, environment_id: undefined as string | undefined })
+const editForm = ref({ name: '', description: '', enable_self_healing: false, environment_id: undefined as string | undefined, space: 'baseline' })
 const saving = ref(false)
 
 const columns = ref([
   { title: '序号', key: 'seq_id', width: 60, fixed: 'left' },
   { title: '计划名称', dataIndex: 'name', key: 'name', width: 200, resizable: true },
+  { title: '空间', key: 'space', width: 90 },
   { title: '描述', dataIndex: 'description', key: 'description', width: 200, resizable: true, ellipsis: true },
   { title: '执行环境', key: 'environment', width: 140, resizable: true },
   { title: '创建人', key: 'created_by', width: 100, resizable: true },
@@ -108,14 +110,14 @@ onMounted(() => { fetchPlans(); fetchEnvironments() })
 function handleCreate() {
   isCreating.value = true
   editingId.value = null
-  editForm.value = { name: '', description: '', enable_self_healing: false, environment_id: undefined }
+  editForm.value = { name: '', description: '', enable_self_healing: false, environment_id: undefined, space: 'baseline' }
   modalVisible.value = true
 }
 
 function handleEdit(plan: Plan) {
   isCreating.value = false
   editingId.value = plan.id
-  editForm.value = { name: plan.name, description: plan.description || '', enable_self_healing: (plan as any).enable_self_healing || false, environment_id: (plan as any).environment_id || undefined }
+  editForm.value = { name: plan.name, description: plan.description || '', enable_self_healing: (plan as any).enable_self_healing || false, environment_id: (plan as any).environment_id || undefined, space: (plan as any).space || 'baseline' }
   modalVisible.value = true
 }
 
@@ -250,6 +252,10 @@ const onResizeStart = (e: MouseEvent, column: any) => {
             {{ record.updated_at ? dayjs(record.updated_at).format('YYYY-MM-DD HH:mm:ss') : '-' }}
           </template>
 
+          <template v-if="column.key === 'space'">
+            <a-tag :color="record.space === 'test' ? 'green' : 'blue'">{{ record.space === 'test' ? '测试' : '基线' }}</a-tag>
+          </template>
+
           <template v-if="column.key === 'environment'">
             <a-tag v-if="record.environment_name" color="green">{{ record.environment_name }}</a-tag>
             <span v-else style="color: #8c8c8c">跟随顶部</span>
@@ -287,6 +293,12 @@ const onResizeStart = (e: MouseEvent, column: any) => {
         <a-form-item label="开启执行自愈">
           <a-switch v-model:checked="editForm.enable_self_healing" />
           <span style="margin-left: 10px; color: #8c8c8c">开启后，计划内场景执行失败时会级联触发该场景的自愈诊断（需该场景本身也开启了自愈）。</span>
+        </a-form-item>
+        <a-form-item label="空间">
+          <a-select v-model:value="editForm.space">
+            <a-select-option value="baseline">基线空间</a-select-option>
+            <a-select-option value="test">测试空间</a-select-option>
+          </a-select>
         </a-form-item>
         <a-form-item label="执行环境">
           <a-select v-model:value="editForm.environment_id" placeholder="不配置则跟随顶部选择的环境" allow-clear show-search

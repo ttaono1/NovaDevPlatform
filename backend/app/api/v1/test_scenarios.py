@@ -14,11 +14,21 @@ from app.api.deps import get_current_active_user
 from app.models.user import User
 from app.models.test_scenario import TestScenario
 from app.models.test_step import TestStep
+from app.models.api_asset import ApiAsset
 from app.models.environment import Environment
 from app.schemas.test_scenario import TestScenarioCreate, TestScenarioRead, TestScenarioUpdate
 from app.core.executor.runners import get_runner, ExecutionContext, StepStatus
 
 router = APIRouter()
+
+# 场景/计划只允许 baseline/test 两个空间(dev 仅存在于接口资产侧)
+_ALLOWED_SPACES = {"baseline", "test"}
+
+
+def _check_space(space: str) -> None:
+    """校验 space 合法,非法值直接 400"""
+    if space not in _ALLOWED_SPACES:
+        raise HTTPException(status_code=400, detail="space 只能是 baseline 或 test")
 
 
 def _interface_identity(step_type, step_config: dict | None) -> tuple | None:
@@ -85,6 +95,7 @@ async def list_scenarios(
     suite_id: UUID | None = None,
     project_id: UUID | None = None,
     category: str = Query("api", description="背景类别: api/ui"),
+    space: str | None = Query(None, description="空间过滤: baseline/test"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_async_session),
@@ -96,6 +107,8 @@ async def list_scenarios(
         query = query.where(TestScenario.suite_id == suite_id)
     if project_id:
         query = query.where(TestScenario.project_id == project_id)
+    if space:
+        query = query.where(TestScenario.space == space)
     query = query.order_by(TestScenario.updated_at.desc()).offset(skip).limit(limit)
     result = await db.execute(query)
     scenarios = result.scalars().all()
@@ -157,6 +170,7 @@ async def create_scenario(
     current_user: User = Depends(get_current_active_user),
 ):
     """创建测试场景（可选：随场景一次性批量创建步骤，见 TestScenarioCreate.steps 说明）"""
+    _check_space(data.space)
     if data.enable_self_healing and not data.self_healing_model_id:
         raise HTTPException(status_code=400, detail="开启执行自愈需要先绑定AI模型")
     scenario = TestScenario(**data.model_dump(exclude={"steps"}))
@@ -167,6 +181,15 @@ async def create_scenario(
 
     if data.steps:
         for index, step_data in enumerate(data.steps):
+            if step_data.asset_id:
+                asset = await db.get(ApiAsset, step_data.asset_id)
+                if not asset:
+                    raise HTTPException(status_code=404, detail="接口资产不存在")
+                if asset.space != scenario.space:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"接口资产属于 {asset.space} 空间,与场景所在 {scenario.space} 空间不一致",
+                    )
             step = TestStep(
                 **step_data.model_dump(exclude={"order_index"}),
                 scenario_id=scenario.id,
@@ -234,6 +257,38 @@ async def update_scenario(
         raise HTTPException(status_code=404, detail="测试场景不存在")
 
     updates = data.model_dump(exclude_unset=True)
+    # 切换空间前先看现有步骤绑定的资产: 只要有一个资产属于别的空间,就不允许切
+    if "space" in updates:
+        new_space = updates["space"]
+        _check_space(new_space)
+        if new_space != scenario.space:
+            asset_spaces = (
+                await db.execute(
+                    select(ApiAsset.space)
+                    .join(TestStep, TestStep.asset_id == ApiAsset.id)
+                    .where(TestStep.scenario_id == scenario_id)
+                )
+            ).scalars().all()
+            if any(s != new_space for s in asset_spaces):
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前场景步骤包含其它空间的接口资产,不能切换空间",
+                )
+
+            from app.models.plan_item import PlanItem
+            from app.models.test_plan import TestPlan
+            plan_spaces = (
+                await db.execute(
+                    select(TestPlan.space)
+                    .join(PlanItem, PlanItem.plan_id == TestPlan.id)
+                    .where(PlanItem.item_type == "scenario", PlanItem.item_id == scenario_id)
+                )
+            ).scalars().all()
+            if any(ps != new_space for ps in plan_spaces):
+                raise HTTPException(
+                    status_code=400,
+                    detail="该场景已被其它空间的测试计划引用,不能切换空间",
+                )
     # 按这次请求实际会变成的最终状态校验(不是只看这次传了什么),因为字段是部分更新——
     # 比如只传 enable_self_healing=true、不带 self_healing_model_id,要看场景原来是否
     # 已经绑定过模型,不能因为这次请求没传这个字段就放过校验

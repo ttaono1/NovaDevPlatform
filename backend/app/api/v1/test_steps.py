@@ -12,9 +12,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_async_session
 from app.models.test_step import TestStep
+from app.models.test_scenario import TestScenario
+from app.models.api_asset import ApiAsset
 from app.schemas.test_step import StepCreate, StepRead, StepUpdate
 
 router = APIRouter()
+
+
+async def _ensure_step_asset_space(db: AsyncSession, scenario_id: UUID, asset_id: UUID) -> None:
+    """步骤绑定的接口资产必须与所属场景同空间: 场景 space 决定它能绑哪些资产"""
+    scenario = await db.get(TestScenario, scenario_id)
+    if not scenario:
+        raise HTTPException(status_code=404, detail="测试场景不存在")
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="接口资产不存在")
+    if asset.space != scenario.space:
+        raise HTTPException(
+            status_code=400,
+            detail=f"接口资产属于 {asset.space} 空间,与场景所在 {scenario.space} 空间不一致",
+        )
 
 
 @router.get("", response_model=list[StepRead])
@@ -52,6 +69,8 @@ async def create_step(
     db: AsyncSession = Depends(get_async_session),
 ):
     """创建测试步骤"""
+    if data.asset_id:
+        await _ensure_step_asset_space(db, data.scenario_id, data.asset_id)
     step = TestStep(**data.model_dump())
     db.add(step)
     await db.flush()
@@ -70,7 +89,11 @@ async def update_step(
     if not step:
         raise HTTPException(status_code=404, detail="测试步骤不存在")
 
-    for key, value in data.model_dump(exclude_unset=True).items():
+    updates = data.model_dump(exclude_unset=True)
+    # 只在这次请求显式绑定了资产时校验空间(不因历史遗留的不一致数据卡住无关字段的更新)
+    if updates.get("asset_id") is not None:
+        await _ensure_step_asset_space(db, step.scenario_id, updates["asset_id"])
+    for key, value in updates.items():
         setattr(step, key, value)
     await db.flush()
     return step

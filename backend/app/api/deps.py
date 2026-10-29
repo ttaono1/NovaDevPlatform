@@ -217,9 +217,7 @@ def check_permission(required_permission: str):
             return current_user
         
         user_perms = current_user.all_permissions
-        print(f"DEBUG PERM: User {current_user.username} (superuser={current_user.is_superuser}) has perms: {user_perms}")
-        print(f"DEBUG PERM: Checking for: {required_permission}")
-        
+
         if required_permission in user_perms:
             return current_user
             

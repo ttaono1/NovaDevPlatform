@@ -15,10 +15,20 @@ from app.models.user import User
 from app.models.test_plan import TestPlan
 from app.models.plan_item import PlanItem
 from app.models.test_scenario import TestScenario
+from app.models.api_asset import ApiAsset
 from app.models.environment import Environment
 from app.schemas.test_plan import TestPlanCreate, TestPlanRead, TestPlanUpdate, PlanItemCreate, PlanItemRead
 
 router = APIRouter()
+
+# 场景/计划只允许 baseline/test 两个空间(dev 仅存在于接口资产侧)
+_ALLOWED_SPACES = {"baseline", "test"}
+
+
+def _check_space(space: str) -> None:
+    """校验 space 合法,非法值直接 400"""
+    if space not in _ALLOWED_SPACES:
+        raise HTTPException(status_code=400, detail="space 只能是 baseline 或 test")
 
 
 async def _is_perf_test_item(db: AsyncSession, item_type: str, item_id: UUID) -> bool:
@@ -63,6 +73,7 @@ async def _assert_plan_mode_consistent(db: AsyncSession, plan_id: UUID, new_item
 async def list_plans(
     project_id: UUID | None = None,
     status: str | None = None,
+    space: str | None = Query(None, description="空间过滤: baseline/test"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_async_session),
@@ -74,6 +85,8 @@ async def list_plans(
         query = query.where(TestPlan.project_id == project_id)
     if status:
         query = query.where(TestPlan.status == status)
+    if space:
+        query = query.where(TestPlan.space == space)
     query = query.order_by(TestPlan.updated_at.desc()).offset(skip).limit(limit)
     result = await db.execute(query)
     plans = result.scalars().all()
@@ -120,6 +133,7 @@ async def create_plan(
     current_user: User = Depends(get_current_active_user),
 ):
     """创建测试计划"""
+    _check_space(data.space)
     plan_data = data.model_dump(exclude_unset=True)
     # 移除 items，因为 TestPlan 模型不能直接接受 dict 列表，必须先转换为 PlanItem 对象
     items_data = plan_data.pop("items", [])
@@ -147,7 +161,35 @@ async def update_plan(
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
 
-    for key, value in data.model_dump(exclude_unset=True).items():
+    updates = data.model_dump(exclude_unset=True)
+    # 切换空间前先看现有计划项的归属空间: 只要有一项属于别的空间,就不允许切
+    if "space" in updates:
+        new_space = updates["space"]
+        _check_space(new_space)
+        if new_space != plan.space:
+            scenario_item_ids = select(PlanItem.item_id).where(
+                PlanItem.plan_id == plan_id, PlanItem.item_type == "scenario"
+            )
+            asset_item_ids = select(PlanItem.item_id).where(
+                PlanItem.plan_id == plan_id, PlanItem.item_type == "single_api"
+            )
+            scenario_spaces = (
+                await db.execute(
+                    select(TestScenario.space).where(TestScenario.id.in_(scenario_item_ids))
+                )
+            ).scalars().all()
+            asset_spaces = (
+                await db.execute(
+                    select(ApiAsset.space).where(ApiAsset.id.in_(asset_item_ids))
+                )
+            ).scalars().all()
+            if any(s != new_space for s in [*scenario_spaces, *asset_spaces]):
+                raise HTTPException(
+                    status_code=400,
+                    detail="当前空间下存在其它空间的数据,不能切换",
+                )
+
+    for key, value in updates.items():
         if key == "items": # 不允许直接通过该接口更新 items，应使用专门的计划项接口
             continue
         setattr(plan, key, value)
@@ -198,8 +240,29 @@ async def create_plan_item(
     """添加单个计划项"""
     # 验证计划是否存在
     plan_result = await db.execute(select(TestPlan).where(TestPlan.id == plan_id))
-    if not plan_result.scalar_one_or_none():
+    plan = plan_result.scalar_one_or_none()
+    if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+
+    # 计划只能使用自己空间的数据: 单接口项看 ApiAsset.space, 场景项看 TestScenario.space
+    if data.item_type == "single_api":
+        asset = await db.get(ApiAsset, data.item_id)
+        if not asset:
+            raise HTTPException(status_code=404, detail="接口资产不存在")
+        if asset.space != plan.space:
+            raise HTTPException(
+                status_code=400,
+                detail=f"接口资产属于 {asset.space} 空间,不能加入 {plan.space} 空间的计划",
+            )
+    elif data.item_type == "scenario":
+        scenario = await db.get(TestScenario, data.item_id)
+        if not scenario:
+            raise HTTPException(status_code=404, detail="测试场景不存在")
+        if scenario.space != plan.space:
+            raise HTTPException(
+                status_code=400,
+                detail=f"测试场景属于 {scenario.space} 空间,不能加入 {plan.space} 空间的计划",
+            )
 
     await _assert_plan_mode_consistent(db, plan_id, data.item_type, data.item_id)
 

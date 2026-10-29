@@ -69,9 +69,6 @@ async def get_my_info(
     """
     获取当前用户信息 (含权限)
     """
-    print(f"DEBUG BACKEND: get_my_info for user {current_user.username}")
-    print(f"DEBUG BACKEND: user is_superuser = {current_user.is_superuser}")
-    print(f"DEBUG BACKEND: user all_permissions = {current_user.all_permissions}")
     data = UserWithPermissions.model_validate(current_user)
     data.role = get_user_role(current_user)
     return data

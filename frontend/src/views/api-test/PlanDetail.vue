@@ -139,10 +139,10 @@ const openAddModal = async () => {
 const loadSelectable = async () => {
     try {
         if (assetType.value === 'scenario') {
-            const data = await scenarioApi.list()
+            const data = await scenarioApi.list({ space: plan.value.space })
             selectableList.value = (data as any) || []
         } else {
-            const data = await apiAssetApi.listAssets({ project_id: 'all' })
+            const data = await apiAssetApi.listAssets({ project_id: 'all', space: plan.value.space })
             selectableList.value = (data as any) || []
         }
     } catch (e) {
@@ -236,6 +236,7 @@ const executePlan = async () => {
       <div class="header-title">
         <a-button type="link" @click="router.back()"><ArrowLeftOutlined /> 返回</a-button>
         <h2>{{ plan.name || '计划详情' }}</h2>
+        <a-tag :color="plan.space === 'test' ? 'green' : 'blue'">{{ plan.space === 'test' ? '测试' : '基线' }}</a-tag>
         <a-tag :color="plan.status === 'running' ? 'blue' : 'default'">{{ plan.status }}</a-tag>
       </div>
       <a-space>

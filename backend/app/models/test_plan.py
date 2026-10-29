@@ -101,6 +101,15 @@ class TestPlan(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="计划描述",
     )
     
+    # ============== 空间 ==============
+    space: Mapped[str] = mapped_column(
+        String(20),
+        default="baseline",
+        server_default="baseline",
+        nullable=False,
+        comment="空间: baseline/test",
+    )
+
     # ============== 类型与状态 ==============
     plan_type: Mapped[PlanType] = mapped_column(
         String(20),

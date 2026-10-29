@@ -369,9 +369,15 @@ export const aiApiGenerateApi = {
     debugCase: (caseId: string, data: any) => http.post(`/ai-api-generate/cases/${caseId}/debug`, data),
     rejectCase: (caseId: string) => http.post(`/ai-api-generate/cases/${caseId}/reject`),
     // projectId 传具体项目ID就采纳到该项目;传 'none' 强制设为无项目;不传则沿用生成任务自身的项目
-    adoptCase: (caseId: string, urlPrefix?: string, projectId?: string) =>
+    // space='test' 时 projectId 生效;space='dev' 时 folderId 生效(项目强制为空)
+    adoptCase: (caseId: string, urlPrefix?: string, projectId?: string, space?: string, folderId?: string) =>
         http.post(`/ai-api-generate/cases/${caseId}/adopt`, null, {
-            params: { url_prefix: urlPrefix || undefined, project_id: projectId || undefined },
+            params: {
+                url_prefix: urlPrefix || undefined,
+                project_id: projectId || undefined,
+                space: space || undefined,
+                folder_id: folderId || undefined,
+            },
         }),
 }
 

@@ -319,6 +319,7 @@ const settingsForm = ref({
   self_healing_model_id: undefined as string | undefined,
   self_healing_prompt_content: undefined as string | undefined,
   environment_id: undefined as string | undefined,
+  space: 'baseline',
 })
 
 // 已保存的场景自配环境(执行时优先于顶部选择的环境)
@@ -389,6 +390,7 @@ async function loadScenario() {
       self_healing_model_id: data.self_healing_model_id || undefined,
       self_healing_prompt_content: data.self_healing_prompt_content || undefined,
       environment_id: data.environment_id || undefined,
+      space: data.space || 'baseline',
     }
     if (settingsForm.value.variables.length === 0) settingsForm.value.variables.push({ key: '', value: '' })
     scenarioEnvironmentId.value = data.environment_id || undefined
@@ -450,7 +452,7 @@ async function loadCertificates() {
 async function loadAssets() {
   assetsLoading.value = true
   try {
-    const data: any = await apiAssetApi.listAssets({ project_id: 'all' })
+    const data: any = await apiAssetApi.listAssets({ project_id: 'all', space: settingsForm.value.space })
     assets.value = data || []
   } catch { /* ignore */ }
   finally { assetsLoading.value = false }
@@ -518,11 +520,13 @@ async function handleSaveSettings() {
       self_healing_model_id: settingsForm.value.enable_self_healing ? settingsForm.value.self_healing_model_id : null,
       self_healing_prompt_content: settingsForm.value.enable_self_healing ? (settingsForm.value.self_healing_prompt_content || null) : null,
       environment_id: settingsForm.value.environment_id || null,
+      space: settingsForm.value.space,
     })
     scenarioEnvironmentId.value = settingsForm.value.environment_id || undefined
     message.success('场景设置已保存')
     settingsDrawerVisible.value = false
-    loadScenario() // 刷新场景名称等信息
+    await loadScenario() // 刷新场景名称等信息
+    loadAssets() // 空间变更后重新拉取对应空间的接口资产
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -1817,6 +1821,12 @@ const methodColors: Record<string, string> = {
                 <a-tag v-if="env.is_active" color="green" size="small">当前激活</a-tag>
               </div>
             </a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item label="空间">
+          <a-select v-model:value="settingsForm.space">
+            <a-select-option value="baseline">基线空间</a-select-option>
+            <a-select-option value="test">测试空间</a-select-option>
           </a-select>
         </a-form-item>
         <a-form-item label="失败时继续执行">

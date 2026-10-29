@@ -157,6 +157,15 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="场景类别: api/ui",
     )
 
+    # ============== 空间 ==============
+    space: Mapped[str] = mapped_column(
+        String(20),
+        default="baseline",
+        server_default="baseline",
+        nullable=False,
+        comment="空间: baseline/test",
+    )
+
     # ============== UI 自动化多端配置（category=ui 时生效） ==============
     platform: Mapped[str] = mapped_column(
         String(20),
