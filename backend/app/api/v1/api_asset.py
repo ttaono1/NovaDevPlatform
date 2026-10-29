@@ -15,7 +15,7 @@ from sqlalchemy import select, func, or_, delete, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_user_role
 from app.services.api_test.space import (
     get_or_create_default_folder,
     require_space_write as _require_space_write,
@@ -903,9 +903,11 @@ async def merge_assets_to_baseline(
 
     - 有来源且基线资产仍在:更新对应基线资产(定义字段回写);
     - 无来源或来源基线已删除:基线新建,并回写测试资产的 source_asset_id 指向新基线(便于再合入时溯源)。
-    合入基线是 baseline 写操作,需 api:asset:baseline:edit(默认仅管理员)。
+    合入基线:superuser 直通、test 角色放行、其余走 api:asset:baseline:edit 权限点。
     """
-    _require_space_write(user, "baseline")
+    # 合入基线:superuser 直通、test 角色放行、其余走 baseline:edit 权限点
+    if get_user_role(user) != "test":
+        _require_space_write(user, "baseline")
 
     items: list[ApiAssetMergeItem] = []
     to_merge: list[tuple[ApiAsset, ApiAsset | None]] = []

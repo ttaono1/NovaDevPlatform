@@ -622,7 +622,7 @@ const mergeModalVisible = ref(false)
 const mergeItems = ref<{ asset_id: string; name: string; action: string; baseline_name?: string; checked: boolean }[]>([])
 const mergeSaving = ref(false)
 // 合入基线是 baseline 写操作(默认仅管理员)
-const canMergeToBaseline = computed(() => userStore.role === 'admin')
+const canMergeToBaseline = computed(() => userStore.role === 'admin' || userStore.role === 'test')
 
 async function openMergeToBaseline() {
   if (!selectedAssetIds.value.length) return
