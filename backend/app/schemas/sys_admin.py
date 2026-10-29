@@ -82,3 +82,5 @@ class User(UserBase):
 class UserWithPermissions(User):
     # 聚合后的权限列表
     all_permissions: List[str] = []
+    # 接口测试空间的「有效角色」: admin/dev/test/None(由 get_user_role 计算)
+    role: Optional[str] = None

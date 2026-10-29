@@ -17,16 +17,20 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiService
+from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
+    ApiAssetCopySpaceRequest,
     ApiAssetCreate,
     ApiAssetDebugResultUpdate,
     ApiAssetDebugResultListItem,
     ApiAssetDebugResultDetail,
     ApiAssetExportRequest,
     ApiAssetImportItem,
+    ApiAssetMergeItem,
+    ApiAssetMergeRequest,
+    ApiAssetMergeResponse,
     ApiAssetMoveRequest,
     ApiAssetResponse,
     ApiAssetUpdate,
@@ -34,6 +38,10 @@ from app.schemas.api_asset import (
     ApiModuleResponse,
     ApiModuleTreeResponse,
     ApiModuleUpdate,
+    ApiPersonalFolderCreate,
+    ApiPersonalFolderResponse,
+    ApiPersonalFolderTreeResponse,
+    ApiPersonalFolderUpdate,
     ApiAssetSyncRequest,
     ApiServiceCreate,
     ApiServiceResponse,
@@ -282,6 +290,116 @@ async def get_service_tree(
     return tree
 
 
+# ==============================================================================
+# ApiPersonalFolder (个人文件夹) 路由
+# ==============================================================================
+
+@router.post("/personal-folders", response_model=ApiPersonalFolderResponse)
+async def create_personal_folder(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    folder_in: ApiPersonalFolderCreate,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """新建个人文件夹(归属当前用户)"""
+    if folder_in.parent_id:
+        parent = await db.get(ApiPersonalFolder, folder_in.parent_id)
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent folder not found")
+        if parent.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能挂到本人的文件夹下")
+
+    folder = ApiPersonalFolder(**folder_in.model_dump(), owner_id=user.id)
+    db.add(folder)
+    await db.commit()
+    await db.refresh(folder)
+    return folder
+
+
+@router.get("/personal-folders/tree", response_model=list[ApiPersonalFolderTreeResponse])
+async def get_personal_folder_tree(
+    scope: str = Query("my", description="my=我的文件夹; others=他人文件夹(只读)"),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """获取个人文件夹树。scope=my 仅本人;scope=others 返回所有他人文件夹(只读)。"""
+    if scope == "my":
+        query = select(ApiPersonalFolder).where(ApiPersonalFolder.owner_id == user.id)
+    elif scope == "others":
+        query = select(ApiPersonalFolder).where(ApiPersonalFolder.owner_id != user.id)
+    else:
+        raise HTTPException(status_code=400, detail="scope 必须是 my 或 others")
+
+    query = query.order_by(ApiPersonalFolder.sort_order.asc(), ApiPersonalFolder.created_at.asc())
+    result = await db.execute(query)
+    folders = result.scalars().all()
+
+    folder_dict = {
+        f.id: ApiPersonalFolderTreeResponse(**ApiPersonalFolderResponse.model_validate(f).model_dump())
+        for f in folders
+    }
+    tree: list[ApiPersonalFolderTreeResponse] = []
+    for f in folders:
+        node = folder_dict[f.id]
+        if f.parent_id and f.parent_id in folder_dict:
+            folder_dict[f.parent_id].children.append(node)
+        else:
+            tree.append(node)
+    return tree
+
+
+@router.put("/personal-folders/{folder_id}", response_model=ApiPersonalFolderResponse)
+async def update_personal_folder(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    folder_id: uuid.UUID,
+    folder_in: ApiPersonalFolderUpdate,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """更新个人文件夹(仅本人)"""
+    folder = await db.get(ApiPersonalFolder, folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    if folder.owner_id != user.id and not user.is_superuser:
+        raise HTTPException(status_code=403, detail="只能修改本人的文件夹")
+
+    update_data = folder_in.model_dump(exclude_unset=True)
+    if "parent_id" in update_data and update_data["parent_id"] is not None:
+        if update_data["parent_id"] == folder_id:
+            raise HTTPException(status_code=400, detail="Cannot set parent to self")
+        parent = await db.get(ApiPersonalFolder, update_data["parent_id"])
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent folder not found")
+        if parent.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能挂到本人的文件夹下")
+
+    for field, value in update_data.items():
+        setattr(folder, field, value)
+    db.add(folder)
+    await db.commit()
+    await db.refresh(folder)
+    return folder
+
+
+@router.delete("/personal-folders/{folder_id}")
+async def delete_personal_folder(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    folder_id: uuid.UUID,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """删除个人文件夹(仅本人;级联删除子文件夹,挂其下的资产 folder_id 由外键 SET NULL 置空)"""
+    folder = await db.get(ApiPersonalFolder, folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    if folder.owner_id != user.id and not user.is_superuser:
+        raise HTTPException(status_code=403, detail="只能删除本人的文件夹")
+
+    await db.delete(folder)
+    await db.commit()
+    return {"message": "Folder deleted successfully"}
+
+
 @router.get("/assets/counts")
 async def get_asset_counts(
     db: AsyncSession = Depends(get_async_session),
@@ -384,6 +502,7 @@ async def import_assets(
     project_id: uuid.UUID | None = Form(None),
     module_id: uuid.UUID | None = Form(None),
     service_id: uuid.UUID | None = Form(None),
+    space: str = Form("baseline"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
@@ -408,6 +527,10 @@ async def import_assets(
     target_service = await db.get(ApiService, service_id) if service_id else None
     if service_id and not target_service:
         raise HTTPException(status_code=404, detail="Service not found")
+
+    if space not in ("baseline", "dev", "test"):
+        raise HTTPException(status_code=400, detail="space 必须是 baseline/dev/test")
+    _require_space_write(user, space, owner_id=user.id)
 
     # 导入顺序:按文件中的接口顺序,排到当前全局顺序末尾。
     # 取现有最大 sort_key 作基准,按文件顺序依次 +1 赋值,保证导入后列表按文件顺序展示;
@@ -453,6 +576,8 @@ async def import_assets(
             project_id=final_project_id,
             module_id=final_module_id,
             service_id=final_service_id,
+            space=space,
+            owner_id=user.id if space == "dev" else None,
             created_by_id=user.id,
             sort_key=next_sort_key,
         ))
@@ -460,6 +585,29 @@ async def import_assets(
 
     await db.commit()
     return {"imported": imported, "skipped": len(errors), "errors": errors}
+
+
+def _require_space_write(user: User, space: str, owner_id: uuid.UUID | None = None) -> None:
+    """接口测试空间写权限校验(内联 helper)。
+
+    baseline/test 走权限点(baseline -> api:asset:baseline:edit,test -> api:asset:test:edit);
+    dev 空间走 owner 归属(仅本人 owner_id 可写);superuser 直通。
+    """
+    if user.is_superuser:
+        return
+    if space == "dev":
+        if owner_id is None or owner_id != user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="RBAC_ERROR: 只能编辑本人开发空间资产",
+            )
+        return
+    required = "api:asset:baseline:edit" if space == "baseline" else "api:asset:test:edit"
+    if required not in user.all_permissions:
+        raise HTTPException(
+            status_code=403,
+            detail=f"RBAC_ERROR: 无 {space} 空间编辑权限",
+        )
 
 
 # ==============================================================================
@@ -476,6 +624,11 @@ async def create_asset(
     """
     新建接口资产
     """
+    space = asset_in.space
+    if space not in ("baseline", "dev", "test"):
+        raise HTTPException(status_code=400, detail="space 必须是 baseline/dev/test")
+    _require_space_write(user, space, owner_id=user.id)
+
     if asset_in.module_id:
         module = await db.get(ApiModule, asset_in.module_id)
         if not module:
@@ -486,7 +639,16 @@ async def create_asset(
         if not service:
             raise HTTPException(status_code=404, detail="Service not found")
 
+    if asset_in.folder_id:
+        if space != "dev":
+            raise HTTPException(status_code=400, detail="folder_id 仅开发空间使用")
+        folder = await db.get(ApiPersonalFolder, asset_in.folder_id)
+        if not folder or folder.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能挂到本人的文件夹")
+
     asset = ApiAsset(**asset_in.model_dump(), created_by_id=user.id)
+    if space == "dev":
+        asset.owner_id = user.id
     db.add(asset)
     await db.commit()
     await db.refresh(asset)
@@ -507,7 +669,8 @@ async def update_asset(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-        
+    _require_space_write(user, asset.space, asset.owner_id)
+
     update_data = asset_in.model_dump(exclude_unset=True)
     
     if "module_id" in update_data and update_data["module_id"] is not None:
@@ -547,6 +710,7 @@ async def copy_asset(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
+    _require_space_write(user, asset.space, asset.owner_id)
 
     exclude = {
         "id", "created_at", "updated_at", "created_by_id", "updated_by_id",
@@ -575,6 +739,158 @@ async def copy_asset(
     await db.commit()
     await db.refresh(new_asset)
     return new_asset
+
+
+@router.post("/assets/copy-space", response_model=list[ApiAssetResponse], status_code=201)
+async def copy_assets_across_space(
+    *,
+    request: ApiAssetCopySpaceRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """跨空间复制接口资产:一个端点承载 基线/他人开发/测试→我的开发文件夹、基线/开发→测试。
+
+    只复制「定义」字段(name/case_name/case_type/version/protocol_type/config/description/
+    remark/tags),写 source_asset_id 溯源;dev 空间落 owner_id=当前用户;目标维度(项目/模块/服务)
+    缺省沿用源,可传参覆盖;不复制调试瞬时状态,新资产 sort_key 为空(排最后)。
+    """
+    target_space = request.target_space
+    if target_space not in ("baseline", "dev", "test"):
+        raise HTTPException(status_code=400, detail="target_space 必须是 baseline/dev/test")
+    if target_space != "dev" and request.folder_id:
+        raise HTTPException(status_code=400, detail="folder_id 仅开发空间使用")
+    # 目标空间写权限:dev 传 owner_id=本人(恒过),baseline/test 走权限点 api:asset:{space}:edit
+    _require_space_write(user, target_space, owner_id=user.id)
+
+    if target_space == "dev" and request.folder_id:
+        folder = await db.get(ApiPersonalFolder, request.folder_id)
+        if not folder or folder.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能复制到本人的文件夹")
+
+    if request.module_id and not await db.get(ApiModule, request.module_id):
+        raise HTTPException(status_code=404, detail="Module not found")
+    if request.service_id and not await db.get(ApiService, request.service_id):
+        raise HTTPException(status_code=404, detail="Service not found")
+
+    new_assets: list[ApiAsset] = []
+    for asset_id in dict.fromkeys(request.asset_ids):  # 去重且保序
+        src = await db.get(ApiAsset, asset_id)
+        if not src:
+            raise HTTPException(status_code=404, detail=f"Asset not found: {asset_id}")
+
+        new_asset = ApiAsset(
+            name=src.name,
+            case_name=src.case_name,
+            case_type=src.case_type,
+            version=src.version,
+            protocol_type=src.protocol_type,
+            config=src.config,
+            description=src.description,
+            remark=src.remark,
+            tags=src.tags,
+            project_id=request.project_id if request.project_id is not None else src.project_id,
+            module_id=request.module_id if request.module_id is not None else src.module_id,
+            service_id=request.service_id if request.service_id is not None else src.service_id,
+            space=target_space,
+            folder_id=request.folder_id,
+            owner_id=user.id if target_space == "dev" else None,
+            source_asset_id=src.id,
+            created_by_id=user.id,
+        )
+        db.add(new_asset)
+        new_assets.append(new_asset)
+
+    await db.commit()
+    for a in new_assets:
+        await db.refresh(a)
+    return new_assets
+
+
+@router.post("/assets/merge-to-baseline", response_model=ApiAssetMergeResponse)
+async def merge_assets_to_baseline(
+    *,
+    request: ApiAssetMergeRequest,
+    dry_run: bool = Query(False, description="true=仅返回合入清单预览,不落库"),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """测试空间 → 基线空间合入:按 source_asset_id 溯源。
+
+    - 有来源且基线资产仍在:更新对应基线资产(定义字段回写);
+    - 无来源或来源基线已删除:基线新建,并回写测试资产的 source_asset_id 指向新基线(便于再合入时溯源)。
+    合入基线是 baseline 写操作,需 api:asset:baseline:edit(默认仅管理员)。
+    """
+    _require_space_write(user, "baseline")
+
+    items: list[ApiAssetMergeItem] = []
+    to_merge: list[tuple[ApiAsset, ApiAsset | None]] = []
+    for asset_id in dict.fromkeys(request.asset_ids):  # 去重保序
+        src = await db.get(ApiAsset, asset_id)
+        if not src:
+            raise HTTPException(status_code=404, detail=f"Asset not found: {asset_id}")
+        if src.space != "test":
+            raise HTTPException(status_code=400, detail=f"只有测试空间资产可合入基线: {src.name}")
+
+        target: ApiAsset | None = None
+        if src.source_asset_id:
+            t = await db.get(ApiAsset, src.source_asset_id)
+            if t and t.space == "baseline":
+                target = t
+        action = "update" if target else "create"
+        items.append(ApiAssetMergeItem(
+            asset_id=src.id,
+            name=src.name,
+            action=action,
+            target_asset_id=target.id if target else None,
+            baseline_name=target.name if target else None,
+        ))
+        to_merge.append((src, target))
+
+    if dry_run:
+        return ApiAssetMergeResponse(items=items, merged=0)
+
+    new_baselines: list[tuple[ApiAsset, ApiAsset]] = []
+    for src, target in to_merge:
+        if target:
+            target.name = src.name
+            target.case_name = src.case_name
+            target.case_type = src.case_type
+            target.version = src.version
+            target.protocol_type = src.protocol_type
+            target.config = src.config
+            target.description = src.description
+            target.remark = src.remark
+            target.tags = src.tags
+            target.project_id = src.project_id
+            target.module_id = src.module_id
+            target.service_id = src.service_id
+            target.updated_by_id = user.id
+        else:
+            nb = ApiAsset(
+                name=src.name,
+                case_name=src.case_name,
+                case_type=src.case_type,
+                version=src.version,
+                protocol_type=src.protocol_type,
+                config=src.config,
+                description=src.description,
+                remark=src.remark,
+                tags=src.tags,
+                project_id=src.project_id,
+                module_id=src.module_id,
+                service_id=src.service_id,
+                space="baseline",
+                created_by_id=user.id,
+            )
+            db.add(nb)
+            new_baselines.append((src, nb))
+
+    await db.flush()  # 先分配新基线 id,再回写溯源
+    for src, nb in new_baselines:
+        src.source_asset_id = nb.id
+
+    await db.commit()
+    return ApiAssetMergeResponse(items=items, merged=len(to_merge))
 
 
 @router.post("/assets/{asset_id}/move", response_model=ApiAssetResponse)
@@ -716,7 +1032,8 @@ async def delete_asset(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-        
+    _require_space_write(user, asset.space, asset.owner_id)
+
     await db.delete(asset)
     await db.commit()
     return {"message": "Asset deleted successfully"}
@@ -735,6 +1052,9 @@ async def batch_delete_assets(
     删除后步骤本身保留(step_config 已含完整配置,仍可执行),仅解除关联。
     """
     ids = list(dict.fromkeys(request.asset_ids))  # 去重,避免同一 id 重复删除影响 rowcount
+    assets = (await db.execute(select(ApiAsset).where(ApiAsset.id.in_(ids)))).scalars().all()
+    for a in assets:
+        _require_space_write(user, a.space, a.owner_id)
     result = await db.execute(delete(ApiAsset).where(ApiAsset.id.in_(ids)))
     await db.commit()
     return {"deleted_count": result.rowcount}
@@ -784,13 +1104,17 @@ async def list_assets(
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
     version: str | None = Query(None, description="按版本号模糊搜索"),
+    space: str = Query("baseline", description="空间: baseline/dev/test"),
+    folder_id: uuid.UUID | None = Query(None, description="按个人文件夹过滤(仅开发空间)"),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ) -> Any:
     """
     获取接口资产列表
     """
-    query = select(ApiAsset)
+    query = select(ApiAsset).where(ApiAsset.space == space)
+    if folder_id:
+        query = query.where(ApiAsset.folder_id == folder_id)
     
     if project_id == "all" or project_id is None:
         # 不限制 project_id

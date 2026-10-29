@@ -85,6 +85,40 @@ class ApiService(BaseModel, SoftDeleteMixin):
     parent: Mapped["ApiService"] = relationship("ApiService", back_populates="children", remote_side="ApiService.id")
 
 
+class ApiPersonalFolder(BaseModel, SoftDeleteMixin):
+    """
+    个人文件夹(开发空间专属)
+
+    每个开发拥有私有的多层级文件夹树,类 Postman;他人只读可见、可复制。
+    """
+    __tablename__ = "api_personal_folders"
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False, comment="文件夹名称")
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="归属人ID",
+    )
+    parent_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_personal_folders.id", ondelete="CASCADE"),
+        nullable=True,
+        comment="父文件夹ID",
+    )
+    sort_order: Mapped[int] = mapped_column(default=0, comment="排序序号")
+
+    children: Mapped[list["ApiPersonalFolder"]] = relationship(
+        "ApiPersonalFolder",
+        back_populates="parent",
+        cascade="all, delete-orphan",
+    )
+    parent: Mapped["ApiPersonalFolder"] = relationship(
+        "ApiPersonalFolder", back_populates="children", remote_side="ApiPersonalFolder.id"
+    )
+
+
 class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     """
     接口资产
@@ -156,6 +190,30 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     debug_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="调试失败原因")
     sort_key: Mapped[Optional[Decimal]] = mapped_column(
         Numeric(20, 10), nullable=True, comment="排序键(分数索引,空值排最后)"
+    )
+    space: Mapped[str] = mapped_column(
+        String(20), default="baseline", server_default="baseline",
+        comment="空间: baseline/dev/test",
+    )
+    folder_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_personal_folders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属个人文件夹ID(仅开发空间)",
+    )
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="归属人ID(仅开发空间,=创建/复制者或所在文件夹 owner)",
+    )
+    source_asset_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_assets.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="来源资产ID(从哪条资产复制/拉取而来,用于合入溯源)",
     )
 
 

@@ -31,11 +31,16 @@ async def upsert_shadow_user(db: AsyncSession, info: WebtmuxUserInfo) -> User:
     user = result.scalars().first()
 
     is_superuser = info.role == "admin"
+    # 尝试把 webtmux role 映射成本地空间角色;识别不了就保留用户已自选的值(不覆盖)
+    webtmux_role = (info.role or "").lower()
+    space_role = webtmux_role if webtmux_role in ("dev", "test") else None
 
     if user is not None:
         user.full_name = info.full_name or user.full_name
         user.is_active = True
         user.is_superuser = is_superuser
+        if space_role is not None:
+            user.role = space_role
         await db.commit()
         await db.refresh(user)
         return user
@@ -48,6 +53,7 @@ async def upsert_shadow_user(db: AsyncSession, info: WebtmuxUserInfo) -> User:
         full_name=info.full_name or None,
         is_active=True,
         is_superuser=is_superuser,
+        role=space_role,
     )
     db.add(user)
     await db.commit()

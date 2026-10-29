@@ -181,6 +181,15 @@ export const apiAssetApi = {
     createService: (data: any) => http.post('/api-assets/services', data),
     updateService: (id: string, data: any) => http.put(`/api-assets/services/${id}`, data),
     deleteService: (id: string) => http.delete(`/api-assets/services/${id}`),
+    // === 个人文件夹(开发空间) ===
+    getPersonalFolderTree: (scope: 'my' | 'others') =>
+        http.get('/api-assets/personal-folders/tree', { params: { scope } }),
+    createPersonalFolder: (data: any) => http.post('/api-assets/personal-folders', data),
+    updatePersonalFolder: (id: string, data: any) => http.put(`/api-assets/personal-folders/${id}`, data),
+    deletePersonalFolder: (id: string) => http.delete(`/api-assets/personal-folders/${id}`),
+    copyAssetsAcrossSpace: (data: any) => http.post('/api-assets/assets/copy-space', data),
+    mergeToBaseline: (data: any, dryRun?: boolean) =>
+        http.post('/api-assets/assets/merge-to-baseline', data, { params: { dry_run: dryRun ?? false } }),
 
     listAssets: (params?: any) => http.get('/api-assets/assets', { params }),
     getAsset: (id: string) => http.get(`/api-assets/assets/${id}`),

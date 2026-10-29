@@ -31,12 +31,14 @@ import {
   DownloadOutlined,
   SyncOutlined,
   AppstoreOutlined,
+  FolderOpenOutlined,
   FolderOutlined,
   MenuFoldOutlined,
   SaveOutlined,
   InfoCircleOutlined,
   UploadOutlined,
   TagsOutlined,
+  TeamOutlined,
   EditOutlined,
   SettingOutlined,
   MenuOutlined,
@@ -206,6 +208,7 @@ watch(selectedEnvId, (val) => {
 interface Project { id: string; name: string; description?: string }
 interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number }
 interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
+interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; children?: PersonalFolder[]; depth?: number }
 
 // ============ 证书列表（用于下拉选择） ============
 const certificates = ref<{ id: string; name: string; cert_type: string }[]>([])
@@ -228,8 +231,14 @@ const clientKeys = computed(() => certificates.value.filter(c => c.cert_type ===
 const SIDEBAR_MODE_CACHE_KEY = 'api_asset_sidebar_mode'
 const collapsed = ref(false)
 // 默认按项目展示,但记住用户上一次的选择(localStorage),下次进入直接用上次的
-const sidebarMode = ref<'project' | 'module' | 'service'>(
+const sidebarMode = ref<'project' | 'module' | 'service' | 'folder' | 'other-folder'>(
   (localStorage.getItem(SIDEBAR_MODE_CACHE_KEY) as 'project' | 'module' | 'service') || 'project'
+)
+
+// === 空间切换状态 ===
+const SPACE_CACHE_KEY = 'api_asset_space'
+const space = ref<'baseline' | 'dev' | 'test'>(
+  (localStorage.getItem(SPACE_CACHE_KEY) as 'baseline' | 'dev' | 'test') || 'baseline'
 )
 
 // === 项目列表相关 ===
@@ -251,6 +260,38 @@ const allServices = ref<Service[]>([])   // 按服务模式下，左侧所有服
 const serviceTree = ref<Service[]>([])   // 树选择器用:未拍平的嵌套树(避免扁平列表的 children 在 tree-select 里重复渲染)
 const selectedServiceKeys = ref<string[]>(['service-all']) // 按服务模式下，左侧选中的服务
 
+// === 个人文件夹(开发空间)相关 ===
+const myFolderTree = ref<PersonalFolder[]>([])       // 我的文件夹(树)
+const otherFolderTree = ref<PersonalFolder[]>([])    // 他人文件夹(树,只读)
+const selectedFolderKey = ref<string>('folder-all')  // 我的文件夹模式下选中项
+const selectedOtherFolderKey = ref<string>('other-all') // 他人文件夹模式下选中项
+const expandedFolderKeys = ref<string[]>([])
+const isFolderExpanded = (id: string) => expandedFolderKeys.value.includes(id)
+function toggleFolderExpand(id: string) {
+  const i = expandedFolderKeys.value.indexOf(id)
+  if (i >= 0) expandedFolderKeys.value.splice(i, 1)
+  else expandedFolderKeys.value.push(id)
+}
+function onFolderMenuClick(info: any) {
+  selectedFolderKey.value = info.key
+  loadAssets()
+}
+function onOtherFolderMenuClick(info: any) {
+  selectedOtherFolderKey.value = info.key
+  loadAssets()
+}
+const visibleMyFolders = computed(() => buildVisibleList<PersonalFolder>(myFolderTree.value, expandedFolderKeys.value))
+const visibleOtherFolders = computed(() => buildVisibleList<PersonalFolder>(otherFolderTree.value, expandedFolderKeys.value))
+
+async function loadMyFolders() {
+  try { myFolderTree.value = (await apiAssetApi.getPersonalFolderTree('my')) as any || [] }
+  catch (e: any) { message.error('获取我的文件夹失败: ' + (e.response?.data?.detail || e.message)) }
+}
+async function loadOtherFolders() {
+  try { otherFolderTree.value = (await apiAssetApi.getPersonalFolderTree('others')) as any || [] }
+  catch (e: any) { message.error('获取他人文件夹失败: ' + (e.response?.data?.detail || e.message)) }
+}
+
 // === 右侧过滤器（互换逻辑） ===
 const modules = ref<Module[]>([])           // 当 sidebarMode=project 时，右侧按模块筛选用
 const filterModuleId = ref<string | undefined>(undefined)  // 右侧模块筛选（仅 sidebarMode='project'）
@@ -267,7 +308,7 @@ const caseTypeFilter = ref<string | undefined>(undefined)
 const editingTagsRowId = ref<string | null>(null)
 const editingTagsDraft = ref<string[]>([])
 function startEditTags(record: any) {
-  if (!userStore.hasPermission('api:asset:edit')) return
+  if (!canEditRow(record)) return
   editingTagsRowId.value = record.id
   editingTagsDraft.value = Array.isArray(record.tags) ? [...record.tags] : []
 }
@@ -296,7 +337,7 @@ const moduleInlineOptions = computed(() => allModules.value.map(m => ({ value: m
 const serviceInlineOptions = computed(() => allServices.value.map(s => ({ value: s.id, label: s.name })))
 
 function startInlineEdit(record: any, field: 'project' | 'module' | 'service') {
-  if (!userStore.hasPermission('api:asset:edit')) return
+  if (!canEditRow(record)) return
   editingInlineCell.value = { rowId: record.id, field }
   editingInlineDraft.value =
     field === 'project' ? (record.project_id ?? null)
@@ -331,6 +372,119 @@ async function saveInlineEdit(record: any, field: 'project' | 'module' | 'servic
 const assets = ref<any[]>([])
 const loadingAssets = ref(false)
 const userStore = useUserStore()
+// 当前空间是否可编辑(前端按钮显隐用;真实闸门在后端 _require_space_write)
+const canEditSpace = computed(() => {
+  const role = userStore.role
+  if (role === 'admin') return true          // superuser 可编辑所有空间
+  if (space.value === 'baseline') return false // 基线仅管理员可编辑
+  if (space.value === 'test') return role === 'test' // 测试空间仅测试角色可编辑
+  return false                                // dev 空间:后续阶段走 owner 归属
+})
+
+// 当前用户 id(dev 空间按 owner 逐行判可编辑用)
+const currentUserId = computed(() => userStore.userInfo?.id)
+// dev 空间按 owner 逐行判可编辑(基线/测试仍走 canEditSpace 页面级权限点)
+function canEditRow(record: any) {
+  if (canEditSpace.value) return true
+  if (space.value === 'dev' && record?.owner_id && currentUserId.value && record.owner_id === currentUserId.value) return true
+  return false
+}
+
+// === 跨空间复制(复制到我的开发文件夹 / 复制到测试空间) ===
+const copySpaceModalVisible = ref(false)
+const copySpaceTarget = ref<'dev' | 'test'>('dev')
+const copySpaceSourceIds = ref<string[]>([])
+const copySpaceFolderId = ref<string | null>(null)
+const copySpaceProjectId = ref<string | null>(null)
+const copySpaceModuleId = ref<string | null>(null)
+const copySpaceServiceId = ref<string | null>(null)
+const copySpaceSaving = ref(false)
+// 目标测试空间需要 api:asset:test:edit(角色 test 或 admin)
+const canCopyToTest = computed(() => userStore.role === 'test' || userStore.role === 'admin')
+
+function openCopySpace(record: any) {
+  copySpaceSourceIds.value = [record.id]
+  copySpaceTarget.value = 'dev'
+  copySpaceFolderId.value = null
+  copySpaceProjectId.value = null
+  copySpaceModuleId.value = null
+  copySpaceServiceId.value = null
+  copySpaceModalVisible.value = true
+}
+function openCopySpaceMulti() {
+  copySpaceSourceIds.value = [...selectedAssetIds.value]
+  copySpaceTarget.value = 'dev'
+  copySpaceFolderId.value = null
+  copySpaceProjectId.value = null
+  copySpaceModuleId.value = null
+  copySpaceServiceId.value = null
+  copySpaceModalVisible.value = true
+}
+async function handleCopySpace() {
+  if (!copySpaceSourceIds.value.length) return
+  copySpaceSaving.value = true
+  const payload: any = { asset_ids: copySpaceSourceIds.value, target_space: copySpaceTarget.value }
+  if (copySpaceTarget.value === 'dev') {
+    payload.folder_id = copySpaceFolderId.value || null
+  } else {
+    payload.project_id = copySpaceProjectId.value || null
+    payload.module_id = copySpaceModuleId.value || null
+    payload.service_id = copySpaceServiceId.value || null
+  }
+  try {
+    await apiAssetApi.copyAssetsAcrossSpace(payload)
+    message.success('复制成功')
+    copySpaceModalVisible.value = false
+    loadAssets()
+  } catch (e: any) {
+    message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    copySpaceSaving.value = false
+  }
+}
+
+// === 合入基线(测试空间 → 基线空间) ===
+const mergeModalVisible = ref(false)
+const mergeItems = ref<{ asset_id: string; name: string; action: string; baseline_name?: string; checked: boolean }[]>([])
+const mergeSaving = ref(false)
+// 合入基线是 baseline 写操作(默认仅管理员)
+const canMergeToBaseline = computed(() => userStore.role === 'admin')
+
+async function openMergeToBaseline() {
+  if (!selectedAssetIds.value.length) return
+  mergeSaving.value = true
+  try {
+    const res: any = await apiAssetApi.mergeToBaseline({ asset_ids: [...selectedAssetIds.value] }, true)
+    mergeItems.value = (res?.items || []).map((it: any) => ({
+      asset_id: it.asset_id,
+      name: it.name,
+      action: it.action,
+      baseline_name: it.baseline_name || undefined,
+      checked: true,
+    }))
+    mergeModalVisible.value = true
+  } catch (e: any) {
+    message.error('获取合入清单失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    mergeSaving.value = false
+  }
+}
+
+async function handleMergeConfirm() {
+  const checkedIds = mergeItems.value.filter((it) => it.checked).map((it) => it.asset_id)
+  if (!checkedIds.length) { message.warning('请至少勾选一项'); return }
+  mergeSaving.value = true
+  try {
+    await apiAssetApi.mergeToBaseline({ asset_ids: checkedIds }, false)
+    message.success('合入基线成功')
+    mergeModalVisible.value = false
+    loadAssets()
+  } catch (e: any) {
+    message.error('合入失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    mergeSaving.value = false
+  }
+}
 
 // 真实bug复盘:之前 :pagination 直接传字面量对象 { pageSize: 10, ... },每次父组件
 // 重新渲染(比如勾选行选择)都会生成一个全新对象,把用户刚选好的"每页条数"冲掉，
@@ -464,8 +618,7 @@ const draggableAssetColumns = computed({
 
 const computedAssetColumns = computed(() => {
   const hasAction =
-    userStore.hasPermission('api:asset:edit') ||
-    userStore.hasPermission('api:asset:delete') ||
+    canEditSpace.value ||
     userStore.hasPermission('api:debug:view')
 
   const byKey = (k: string) => assetColumns.value.find(c => c.key === k)
@@ -503,6 +656,49 @@ const serviceModalVisible = ref(false)
 const isCreatingService = ref(true)
 const serviceForm = ref({ name: '', parent_id: null as string | null })
 const selectedService = ref<Service | null>(null)
+
+// === 文件夹维护弹窗 ===
+const folderModalVisible = ref(false)
+const isCreatingFolder = ref(true)
+const folderForm = ref({ name: '', parent_id: null as string | null })
+const selectedFolder = ref<PersonalFolder | null>(null)
+
+function handleCreateFolder() {
+  isCreatingFolder.value = true
+  selectedFolder.value = null
+  folderForm.value = { name: '', parent_id: null }
+  folderModalVisible.value = true
+}
+function handleEditFolder(f: PersonalFolder) {
+  isCreatingFolder.value = false
+  selectedFolder.value = f
+  folderForm.value = { name: f.name, parent_id: f.parent_id }
+  folderModalVisible.value = true
+}
+async function handleSaveFolder() {
+  if (!folderForm.value.name.trim()) return message.warning('请输入文件夹名称')
+  const payload: any = { name: folderForm.value.name.trim(), parent_id: folderForm.value.parent_id || null }
+  try {
+    if (isCreatingFolder.value) {
+      await apiAssetApi.createPersonalFolder(payload)
+      message.success('创建成功')
+    } else if (selectedFolder.value) {
+      await apiAssetApi.updatePersonalFolder(selectedFolder.value.id, payload)
+      message.success('保存成功')
+    }
+    folderModalVisible.value = false
+    loadMyFolders()
+  } catch (e: any) { message.error('保存失败: ' + (e.response?.data?.detail || e.message)) }
+}
+async function handleDeleteFolder(f: PersonalFolder) {
+  try {
+    await apiAssetApi.deletePersonalFolder(f.id)
+    message.success('删除成功')
+    if (selectedFolderKey.value === f.id) selectedFolderKey.value = 'folder-all'
+    loadMyFolders()
+    loadAssets()
+  } catch (e: any) { message.error('删除失败: ' + (e.response?.data?.detail || e.message)) }
+}
 
 // === 数据加载 ===
 async function loadProjects() {
@@ -659,6 +855,13 @@ async function loadAssets() {
   loadingAssets.value = true
   try {
     const params: any = { keyword: searchText.value || undefined }
+    params.space = space.value
+    if (sidebarMode.value === 'folder') {
+      // 我的文件夹:只显示我自己的 dev 资产,选中具体文件夹时按 folder_id 过滤
+      if (selectedFolderKey.value && selectedFolderKey.value !== 'folder-all') params.folder_id = selectedFolderKey.value
+    } else if (sidebarMode.value === 'other-folder') {
+      if (selectedOtherFolderKey.value && selectedOtherFolderKey.value !== 'other-all') params.folder_id = selectedOtherFolderKey.value
+    }
     if (urlSearchText.value) params.url_keyword = urlSearchText.value
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
     if (caseTypeFilter.value) params.case_type = caseTypeFilter.value
@@ -706,6 +909,11 @@ async function loadAssets() {
 
     const data: any = await apiAssetApi.listAssets(params)
     let filtered = data || []
+    if (space.value === 'dev') {
+      const me = userStore.userInfo?.id
+      if (sidebarMode.value === 'folder') filtered = filtered.filter((a: any) => a.owner_id === me)
+      else if (sidebarMode.value === 'other-folder') filtered = filtered.filter((a: any) => a.owner_id !== me)
+    }
     if (activeProtocol.value) filtered = filtered.filter((a: any) => a.protocol_type === activeProtocol.value)
     assets.value = filtered
     // 用后端落库的调试状态初始化「调试状态」列(刷新后仍能显示)
@@ -774,7 +982,22 @@ watch(sidebarMode, () => {
   selectedProjectId.value = 'all'
   if (sidebarMode.value === 'module') loadAllModules()
   else if (sidebarMode.value === 'service') loadAllServices()
+  else if (sidebarMode.value === 'folder') loadMyFolders()
+  else if (sidebarMode.value === 'other-folder') loadOtherFolders()
   else loadModulesForFilter()
+  loadAssets()
+})
+
+// 监听空间切换:记住选择并重新加载资产(分类树共享,无需重建侧栏)
+watch(space, () => {
+  localStorage.setItem(SPACE_CACHE_KEY, space.value)
+  if (space.value !== 'dev' && (sidebarMode.value === 'folder' || sidebarMode.value === 'other-folder')) {
+    sidebarMode.value = 'project'
+  }
+  if (space.value === 'dev') {
+    loadMyFolders()
+    loadOtherFolders()
+  }
   loadAssets()
 })
 
@@ -1047,7 +1270,11 @@ const headerTitle = () =>
     ? getProjectName(selectedProjectId.value)
     : sidebarMode.value === 'module'
       ? getSelectedModuleName()
-      : getSelectedServiceName()
+      : sidebarMode.value === 'service'
+        ? getSelectedServiceName()
+        : sidebarMode.value === 'folder'
+          ? '我的文件夹'
+          : '他人文件夹'
 
 function getModuleNameByAsset(asset: any): string {
   if (!asset.module_id) return '-'
@@ -1095,6 +1322,7 @@ const assetForm = ref({
   project_id: null as string | null,
   module_id: null as string | null,
   service_id: null as string | null,
+  folder_id: null as string | null,
   protocol_type: 'http',
   // HTTP fields
   method: 'GET',
@@ -1291,6 +1519,7 @@ function handleEditAsset(asset: any) {
     project_id: asset.project_id || null,
     module_id: asset.module_id || null,
     service_id: asset.service_id || null,
+    folder_id: asset.folder_id || null,
     protocol_type: asset.protocol_type || 'http',
     tags: Array.isArray(asset.tags) ? [...asset.tags] : [],
     method: 'GET', url: '', headers: [], params: [], body: '', body_type: 'none',
@@ -1319,7 +1548,7 @@ async function handleSaveAsset() {
   const f = assetForm.value
   const config = buildConfigFromForm(f)
 
-  const payload = {
+  const payload: any = {
     name: f.name.trim(),
     case_name: f.case_name.trim() || null,
     case_type: f.case_type || null,
@@ -1332,6 +1561,11 @@ async function handleSaveAsset() {
     protocol_type: f.protocol_type,
     config,
     tags: f.tags.map((t: string) => t.trim()).filter(Boolean),
+    folder_id: f.folder_id || null,
+  }
+  if (!editingAsset.value) {
+    // 新建时按当前空间落位(编辑时空间不可变,不传)
+    payload.space = space.value
   }
 
   try {
@@ -1372,6 +1606,7 @@ function handleCreateAsset() {
     project_id: defaultProjectId,
     module_id: null,
     service_id: null,
+    folder_id: null,
     protocol_type: 'http',
     method: 'GET',
     url: '',
@@ -2322,11 +2557,29 @@ async function handleConfirmBatchMaintain() {
           >
             <ClusterOutlined /> 按服务
           </div>
+          <div
+            v-if="space === 'dev'"
+            class="sider-tab"
+            :class="{ active: sidebarMode === 'folder' }"
+            @click="sidebarMode = 'folder'"
+          >
+            <FolderOpenOutlined /> 我的文件夹
+          </div>
+          <div
+            v-if="space === 'dev'"
+            class="sider-tab"
+            :class="{ active: sidebarMode === 'other-folder' }"
+            @click="sidebarMode = 'other-folder'"
+          >
+            <TeamOutlined /> 他人文件夹
+          </div>
         </div>
         <div class="sider-tabs-collapsed" v-else @click="collapsed = false">
           <ProjectOutlined v-if="sidebarMode === 'project'" />
           <ApartmentOutlined v-else-if="sidebarMode === 'module'" />
-          <ClusterOutlined v-else />
+          <ClusterOutlined v-else-if="sidebarMode === 'service'" />
+          <FolderOpenOutlined v-else-if="sidebarMode === 'folder'" />
+          <TeamOutlined v-else />
         </div>
 
         <!-- 按项目模式的列表 -->
@@ -2455,6 +2708,62 @@ async function handleConfirmBatchMaintain() {
           </a-menu>
         </template>
 
+        <!-- 我的文件夹(开发空间,仅本人可增删改) -->
+        <template v-else-if="sidebarMode === 'folder'">
+          <a-menu :selectedKeys="[selectedFolderKey]" mode="inline" class="project-menu" @click="onFolderMenuClick">
+            <a-menu-item key="folder-all">
+              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
+              <span class="module-item-content"><span>全部我的接口</span></span>
+            </a-menu-item>
+            <a-divider style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div class="menu-label menu-label--row">
+              <span>我的文件夹</span>
+              <a-button type="link" size="small" @click.stop="handleCreateFolder"><PlusOutlined /> 新建</a-button>
+            </div>
+            <a-menu-item v-for="f in visibleMyFolders" :key="f.id" class="module-menu-item">
+              <div class="module-item-content" :style="{ paddingLeft: (f.depth || 0) * 18 + 'px' }">
+                <span v-if="f.children && f.children.length" class="tree-caret" @click.stop="toggleFolderExpand(f.id)">
+                  <CaretDownOutlined v-if="isFolderExpanded(f.id)" />
+                  <CaretRightOutlined v-else />
+                </span>
+                <span v-else class="tree-caret-placeholder" />
+                <FolderOutlined style="color: #1890ff; margin-right: 8px; flex-shrink: 0" />
+                <span class="module-name">{{ f.name }}</span>
+                <a-button type="text" size="small" class="edit-icon" @click.stop="handleEditFolder(f)">
+                  <template #icon><span style="font-size: 12px">✎</span></template>
+                </a-button>
+                <a-popconfirm title="删除该文件夹?其下接口将变为未归类" @confirm="handleDeleteFolder(f)">
+                  <a-button type="text" size="small" danger class="delete-icon" @click.stop><DeleteOutlined /></a-button>
+                </a-popconfirm>
+              </div>
+            </a-menu-item>
+            <a-empty v-if="myFolderTree.length === 0" :image-size="40" description="暂无文件夹" style="margin: 16px 0" />
+          </a-menu>
+        </template>
+
+        <!-- 他人文件夹(开发空间,只读) -->
+        <template v-else-if="sidebarMode === 'other-folder'">
+          <a-menu :selectedKeys="[selectedOtherFolderKey]" mode="inline" class="project-menu" @click="onOtherFolderMenuClick">
+            <a-menu-item key="other-all">
+              <template #icon><AppstoreOutlined style="color: #1890ff" /></template>
+              <span class="module-item-content"><span>全部他人接口</span></span>
+            </a-menu-item>
+            <a-divider v-if="otherFolderTree.length > 0" style="margin: 8px 0; border-color: rgba(255,255,255,0.06)" />
+            <div v-if="otherFolderTree.length > 0" class="menu-label">他人文件夹(只读)</div>
+            <a-menu-item v-for="f in visibleOtherFolders" :key="f.id" class="module-menu-item">
+              <div class="module-item-content" :style="{ paddingLeft: (f.depth || 0) * 18 + 'px' }">
+                <span v-if="f.children && f.children.length" class="tree-caret" @click.stop="toggleFolderExpand(f.id)">
+                  <CaretDownOutlined v-if="isFolderExpanded(f.id)" />
+                  <CaretRightOutlined v-else />
+                </span>
+                <span v-else class="tree-caret-placeholder" />
+                <FolderOutlined style="color: #8c8c8c; margin-right: 8px; flex-shrink: 0" />
+                <span class="module-name">{{ f.name }}</span>
+              </div>
+            </a-menu-item>
+          </a-menu>
+        </template>
+
         <!-- 折叠按钮 -->
         <div class="sider-footer" @click="collapsed = !collapsed">
           <MenuUnfoldOutlined v-if="collapsed" />
@@ -2474,6 +2783,11 @@ async function handleConfirmBatchMaintain() {
             </div>
           </div>
           <div class="header-right" style="display: flex; align-items: center; gap: 12px">
+            <div style="display: flex; align-items: center; gap: 4px">
+              <a-button :type="space === 'baseline' ? 'primary' : 'default'" size="small" @click="space = 'baseline'">基线空间</a-button>
+              <a-button :type="space === 'dev' ? 'primary' : 'default'" size="small" @click="space = 'dev'">开发空间</a-button>
+              <a-button :type="space === 'test' ? 'primary' : 'default'" size="small" @click="space = 'test'">测试空间</a-button>
+            </div>
             <EnvironmentSelector
               v-model="selectedEnvId"
               size="middle"
@@ -2491,16 +2805,29 @@ async function handleConfirmBatchMaintain() {
             <a-button
               :disabled="selectedAssetIds.length === 0"
               @click="handleOpenBatchTag"
-              v-if="userStore.hasPermission('api:asset:edit')"
+              v-if="canEditSpace"
             >
               <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
             </a-button>
             <a-button
               :disabled="selectedAssetIds.length === 0"
               @click="handleOpenBatchMaintain"
-              v-if="userStore.hasPermission('api:asset:edit')"
+              v-if="canEditSpace"
             >
               <SettingOutlined /> 批量维护 ({{ selectedAssetIds.length }})
+            </a-button>
+            <a-button
+              :disabled="selectedAssetIds.length === 0"
+              @click="openCopySpaceMulti"
+            >
+              <SendOutlined /> 复制到 ({{ selectedAssetIds.length }})
+            </a-button>
+            <a-button
+              :disabled="selectedAssetIds.length === 0"
+              @click="openMergeToBaseline"
+              v-if="space === 'test' && canMergeToBaseline"
+            >
+              <SaveOutlined /> 合入基线 ({{ selectedAssetIds.length }})
             </a-button>
             <input
               ref="importFileInput"
@@ -2509,29 +2836,29 @@ async function handleConfirmBatchMaintain() {
               style="display: none"
               @change="onImportFileChange"
             />
-            <a-dropdown v-if="userStore.hasPermission('api:asset:edit') || userStore.hasPermission('api:asset:delete')" :trigger="['click']">
+            <a-dropdown v-if="canEditSpace" :trigger="['click']">
               <a-button>
                 <MoreOutlined /> 更多
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets" v-if="userStore.hasPermission('api:asset:edit')">
+                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets" v-if="canEditSpace">
                     <DownloadOutlined /> 导出 ({{ selectedAssetIds.length }})
                   </a-menu-item>
-                  <a-menu-item key="import" @click="handleImportAssets" v-if="userStore.hasPermission('api:asset:edit')">
+                  <a-menu-item key="import" @click="handleImportAssets" v-if="canEditSpace">
                     <UploadOutlined /> 导入
                   </a-menu-item>
-                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="userStore.hasPermission('api:asset:delete')">
+                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canEditSpace">
                     <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
                   </a-menu-item>
                 </a-menu>
               </template>
             </a-dropdown>
-            <a-button type="primary" @click="handleCreateAsset" v-if="userStore.hasPermission('api:asset:edit')">
+            <a-button type="primary" @click="handleCreateAsset" v-if="canEditSpace || space === 'dev'">
               <PlusOutlined /> 新建接口
             </a-button>
             <a-dropdown
-              v-if="userStore.hasPermission('api:asset:edit')"
+              v-if="canEditSpace"
               :trigger="['click']"
             >
               <a-button type="primary">
@@ -2539,10 +2866,10 @@ async function handleConfirmBatchMaintain() {
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item key="create-module" v-if="userStore.hasPermission('api:asset:edit')" @click="handleCreateModule">
+                  <a-menu-item key="create-module" v-if="canEditSpace" @click="handleCreateModule">
                     <FolderOutlined /> 新建模块
                   </a-menu-item>
-                  <a-menu-item key="create-service" v-if="userStore.hasPermission('api:asset:edit')" @click="handleCreateService">
+                  <a-menu-item key="create-service" v-if="canEditSpace" @click="handleCreateService">
                     <ClusterOutlined /> 新建服务
                   </a-menu-item>
                 </a-menu>
@@ -2634,7 +2961,7 @@ async function handleConfirmBatchMaintain() {
                       </div>
                       <div
                         class="column-item fixed-item"
-                        v-if="userStore.hasPermission('api:asset:edit') || userStore.hasPermission('api:asset:delete') || userStore.hasPermission('api:debug:view')"
+                        v-if="canEditSpace || userStore.hasPermission('api:debug:view')"
                       >
                         <LockOutlined class="fixed-handle" />
                         <a-checkbox :checked="true" disabled>操作 (固定最右)</a-checkbox>
@@ -2854,14 +3181,17 @@ async function handleConfirmBatchMaintain() {
               <template v-if="column.key === 'action'">
                 <a-space>
                   <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
-                  <a-tooltip title="复制">
+                  <a-tooltip title="复制" v-if="canEditRow(record)">
                     <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /></a-button>
+                  </a-tooltip>
+                  <a-tooltip title="复制到我的开发文件夹 / 测试空间">
+                    <a-button type="link" size="small" @click="openCopySpace(record)"><SendOutlined /> 复制到</a-button>
                   </a-tooltip>
                   <a-tooltip title="同步">
                     <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /></a-button>
                   </a-tooltip>
-                  <a-button type="link" size="small" danger @click="handleDeleteAsset(record)">删除</a-button>
-                  <a-dropdown :trigger="['click']">
+                  <a-button type="link" size="small" danger v-if="canEditRow(record)" @click="handleDeleteAsset(record)">删除</a-button>
+                  <a-dropdown :trigger="['click']" v-if="canEditRow(record)">
                     <a-button type="link" size="small"><MoreOutlined /> 更多</a-button>
                     <template #overlay>
                       <a-menu>
@@ -2909,6 +3239,90 @@ async function handleConfirmBatchMaintain() {
           </a-select>
         </a-form-item>
       </a-form>
+    </a-modal>
+
+    <!-- 文件夹维护弹窗 -->
+    <a-modal v-model:open="folderModalVisible" :title="isCreatingFolder ? '新建文件夹' : '编辑文件夹'" @ok="handleSaveFolder">
+      <a-form layout="vertical">
+        <a-form-item label="文件夹名称" required>
+          <a-input v-model:value="folderForm.name" placeholder="请输入文件夹名称" />
+        </a-form-item>
+        <a-form-item label="上级文件夹">
+          <a-tree-select
+            v-model:value="folderForm.parent_id"
+            :tree-data="myFolderTree"
+            :field-names="{ label: 'name', value: 'id', children: 'children' }"
+            placeholder="不选则为顶层文件夹"
+            allow-clear
+            tree-default-expand-all
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 跨空间复制(复制到我的开发文件夹 / 复制到测试空间) -->
+    <a-modal
+      v-model:open="copySpaceModalVisible"
+      title="复制到其他空间"
+      :confirm-loading="copySpaceSaving"
+      @ok="handleCopySpace"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="目标空间">
+          <a-radio-group v-model:value="copySpaceTarget" button-style="solid">
+            <a-radio-button value="dev">开发空间(我的文件夹)</a-radio-button>
+            <a-radio-button value="test" v-if="canCopyToTest">测试空间</a-radio-button>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item v-if="copySpaceTarget === 'dev'" label="目标文件夹(不选则为未归类)">
+          <a-tree-select
+            v-model:value="copySpaceFolderId"
+            :tree-data="myFolderTree"
+            :field-names="{ label: 'name', value: 'id', children: 'children' }"
+            placeholder="不选则复制到我的顶层"
+            allow-clear
+            show-search
+            tree-node-filter-prop="name"
+            tree-default-expand-all
+          />
+        </a-form-item>
+        <template v-else>
+          <a-form-item label="目标项目(不选则沿用源)">
+            <a-select v-model:value="copySpaceProjectId" placeholder="不选则沿用源项目" allow-clear>
+              <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="目标模块(不选则沿用源)">
+            <a-select v-model:value="copySpaceModuleId" placeholder="不选则沿用源模块" allow-clear>
+              <a-select-option v-for="m in allModules" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="目标服务(不选则沿用源)">
+            <a-select v-model:value="copySpaceServiceId" placeholder="不选则沿用源服务" allow-clear>
+              <a-select-option v-for="s in allServices" :key="s.id" :value="s.id">{{ s.name }}</a-select-option>
+            </a-select>
+          </a-form-item>
+        </template>
+      </a-form>
+    </a-modal>
+
+    <!-- 合入基线(测试空间 → 基线空间) -->
+    <a-modal
+      v-model:open="mergeModalVisible"
+      title="合入基线"
+      :confirm-loading="mergeSaving"
+      @ok="handleMergeConfirm"
+    >
+      <div style="margin-bottom: 8px; color: #8c8c8c; font-size: 12px">
+        勾选要合入基线的接口:新增项将在基线新建,改过项将覆盖对应基线资产。
+      </div>
+      <div v-for="it in mergeItems" :key="it.asset_id" style="padding: 6px 0; border-bottom: 1px solid #f0f0f0">
+        <a-checkbox v-model:checked="it.checked">
+          <span>{{ it.name }}</span>
+          <a-tag v-if="it.action === 'create'" color="green" style="margin-left: 8px">新增到基线</a-tag>
+          <a-tag v-else color="blue" style="margin-left: 8px">更新基线{{ it.baseline_name ? '·' + it.baseline_name : '' }}</a-tag>
+        </a-checkbox>
+      </div>
     </a-modal>
 
     <!-- 批量维护标签 -->
@@ -3105,6 +3519,20 @@ async function handleConfirmBatchMaintain() {
                 :tree-data="serviceTree"
                 :field-names="{ label: 'name', value: 'id', children: 'children' }"
                 placeholder="选择所属服务"
+                allow-clear
+                show-search
+                tree-node-filter-prop="name"
+                tree-default-expand-all
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :span="8" v-if="space === 'dev'">
+            <a-form-item label="所属文件夹">
+              <a-tree-select
+                v-model:value="assetForm.folder_id"
+                :tree-data="myFolderTree"
+                :field-names="{ label: 'name', value: 'id', children: 'children' }"
+                placeholder="不选则为未归类"
                 allow-clear
                 show-search
                 tree-node-filter-prop="name"
@@ -3617,7 +4045,7 @@ async function handleConfirmBatchMaintain() {
       <template #footer>
         <div style="text-align: right">
           <a-button style="margin-right: 8px" @click="editDrawerVisible = false">取消</a-button>
-          <a-button type="primary" :loading="editingSaving" @click="handleSaveAsset">保存</a-button>
+          <a-button type="primary" :loading="editingSaving" v-if="!editingAsset || canEditRow(editingAsset)" @click="handleSaveAsset">保存</a-button>
         </div>
       </template>
     </a-drawer>

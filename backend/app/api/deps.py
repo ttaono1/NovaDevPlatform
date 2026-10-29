@@ -230,6 +230,28 @@ def check_permission(required_permission: str):
     return permission_checker
 
 
+def get_user_role(user: User) -> str | None:
+    """计算用户在「接口测试空间」下的有效角色。
+
+    优先级:is_superuser -> 'admin';所属 Group.group_code 'DEV' -> 'dev';'QA' -> 'test';
+    user.role(自选兜底) -> dev/test;否则 None(前端提示首次进入自选)。
+    影子用户(widget-token)未预加载 groups,访问关系可能抛 MissingGreenlet,这里兜底跳过。
+    """
+    if user.is_superuser:
+        return "admin"
+    try:
+        for g in user.groups:
+            if g.group_code == "DEV":
+                return "dev"
+            if g.group_code == "QA":
+                return "test"
+    except Exception:
+        pass
+    if user.role in ("dev", "test"):
+        return user.role
+    return None
+
+
 # ============== CI/CD 触发接口专用鉴权 ==============
 #
 # 跟上面 JWT 会话鉴权是完全不同的信任级别：这是给 Jenkins/GitLab Runner 这类
