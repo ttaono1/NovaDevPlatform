@@ -916,15 +916,30 @@ async function loadProjects() {
     projects.value = res.items || res
     if (moduleTree.value?.length) {
       for (const g of moduleTree.value) {
-        if (g.isGroup && g.project_id) {
-          const p = projects.value.find(p => String(p.id) === String(g.project_id))
-          if (p?.name) g.name = p.name
+        if (g.isGroup) {
+          if (!g.project_id || g.project_id === '__global__') {
+            g.name = '全局公共模块'
+          } else {
+            const p = projects.value.find(p => String(p.id) === String(g.project_id))
+            if (p?.name) g.name = p.name
+          }
         }
       }
     }
   } catch { message.error('加载项目失败') }
   finally { loadingProjects.value = false }
 }
+
+watch(projects, (newProjects) => {
+  if (moduleTree.value?.length && newProjects?.length) {
+    for (const g of moduleTree.value) {
+      if (g.isGroup && g.project_id) {
+        const p = newProjects.find(p => String(p.id) === String(g.project_id))
+        if (p?.name) g.name = p.name
+      }
+    }
+  }
+}, { deep: true })
 
 function formatDate(date: string | null) {
   if (!date) return '-'
@@ -976,6 +991,9 @@ async function loadPresetTags() {
 /** 加载左侧模块列表（按模块模式用）*/
 async function loadAllModules() {
   try {
+    if (projects.value.length === 0) {
+      loadProjects()
+    }
     // 传入 'all' 返回所有模块（包含属于不同项目的）
     const data: any = await apiAssetApi.getModuleTree('all')
     // 模块按 project_id 分组：最上级挂所属项目，项目节点下再挂模块父子树（全局模块归「全局」）
@@ -989,9 +1007,11 @@ async function loadAllModules() {
 }
 
 function getProjectGroupName(m: any): string {
-  if (!m.project_id || m.project_id === '__global__') return '全局公共模块'
+  if (!m.project_id || m.project_id === '__global__') {
+    return m.name || '全局公共模块'
+  }
   const p = projects.value.find(p => String(p.id) === String(m.project_id))
-  return p?.name || (m.name && m.name !== '' ? m.name : '未命名项目')
+  return p?.name || m.name || '未命名项目'
 }
 
 function getProjectGroupAssetCount(group: any): number {
@@ -1020,9 +1040,10 @@ function groupModulesByProject(rawTree: Module[]): Module[] {
   }
   return order.map(pid => {
     const proj = pid === '__global__' ? null : projects.value.find(p => String(p.id) === pid)
+    const defaultName = pid === '__global__' ? '全局公共模块' : '未命名项目'
     return {
       id: `group:${pid}`,
-      name: proj?.name || (pid === '__global__' ? '全局公共模块' : ''),
+      name: proj?.name || defaultName,
       parent_id: null,
       project_id: pid === '__global__' ? null : pid,
       isGroup: true,
@@ -5610,6 +5631,68 @@ async function handleConfirmBatchMaintain() {
             font-size: 13px;
             color: rgba(255, 255, 255, 0.85);
           }
+
+          .node-tail {
+            margin-left: auto;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            position: relative;
+            min-width: 28px;
+            height: 24px;
+
+            .asset-count {
+              flex-shrink: 0;
+              font-size: 11px;
+              color: rgba(255, 255, 255, 0.4);
+              background: rgba(255, 255, 255, 0.06);
+              border-radius: 10px;
+              padding: 0 6px;
+              line-height: 16px;
+              min-width: 18px;
+              text-align: center;
+              transition: opacity 0.15s ease;
+            }
+
+            .node-actions {
+              position: absolute;
+              right: 0;
+              top: 50%;
+              transform: translateY(-50%);
+              display: flex;
+              align-items: center;
+              gap: 2px;
+              opacity: 0;
+              pointer-events: none;
+              transition: opacity 0.15s ease;
+              background: #1f1f1f;
+              padding-left: 4px;
+              border-radius: 4px;
+
+              .action-btn {
+                padding: 0;
+                height: 22px;
+                line-height: 22px;
+                width: 22px;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                color: rgba(255, 255, 255, 0.45);
+                border-radius: 4px;
+
+                &:hover {
+                  color: #38bdf8;
+                  background: rgba(255, 255, 255, 0.08);
+                }
+
+                &.delete:hover {
+                  color: #ff4d4f;
+                  background: rgba(255, 77, 79, 0.12);
+                }
+              }
+            }
+          }
         }
 
         &.folder-asset-menu-item {
@@ -5732,6 +5815,7 @@ async function handleConfirmBatchMaintain() {
       align-items: center;
       justify-content: space-between;
       height: 36px;
+      line-height: normal !important;
       margin: 8px 8px 3px 8px;
       padding: 0 8px;
       border-radius: 6px;
@@ -5754,6 +5838,7 @@ async function handleConfirmBatchMaintain() {
         align-items: center;
         min-width: 0;
         flex: 1;
+        line-height: normal !important;
 
         .tree-caret {
           width: 16px;
@@ -5779,9 +5864,13 @@ async function handleConfirmBatchMaintain() {
         }
 
         .project-name {
-          font-size: 12.5px;
+          flex: 1;
+          min-width: 0;
+          display: inline-block;
+          font-size: 13px;
+          line-height: 24px !important;
           font-weight: 600;
-          color: rgba(255, 255, 255, 0.9);
+          color: rgba(255, 255, 255, 0.92);
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
