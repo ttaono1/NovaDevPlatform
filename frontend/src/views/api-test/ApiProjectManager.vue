@@ -3129,6 +3129,11 @@ async function handleConfirmBatchTag() {
 // ============ 批量维护(版本/所属项目/所属服务/所属模块) ============
 const batchMaintainVisible = ref(false)
 const batchMaintainSaving = ref(false)
+const batchInjectScriptVisible = ref(false)
+const batchInjectScriptType = ref<'pre' | 'post'>('pre')
+const batchInjectScriptMode = ref<'overwrite' | 'append'>('overwrite')
+const batchInjectScriptDraft = ref('')
+const batchInjectScriptSaving = ref(false)
 const batchMaintainDraft = ref<{
   version: string
   project_id: string | undefined
@@ -3171,6 +3176,38 @@ async function handleConfirmBatchMaintain() {
   if (failed === 0) message.success(`批量维护成功 (${targets.length} 个接口)`)
   else message.warning(`批量维护完成,但有 ${failed} 个接口失败`)
   loadAssets()
+}
+
+function openBatchInjectScript() {
+  if (selectedAssetIds.value.length === 0) return
+  batchInjectScriptType.value = 'pre'
+  batchInjectScriptMode.value = 'overwrite'
+  batchInjectScriptDraft.value = ''
+  batchInjectScriptVisible.value = true
+}
+
+async function confirmBatchInjectScript() {
+  if (!batchInjectScriptDraft.value.trim()) {
+    message.warning('请输入要注入的脚本')
+    return
+  }
+  batchInjectScriptSaving.value = true
+  try {
+    const res: any = await apiAssetApi.batchInjectScript({
+      asset_ids: [...selectedAssetIds.value],
+      script_type: batchInjectScriptType.value,
+      script: batchInjectScriptDraft.value,
+      mode: batchInjectScriptMode.value,
+    })
+    message.success(`成功为 ${res?.updated_count ?? selectedAssetIds.value.length} 个接口注入脚本`)
+    batchInjectScriptVisible.value = false
+    selectedAssetIds.value = []
+    loadAssets()
+  } catch (err: any) {
+    message.error('批量注入失败: ' + (err?.response?.data?.detail || err?.message))
+  } finally {
+    batchInjectScriptSaving.value = false
+  }
 }
 </script>
 
@@ -3723,6 +3760,9 @@ async function handleConfirmBatchMaintain() {
                   <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canWriteSpace">
                     <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
                   </a-menu-item>
+                  <a-menu-item key="batch-inject-script" :disabled="selectedAssetIds.length === 0" @click="openBatchInjectScript" v-if="space !== 'baseline' && canWriteSpace">
+                    <EditOutlined /> 批量注入脚本 ({{ selectedAssetIds.length }})
+                  </a-menu-item>
                 </a-menu>
               </template>
             </a-dropdown>
@@ -4261,6 +4301,28 @@ async function handleConfirmBatchMaintain() {
         <div style="color: #8c8c8c; font-size: 12px">
           将对已勾选的 {{ selectedAssetIds.length }} 个接口生效。
         </div>
+      </a-form>
+    </a-modal>
+
+    <!-- 批量注入脚本 -->
+    <a-modal v-model:open="batchInjectScriptVisible" title="批量注入脚本" :confirm-loading="batchInjectScriptSaving" @ok="confirmBatchInjectScript">
+      <p style="color: #8c8c8c; font-size: 12px; margin-bottom: 8px">已选中 {{ selectedAssetIds.length }} 个接口,将写入其前置/后置脚本(Python)。</p>
+      <a-form layout="vertical">
+        <a-form-item label="脚本类型">
+          <a-radio-group v-model:value="batchInjectScriptType">
+            <a-radio value="pre">前置脚本</a-radio>
+            <a-radio value="post">后置脚本</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item label="注入方式">
+          <a-radio-group v-model:value="batchInjectScriptMode">
+            <a-radio value="overwrite">覆盖(替换原有脚本)</a-radio>
+            <a-radio value="append">追加(保留原脚本,末尾追加)</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item label="脚本内容">
+          <a-textarea v-model:value="batchInjectScriptDraft" :rows="10" placeholder="Python 脚本,例如生成时间戳/nonce/签名等动态请求头" style="font-family: monospace; font-size: 12px" />
+        </a-form-item>
       </a-form>
     </a-modal>
 

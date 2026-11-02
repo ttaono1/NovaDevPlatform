@@ -3,7 +3,7 @@ API资产及模块 Pydantic Schemas
 """
 
 import uuid
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -214,6 +214,13 @@ class ApiAssetSyncRequest(BaseModel):
 
 class ApiAssetBatchDeleteRequest(BaseModel):
     asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量删除的接口资产 ID 列表")
+
+
+class ApiAssetBatchInjectScriptRequest(BaseModel):
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量注入的接口资产 ID 列表")
+    script_type: Literal["pre", "post"] = Field(..., description="注入前置(pre)或后置(post)脚本")
+    script: str = Field(..., min_length=1, description="脚本内容(Python)")
+    mode: Literal["overwrite", "append"] = Field("overwrite", description="覆盖或追加,默认覆盖")
 
 
 class ApiAssetMoveRequest(BaseModel):

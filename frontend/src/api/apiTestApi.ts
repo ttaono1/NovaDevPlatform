@@ -203,6 +203,7 @@ export const apiAssetApi = {
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),
     batchDelete: (assetIds: string[]) => http.post('/api-assets/assets/batch-delete', { asset_ids: assetIds }),
+    batchInjectScript: (data: any) => http.post('/api-assets/assets/batch-inject-script', data),
     /** 导出勾选的接口资产为 JSON 文件(后端返回附件流 blob) */
     exportAssets: (assetIds: string[]) =>
         http.post('/api-assets/assets/export', { asset_ids: assetIds }, { responseType: 'blob' }),

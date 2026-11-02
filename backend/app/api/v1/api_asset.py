@@ -5,6 +5,7 @@ API 资产路由
 """
 
 import base64
+import copy
 import json
 import uuid
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPe
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
+    ApiAssetBatchInjectScriptRequest,
     ApiAssetBrief,
     ApiAssetCopySpaceRequest,
     ApiAssetCreate,
@@ -1785,6 +1787,32 @@ async def batch_delete_assets(
     result = await db.execute(delete(ApiAsset).where(ApiAsset.id.in_(ids)))
     await db.commit()
     return {"deleted_count": result.rowcount}
+
+
+@router.post("/assets/batch-inject-script")
+async def batch_inject_script(
+    request: ApiAssetBatchInjectScriptRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """批量给接口资产注入前置/后置脚本(Python),覆盖或追加。"""
+    ids = list(dict.fromkeys(request.asset_ids))
+    assets = (await db.execute(select(ApiAsset).where(ApiAsset.id.in_(ids)))).scalars().all()
+    for a in assets:
+        _require_space_write(user, a.space, a.owner_id)
+    key = "pre_script" if request.script_type == "pre" else "post_script"
+    for a in assets:
+        cfg = copy.deepcopy(a.config or {})
+        existing = (cfg.get(key) or "").rstrip()
+        if request.mode == "append" and existing:
+            cfg[key] = existing + "\n\n" + request.script
+        else:
+            cfg[key] = request.script
+        a.config = cfg
+        a.updated_by_id = user.id
+        db.add(a)
+    await db.commit()
+    return {"updated_count": len(assets)}
 
 
 async def _get_all_sub_module_ids(db: AsyncSession, root_module_id: uuid.UUID) -> list[uuid.UUID]:
