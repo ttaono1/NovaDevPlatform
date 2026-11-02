@@ -44,6 +44,7 @@ from app.schemas.api_asset import (
     ApiModuleTreeResponse,
     ApiModuleUpdate,
     ApiPersonalFolderCreate,
+    ApiPersonalFolderMoveRequest,
     ApiPersonalFolderResponse,
     ApiPersonalFolderTreeResponse,
     ApiPersonalFolderUpdate,
@@ -360,7 +361,7 @@ async def get_personal_folder_tree(
             ).where(
                 ApiAsset.space == "dev",
                 ApiAsset.folder_id.in_(folder_ids),
-            ).order_by(ApiAsset.name.asc())
+            ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.name.asc())
         )
         for row in assets_result.all():
             assets_by_folder.setdefault(row.folder_id, []).append(ApiAssetBrief(
@@ -369,8 +370,20 @@ async def get_personal_folder_tree(
                 folder_id=row.folder_id, owner_id=row.owner_id,
             ))
 
+    # scope=others 时补充 owner 用户名,前端按账号分组展示
+    owner_names: dict[uuid.UUID, str] = {}
+    if scope == "others" and folders:
+        owner_ids = {f.owner_id for f in folders}
+        owner_rows = (await db.execute(
+            select(User.id, User.username).where(User.id.in_(owner_ids))
+        )).all()
+        owner_names = {uid: uname for uid, uname in owner_rows}
+
     folder_dict = {
-        f.id: ApiPersonalFolderTreeResponse(**ApiPersonalFolderResponse.model_validate(f).model_dump())
+        f.id: ApiPersonalFolderTreeResponse(
+            **ApiPersonalFolderResponse.model_validate(f).model_dump(),
+            owner_name=owner_names.get(f.owner_id),
+        )
         for f in folders
     }
     tree: list[ApiPersonalFolderTreeResponse] = []
@@ -429,6 +442,67 @@ async def update_personal_folder(
     for field, value in update_data.items():
         setattr(folder, field, value)
     db.add(folder)
+    await db.commit()
+    await db.refresh(folder)
+    return folder
+
+
+@router.post("/personal-folders/{folder_id}/move", response_model=ApiPersonalFolderResponse)
+async def move_personal_folder(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    folder_id: uuid.UUID,
+    move_in: ApiPersonalFolderMoveRequest,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    文件夹拖动排序:把文件夹移动到同一父级下某锚点之前(before_id)或之后(after_id),重排 sort_order。
+
+    与 move_asset 一致采用「锚点 + 重排」:按当前同父级内的顺序取出 id 列表,把目标文件夹
+    抽出来插到锚点旁,再整体重写 sort_order=1..N。只重排目标文件夹所在父级,其他父级互不影响;
+    锚点也必须属于同一父级。
+    """
+    if (move_in.before_id is None) == (move_in.after_id is None):
+        raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
+    if move_in.before_id == folder_id or move_in.after_id == folder_id:
+        raise HTTPException(status_code=400, detail="不能以自身为排序锚点")
+
+    folder = await db.get(ApiPersonalFolder, folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    if folder.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="只能调整本人的文件夹排序")
+
+    rows = (await db.execute(
+        select(ApiPersonalFolder.id).where(
+            ApiPersonalFolder.owner_id == user.id,
+            ApiPersonalFolder.parent_id == folder.parent_id,
+        ).order_by(ApiPersonalFolder.sort_order.asc(), ApiPersonalFolder.created_at.asc())
+    )).scalars().all()
+    ids: list[uuid.UUID] = list(rows)
+
+    if folder_id not in ids:
+        raise HTTPException(status_code=404, detail="Folder not found in current parent")
+    ids.remove(folder_id)
+    if move_in.before_id is not None:
+        anchor = move_in.before_id
+        if anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor)
+    else:
+        anchor = move_in.after_id
+        if anchor is None or anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor) + 1
+    ids.insert(insert_at, folder_id)
+
+    positions = {fid: pos for pos, fid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiPersonalFolder)
+        .where(ApiPersonalFolder.id.in_(ids))
+        .values(sort_order=case(positions, value=ApiPersonalFolder.id, else_=ApiPersonalFolder.sort_order))
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
     await db.refresh(folder)
     return folder
@@ -743,6 +817,15 @@ async def update_asset(
         if not service:
             raise HTTPException(status_code=404, detail="Service not found")
 
+    if "folder_id" in update_data and update_data["folder_id"] is not None:
+        if asset.space != "dev":
+            raise HTTPException(status_code=400, detail="只有开发空间资产可归入个人文件夹")
+        folder = await db.get(ApiPersonalFolder, update_data["folder_id"])
+        if not folder:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        if folder.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能移动到本人的文件夹")
+
     for field, value in update_data.items():
         setattr(asset, field, value)
     asset.updated_by_id = user.id
@@ -1035,9 +1118,75 @@ async def move_asset(
         update(ApiAsset)
         .where(ApiAsset.id.in_(ids))
         .values(sort_key=case(positions, value=ApiAsset.id, else_=ApiAsset.sort_key))
+        .execution_options(synchronize_session=False)
     )
     await db.commit()
+    await db.refresh(asset)
+    return asset
+
+
+@router.post("/assets/{asset_id}/move-in-folder", response_model=ApiAssetResponse)
+async def move_asset_in_folder(
+    *,
+    db: AsyncSession = Depends(get_async_session),
+    asset_id: uuid.UUID,
+    move_in: ApiAssetMoveRequest,
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    文件夹内拖动排序:把开发空间资产移动到同一文件夹下某锚点之前(before_id)或之后(after_id),
+    重排 folder_sort_key。
+
+    与 move_asset 一致采用「锚点 + 重排」,但排序维度是同一 folder_id、字段是 folder_sort_key,
+    与跨空间的 sort_key 相互独立。只重排目标资产所在文件夹,其他文件夹互不影响;锚点也必须
+    属于同一文件夹。
+    """
+    if (move_in.before_id is None) == (move_in.after_id is None):
+        raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
+    if move_in.before_id == asset_id or move_in.after_id == asset_id:
+        raise HTTPException(status_code=400, detail="不能以自身为排序锚点")
+
     asset = await db.get(ApiAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    if asset.space != "dev":
+        raise HTTPException(status_code=400, detail="只有开发空间资产支持文件夹内排序")
+    if asset.folder_id is None:
+        raise HTTPException(status_code=400, detail="该资产未挂在文件夹下,不支持文件夹内排序")
+    _require_space_write(user, asset.space, asset.owner_id)
+
+    rows = (await db.execute(
+        select(ApiAsset.id).where(
+            ApiAsset.space == "dev",
+            ApiAsset.folder_id == asset.folder_id,
+        ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all()
+    ids: list[uuid.UUID] = list(rows)
+
+    if asset_id not in ids:
+        raise HTTPException(status_code=404, detail="Asset not found in current folder")
+    ids.remove(asset_id)
+    if move_in.before_id is not None:
+        anchor = move_in.before_id
+        if anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor)
+    else:
+        anchor = move_in.after_id
+        if anchor is None or anchor not in ids:
+            raise HTTPException(status_code=400, detail="排序锚点不存在")
+        insert_at = ids.index(anchor) + 1
+    ids.insert(insert_at, asset_id)
+
+    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .values(folder_sort_key=case(positions, value=ApiAsset.id, else_=ApiAsset.folder_sort_key))
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    await db.refresh(asset)
     return asset
 
 

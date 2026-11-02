@@ -207,7 +207,7 @@ watch(selectedEnvId, (val) => {
 interface Project { id: string; name: string; description?: string; webtmux_project_id?: string | null }
 interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number; isGroup?: boolean }
 interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
-interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; children?: PersonalFolder[]; depth?: number; assets?: any[]; is_default?: boolean }
+interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; owner_name?: string; children?: PersonalFolder[]; depth?: number; assets?: any[]; is_default?: boolean }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -288,11 +288,32 @@ const otherFolderTree = ref<PersonalFolder[]>([])    // 他人文件夹(树,只�
 const selectedFolderKey = ref<string>('folder-all')  // 我的文件夹模式下选中项
 const selectedOtherFolderKey = ref<string>('other-all') // 他人文件夹模式下选中项
 const expandedFolderKeys = ref<string[]>([])
+// 他人文件夹按 owner 分组的折叠状态:默认全部收缩;记录「展开」的组并持久化到 localStorage,刷新保持
+const OTHER_GROUPS_EXPANDED_KEY = 'apiTestOtherGroupsExpanded'
+function loadExpandedOtherGroups(): string[] {
+  try {
+    const raw = localStorage.getItem(OTHER_GROUPS_EXPANDED_KEY)
+    const arr = raw ? JSON.parse(raw) : []
+    return Array.isArray(arr) ? arr : []
+  } catch {
+    return []
+  }
+}
+const expandedOtherGroups = ref<string[]>(loadExpandedOtherGroups())
 const isFolderExpanded = (id: string) => expandedFolderKeys.value.includes(id)
 function toggleFolderExpand(id: string) {
   const i = expandedFolderKeys.value.indexOf(id)
   if (i >= 0) expandedFolderKeys.value.splice(i, 1)
   else expandedFolderKeys.value.push(id)
+}
+function toggleOtherGroup(ownerId: string) {
+  const i = expandedOtherGroups.value.indexOf(ownerId)
+  if (i >= 0) expandedOtherGroups.value.splice(i, 1)
+  else expandedOtherGroups.value.push(ownerId)
+  try { localStorage.setItem(OTHER_GROUPS_EXPANDED_KEY, JSON.stringify(expandedOtherGroups.value)) } catch {}
+}
+function isOtherGroupCollapsed(ownerId: string) {
+  return !expandedOtherGroups.value.includes(ownerId)
 }
 function onSelectAllMyFolders() {
   selectedFolderKey.value = 'folder-all'
@@ -434,6 +455,56 @@ const visibleOtherFolderItems = computed<FolderMenuItem[]>(() => {
   return items
 })
 
+// === 他人文件夹按账号(owner)分组 ===
+// 后端返回的 otherFolderTree 是"所有他人顶层文件夹"混在一起,不同 owner 各有一棵子树。
+// 这里按顶层节点的 owner_id 首次出现顺序分组(每组一棵树,子节点必然同 owner),
+// 组头展示 owner_name;没带名字时退回「未知用户」。
+interface OtherFolderGroup { ownerId: string; ownerName: string; folders: PersonalFolder[] }
+
+const otherFolderGroups = computed<OtherFolderGroup[]>(() => {
+  const groups: OtherFolderGroup[] = []
+  const index = new Map<string, OtherFolderGroup>()
+  for (const f of otherFolderTree.value) {
+    let group = index.get(f.owner_id)
+    if (!group) {
+      group = { ownerId: f.owner_id, ownerName: f.owner_name || '未知用户', folders: [] }
+      index.set(f.owner_id, group)
+      groups.push(group)
+    }
+    group.folders.push(f)
+  }
+  return groups.filter(g => countTreeAssets(g.folders) > 0)
+})
+
+// 每组下所有文件夹 id(含子孙),用来从已拍平的 visibleOtherFolderItems 里挑出属于该组的节点。
+// 不直接按每个节点的 owner_id 过滤,是因为子节点可能没带 owner_id,用"是否属于这棵树"更稳。
+function collectFolderIds(nodes: PersonalFolder[]): Set<string> {
+  const ids = new Set<string>()
+  const walk = (list: PersonalFolder[]) => {
+    for (const n of list) {
+      ids.add(n.id)
+      if (n.children && n.children.length) walk(n.children)
+    }
+  }
+  walk(nodes)
+  return ids
+}
+
+const otherGroupFolderIdsMap = computed(() => {
+  const map = new Map<string, Set<string>>()
+  for (const g of otherFolderGroups.value) {
+    map.set(g.ownerId, collectFolderIds(g.folders))
+  }
+  return map
+})
+
+// 取某账号分组下当前该渲染的可见节点(保持原有选中/展开逻辑不变,只是按组切分)
+function getOtherGroupItems(ownerId: string): FolderMenuItem[] {
+  const ids = otherGroupFolderIdsMap.value.get(ownerId)
+  if (!ids) return []
+  return visibleOtherFolderItems.value.filter(item => ids.has(item.folder.id))
+}
+
 async function loadMyFolders() {
   try {
     const list = ((await apiAssetApi.getPersonalFolderTree('my')) as any) || []
@@ -459,6 +530,155 @@ async function loadOtherFolders() {
     otherFolderTree.value = list
   } catch (e: any) {
     message.error('获取他人文件夹失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+// === 我的文件夹树拖拽移位(原生 HTML5 drag,风格对齐右侧表格的 onAssetDragStart) ===
+// 文件夹可拖进文件夹/顶层(folder-all),拖到文件夹节点上下 1/3 还可在同父级内排序;
+// 接口可拖进文件夹/顶层,拖到接口节点上下 1/2 可同文件夹内排序。他人文件夹保持只读、不参与。
+// asset 源多存一个 folderId,用于"落点就是当前所在文件夹"时直接忽略,避免无意义的接口调用。
+type FolderDragSource =
+  | { type: 'folder'; id: string; parentId: string | null }
+  | { type: 'asset'; id: string; folderId: string | null }
+
+const dragFolderSource = ref<FolderDragSource | null>(null)
+
+function onFolderNodeDragStart(e: DragEvent, type: 'folder' | 'asset', folder: PersonalFolder, asset?: any) {
+  if (type === 'folder') {
+    dragFolderSource.value = { type: 'folder', id: folder.id, parentId: folder.parent_id ?? null }
+  } else if (asset) {
+    dragFolderSource.value = { type: 'asset', id: asset.id, folderId: folder.id ?? null }
+  } else {
+    dragFolderSource.value = null
+  }
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', folder.id) // Firefox 需要 setData 才会启动拖拽
+  }
+}
+
+function onFolderNodeDragEnd() {
+  dragFolderSource.value = null
+}
+
+// 在我的文件夹树里按 id 找节点(拖拽防环时要拿 target 的 parent_id 往上回溯)
+function findFolderInTree(nodes: PersonalFolder[], id: string): PersonalFolder | null {
+  for (const n of nodes) {
+    if (n.id === id) return n
+    if (n.children && n.children.length) {
+      const found = findFolderInTree(n.children, id)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+// targetId 是否在 ancestorId 的子树里(含自身)——沿 parent_id 链向上找
+function isDescendantFolder(targetId: string, ancestorId: string): boolean {
+  let cur: string | null = targetId
+  while (cur) {
+    if (cur === ancestorId) return true
+    const node = findFolderInTree(myFolderTree.value, cur)
+    cur = node ? (node.parent_id ?? null) : null
+  }
+  return false
+}
+
+async function onFolderNodeDrop(e: DragEvent, targetFolderId: string | null) {
+  e.preventDefault()
+  // 鼠标在落点节点内的相对位置,必须在第一个 await 之前读(currentTarget 异步后会失效)
+  const el = e.currentTarget as HTMLElement | null
+  const rect = el ? el.getBoundingClientRect() : null
+  const ratio = rect && rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5
+  const source = dragFolderSource.value
+  dragFolderSource.value = null
+  if (!source) return
+
+  if (source.type === 'folder') {
+    if (targetFolderId === source.id) return
+    // 拖到根(folder-all)固定移出到顶层;拖到文件夹节点按上/中/下三段决定 before/into/after
+    const position: 'before' | 'into' | 'after' = !targetFolderId
+      ? 'into'
+      : ratio < 1 / 3
+        ? 'before'
+        : ratio > 2 / 3
+          ? 'after'
+          : 'into'
+
+    if (position === 'into') {
+      // 前端先挡一层环(拖进自己的子孙),后端也会兜底
+      if (targetFolderId && isDescendantFolder(targetFolderId, source.id)) {
+        message.warning('不能把文件夹移动到它自己的子文件夹下')
+        return
+      }
+      if ((source.parentId ?? null) === targetFolderId) return
+      try {
+        await apiAssetApi.updatePersonalFolder(source.id, { parent_id: targetFolderId })
+        await loadMyFolders()
+        await loadAssets()
+        message.success('文件夹已移动')
+      } catch (err: any) {
+        message.error('移动失败: ' + (err.response?.data?.detail || err.message))
+      }
+      return
+    }
+
+    // before / after:仅支持同一父级下排序,跨父级直接忽略(跨父级请用"移入")
+    if (!targetFolderId) return
+    const targetNode = findFolderInTree(myFolderTree.value, targetFolderId)
+    if (!targetNode) return
+    if ((targetNode.parent_id ?? null) !== (source.parentId ?? null)) return
+    try {
+      await apiAssetApi.movePersonalFolder(
+        source.id,
+        position === 'before' ? { before_id: targetFolderId } : { after_id: targetFolderId },
+      )
+      await loadMyFolders()
+      await loadAssets()
+      message.success('文件夹排序已更新')
+    } catch (err: any) {
+      message.error('排序失败: ' + (err.response?.data?.detail || err.message))
+    }
+    return
+  }
+
+  // source.type === 'asset':拖到文件夹/根只改归属,上下排序走 onAssetNodeDrop
+  if ((source.folderId ?? null) === targetFolderId) return
+  try {
+    await apiAssetApi.updateAsset(source.id, { folder_id: targetFolderId })
+    await loadMyFolders()
+    await loadAssets()
+    message.success('接口已移动')
+  } catch (err: any) {
+    message.error('移动失败: ' + (err.response?.data?.detail || err.message))
+  }
+}
+
+// 接口节点上的上下排序:上 1/2 排到该接口前,下 1/2 排到其后
+async function onAssetNodeDrop(e: DragEvent, targetAssetId: string, targetFolderId: string) {
+  e.preventDefault()
+  // 同样必须在第一个 await 之前读落点位置
+  const el = e.currentTarget as HTMLElement | null
+  const rect = el ? el.getBoundingClientRect() : null
+  const before = !!rect && rect.height > 0 && (e.clientY - rect.top) < rect.height / 2
+  const source = dragFolderSource.value
+  dragFolderSource.value = null
+  if (!source || source.type !== 'asset') return
+  if (source.id === targetAssetId) return
+  const crossFolder = (source.folderId ?? null) !== targetFolderId
+  try {
+    // 跨文件夹:先移入目标接口所在文件夹,再排序(否则 move-in-folder 会报"排序锚点不存在")
+    if (crossFolder) {
+      await apiAssetApi.updateAsset(source.id, { folder_id: targetFolderId })
+    }
+    await apiAssetApi.moveAssetInFolder(
+      source.id,
+      before ? { before_id: targetAssetId } : { after_id: targetAssetId },
+    )
+    await loadMyFolders()
+    message.success(crossFolder ? '接口已移动' : '接口排序已更新')
+  } catch (err: any) {
+    message.error('排序失败: ' + (err.response?.data?.detail || err.message))
   }
 }
 
@@ -3150,7 +3370,7 @@ async function handleConfirmBatchMaintain() {
           </div>
 
           <a-menu :selectedKeys="[selectedFolderKey]" mode="inline" class="project-menu folder-tree-menu" @click="onFolderMenuClick">
-            <a-menu-item key="folder-all" class="folder-all-item" @click.stop="onSelectAllMyFolders">
+            <a-menu-item key="folder-all" class="folder-all-item" @click.stop="onSelectAllMyFolders" @dragover.prevent.stop @drop.stop="onFolderNodeDrop($event, null)">
               <div class="folder-node-row">
                 <AppstoreOutlined class="node-icon" style="color: #38bdf8" />
                 <span class="node-title">全部我的接口</span>
@@ -3172,6 +3392,11 @@ async function handleConfirmBatchMaintain() {
                 v-if="item.type === 'folder'"
                 class="folder-node-row"
                 :style="{ paddingLeft: (item.folder.depth || 0) * 16 + 'px' }"
+                :draggable="!item.folder.is_default"
+                @dragstart.stop="onFolderNodeDragStart($event, 'folder', item.folder)"
+                @dragend.stop="onFolderNodeDragEnd"
+                @dragover.prevent.stop
+                @drop.stop="onFolderNodeDrop($event, item.folder.id)"
               >
                 <span
                   v-if="(item.folder.children && item.folder.children.length) || (item.folder.assets && item.folder.assets.length)"
@@ -3225,6 +3450,11 @@ async function handleConfirmBatchMaintain() {
                 v-else-if="item.asset"
                 class="folder-node-row folder-asset-row"
                 :style="{ paddingLeft: ((item.folder.depth || 0) + 1) * 16 + 'px' }"
+                draggable="true"
+                @dragstart.stop="onFolderNodeDragStart($event, 'asset', item.folder, item.asset)"
+                @dragend.stop="onFolderNodeDragEnd"
+                @dragover.prevent.stop
+                @drop.stop="onAssetNodeDrop($event, item.asset.id, item.folder.id)"
               >
                 <span class="tree-caret-placeholder" />
                 <ThunderboltOutlined class="node-icon asset-icon" style="color: #10b981" />
@@ -3261,62 +3491,74 @@ async function handleConfirmBatchMaintain() {
             </a-menu-item>
             <a-divider v-if="otherFolderTree.length > 0" style="margin: 6px 10px; min-width: auto; width: calc(100% - 20px); border-color: rgba(255,255,255,0.06)" />
 
-            <a-menu-item
-              v-for="item in visibleOtherFolderItems"
-              :key="item.key"
-              :class="item.type === 'folder' ? 'folder-tree-menu-item' : 'folder-asset-menu-item'"
-              @click.stop="item.type === 'folder' ? onOtherFolderItemClick(item.folder) : handleEditAsset(item.asset!)"
-            >
-              <!-- 文件夹节点 -->
-              <div
-                v-if="item.type === 'folder'"
-                class="folder-node-row"
-                :style="{ paddingLeft: (item.folder.depth || 0) * 16 + 'px' }"
-              >
-                <span
-                  v-if="(item.folder.children && item.folder.children.length) || (item.folder.assets && item.folder.assets.length)"
-                  class="tree-caret"
-                  @click.stop="toggleFolderExpand(item.folder.id)"
+            <template v-for="group in otherFolderGroups" :key="group.ownerId">
+              <!-- 账号分组头:普通 div,不参与菜单选中;点击折叠/展开该组 -->
+              <div class="owner-group-header" @click="toggleOtherGroup(group.ownerId)">
+                <CaretDownOutlined v-if="!isOtherGroupCollapsed(group.ownerId)" class="owner-group-caret" />
+                <CaretRightOutlined v-else class="owner-group-caret" />
+                <TeamOutlined class="owner-group-icon" />
+                <span class="owner-group-name" :title="group.ownerName">{{ group.ownerName }}</span>
+              </div>
+
+              <template v-if="!isOtherGroupCollapsed(group.ownerId)">
+                <a-menu-item
+                  v-for="item in getOtherGroupItems(group.ownerId)"
+                  :key="item.key"
+                  :class="item.type === 'folder' ? 'folder-tree-menu-item' : 'folder-asset-menu-item'"
+                  @click.stop="item.type === 'folder' ? onOtherFolderItemClick(item.folder) : handleEditAsset(item.asset!)"
                 >
-                  <CaretDownOutlined v-if="isFolderExpanded(item.folder.id)" />
-                  <CaretRightOutlined v-else />
-                </span>
-                <span v-else class="tree-caret-placeholder" />
+                  <!-- 文件夹节点 -->
+                  <div
+                    v-if="item.type === 'folder'"
+                    class="folder-node-row"
+                    :style="{ paddingLeft: (item.folder.depth || 0) * 16 + 'px' }"
+                  >
+                    <span
+                      v-if="(item.folder.children && item.folder.children.length) || (item.folder.assets && item.folder.assets.length)"
+                      class="tree-caret"
+                      @click.stop="toggleFolderExpand(item.folder.id)"
+                    >
+                      <CaretDownOutlined v-if="isFolderExpanded(item.folder.id)" />
+                      <CaretRightOutlined v-else />
+                    </span>
+                    <span v-else class="tree-caret-placeholder" />
 
-                <FolderOpenOutlined
-                  v-if="isFolderExpanded(item.folder.id)"
-                  class="node-icon folder-icon other-folder-icon"
-                />
-                <FolderOutlined
-                  v-else
-                  class="node-icon folder-icon other-folder-icon"
-                />
+                    <FolderOpenOutlined
+                      v-if="isFolderExpanded(item.folder.id)"
+                      class="node-icon folder-icon other-folder-icon"
+                    />
+                    <FolderOutlined
+                      v-else
+                      class="node-icon folder-icon other-folder-icon"
+                    />
 
-                <span class="node-title" :title="item.folder.name">{{ item.folder.name }}</span>
-                <span v-if="item.folder.is_default" class="default-folder-tag">默认</span>
+                    <span class="node-title" :title="item.folder.name">{{ item.folder.name }}</span>
+                    <span v-if="item.folder.is_default" class="default-folder-tag">默认</span>
 
-                <div class="node-tail">
-                  <span class="asset-count" :title="`${getFolderAssetCount(item.folder.id)} 个接口(含子目录)`">
-                    {{ getFolderAssetCount(item.folder.id) }}
-                  </span>
-                </div>
-              </div>
+                    <div class="node-tail">
+                      <span class="asset-count" :title="`${getFolderAssetCount(item.folder.id)} 个接口(含子目录)`">
+                        {{ getFolderAssetCount(item.folder.id) }}
+                      </span>
+                    </div>
+                  </div>
 
-              <!-- 接口节点 -->
-              <div
-                v-else-if="item.asset"
-                class="folder-node-row folder-asset-row"
-                :style="{ paddingLeft: ((item.folder.depth || 0) + 1) * 16 + 'px' }"
-              >
-                <span class="tree-caret-placeholder" />
-                <ThunderboltOutlined class="node-icon asset-icon" style="color: #a855f7" />
-                <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
-                <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
-                <div class="node-tail">
-                  <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
-                </div>
-              </div>
-            </a-menu-item>
+                  <!-- 接口节点 -->
+                  <div
+                    v-else-if="item.asset"
+                    class="folder-node-row folder-asset-row"
+                    :style="{ paddingLeft: ((item.folder.depth || 0) + 1) * 16 + 'px' }"
+                  >
+                    <span class="tree-caret-placeholder" />
+                    <ThunderboltOutlined class="node-icon asset-icon" style="color: #a855f7" />
+                    <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
+                    <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
+                    <div class="node-tail">
+                      <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
+                    </div>
+                  </div>
+                </a-menu-item>
+              </template>
+            </template>
             <a-empty v-if="otherFolderTree.length === 0" :image-size="40" description="暂无他人文件夹" style="margin: 20px 0" />
           </a-menu>
         </template>
@@ -5527,6 +5769,41 @@ async function handleConfirmBatchMaintain() {
           display: inline-flex;
           align-items: center;
         }
+      }
+    }
+
+    // 他人文件夹按账号分组的分组头(普通 div,不是菜单项,不参与选中)
+    .owner-group-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px 4px;
+      font-size: 12px;
+      line-height: normal !important;
+      color: rgba(255, 255, 255, 0.55);
+      cursor: pointer;
+      user-select: none;
+
+      .owner-group-caret {
+        flex-shrink: 0;
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.45);
+      }
+
+      .owner-group-icon {
+        flex-shrink: 0;
+        font-size: 12px;
+        color: #a855f7;
+      }
+
+      .owner-group-name {
+        flex: 1;
+        min-width: 0;
+        line-height: 20px !important;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 500;
       }
     }
 

@@ -115,6 +115,7 @@ class ApiAssetBrief(BaseModel):
 
 
 class ApiPersonalFolderTreeResponse(ApiPersonalFolderResponse):
+    owner_name: Optional[str] = None
     children: list["ApiPersonalFolderTreeResponse"] = []
     assets: list[ApiAssetBrief] = []
 
@@ -218,6 +219,11 @@ class ApiAssetBatchDeleteRequest(BaseModel):
 class ApiAssetMoveRequest(BaseModel):
     before_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之前(与 after_id 二选一)")
     after_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之后(与 before_id 二选一)")
+
+
+class ApiPersonalFolderMoveRequest(BaseModel):
+    before_id: Optional[uuid.UUID] = Field(None, description="移动到该文件夹之前(与 after_id 二选一)")
+    after_id: Optional[uuid.UUID] = Field(None, description="移动到该文件夹之后(与 before_id 二选一)")
 
 
 class ApiAssetExportRequest(BaseModel):

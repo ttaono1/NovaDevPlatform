@@ -201,6 +201,9 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     sort_key: Mapped[Optional[Decimal]] = mapped_column(
         Numeric(20, 10), nullable=True, comment="排序键(分数索引,空值排最后)"
     )
+    folder_sort_key: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(20, 10), nullable=True, comment="文件夹内排序键(仅开发空间,分数索引,空值排最后)"
+    )
     space: Mapped[str] = mapped_column(
         String(20), default="baseline", server_default="baseline",
         comment="空间: baseline/dev/test",
