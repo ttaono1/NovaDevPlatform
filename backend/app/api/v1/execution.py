@@ -340,6 +340,7 @@ async def list_executions(
         {
             "id": str(e.id),
             "plan_id": str(e.plan_id) if e.plan_id else None,
+            "space": e.space,
             "plan_name": e.plan.name if e.plan else None,
             "scenario_id": str(e.scenario_id) if e.scenario_id else None,
             "scenario_name": e.scenario.name if e.scenario else None,
@@ -1762,6 +1763,19 @@ async def determine_test_mode(
     return "normal"
 
 
+async def _resolve_execution_space(db: AsyncSession, scenario_id=None, plan_id=None) -> str:
+    """执行记录 space 快照:优先场景空间,其次计划空间,都无则 baseline。"""
+    if scenario_id:
+        scenario = await db.get(TestScenario, scenario_id)
+        if scenario:
+            return scenario.space
+    if plan_id:
+        plan = await db.get(TestPlan, plan_id)
+        if plan:
+            return plan.space
+    return "baseline"
+
+
 @router.post("/execute", response_model=ExecuteResponse)
 async def execute_scenario(
     request: ExecuteRequest,
@@ -1798,6 +1812,8 @@ async def execute_scenario(
         scenario_for_platform = await db.get(TestScenario, request.scenario_id)
         execution_platform = scenario_for_platform.platform if scenario_for_platform else None
 
+    execution_space = await _resolve_execution_space(db, request.scenario_id, request.plan_id)
+
     execution = TestExecution(
         id=exc_id,
         scenario_id=request.scenario_id,
@@ -1813,6 +1829,7 @@ async def execute_scenario(
         environment_snapshot=variables,
         environment_id=environment_id,
         platform=execution_platform,
+        space=execution_space,
     )
     
     db.add(execution)
@@ -2915,6 +2932,7 @@ async def revalidate_self_healing_patch(
         failed_steps=scenario_result.failed_steps,
         environment_snapshot=execution.environment_snapshot,
         environment_id=execution.environment_id,
+        space=scenario.space,
         report_data={
             "step_stats": ExecutionEngine.compute_step_stats([scenario_result]),
             "note": "局部重跑验证记录,只覆盖自愈补丁涉及的步骤,不是完整场景执行",
@@ -3124,6 +3142,7 @@ async def execute_plan(
         trigger_source="manual",
         environment_snapshot=variables,
         environment_id=environment_id,
+        space=await _resolve_execution_space(db, None, uuid.UUID(plan_id)),
     )
     db.add(execution)
     await db.commit()
@@ -3195,6 +3214,7 @@ async def cicd_execute_plan(
         trigger_source="ci",
         environment_snapshot=variables,
         environment_id=uuid.UUID(environment_id) if environment_id else None,
+        space=await _resolve_execution_space(db, None, uuid.UUID(plan_id)),
     )
     db.add(execution)
     await db.commit()

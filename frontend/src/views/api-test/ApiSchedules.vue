@@ -395,7 +395,10 @@ function handleDelete(task: ScheduleTask) {
           <a-select v-model:value="editForm.plan_id" placeholder="选择计划" show-search
             :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())">
             <a-select-option v-for="p in plans" :key="p.id" :value="p.id" :label="p.name">
-              {{ p.name }}
+              <div style="display:flex;justify-content:space-between;align-items:center;width:100%">
+                <span>{{ p.name }}</span>
+                <a-tag :color="p.space === 'test' ? 'green' : 'blue'" style="margin-left:8px">{{ p.space === 'test' ? '测试' : '基线' }}</a-tag>
+              </div>
             </a-select-option>
           </a-select>
         </a-form-item>

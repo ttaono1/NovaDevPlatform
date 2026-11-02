@@ -43,6 +43,7 @@ interface Execution {
   trigger_by?: string; trigger_source?: string;
   environment_name?: string | null; error_message?: string | null;
   scheduled_task_id?: string | null;
+  space?: string;
   // null=从没生成过 AI 审查报告；pending/generating/completed/failed 见
   // AiReport.status（后端 list_executions 现在批量带出来，不用逐条查）
   ai_report_status?: string | null;
@@ -483,6 +484,7 @@ const mainCols = ref([
   { title: '名称', key: 'name', width: 200 },
   { title: '类型', key: 'type', width: 80 },
   { title: '运行环境', key: 'environment', width: 120 },
+  { title: '空间', dataIndex: 'space', key: 'space', width: 90 },
   { title: '总状态', dataIndex: 'status', key: 'status', width: 100 },
   { title: '模式', key: 'test_mode', width: 90 },
   { title: '通过/失败', key: 'scenarios', width: 120 },
@@ -641,6 +643,9 @@ const getStepTypeInfo = (stepType?: string) => {
           <template v-if="column.key === 'environment'">
             <a-tag v-if="record.environment_name" color="cyan">{{ record.environment_name }}</a-tag>
             <span v-else>-</span>
+          </template>
+          <template v-if="column.key === 'space'">
+            <a-tag :color="record.space === 'test' ? 'green' : 'blue'">{{ record.space === 'test' ? '测试' : '基线' }}</a-tag>
           </template>
           <template v-if="column.key === 'status'"><a-tag :color="statusConfig[record.status]?.color">{{ statusConfig[record.status]?.text }}</a-tag></template>
           <template v-if="column.key === 'test_mode'">

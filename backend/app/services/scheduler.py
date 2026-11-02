@@ -128,7 +128,7 @@ class SchedulerService:
     async def _run_task_handler(self, task_id, plan_id, environment_id):
         """任务触发时的核心处理函数"""
         from datetime import datetime, timezone
-        from app.api.v1.execution import run_plan_async, determine_test_mode
+        from app.api.v1.execution import run_plan_async, determine_test_mode, _resolve_execution_space
         from app.models.test_execution import TestExecution, ExecutionStatus
         
         logger.info(f"⏰ Triggering scheduled task {task_id} (Plan: {plan_id})")
@@ -158,6 +158,7 @@ class SchedulerService:
                 test_mode=test_mode,
                 status=ExecutionStatus.PENDING,
                 started_at=datetime.now(timezone.utc),
+                space=await _resolve_execution_space(db, None, plan_id),
             )
             db.add(execution)
             

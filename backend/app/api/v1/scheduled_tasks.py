@@ -229,7 +229,7 @@ async def trigger_scheduled_task(
         raise HTTPException(status_code=404, detail="定时任务不存在")
 
     # 导入执行函数
-    from app.api.v1.execution import run_plan_async
+    from app.api.v1.execution import run_plan_async, _resolve_execution_space
     from app.models.test_execution import TestExecution, ExecutionStatus
     from datetime import datetime, timezone
 
@@ -245,6 +245,7 @@ async def trigger_scheduled_task(
         status=ExecutionStatus.PENDING,
         started_at=datetime.now(timezone.utc),
         environment_snapshot={},
+        space=await _resolve_execution_space(db, None, task.plan_id),
     )
     db.add(execution)
     

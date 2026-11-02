@@ -222,6 +222,17 @@ class TestExecution(BaseModel):
         comment="执行模式快照: normal/data_driven/perf_test",
     )
 
+    # ============== 空间快照 ==============
+    # 触发执行那一刻,从计划/场景冻结空间归属,后续计划或场景切换空间
+    # 也不影响历史执行记录的归属口径。
+    space: Mapped[str] = mapped_column(
+        String(20),
+        default="baseline",
+        server_default="baseline",
+        nullable=False,
+        comment="空间快照: baseline/test",
+    )
+
     avg_iteration_duration_ms: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
