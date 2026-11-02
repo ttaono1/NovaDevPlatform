@@ -218,6 +218,16 @@ export const apiAssetApi = {
             headers: { 'Content-Type': 'multipart/form-data' },
         })
     },
+    /** 导入 apifox 导出文件到开发空间我的文件夹(生成文件夹结构 + 接口数据) */
+    importApifox: (file: File, folderId?: string, baseUrl?: string) => {
+        const fd = new FormData()
+        fd.append('file', file)
+        if (folderId) fd.append('folder_id', folderId)
+        if (baseUrl) fd.append('base_url', baseUrl)
+        return http.post('/api-assets/assets/import-apifox', fd, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+        })
+    },
     /** 回写接口资产最近一次调试结果(debug_status / error + 完整结果快照 result),时间由后端填充 */
     saveDebugResult: (id: string, data: { status: string; error?: string | null; result?: Record<string, any> | null }) =>
         http.post(`/api-assets/assets/${id}/debug-result`, data),

@@ -4,6 +4,7 @@ API 资产路由
 提供接口资产(ApiAsset)及模块(ApiModule)的 CRUD 操作
 """
 
+import base64
 import json
 import uuid
 from datetime import datetime, timezone
@@ -21,7 +22,7 @@ from app.services.api_test.space import (
     require_space_write as _require_space_write,
 )
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService
+from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService, ProtocolType
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
@@ -323,7 +324,7 @@ async def create_personal_folder(
     )).scalar()
 
     folder = ApiPersonalFolder(
-        **folder_in.model_dump(),
+        **folder_in.model_dump(exclude={"sort_order"}),
         owner_id=user.id,
         sort_order=(max_order or 0) + 1,
     )
@@ -767,6 +768,374 @@ async def import_assets(
 
     await db.commit()
     return {"imported": imported, "skipped": len(errors), "errors": errors}
+
+
+def _merge_apifox_auth(parent_auth: dict | None, node_auth: dict | None) -> dict | None:
+    """按 Apifox 层级继承规则合并鉴权配置。"""
+    if not node_auth or not isinstance(node_auth, dict):
+        return parent_auth
+    atype = node_auth.get("type")
+    if atype == "noauth":
+        return None
+    if atype == "inherit" or not atype:
+        return parent_auth
+    if atype == "bearer":
+        token = (node_auth.get("bearer") or {}).get("token")
+        if token:
+            return node_auth
+        return parent_auth
+    if atype == "basic":
+        basic = node_auth.get("basic") or {}
+        if basic.get("username") or basic.get("password"):
+            return node_auth
+        return parent_auth
+    if atype == "apiKey":
+        key = (node_auth.get("apiKey") or {}).get("key")
+        if key:
+            return node_auth
+        return parent_auth
+    return node_auth
+
+
+def _format_script_comment(scripts: list, title: str) -> str:
+    """将 Apifox JS 脚本格式化为 Python 注释块,供开发在调试面板/用例编辑时直接对照改写。"""
+    if not scripts:
+        return ""
+    lines = [
+        "# ==============================================================================",
+        f"# [{title}]",
+        "# 原始 JavaScript 脚本已提取如下，请根据业务逻辑转写为 Python 代码:",
+        "# ------------------------------------------------------------------------------",
+    ]
+    for s in scripts:
+        code = s.get("data") or ""
+        for line in code.splitlines():
+            lines.append(f"# {line}")
+        lines.append("# ------------------------------------------------------------------------------")
+    lines.append("# ==============================================================================")
+    return "\n".join(lines)
+
+
+def _apifox_api_to_config(
+    api: dict,
+    base_url: str,
+    inherited_auth: dict | None = None,
+    inherited_scripts: list | None = None,
+) -> dict:
+    """把 apifox 导出的单个接口节点(apiCollection[].items[].api)转换成接口资产 config。
+
+    支持从父目录树继承鉴权配置与前置自定义脚本。前后置 JS 脚本存入保留字段 pre_script_js /
+    post_script_js,同时生成注释版的 pre_script / post_script 便于开发在调试面板直接对照改写。
+    """
+    method = (api.get("method") or "GET").upper()
+    path = api.get("path") or ""
+
+    parameters = api.get("parameters") or {}
+
+    # 路径参数替换:提取 parameters.path 中的示例值内联到 url 路径占位符
+    for p in parameters.get("path") or []:
+        if isinstance(p, dict) and p.get("name"):
+            pval = p.get("example") if p.get("example") is not None else p.get("value")
+            path = path.replace(f"{{{p['name']}}}", str(pval if pval is not None else ""))
+
+    # URL 处理:若前端传入 base_url 则拼接,未传则保持原有路径
+    url = (base_url.rstrip("/") + path) if base_url else path
+
+    # Query 参数 (过滤 enable=false 并确保值为合法字符串)
+    params: dict[str, Any] = {}
+    for item in parameters.get("query") or []:
+        if not isinstance(item, dict) or item.get("enable") is False:
+            continue
+        name = item.get("name")
+        if name:
+            val = item.get("example") if item.get("example") is not None else item.get("value")
+            if isinstance(val, list):
+                val = ",".join(str(x) for x in val)
+            elif val is not None:
+                val = str(val)
+            params[name] = val if val is not None else ""
+
+    # Header 参数 (过滤 enable=false 并统一转为字符串)
+    headers: dict[str, Any] = {}
+    for item in parameters.get("header") or []:
+        if not isinstance(item, dict) or item.get("enable") is False:
+            continue
+        name = item.get("name")
+        if name:
+            val = item.get("example") if item.get("example") is not None else item.get("value")
+            if isinstance(val, list):
+                val = ",".join(str(x) for x in val)
+            elif val is not None:
+                val = str(val)
+            headers[name] = val if val is not None else ""
+
+    # 公共请求头 (如 token) 合并进来,不覆盖接口自身已定义的同名头
+    common = api.get("commonParameters") or {}
+    for item in common.get("header") or []:
+        if not isinstance(item, dict) or item.get("enable") is False:
+            continue
+        name = item.get("name")
+        if name and name not in headers:
+            val = item.get("example") if item.get("example") is not None else item.get("value")
+            if isinstance(val, list):
+                val = ",".join(str(x) for x in val)
+            elif val is not None:
+                val = str(val)
+            headers[name] = val if val is not None else ""
+
+    # 鉴权解析:按 Apifox 规范合并祖先文件夹/项目设置与当前接口级鉴权
+    auth = _merge_apifox_auth(inherited_auth, api.get("auth"))
+    if auth:
+        auth_type = auth.get("type")
+        if auth_type == "bearer":
+            token = (auth.get("bearer") or {}).get("token") or ""
+            if token:
+                headers.setdefault("Authorization", f"Bearer {token}")
+        elif auth_type == "basic":
+            basic = auth.get("basic") or {}
+            username = basic.get("username") or ""
+            password = basic.get("password") or ""
+            if username or password:
+                encoded = base64.b64encode(f"{username}:{password}".encode()).decode()
+                headers.setdefault("Authorization", "Basic " + encoded)
+        elif auth_type == "apiKey":
+            api_key = auth.get("apiKey") or {}
+            key = api_key.get("key")
+            if key:
+                if api_key.get("in") == "header":
+                    headers.setdefault(key, api_key.get("value") or "")
+                elif api_key.get("in") == "query":
+                    params.setdefault(key, api_key.get("value") or "")
+
+    config: dict[str, Any] = {
+        "method": method,
+        "url": url,
+        "params": params,
+        "headers": headers,
+    }
+
+    # 请求体:映射 body_type 并提取示例数据
+    rb = api.get("requestBody") or {}
+    rt = rb.get("type") or "none"
+    if rt == "application/json":
+        config["body_type"] = "json"
+        examples = rb.get("examples") or []
+        config["body"] = (examples[0].get("value") or "") if examples and isinstance(examples[0], dict) else ""
+    elif rt in ("application/x-www-form-urlencoded", "multipart/form-data"):
+        config["body_type"] = "multipart" if rt == "multipart/form-data" else "form"
+        body: dict[str, Any] = {}
+        for item in rb.get("parameters") or []:
+            if not isinstance(item, dict) or item.get("enable") is False:
+                continue
+            name = item.get("name")
+            if name:
+                val = item.get("example") if item.get("example") is not None else item.get("value")
+                if isinstance(val, list):
+                    val = ",".join(str(x) for x in val)
+                elif val is not None:
+                    val = str(val)
+                body[name] = val or ""
+        config["body"] = body
+    else:
+        config["body_type"] = "none"
+
+    # 响应示例
+    responses = {r.get("id"): r for r in api.get("responses") or [] if isinstance(r, dict)}
+    response_examples: list[dict[str, Any]] = []
+    for ex in api.get("responseExamples") or []:
+        if not isinstance(ex, dict):
+            continue
+        response = responses.get(ex.get("responseId")) or {}
+        response_examples.append({
+            "name": ex.get("name"),
+            "code": response.get("code"),
+            "body": ex.get("data"),
+        })
+    if response_examples:
+        config["response_examples"] = response_examples
+
+    # 前置脚本解析 (合并祖先继承与接口自身,遵循 inheritPreProcessors 覆盖控制)
+    inherit_map = api.get("inheritPreProcessors") or {}
+    active_pre = []
+    for s in (inherited_scripts or []):
+        sid = s.get("id")
+        if inherit_map.get(sid, {}).get("enable") is False:
+            continue
+        active_pre.append(s)
+    for p in api.get("preProcessors") or []:
+        if isinstance(p, dict) and p.get("type") == "customScript" and p.get("data"):
+            active_pre.append(p)
+
+    if active_pre:
+        config["pre_script_js"] = "\n\n".join(s.get("data", "") for s in active_pre)
+        config["pre_script"] = _format_script_comment(active_pre, "Apifox 前置脚本待转换为 Python")
+
+    # 后置脚本解析
+    active_post = [
+        p for p in api.get("postProcessors") or []
+        if isinstance(p, dict) and p.get("type") == "customScript" and p.get("data")
+    ]
+    if active_post:
+        config["post_script_js"] = "\n\n".join(s.get("data", "") for s in active_post)
+        config["post_script"] = _format_script_comment(active_post, "Apifox 后置脚本待转换为 Python")
+
+    return config
+
+
+@router.post("/assets/import-apifox")
+async def import_apifox(
+    file: UploadFile = File(...),
+    folder_id: uuid.UUID | None = Form(None),
+    base_url: str = Form(""),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    导入 apifox 导出的 JSON 文件到开发空间「我的文件夹」。
+
+    按 apifox 的目录树(apiCollection[0].items)递归还原个人文件夹结构,叶子接口节点
+    (含 api 键)转成 HTTP 接口资产,落在对应新建文件夹里;不传 folder_id 则导入本人
+    默认文件夹。单条接口解析失败只记 errors 并继续,不中断整批。
+    """
+    try:
+        raw = json.loads(await file.read())
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"JSON 解析失败: {exc}") from exc
+
+    api_collection = raw.get("apiCollection") if isinstance(raw, dict) else None
+    if not isinstance(api_collection, list) or not api_collection:
+        raise HTTPException(status_code=400, detail="文件缺少非空的 apiCollection 列表")
+
+    root_node = api_collection[0] if isinstance(api_collection[0], dict) else {}
+    root_items = root_node.get("items") or []
+    if not isinstance(root_items, list):
+        raise HTTPException(status_code=400, detail="apiCollection[0].items 必须为列表")
+
+    # 根层鉴权与前置脚本提取 (祖先顶层)
+    root_auth = root_node.get("auth") or (raw.get("projectSetting") or {}).get("auth")
+    root_scripts = []
+    for p in root_node.get("preProcessors") or []:
+        if isinstance(p, dict) and p.get("type") == "customScript" and p.get("data"):
+            root_scripts.append(p)
+
+    _require_space_write(user, "dev", owner_id=user.id)
+
+    # 目标根文件夹:指定了 folder_id 就用它(必须是本人的),否则用默认文件夹
+    if folder_id:
+        root_folder = await db.get(ApiPersonalFolder, folder_id)
+        if not root_folder:
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+        if root_folder.owner_id != user.id:
+            raise HTTPException(status_code=403, detail="只能导入到本人的文件夹")
+        root_folder_id = root_folder.id
+    else:
+        default_folder = await get_or_create_default_folder(db, user.id)
+        root_folder_id = default_folder.id
+
+    base_url = (base_url or "").strip()
+
+    # 排序计数器:首次遇到某父级时查询现有 max 作基准,之后逐个 +1,排到末尾不乱序
+    folder_seq: dict[uuid.UUID, int] = {}
+    asset_seq: dict[uuid.UUID, Decimal] = {}
+
+    async def _next_folder_sort(parent_id: uuid.UUID) -> int:
+        """返回某父文件夹内下一个 sort_order(根层 parent_id 即根 folder_id)。"""
+        if parent_id not in folder_seq:
+            current = (await db.execute(
+                select(func.max(ApiPersonalFolder.sort_order)).where(
+                    ApiPersonalFolder.owner_id == user.id,
+                    ApiPersonalFolder.parent_id == parent_id,
+                )
+            )).scalar_one_or_none()
+            folder_seq[parent_id] = int(current) if current is not None else 0
+        folder_seq[parent_id] += 1
+        return folder_seq[parent_id]
+
+    async def _next_asset_sort(target_folder_id: uuid.UUID) -> Decimal:
+        """返回某文件夹内下一个 folder_sort_key。"""
+        if target_folder_id not in asset_seq:
+            current = (await db.execute(
+                select(func.max(ApiAsset.folder_sort_key)).where(
+                    ApiAsset.folder_id == target_folder_id,
+                )
+            )).scalar_one_or_none()
+            asset_seq[target_folder_id] = Decimal(current) if current is not None else Decimal(0)
+        asset_seq[target_folder_id] += Decimal(1)
+        return asset_seq[target_folder_id]
+
+    imported = 0
+    folders_created = 0
+    errors: list[str] = []
+
+    async def _walk(
+        nodes: list,
+        parent_folder_id: uuid.UUID,
+        current_auth: dict | None,
+        current_scripts: list,
+    ) -> None:
+        nonlocal imported, folders_created
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+
+            api = node.get("api")
+            if isinstance(api, dict):
+                # 接口节点:转成 HTTP 接口资产挂到当前文件夹
+                name = node.get("name") or api.get("name") or "未命名接口"
+                try:
+                    tags = api.get("tags")
+                    asset = ApiAsset(
+                        name=name,
+                        protocol_type=ProtocolType.HTTP,
+                        config=_apifox_api_to_config(api, base_url, current_auth, current_scripts),
+                        description=api.get("description") or None,
+                        tags=tags if isinstance(tags, list) else [],
+                        space="dev",
+                        folder_id=parent_folder_id,
+                        owner_id=user.id,
+                        created_by_id=user.id,
+                        folder_sort_key=await _next_asset_sort(parent_folder_id),
+                    )
+                    db.add(asset)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"接口「{name}」解析失败: {exc}")
+                    continue
+                imported += 1
+                continue
+
+            items = node.get("items")
+            if isinstance(items, list):
+                # 文件夹节点:先建文件夹拿到 id,再递归其子项
+                folder = ApiPersonalFolder(
+                    name=node.get("name") or "未命名文件夹",
+                    owner_id=user.id,
+                    parent_id=parent_folder_id,
+                    sort_order=await _next_folder_sort(parent_folder_id),
+                )
+                db.add(folder)
+                await db.flush()
+                folders_created += 1
+
+                f_auth = _merge_apifox_auth(current_auth, node.get("auth"))
+                f_scripts = list(current_scripts)
+                for p in node.get("preProcessors") or []:
+                    if isinstance(p, dict) and p.get("type") == "customScript" and p.get("data"):
+                        f_scripts.append(p)
+
+                await _walk(items, folder.id, f_auth, f_scripts)
+                continue
+
+            # 既无 api 也无 items 的节点(如说明性分组)直接跳过
+            continue
+
+    await _walk(root_items, root_folder_id, root_auth, root_scripts)
+    await db.commit()
+    return {
+        "imported": imported,
+        "folders": folders_created,
+        "skipped": len(errors),
+        "errors": errors,
+    }
 
 
 # ==============================================================================

@@ -2937,6 +2937,13 @@ const rowSelection = {
 // 导入接口资产用的隐藏文件选择框
 const importFileInput = ref<HTMLInputElement>()
 
+// ============ 导入 Apifox(开发空间我的文件夹) ============
+const apifoxImportVisible = ref(false)
+const apifoxFolderId = ref<string | undefined>(undefined)
+const apifoxBaseUrl = ref('')
+const apifoxFileInput = ref<HTMLInputElement>()
+const apifoxSaving = ref(false)
+
 // ============ 导出 / 导入接口资产 ============
 function computeImportTarget(): { project_id?: string; module_id?: string; service_id?: string } {
   if (sidebarMode.value === 'project') {
@@ -2986,6 +2993,42 @@ async function onImportFileChange(e: any) {
   } catch (err: any) {
     message.error('导入失败: ' + (err.response?.data?.detail || err.message))
   }
+}
+
+// 递归找默认文件夹(后端给「默认文件夹」打的 is_default 标记)
+function findDefaultFolderId(nodes: PersonalFolder[]): string | undefined {
+  for (const n of nodes) {
+    if (n.is_default) return n.id
+    if (n.children && n.children.length) {
+      const found = findDefaultFolderId(n.children)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
+function openApifoxImport() {
+  apifoxFolderId.value = findDefaultFolderId(myFolderTree.value)
+  apifoxBaseUrl.value = ''
+  apifoxImportVisible.value = true
+}
+
+function onApifoxFileChange(e: any) {
+  const file: File | undefined = e.target?.files?.[0]
+  if (e.target) e.target.value = ''
+  if (!file) return
+  // 选完即提交
+  apifoxSaving.value = true
+  apiAssetApi.importApifox(file, apifoxFolderId.value, apifoxBaseUrl.value.trim() || undefined)
+    .then((res: any) => {
+      message.success(`导入完成: 接口 ${res.imported} 个,文件夹 ${res.folders} 个` + (res.skipped ? `,跳过 ${res.skipped} 个` : ''))
+      apifoxImportVisible.value = false
+      // 刷新我的文件夹树 + 资产列表,让新导入的文件夹/接口立刻可见
+      loadMyFolders()
+      loadAssets()
+    })
+    .catch((err: any) => message.error('导入失败: ' + (err.response?.data?.detail || err.message)))
+    .finally(() => { apifoxSaving.value = false })
 }
 
 async function handleBatchDebug() {
@@ -3674,6 +3717,9 @@ async function handleConfirmBatchMaintain() {
                   <a-menu-item key="import" @click="handleImportAssets" v-if="canWriteSpace">
                     <UploadOutlined /> 导入
                   </a-menu-item>
+                  <a-menu-item key="import-apifox" @click="openApifoxImport" v-if="space === 'dev'">
+                    <UploadOutlined /> 导入 Apifox
+                  </a-menu-item>
                   <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canWriteSpace">
                     <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
                   </a-menu-item>
@@ -4134,6 +4180,37 @@ async function handleConfirmBatchMaintain() {
             </a-select>
           </a-form-item>
         </template>
+      </a-form>
+    </a-modal>
+
+    <!-- 导入 Apifox(开发空间我的文件夹) -->
+    <a-modal
+      v-model:open="apifoxImportVisible"
+      title="导入 Apifox"
+      :confirm-loading="apifoxSaving"
+      @ok="apifoxFileInput?.click()"
+      ok-text="选择文件并导入"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="目标文件夹">
+          <a-tree-select
+            v-model:value="apifoxFolderId"
+            :tree-data="myFolderTree"
+            :field-names="{ label: 'name', value: 'id', children: 'children' }"
+            placeholder="默认导入到默认文件夹"
+            show-search
+            tree-node-filter-prop="name"
+            tree-default-expand-all
+            allow-clear
+          />
+        </a-form-item>
+        <a-form-item label="基础域名(可选)">
+          <a-input v-model:value="apifoxBaseUrl" placeholder="例如 https://api.example.com,填了拼到接口路径前" />
+        </a-form-item>
+        <a-form-item label="Apifox 导出文件(.json)">
+          <input ref="apifoxFileInput" type="file" accept=".json,application/json" style="display: none" @change="onApifoxFileChange" />
+          <a-upload :show-upload-list="false" :before-upload="() => false" @click.prevent />
+        </a-form-item>
       </a-form>
     </a-modal>
 
