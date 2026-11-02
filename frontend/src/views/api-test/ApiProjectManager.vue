@@ -676,6 +676,7 @@ async function onAssetNodeDrop(e: DragEvent, targetAssetId: string, targetFolder
       before ? { before_id: targetAssetId } : { after_id: targetAssetId },
     )
     await loadMyFolders()
+    await loadAssets()
     message.success(crossFolder ? '接口已移动' : '接口排序已更新')
   } catch (err: any) {
     message.error('排序失败: ' + (err.response?.data?.detail || err.message))
@@ -1590,8 +1591,12 @@ async function handleDeleteAsset(asset: any) {
   Modal.confirm({
     title: '删除资产', content: `确定删除资产「${asset.name}」？`, okType: 'danger',
     async onOk() {
-      try { await apiAssetApi.deleteAsset(asset.id); message.success('删除成功'); loadAssets() }
-      catch { message.error('删除失败') }
+      try {
+        await apiAssetApi.deleteAsset(asset.id)
+        message.success('删除成功')
+        loadAssets()
+        if (space.value === 'dev') loadMyFolders()
+      } catch { message.error('删除失败') }
     },
   })
 }
@@ -1685,6 +1690,7 @@ function handleBatchDelete() {
         message.success(`已删除 ${selectedAssetIds.value.length} 个接口`)
         selectedAssetIds.value = []
         loadAssets()
+        if (space.value === 'dev') loadMyFolders()
       } catch (e: any) {
         message.error('批量删除失败: ' + (e.response?.data?.detail || e.message))
       }
