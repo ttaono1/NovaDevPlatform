@@ -881,22 +881,31 @@ async def copy_asset(
         new_asset.owner_id = None
         new_asset.folder_id = None
     new_asset.source_asset_id = None
-    # 副本排到源下面:sort_key 取"源"和"下一个"的中间值(分数索引,只写副本这一行,不动其它行)。
-    # 源本身没排过序(sort_key 为空,即新建/导入的资产)时,副本也保持空、排最后。
-    if asset.sort_key is None:
-        new_asset.sort_key = None
-    else:
-        nxt = (await db.execute(
-            select(ApiAsset.sort_key)
-            .where(ApiAsset.sort_key > asset.sort_key)
-            .order_by(ApiAsset.sort_key.asc())
-            .limit(1)
-        )).scalar_one_or_none()
-        if nxt is None:
-            new_asset.sort_key = asset.sort_key + Decimal("1")
-        else:
-            new_asset.sort_key = (asset.sort_key + nxt) / Decimal("2")
+    # 副本插到源下面:dev 空间挂文件夹的资产走文件夹内 folder_sort_key,其余(baseline/test)
+    # 走空间内全局 sort_key,与 list_assets / move 的排序维度一致。按当前维度取出同上下文
+    # 资产的有序 id 列表,把副本插到源后,再整体重排为 1..N——源排序键为 NULL(新建/导入
+    # 资产)时副本也能插源下面,而不是落到末尾。
+    is_folder_ctx = asset.space == "dev" and asset.folder_id is not None
+    sort_col = ApiAsset.folder_sort_key if is_folder_ctx else ApiAsset.sort_key
+
+    ctx_query = select(ApiAsset.id).where(ApiAsset.space == asset.space)
+    if is_folder_ctx:
+        ctx_query = ctx_query.where(ApiAsset.folder_id == asset.folder_id)
+    ids = list((await db.execute(
+        ctx_query.order_by(sort_col.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all())
+
     db.add(new_asset)
+    await db.flush()  # 先分配 new_asset.id,才能参与下面的排序键重排
+    ids.insert(ids.index(asset.id) + 1, new_asset.id)
+
+    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .values(**{sort_col.key: case(positions, value=ApiAsset.id, else_=sort_col)})
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
     await db.refresh(new_asset)
     return new_asset
@@ -913,7 +922,7 @@ async def copy_assets_across_space(
 
     只复制「定义」字段(name/case_name/case_type/version/protocol_type/config/description/
     remark/tags),写 source_asset_id 溯源;dev 空间落 owner_id=当前用户;目标维度(项目/模块/服务)
-    缺省沿用源,可传参覆盖;不复制调试瞬时状态,新资产 sort_key 为空(排最后)。
+    缺省沿用源,可传参覆盖;不复制调试瞬时状态;副本按源空间排序键的相对顺序落到目标空间末尾。
     """
     target_space = request.target_space
     if target_space not in ("baseline", "dev", "test"):
@@ -940,12 +949,27 @@ async def copy_assets_across_space(
     if request.service_id and not await db.get(ApiService, request.service_id):
         raise HTTPException(status_code=404, detail="Service not found")
 
-    new_assets: list[ApiAsset] = []
+    # 源资产:去重且按源空间排序键排(dev 挂文件夹用 folder_sort_key,其余用 sort_key;None 排最后),
+    # 保证副本在目标空间按源相对顺序落位,而不是全落末尾。
+    src_assets: list[ApiAsset] = []
     for asset_id in dict.fromkeys(request.asset_ids):  # 去重且保序
         src = await db.get(ApiAsset, asset_id)
         if not src:
             raise HTTPException(status_code=404, detail=f"Asset not found: {asset_id}")
+        src_assets.append(src)
 
+    def _src_key(a: ApiAsset):
+        k = a.folder_sort_key if (a.space == "dev" and a.folder_id is not None) else a.sort_key
+        return (k is None, k)
+
+    src_assets.sort(key=_src_key)
+
+    # 目标上下文排序维度:dev 挂文件夹走 folder_sort_key,基线/测试走空间内全局 sort_key
+    target_folder_ctx = target_space == "dev"
+    target_sort_col = ApiAsset.folder_sort_key if target_folder_ctx else ApiAsset.sort_key
+
+    new_assets: list[ApiAsset] = []
+    for src in src_assets:
         new_asset = ApiAsset(
             name=src.name,
             case_name=src.case_name,
@@ -967,6 +991,26 @@ async def copy_assets_across_space(
         )
         db.add(new_asset)
         new_assets.append(new_asset)
+
+    await db.flush()  # 先分配副本 id,才能参与排序键重排
+
+    # 目标上下文现有资产有序 id(与 list_assets 一致),把副本按源顺序追加到末尾后整体重排 1..N,
+    # 保证副本保持源相对顺序且排在目标末尾。
+    ctx_query = select(ApiAsset.id).where(ApiAsset.space == target_space)
+    if target_folder_ctx:
+        ctx_query = ctx_query.where(ApiAsset.folder_id == resolved_folder_id)
+    ids = list((await db.execute(
+        ctx_query.order_by(target_sort_col.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all())
+    ids.extend(a.id for a in new_assets)
+
+    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(ids))
+        .values(**{target_sort_col.key: case(positions, value=ApiAsset.id, else_=target_sort_col)})
+        .execution_options(synchronize_session=False)
+    )
 
     await db.commit()
     for a in new_assets:
@@ -1058,6 +1102,31 @@ async def merge_assets_to_baseline(
     await db.flush()  # 先分配新基线 id,再回写溯源
     for src, nb in new_baselines:
         src.source_asset_id = nb.id
+
+    # 排序合入(彻底同步):本次合入涉及的基线资产(新建 + 更新)按测试空间 sort_key 相对顺序
+    # 重排为基线末尾的连续块;基线其余资产保持原有相对顺序(1..K 重编号),合入块排其后。
+    merged_pairs: list[tuple[ApiAsset, ApiAsset]] = [
+        *new_baselines,  # (src, nb) 新建
+        *((src, target) for src, target in to_merge if target is not None),  # (src, target) 更新
+    ]
+    merged_pairs.sort(key=lambda p: (p[0].sort_key is None, p[0].sort_key))
+    merged_ids = [asset.id for _, asset in merged_pairs]
+
+    all_ids = list((await db.execute(
+        select(ApiAsset.id)
+        .where(ApiAsset.space == "baseline")
+        .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    )).scalars().all())
+    reordered = [aid for aid in all_ids if aid not in merged_ids]
+    reordered.extend(merged_ids)
+
+    positions = {aid: pos for pos, aid in enumerate(reordered, start=1)}
+    await db.execute(
+        update(ApiAsset)
+        .where(ApiAsset.id.in_(reordered))
+        .values(**{ApiAsset.sort_key.key: case(positions, value=ApiAsset.id, else_=ApiAsset.sort_key)})
+        .execution_options(synchronize_session=False)
+    )
 
     await db.commit()
     return ApiAssetMergeResponse(items=items, merged=len(to_merge))
@@ -1449,11 +1518,14 @@ async def list_assets(
     if version:
         query = query.where(ApiAsset.version.ilike(f"%{version}%"))
 
-    # 排序:sort_key(分数索引)优先、空值排最后,created_at 作次级稳定排序。
-    # sort_key 默认空(新建/导入的资产排最后,保持原来的"新资产在末尾"行为);
-    # 复制资产时给副本赋一个插在源后面的中间值(见 copy_asset)。
-    # created_at asc 继续作为 sort_key 相同(或都为空)时的稳定次序。
-    query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    # 排序:文件夹内视图(folder_id 过滤)按 folder_sort_key 排,其余按空间内全局 sort_key 排;
+    # 两套键空值均排最后,created_at 作次级稳定排序。folder_sort_key 由左侧树内拖动排序
+    # (move-in-folder)维护,sort_key 由全局拖动/置顶置底(move)维护;复制(copy_asset)也按
+    # 当前维度写对应键,保证左侧拖动与复制在右侧列表的排序一致。
+    if folder_id:
+        query = query.order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+    else:
+        query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
     
     result = await db.execute(query)
     assets = result.scalars().all()
