@@ -1427,21 +1427,42 @@ async def _get_all_sub_service_ids(db: AsyncSession, root_service_id: uuid.UUID)
     return service_ids
 
 
-async def _get_all_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUID) -> list[uuid.UUID]:
-    """获取指定个人文件夹及其所有下级子孙文件夹的 ID 列表"""
-    folder_ids = [root_folder_id]
-    current_parents = [root_folder_id]
+async def _get_ordered_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUID) -> list[uuid.UUID]:
+    """前序遍历指定文件夹子树(兄弟按 sort_order+created_at 排序),返回有序 folder id 列表。
 
+    用于「我的文件夹」父文件夹视图:各文件夹内的 folder_sort_key 彼此独立(各自从 1 起),
+    把多级文件夹的接口合并后直接按 folder_sort_key 排会交错;需先按文件夹树前序分组,
+    组内再按 folder_sort_key 排,才能实现「父接口在前、各子文件夹接口依次铺开」。
+    """
+    rows: list = []
+    current_parents = [root_folder_id]
     while current_parents:
-        stmt = select(ApiPersonalFolder.id).where(ApiPersonalFolder.parent_id.in_(current_parents))
+        stmt = select(
+            ApiPersonalFolder.id,
+            ApiPersonalFolder.parent_id,
+            ApiPersonalFolder.sort_order,
+            ApiPersonalFolder.created_at,
+        ).where(ApiPersonalFolder.parent_id.in_(current_parents))
         result = await db.execute(stmt)
-        children = result.scalars().all()
+        children = result.all()
         if not children:
             break
-        folder_ids.extend(children)
-        current_parents = children
+        rows.extend(children)
+        current_parents = [c.id for c in children]
 
-    return folder_ids
+    children_map: dict[uuid.UUID, list] = {}
+    for c in rows:
+        children_map.setdefault(c.parent_id, []).append(c)
+
+    ordered: list[uuid.UUID] = []
+
+    def visit(fid: uuid.UUID) -> None:
+        ordered.append(fid)
+        for c in sorted(children_map.get(fid, []), key=lambda x: (x.sort_order or 0, x.created_at)):
+            visit(c.id)
+
+    visit(root_folder_id)
+    return ordered
 
 
 @router.get("/assets", response_model=list[ApiAssetResponse])
@@ -1463,9 +1484,11 @@ async def list_assets(
     获取接口资产列表
     """
     query = select(ApiAsset).where(ApiAsset.space == space)
+    folder_rank: dict[uuid.UUID, int] = {}
     if folder_id:
-        all_folder_ids = await _get_all_sub_folder_ids(db, folder_id)
-        query = query.where(ApiAsset.folder_id.in_(all_folder_ids))
+        ordered_folder_ids = await _get_ordered_sub_folder_ids(db, folder_id)
+        folder_rank = {fid: rank for rank, fid in enumerate(ordered_folder_ids)}
+        query = query.where(ApiAsset.folder_id.in_(ordered_folder_ids))
     
     if project_id == "all" or project_id is None:
         # 不限制 project_id
@@ -1538,17 +1561,28 @@ async def list_assets(
     if version:
         query = query.where(ApiAsset.version.ilike(f"%{version}%"))
 
-    # 排序:文件夹内视图(folder_id 过滤)按 folder_sort_key 排,其余按空间内全局 sort_key 排;
-    # 两套键空值均排最后,created_at 作次级稳定排序。folder_sort_key 由左侧树内拖动排序
-    # (move-in-folder)维护,sort_key 由全局拖动/置顶置底(move)维护;复制(copy_asset)也按
-    # 当前维度写对应键,保证左侧拖动与复制在右侧列表的排序一致。
+    # 排序:文件夹视图(folder_id 过滤)与空间全局视图分开处理。
+    # - 文件夹视图含多级子文件夹:各文件夹 folder_sort_key 彼此独立(各自 1..N),直接跨文件夹
+    #   按 folder_sort_key 排会交错;先按「文件夹树前序」分组,组内再按 folder_sort_key 排,
+    #   实现父接口在前、各子文件夹接口依次铺开。
+    # - 其余视图按空间内全局 sort_key 排。两套键空值均排最后,created_at 作次级稳定排序。
     if folder_id:
-        query = query.order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+        query = query.order_by(ApiAsset.created_at.asc())
+        result = await db.execute(query)
+        assets = result.scalars().all()
+        assets = sorted(
+            assets,
+            key=lambda a: (
+                folder_rank.get(a.folder_id, len(folder_rank)),
+                a.folder_sort_key is None,
+                a.folder_sort_key if a.folder_sort_key is not None else 0,
+                a.created_at,
+            ),
+        )
     else:
         query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
-    
-    result = await db.execute(query)
-    assets = result.scalars().all()
+        result = await db.execute(query)
+        assets = result.scalars().all()
     return list(assets)
 
 
