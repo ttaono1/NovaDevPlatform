@@ -772,6 +772,17 @@ const canEditSpace = computed(() => {
   return false                                // dev 空间:后续阶段走 owner 归属
 })
 
+// 空间可写(导入/批量删除/批量标签等写操作按钮显隐;后端 _require_space_write 兜底)。
+// dev 空间仅「我的文件夹」视图可写(owner 过滤、勾选的都是本人资产);「他人文件夹」「按服务」
+// 视图混合了他人资产,按只读处理(仍可导出/复制到)。
+const canWriteSpace = computed(() => {
+  if (userStore.role === 'admin') return true
+  if (space.value === 'baseline') return false
+  if (space.value === 'test') return userStore.role === 'test'
+  if (space.value === 'dev') return sidebarMode.value === 'folder'
+  return false
+})
+
 // 当前用户 id(dev 空间按 owner 逐行判可编辑用)
 const currentUserId = computed(() => userStore.userInfo?.id)
 // dev 空间按 owner 逐行判可编辑(基线/测试仍走 canEditSpace 页面级权限点)
@@ -3616,7 +3627,7 @@ async function handleConfirmBatchMaintain() {
             <a-button
               :disabled="selectedAssetIds.length === 0"
               @click="handleOpenBatchTag"
-              v-if="canEditSpace"
+              v-if="canWriteSpace"
             >
               <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
             </a-button>
@@ -3630,6 +3641,7 @@ async function handleConfirmBatchMaintain() {
             <a-button
               :disabled="selectedAssetIds.length === 0"
               @click="openCopySpaceMulti"
+              v-if="space === 'baseline'"
             >
               <SendOutlined /> 复制到 ({{ selectedAssetIds.length }})
             </a-button>
@@ -3647,19 +3659,22 @@ async function handleConfirmBatchMaintain() {
               style="display: none"
               @change="onImportFileChange"
             />
-            <a-dropdown v-if="canEditSpace" :trigger="['click']">
+            <a-dropdown :trigger="['click']">
               <a-button>
                 <MoreOutlined /> 更多
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets" v-if="canEditSpace">
+                  <a-menu-item key="copy-space" :disabled="selectedAssetIds.length === 0" @click="openCopySpaceMulti" v-if="space !== 'baseline'">
+                    <SendOutlined /> 复制到 ({{ selectedAssetIds.length }})
+                  </a-menu-item>
+                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets">
                     <DownloadOutlined /> 导出 ({{ selectedAssetIds.length }})
                   </a-menu-item>
-                  <a-menu-item key="import" @click="handleImportAssets" v-if="canEditSpace">
+                  <a-menu-item key="import" @click="handleImportAssets" v-if="canWriteSpace">
                     <UploadOutlined /> 导入
                   </a-menu-item>
-                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canEditSpace">
+                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canWriteSpace">
                     <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
                   </a-menu-item>
                 </a-menu>
