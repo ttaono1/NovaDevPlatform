@@ -315,7 +315,18 @@ async def create_personal_folder(
         if parent.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能挂到本人的文件夹下")
 
-    folder = ApiPersonalFolder(**folder_in.model_dump(), owner_id=user.id)
+    max_order = (await db.execute(
+        select(func.max(ApiPersonalFolder.sort_order)).where(
+            ApiPersonalFolder.owner_id == user.id,
+            ApiPersonalFolder.parent_id == folder_in.parent_id,
+        )
+    )).scalar()
+
+    folder = ApiPersonalFolder(
+        **folder_in.model_dump(),
+        owner_id=user.id,
+        sort_order=(max_order or 0) + 1,
+    )
     db.add(folder)
     await db.commit()
     await db.refresh(folder)
@@ -336,7 +347,11 @@ async def get_personal_folder_tree(
     else:
         raise HTTPException(status_code=400, detail="scope 必须是 my 或 others")
 
-    query = query.order_by(ApiPersonalFolder.sort_order.asc(), ApiPersonalFolder.created_at.asc())
+    query = query.order_by(
+        ApiPersonalFolder.is_default.desc(),
+        ApiPersonalFolder.sort_order.asc(),
+        ApiPersonalFolder.created_at.asc(),
+    )
     result = await db.execute(query)
     folders = result.scalars().all()
 
@@ -473,28 +488,38 @@ async def move_personal_folder(
     if folder.owner_id != user.id:
         raise HTTPException(status_code=403, detail="只能调整本人的文件夹排序")
 
+    if folder.is_default:
+        raise HTTPException(status_code=400, detail="默认文件夹不可拖动排序")
+
     rows = (await db.execute(
-        select(ApiPersonalFolder.id).where(
+        select(ApiPersonalFolder.id, ApiPersonalFolder.is_default).where(
             ApiPersonalFolder.owner_id == user.id,
             ApiPersonalFolder.parent_id == folder.parent_id,
         ).order_by(ApiPersonalFolder.sort_order.asc(), ApiPersonalFolder.created_at.asc())
-    )).scalars().all()
-    ids: list[uuid.UUID] = list(rows)
+    )).all()
+    default_id = next((r.id for r in rows if r.is_default), None)
+    ids: list[uuid.UUID] = [r.id for r in rows if not r.is_default]
 
     if folder_id not in ids:
         raise HTTPException(status_code=404, detail="Folder not found in current parent")
     ids.remove(folder_id)
-    if move_in.before_id is not None:
+    if default_id is not None and (
+        move_in.before_id == default_id or move_in.after_id == default_id
+    ):
+        # 拖到默认文件夹上/下,等价于插到普通列表最前(默认文件夹恒最上)
+        ids.insert(0, folder_id)
+    elif move_in.before_id is not None:
         anchor = move_in.before_id
         if anchor not in ids:
             raise HTTPException(status_code=400, detail="排序锚点不存在")
         insert_at = ids.index(anchor)
+        ids.insert(insert_at, folder_id)
     else:
         anchor = move_in.after_id
         if anchor is None or anchor not in ids:
             raise HTTPException(status_code=400, detail="排序锚点不存在")
         insert_at = ids.index(anchor) + 1
-    ids.insert(insert_at, folder_id)
+        ids.insert(insert_at, folder_id)
 
     positions = {fid: pos for pos, fid in enumerate(ids, start=1)}
     await db.execute(
