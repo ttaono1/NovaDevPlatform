@@ -3009,7 +3009,7 @@ function findDefaultFolderId(nodes: PersonalFolder[]): string | undefined {
 
 function openApifoxImport() {
   apifoxFolderId.value = findDefaultFolderId(myFolderTree.value)
-  apifoxBaseUrl.value = ''
+  apifoxBaseUrl.value = '{{base_url}}'
   apifoxImportVisible.value = true
 }
 
