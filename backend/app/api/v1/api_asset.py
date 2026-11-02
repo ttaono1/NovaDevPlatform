@@ -361,7 +361,7 @@ async def get_personal_folder_tree(
             ).where(
                 ApiAsset.space == "dev",
                 ApiAsset.folder_id.in_(folder_ids),
-            ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.name.asc())
+            ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
         )
         for row in assets_result.all():
             assets_by_folder.setdefault(row.folder_id, []).append(ApiAssetBrief(
