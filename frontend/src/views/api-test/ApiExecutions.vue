@@ -190,8 +190,18 @@ const streamStatsColumns = [
   { title: 'Avg 接收总耗时(TTC)', dataIndex: 'avg_ttc_ms', key: 'avg_ttc_ms', width: 130 },
 ]
 
-const normalStepStats = computed(() => (reportData.value?.step_stats || []).filter((s: any) => !s.is_stream))
+const onlyFailed = ref(false)
+const stepStatsPageSize = ref(20)
+
+const normalStepStats = computed(() => {
+  const list = (reportData.value?.step_stats || []).filter((s: any) => !s.is_stream)
+  return onlyFailed.value ? list.filter((s: any) => (s.failed ?? 0) > 0) : list
+})
 const streamStepStats = computed(() => (reportData.value?.step_stats || []).filter((s: any) => s.is_stream))
+
+function handleStepStatsPageChange(pag: { current?: number; pageSize?: number }) {
+  if (pag.pageSize) stepStatsPageSize.value = pag.pageSize
+}
 
 const dataRowColumns = computed(() => {
   const rows = reportData.value?.data_rows || []
@@ -948,13 +958,17 @@ const getStepTypeInfo = (stepType?: string) => {
           <a-divider orientation="left" style="font-size: 13px">
             {{ reportData.test_mode === 'perf_test' ? '普通接口性能指标' : '接口执行明细' }}
           </a-divider>
+          <div style="display: flex; justify-content: flex-end; align-items: center; margin-bottom: 8px">
+            <a-checkbox v-model:checked="onlyFailed">只看失败</a-checkbox>
+          </div>
           <a-table
             :columns="reportData.test_mode === 'perf_test' ? stepStatsColumns : simpleStepStatsColumns"
             :data-source="normalStepStats"
             row-key="step_id"
             size="small"
             :scroll="{ x: 'max-content' }"
-            :pagination="{ pageSize: 20 }"
+            :pagination="{ pageSize: stepStatsPageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], showTotal: (t: number) => `共 ${t} 条` }"
+            @change="handleStepStatsPageChange"
           >
             <template #bodyCell="{ column, record }">
               <template v-if="column.key === 'failed'">
