@@ -830,6 +830,7 @@ async function handleCopySpace() {
     message.success('复制成功')
     copySpaceModalVisible.value = false
     loadAssets()
+    if (copySpaceTarget.value === 'dev') loadMyFolders()
   } catch (e: any) {
     message.error('复制失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -1600,6 +1601,7 @@ async function handleCopyAsset(asset: any) {
     await apiAssetApi.copy(asset.id)
     message.success('复制成功')
     loadAssets()
+    if (space.value === 'dev') loadMyFolders()
   } catch (e: any) {
     message.error('复制失败: ' + (e.response?.data?.detail || e.message))
   }
@@ -2149,6 +2151,7 @@ async function handleSaveAsset() {
     editDrawerVisible.value = false
     loadAssets()
     loadPresetTags()
+    if (space.value === 'dev') loadMyFolders()
 
     // 保存成功后，检查使用情况
     if (editingAsset.value) detectAssetUsage(editingAsset.value.id)

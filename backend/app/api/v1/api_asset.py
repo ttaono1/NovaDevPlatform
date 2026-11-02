@@ -881,31 +881,51 @@ async def copy_asset(
         new_asset.owner_id = None
         new_asset.folder_id = None
     new_asset.source_asset_id = None
-    # 副本插到源下面:dev 空间挂文件夹的资产走文件夹内 folder_sort_key,其余(baseline/test)
-    # 走空间内全局 sort_key,与 list_assets / move 的排序维度一致。按当前维度取出同上下文
-    # 资产的有序 id 列表,把副本插到源后,再整体重排为 1..N——源排序键为 NULL(新建/导入
-    # 资产)时副本也能插源下面,而不是落到末尾。
-    is_folder_ctx = asset.space == "dev" and asset.folder_id is not None
-    sort_col = ApiAsset.folder_sort_key if is_folder_ctx else ApiAsset.sort_key
-
-    ctx_query = select(ApiAsset.id).where(ApiAsset.space == asset.space)
-    if is_folder_ctx:
-        ctx_query = ctx_query.where(ApiAsset.folder_id == asset.folder_id)
-    ids = list((await db.execute(
-        ctx_query.order_by(sort_col.asc().nulls_last(), ApiAsset.created_at.asc())
-    )).scalars().all())
 
     db.add(new_asset)
     await db.flush()  # 先分配 new_asset.id,才能参与下面的排序键重排
-    ids.insert(ids.index(asset.id) + 1, new_asset.id)
 
-    positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
-    await db.execute(
-        update(ApiAsset)
-        .where(ApiAsset.id.in_(ids))
-        .values(**{sort_col.key: case(positions, value=ApiAsset.id, else_=sort_col)})
-        .execution_options(synchronize_session=False)
-    )
+    # 副本插到源下面。排序维度与 list_assets / move 保持一致:
+    #   - dev 空间:同时维护「文件夹内 folder_sort_key」(副本所在文件夹)与「该用户空间内全局
+    #     sort_key」(每个用户一套,「我的文件夹」根视图按此排),两个维度副本都插源下面。
+    #   - baseline/test:只维护空间内全局 sort_key。
+    # 源排序键为 NULL(新建/导入资产)时也能插源下面;源不在该上下文(如 admin 复制他人 dev
+    # 资产落自己默认文件夹)则副本追加到该上下文末尾。
+    async def _reorder(col, ctx_conditions, source_in_ctx: bool):
+        q = select(ApiAsset.id).where(ApiAsset.space == asset.space)
+        for cond in ctx_conditions:
+            q = q.where(cond)
+        ids = list((await db.execute(
+            q.order_by(col.asc().nulls_last(), ApiAsset.created_at.asc())
+        )).scalars().all())
+        if source_in_ctx and asset.id in ids:
+            ids.insert(ids.index(asset.id) + 1, new_asset.id)
+        else:
+            ids.append(new_asset.id)
+        positions = {aid: pos for pos, aid in enumerate(ids, start=1)}
+        await db.execute(
+            update(ApiAsset)
+            .where(ApiAsset.id.in_(ids))
+            .values(**{col.key: case(positions, value=ApiAsset.id, else_=col)})
+            .execution_options(synchronize_session=False)
+        )
+
+    if asset.space == "dev":
+        # 文件夹内排序:副本实际落在 new_asset.folder_id(源是本人文件夹则同源,否则默认文件夹)
+        await _reorder(
+            ApiAsset.folder_sort_key,
+            (ApiAsset.folder_id == new_asset.folder_id,),
+            source_in_ctx=(asset.folder_id == new_asset.folder_id),
+        )
+        # 空间内全局排序(每个用户一套):「我的文件夹」根视图按 sort_key 排
+        await _reorder(
+            ApiAsset.sort_key,
+            (ApiAsset.owner_id == user.id,),
+            source_in_ctx=(asset.owner_id == user.id),
+        )
+    else:
+        await _reorder(ApiAsset.sort_key, (), source_in_ctx=True)
+
     await db.commit()
     await db.refresh(new_asset)
     return new_asset
