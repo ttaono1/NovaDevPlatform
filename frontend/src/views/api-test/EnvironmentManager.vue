@@ -188,6 +188,23 @@ function removeVariable(index: number) {
   editVars.value.splice(index, 1)
 }
 
+// ===== 拖动排序:原生 HTML5 拖拽手柄列,拖完直接重排 editVars,保存时按数组顺序持久化 =====
+const varDragIndex = ref(-1)
+function onVarDragStart(index: number) {
+  varDragIndex.value = index
+}
+function onVarDrop(index: number) {
+  const from = varDragIndex.value
+  varDragIndex.value = -1
+  if (from < 0 || from === index) return
+  const arr = editVars.value
+  const [moved] = arr.splice(from, 1)
+  arr.splice(index, 0, moved)
+}
+function onVarDragEnd() {
+  varDragIndex.value = -1
+}
+
 const saving = ref(false)
 async function handleSave() {
   if (!selectedEnv.value) return
@@ -534,6 +551,20 @@ async function saveAuthConfig() {
           </template>
 
           <a-table :data-source="editVars" :pagination="false" :row-key="(_record: any, index: number) => index" size="small">
+            <a-table-column key="drag" width="36">
+              <template #default="{ index }">
+                <span
+                  class="drag-handle"
+                  draggable="true"
+                  style="cursor: move; color: #999; user-select: none"
+                  title="拖动排序"
+                  @dragstart="onVarDragStart(index)"
+                  @dragover.prevent
+                  @drop="onVarDrop(index)"
+                  @dragend="onVarDragEnd"
+                >☰</span>
+              </template>
+            </a-table-column>
             <a-table-column title="变量名" key="key">
               <template #default="{ record }">
                 <a-input v-model:value="record.key" size="small" placeholder="KEY" style="font-family: monospace" />
@@ -569,6 +600,7 @@ async function saveAuthConfig() {
             <h4>💡 使用说明</h4>
             <p>在接口 URL、Header、Body 中使用 <code>{<!-- -->{变量名}}</code> 引用变量。</p>
             <p>优先级: 步骤变量 &gt; 场景变量 &gt; 指定环境变量 &gt; 全局公共变量</p>
+            <p>拖动每行最左侧的 <code>☰</code> 手柄可调整变量顺序。</p>
           </div>
         </a-card>
 

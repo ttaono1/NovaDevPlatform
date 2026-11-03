@@ -102,12 +102,13 @@ async def create_environment(
     
     # 3. 添加变量
     if data.variables:
-        for v in data.variables:
+        for idx, v in enumerate(data.variables):
             var = EnvironmentVariable(
                 environment_id=env.id,
                 key=v.key,
                 value=v.value,
-                description=v.description
+                description=v.description,
+                sort_order=idx
             )
             db.add(var)
 
@@ -156,13 +157,14 @@ async def update_environment(
     if data.variables is not None:
         # 删除旧变量
         await db.execute(delete(EnvironmentVariable).where(EnvironmentVariable.environment_id == env.id))
-        # 添加新变量
-        for v in data.variables:
+        # 添加新变量（sort_order 按前端数组下标写入，保证顺序稳定）
+        for idx, v in enumerate(data.variables):
             var = EnvironmentVariable(
                 environment_id=env.id,
                 key=v.key,
                 value=v.value,
-                description=v.description
+                description=v.description,
+                sort_order=idx
             )
             db.add(var)
 

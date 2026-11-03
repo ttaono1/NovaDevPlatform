@@ -5,7 +5,7 @@
 import uuid
 from typing import TYPE_CHECKING, List
 
-from sqlalchemy import ForeignKey, String, Text, Boolean, UniqueConstraint
+from sqlalchemy import ForeignKey, String, Text, Boolean, Integer, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -43,7 +43,8 @@ class Environment(BaseModel, SoftDeleteMixin):
         "EnvironmentVariable",
         back_populates="environment",
         cascade="all, delete-orphan",
-        lazy="selectin"
+        lazy="selectin",
+        order_by="EnvironmentVariable.sort_order"
     )
     certificates: Mapped[List["EnvironmentCertificate"]] = relationship(
         "EnvironmentCertificate",
@@ -74,6 +75,7 @@ class EnvironmentVariable(BaseModel):
     key: Mapped[str] = mapped_column(String(255), nullable=False, index=True, comment="变量键")
     value: Mapped[str] = mapped_column(Text, nullable=False, comment="变量值")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="变量描述")
+    sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="变量在环境内的展示顺序(0 起,按前端列表下标,空值排最后)")
 
     # 关联关系
     environment: Mapped["Environment"] = relationship("Environment", back_populates="variables")
