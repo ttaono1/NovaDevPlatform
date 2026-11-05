@@ -612,7 +612,25 @@ async def get_asset_counts(
         .where(ApiAsset.space == space)
         .group_by(ApiAsset.service_id)
     )).all()
-    by_service = {(str(sid) if sid else "none"): c for sid, c in service_rows}
+    direct_by_service = {(str(sid) if sid else "none"): c for sid, c in service_rows}
+
+    # 服务是多级(parent_id 自引用),侧边栏「按服务」要展示「本服务 + 全部子服务」的累计接口数,
+    # 否则最上层父服务只算到直接挂在它名下的资产,漏掉子服务的接口数量。
+    all_services = (await db.execute(
+        select(ApiService.id, ApiService.parent_id)
+    )).all()
+    children_of = {}
+    for sid, pid in all_services:
+        children_of.setdefault(pid, []).append(sid)
+
+    def _agg(sid):
+        total = direct_by_service.get(str(sid), 0)
+        for child in children_of.get(sid, []):
+            total += _agg(child)
+        return total
+
+    by_service = {str(sid): _agg(sid) for sid, _pid in all_services}
+    by_service["none"] = direct_by_service.get("none", 0)
 
     return {"total": total, "by_project": by_project, "by_module": by_module, "by_service": by_service}
 
