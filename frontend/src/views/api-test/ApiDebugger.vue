@@ -29,10 +29,12 @@ import {
 import { debugApi, apiAssetApi, scenarioApi, stepApi, environmentApi, testFileApi } from '@/api/apiTestApi'
 import { projectApi } from '@/api'
 import { useProjectStore } from '@/stores/project'
+import { useUserStore } from '@/stores/user'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 
 const projectStore = useProjectStore()
+const userStore = useUserStore()
 
 // 断言执行结果里的 operator 是后端存的原始值(eq/ne/...),只读展示时映射成中文,
 // 避免用户在调试结果面板里看到 "ne" 这种看不懂的英文缩写
@@ -402,7 +404,32 @@ const saveForm = ref({
   project_id: undefined as string | undefined,
   module_id: undefined as string | undefined,
   service_id: undefined as string | undefined,
+  space: 'dev' as 'baseline' | 'dev' | 'test',
+  folder_id: undefined as string | undefined,
 })
+const saveFolders = ref<any[]>([])
+
+const saveSpaceOptions = computed(() => {
+  const role = userStore.role
+  const opts: { value: string; label: string }[] = [
+    { value: 'dev', label: '开发空间' },
+  ]
+  if (role === 'test' || role === 'admin') opts.push({ value: 'test', label: '测试空间' })
+  if (role === 'admin') opts.push({ value: 'baseline', label: '基线空间' })
+  return opts
+})
+
+function findDefaultFolder(tree: any[]): any | undefined {
+  for (const n of tree || []) {
+    if (n.is_default) return n
+    if (n.children && n.children.length) {
+      const found = findDefaultFolder(n.children)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
 const saveProjects = ref<any[]>([])
 const saveModules = ref<any[]>([])
 const saveServices = ref<any[]>([])
@@ -413,6 +440,8 @@ async function handleOpenSaveDialog() {
   saveForm.value.module_id = undefined
   saveForm.value.service_id = undefined
   saveForm.value.name = ''
+  saveForm.value.space = 'dev'
+  saveForm.value.folder_id = undefined
   try {
     const res: any = await projectApi.list({ page: 1, size: 100 })
     saveProjects.value = res.items || res
@@ -421,6 +450,9 @@ async function handleOpenSaveDialog() {
     // 服务树是全局的，不随项目切换刷新
     const sRes: any = await apiAssetApi.getServiceTree()
     saveServices.value = sRes || []
+    const fRes: any = await apiAssetApi.getPersonalFolderTree('my')
+    saveFolders.value = fRes || []
+    saveForm.value.folder_id = findDefaultFolder(saveFolders.value)?.id
   } catch (error) {
     console.error(error)
   }
@@ -441,6 +473,10 @@ async function handleSaveAsset() {
     message.warning('请输入资产名称')
     return
   }
+  if (saveForm.value.space === 'dev' && !saveForm.value.folder_id) {
+    message.warning('请选择个人文件夹')
+    return
+  }
 
   const payload: any = {
     name: saveForm.value.name,
@@ -448,6 +484,8 @@ async function handleSaveAsset() {
     project_id: saveForm.value.project_id,
     module_id: saveForm.value.module_id,
     service_id: saveForm.value.service_id,
+    space: saveForm.value.space,
+    ...(saveForm.value.space === 'dev' ? { folder_id: saveForm.value.folder_id } : {}),
     config: {}
   }
 
@@ -2109,6 +2147,20 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
       <a-form layout="vertical">
         <a-form-item label="资产名称" required>
           <a-input v-model:value="saveForm.name" placeholder="例如：获取用户信息" />
+        </a-form-item>
+        <a-form-item label="保存到空间" required>
+          <a-select v-model:value="saveForm.space">
+            <a-select-option v-for="opt in saveSpaceOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item v-if="saveForm.space === 'dev'" label="个人文件夹" required>
+          <a-tree-select
+            v-model:value="saveForm.folder_id"
+            :tree-data="saveFolders"
+            :field-names="{ label: 'name', value: 'id', children: 'children' }"
+            placeholder="请选择文件夹"
+            tree-default-expand-all
+          />
         </a-form-item>
         <a-form-item label="归属项目 (选填)">
           <a-select 
