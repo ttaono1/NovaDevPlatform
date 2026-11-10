@@ -328,12 +328,19 @@ onMounted(fetchData)
 <style scoped>
 .user-list {
   padding: 0;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 .header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 24px;
+  padding-bottom: 24px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #1f1f1f;
 }
 .header h2 {
   margin: 0;

@@ -39,7 +39,7 @@ async def list_users(
         select(UserModel).options(
             selectinload(UserModel.groups).selectinload(GroupModel.permissions),
             selectinload(UserModel.direct_permissions)
-        )
+        ).order_by(UserModel.username.asc())
     )
     return result.scalars().all()
 
