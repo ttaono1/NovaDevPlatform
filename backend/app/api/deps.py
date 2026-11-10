@@ -173,9 +173,16 @@ async def get_current_user(
             from app.services.webtmux_client import WebtmuxUserInfo
             from app.services.webtmux_sync import upsert_shadow_user
 
+            # Go 侧 interface_test_proxy 把 UTF-8 中文名按原始字节写进 header；HTTP header
+            # 按规范是 Latin-1，uvicorn 也按 Latin-1 解码成乱码。这里 latin-1 编回字节、
+            # 再 utf-8 解码即可还原（latin-1 双射无损）。errors="replace" 兜底异常字节，
+            # 避免解码失败直接炸掉整个鉴权路径。
+            raw_full_name = request.headers.get("X-Webtmux-Full-Name") or ""
+            full_name = raw_full_name.encode("latin-1").decode("utf-8", errors="replace")
+
             info = WebtmuxUserInfo(
                 username=username,
-                full_name=request.headers.get("X-Webtmux-Full-Name") or "",
+                full_name=full_name,
                 role=request.headers.get("X-Webtmux-Role") or "",
             )
             return await upsert_shadow_user(db, info)
