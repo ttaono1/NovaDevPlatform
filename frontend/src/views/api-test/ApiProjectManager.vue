@@ -49,6 +49,7 @@ import {
   ArrowDownOutlined,
   VerticalAlignTopOutlined,
   VerticalAlignBottomOutlined,
+  KeyOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -58,6 +59,7 @@ import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTes
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import ResponsiveActions, { type ActionItem } from '@/components/common/ResponsiveActions.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
@@ -1089,7 +1091,7 @@ const folderForm = ref({ name: '', parent_id: null as string | null })
 const selectedFolder = ref<PersonalFolder | null>(null)
 
 // === 新建项目弹窗 ===
-const projectModalVisible = ref(false)
+const  projectModalVisible = ref(false)
 const projectForm = ref({ name: '', code: '', description: '' })
 function handleCreateProject() {
   projectForm.value = { name: '', code: '', description: '' }
@@ -3227,6 +3229,112 @@ async function confirmBatchInjectScript() {
     batchInjectScriptSaving.value = false
   }
 }
+
+// 顶栏动态自适应动作列表（按业务使用频率降序排列）
+const toolbarActions = computed<ActionItem[]>(() => {
+  const count = selectedAssetIds.value.length
+  const hasSelected = count > 0
+
+  return [
+    // 1. 批量调试（最高频，有选中时醒目呈现）
+    {
+      key: 'batch-debug',
+      label: `批量调试${hasSelected ? ` (${count})` : ''}`,
+      icon: ThunderboltOutlined,
+      disabled: !hasSelected,
+      loading: batchDebugging.value,
+      onClick: handleBatchDebug,
+    },
+    // 2. 批量标签
+    {
+      key: 'batch-tag',
+      label: `批量标签${hasSelected ? ` (${count})` : ''}`,
+      icon: TagsOutlined,
+      disabled: !hasSelected,
+      show: canWriteSpace.value,
+      onClick: handleOpenBatchTag,
+    },
+    // 3. 批量维护
+    {
+      key: 'batch-maintain',
+      label: `批量维护${hasSelected ? ` (${count})` : ''}`,
+      icon: SettingOutlined,
+      disabled: !hasSelected,
+      show: canEditSpace.value,
+      onClick: handleOpenBatchMaintain,
+    },
+    // 4. 复制到（基线空间优先常驻顶栏，其他空间在更多中）
+    {
+      key: 'copy-space',
+      label: `复制到${hasSelected ? ` (${count})` : ''}`,
+      icon: SendOutlined,
+      disabled: !hasSelected,
+      show: space.value === 'baseline',
+      onClick: openCopySpaceMulti,
+    },
+    // 5. 合入基线
+    {
+      key: 'merge-baseline',
+      label: `合入基线${hasSelected ? ` (${count})` : ''}`,
+      icon: SaveOutlined,
+      disabled: !hasSelected,
+      show: space.value === 'test' && canMergeToBaseline.value,
+      onClick: openMergeToBaseline,
+    },
+    // 6. 其他空间下的复制到
+    {
+      key: 'copy-space-other',
+      label: `复制到${hasSelected ? ` (${count})` : ''}`,
+      icon: SendOutlined,
+      disabled: !hasSelected,
+      show: space.value !== 'baseline',
+      onClick: openCopySpaceMulti,
+    },
+    // 7. 导出
+    {
+      key: 'export',
+      label: `导出${hasSelected ? ` (${count})` : ''}`,
+      icon: DownloadOutlined,
+      disabled: !hasSelected,
+      onClick: handleExportAssets,
+    },
+    // 8. 导入
+    {
+      key: 'import',
+      label: '导入',
+      icon: UploadOutlined,
+      show: canWriteSpace.value,
+      onClick: handleImportAssets,
+    },
+    // 9. 导入 Apifox
+    {
+      key: 'import-apifox',
+      label: '导入 Apifox',
+      icon: UploadOutlined,
+      show: space.value === 'dev' && sidebarMode.value === 'folder',
+      onClick: openApifoxImport,
+    },
+    // 10. 批量注入脚本
+    {
+      key: 'batch-inject-script',
+      label: `批量注入脚本${hasSelected ? ` (${count})` : ''}`,
+      icon: EditOutlined,
+      disabled: !hasSelected,
+      show: space.value !== 'baseline' && canWriteSpace.value,
+      onClick: openBatchInjectScript,
+    },
+    // 11. 批量删除（危险动作，排在末位）
+    {
+      key: 'batch-delete',
+      label: `批量删除${hasSelected ? ` (${count})` : ''}`,
+      icon: DeleteOutlined,
+      danger: true,
+      disabled: !hasSelected,
+      show: canWriteSpace.value,
+      onClick: handleBatchDelete,
+    },
+  ]
+})
 </script>
 
 <template>
@@ -3694,53 +3802,43 @@ async function confirmBatchInjectScript() {
       <!-- 右侧内容 -->
       <a-layout-content class="main-content">
         <div class="content-header">
-          <div class="header-left" style="display: flex; align-items: center; gap: 12px">
-            <h2>{{ headerTitle() }}</h2>
+          <div class="header-left">
+            <h2 :title="headerTitle()">{{ headerTitle() }}</h2>
           </div>
-          <div class="header-right" style="display: flex; align-items: center; gap: 12px">
+          <div class="header-right">
+            <!-- 环境选择器 -->
             <EnvironmentSelector
               v-model="selectedEnvId"
               :space="space"
               size="middle"
-              width="200px"
+              width="180px"
               @change="handleEnvChange"
             />
-            <a-checkbox v-model:checked="regenerateTokenBeforeRun">执行前重新生成Token</a-checkbox>
-            <a-button
-              :disabled="selectedAssetIds.length === 0"
-              :loading="batchDebugging"
-              @click="handleBatchDebug"
-            >
-              <ThunderboltOutlined /> 批量调试 ({{ selectedAssetIds.length }})
-            </a-button>
-            <a-button
-              :disabled="selectedAssetIds.length === 0"
-              @click="handleOpenBatchTag"
-              v-if="canWriteSpace"
-            >
-              <TagsOutlined /> 批量标签 ({{ selectedAssetIds.length }})
-            </a-button>
-            <a-button
-              :disabled="selectedAssetIds.length === 0"
-              @click="handleOpenBatchMaintain"
-              v-if="canEditSpace"
-            >
-              <SettingOutlined /> 批量维护 ({{ selectedAssetIds.length }})
-            </a-button>
-            <a-button
-              :disabled="selectedAssetIds.length === 0"
-              @click="openCopySpaceMulti"
-              v-if="space === 'baseline'"
-            >
-              <SendOutlined /> 复制到 ({{ selectedAssetIds.length }})
-            </a-button>
-            <a-button
-              :disabled="selectedAssetIds.length === 0"
-              @click="openMergeToBaseline"
-              v-if="space === 'test' && canMergeToBaseline"
-            >
-              <SaveOutlined /> 合入基线 ({{ selectedAssetIds.length }})
-            </a-button>
+
+            <!-- 钥匙小图标开关（紧凑独立，高亮状态显著，带详细 Tooltip） -->
+            <a-tooltip placement="bottom">
+              <template #title>
+                <div style="font-size: 12px; line-height: 1.5; padding: 2px">
+                  <div style="font-weight: 600; margin-bottom: 2px">
+                    {{ regenerateTokenBeforeRun ? '已开启：执行前自动重新生成 Token' : '已关闭：使用当前环境变量中的 Token' }}
+                  </div>
+                  <div style="color: rgba(255, 255, 255, 0.75)">
+                    点击切换状态。开启后每次调试将预先请求登录接口更新 Token。
+                  </div>
+                </div>
+              </template>
+              <a-button
+                class="token-toggle-btn"
+                :class="{ 'is-active': regenerateTokenBeforeRun }"
+                @click="regenerateTokenBeforeRun = !regenerateTokenBeforeRun"
+              >
+                <KeyOutlined class="token-key-icon" />
+                <span class="token-btn-label">Token</span>
+                <span class="token-status-dot" />
+              </a-button>
+            </a-tooltip>
+
+            <!-- 隐藏的导入文件 input -->
             <input
               ref="importFileInput"
               type="file"
@@ -3748,34 +3846,17 @@ async function confirmBatchInjectScript() {
               style="display: none"
               @change="onImportFileChange"
             />
-            <a-dropdown :trigger="['click']">
-              <a-button>
-                <MoreOutlined /> 更多
-              </a-button>
-              <template #overlay>
-                <a-menu>
-                  <a-menu-item key="copy-space" :disabled="selectedAssetIds.length === 0" @click="openCopySpaceMulti" v-if="space !== 'baseline'">
-                    <SendOutlined /> 复制到 ({{ selectedAssetIds.length }})
-                  </a-menu-item>
-                  <a-menu-item key="export" :disabled="selectedAssetIds.length === 0" @click="handleExportAssets">
-                    <DownloadOutlined /> 导出 ({{ selectedAssetIds.length }})
-                  </a-menu-item>
-                  <a-menu-item key="import" @click="handleImportAssets" v-if="canWriteSpace">
-                    <UploadOutlined /> 导入
-                  </a-menu-item>
-                  <a-menu-item key="import-apifox" @click="openApifoxImport" v-if="space === 'dev'">
-                    <UploadOutlined /> 导入 Apifox
-                  </a-menu-item>
-                  <a-menu-item key="batch-delete" :disabled="selectedAssetIds.length === 0" @click="handleBatchDelete" v-if="canWriteSpace">
-                    <DeleteOutlined /> 批量删除 ({{ selectedAssetIds.length }})
-                  </a-menu-item>
-                  <a-menu-item key="batch-inject-script" :disabled="selectedAssetIds.length === 0" @click="openBatchInjectScript" v-if="space !== 'baseline' && canWriteSpace">
-                    <EditOutlined /> 批量注入脚本 ({{ selectedAssetIds.length }})
-                  </a-menu-item>
-                </a-menu>
-              </template>
-            </a-dropdown>
-            <a-button type="primary" @click="handleCreateAsset" v-if="canEditSpace || space === 'dev'">
+
+            <!-- 动态自适应工具栏动作（自动测量，放不下自动折叠进「更多」） -->
+            <ResponsiveActions :actions="toolbarActions" :min-visible="0" />
+
+            <!-- 新建接口（主动作常驻最右侧） -->
+            <a-button
+              type="primary"
+              class="create-asset-btn"
+              @click="handleCreateAsset"
+              v-if="canWriteSpace"
+            >
               <PlusOutlined /> 新建接口
             </a-button>
           </div>
@@ -6400,8 +6481,108 @@ async function confirmBatchInjectScript() {
       justify-content: space-between;
       align-items: center;
       margin-bottom: 20px;
+      gap: 16px;
+      min-width: 0;
 
-      h2 { margin: 0; font-size: 22px; color: rgba(255, 255, 255, 0.85); }
+      .header-left {
+        flex: 0 1 auto;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+
+        h2 {
+          margin: 0;
+          font-size: 20px;
+          font-weight: 600;
+          color: rgba(255, 255, 255, 0.85);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+      }
+
+      .header-right {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+
+        /* 钥匙开关按钮样式：高对比度显眼状态 */
+        .token-toggle-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 4px 10px;
+          border-radius: 6px;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.15);
+          color: rgba(255, 255, 255, 0.65);
+          transition: all 0.22s ease-in-out;
+          flex-shrink: 0;
+
+          .token-key-icon {
+            font-size: 14px;
+            color: rgba(255, 255, 255, 0.45);
+            transition: all 0.2s ease;
+          }
+
+          .token-btn-label {
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 1;
+          }
+
+          .token-status-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.25);
+            transition: all 0.2s ease;
+            display: inline-block;
+          }
+
+          &:hover {
+            border-color: rgba(255, 255, 255, 0.3);
+            color: rgba(255, 255, 255, 0.95);
+            background: rgba(255, 255, 255, 0.08);
+
+            .token-key-icon {
+              color: #faad14;
+            }
+          }
+
+          /* 激活高亮状态：亮琥珀金 + 绿色状态灯 + 外发光 */
+          &.is-active {
+            background: linear-gradient(135deg, rgba(250, 173, 20, 0.22), rgba(250, 173, 20, 0.08));
+            border-color: #faad14;
+            color: #fff1b8;
+            box-shadow: 0 0 8px rgba(250, 173, 20, 0.3);
+
+            .token-key-icon {
+              color: #faad14;
+              filter: drop-shadow(0 0 4px rgba(250, 173, 20, 0.8));
+              transform: rotate(-15deg);
+            }
+
+            .token-btn-label {
+              font-weight: 600;
+              color: #ffffff;
+            }
+
+            .token-status-dot {
+              background: #52c41a;
+              box-shadow: 0 0 6px #52c41a;
+            }
+          }
+        }
+
+        .create-asset-btn {
+          flex-shrink: 0;
+        }
+      }
+
       .header-desc { margin: 0; color: rgba(255, 255, 255, 0.45); font-size: 13px; }
     }
 
