@@ -439,6 +439,12 @@ router.beforeEach(async (to, _from, next) => {
         return next('/no-permission')
     }
 
+    // 4.1 进入接口测试模块时，根据角色初始化默认空间(dev->开发, test->测试, admin/其余->基线)
+    if (to.path.startsWith('/api-test')) {
+        const { useSpaceStore } = await import('@/stores/space')
+        useSpaceStore().initForCurrentRoute()
+    }
+
     // 5. 权限校验
     const requiredPermission = to.meta.permission as string
     if (requiredPermission && !userStore.hasPermission(requiredPermission)) {

@@ -56,7 +56,9 @@ import draggable from 'vuedraggable'
 import { projectApi } from '@/api'
 import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
+import { useSpaceStore } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import SpaceSwitcher from '@/components/common/SpaceSwitcher.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
@@ -181,27 +183,32 @@ function handleEnvChange(env: { id: string; name: string; variables: Record<stri
   selectedEnvName.value = env?.name || ''
 }
 
-// 记住上次选的环境,切换页面再回来不用重新选。只恢复 selectedEnvId 是不够的——
-// 下拉框会显示回之前的环境,但 envVariables 不会跟着恢复(只有用户手动触发下拉框
-// @change 才会调 handleEnvChange 去填充),所以恢复后要主动补一次变量拉取。
-const ENV_CACHE_KEY = 'api_asset_manager_env_cache'
-try {
-  const cachedEnvId = localStorage.getItem(ENV_CACHE_KEY)
-  if (cachedEnvId) {
-    selectedEnvId.value = cachedEnvId
-    environmentApi.get(cachedEnvId).then((env: any) => {
-      selectedEnvName.value = env.name || ''
-      const variables: Record<string, string> = {}
-      ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
-      envVariables.value = variables
-    }).catch((e) => console.error('恢复环境变量失败', e))
+// 记住上次选的环境(按空间隔离缓存 key),切换页面再回来不用重新选。
+const ENV_CACHE_PREFIX = 'api_asset_manager_env_cache'
+function loadCachedEnvForSpace(targetSpace: string) {
+  try {
+    const cachedEnvId = localStorage.getItem(`${ENV_CACHE_PREFIX}_${targetSpace}`)
+    if (cachedEnvId) {
+      selectedEnvId.value = cachedEnvId
+      environmentApi.get(cachedEnvId).then((env: any) => {
+        selectedEnvName.value = env.name || ''
+        const variables: Record<string, string> = {}
+        ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
+        envVariables.value = variables
+      }).catch((e) => console.error('恢复环境变量失败', e))
+    } else {
+      selectedEnvId.value = undefined
+      selectedEnvName.value = ''
+      envVariables.value = {}
+    }
+  } catch (e) {
+    console.error('加载环境变量缓存失败', e)
   }
-} catch (e) {
-  console.error('加载环境变量缓存失败', e)
 }
 watch(selectedEnvId, (val) => {
-  if (val) localStorage.setItem(ENV_CACHE_KEY, val)
-  else localStorage.removeItem(ENV_CACHE_KEY)
+  const key = `${ENV_CACHE_PREFIX}_${space.value}`
+  if (val) localStorage.setItem(key, val)
+  else localStorage.removeItem(key)
 })
 
 interface Project { id: string; name: string; description?: string; webtmux_project_id?: string | null }
@@ -250,11 +257,16 @@ function startResizeSider(e: MouseEvent) {
   document.addEventListener('mouseup', onUp)
 }
 
-// === 空间切换状态 ===
-const SPACE_CACHE_KEY = 'api_asset_space'
-const space = ref<'baseline' | 'dev' | 'test'>(
-  (localStorage.getItem(SPACE_CACHE_KEY) as 'baseline' | 'dev' | 'test') || 'baseline'
-)
+// === 空间切换状态(全局共享:角色默认 + 记住用户选择) ===
+const spaceStore = useSpaceStore()
+const space = computed<'baseline' | 'dev' | 'test'>({
+  get: () => spaceStore.currentSpace,
+  set: (v: 'baseline' | 'dev' | 'test') => spaceStore.setSpace(v),
+})
+loadCachedEnvForSpace(space.value)
+watch(space, (newSpace) => {
+  loadCachedEnvForSpace(newSpace)
+})
 
 // 默认按项目展示,但记住用户上一次选择(localStorage);dev 空间只保留 我的文件夹/他人文件夹/按服务,
 // 若缓存还停在被隐藏的 按项目/按模块,落到「我的文件夹」
@@ -763,22 +775,22 @@ async function saveInlineEdit(record: any, field: 'project' | 'module' | 'servic
 const assets = ref<any[]>([])
 const loadingAssets = ref(false)
 const userStore = useUserStore()
+const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInfo?.is_superuser)
 // 当前空间是否可编辑(前端按钮显隐用;真实闸门在后端 _require_space_write)
 const canEditSpace = computed(() => {
-  const role = userStore.role
-  if (role === 'admin') return true          // superuser 可编辑所有空间
-  if (space.value === 'baseline') return false // 基线仅管理员可编辑
-  if (space.value === 'test') return role === 'test' // 测试空间仅测试角色可编辑
-  return false                                // dev 空间:后续阶段走 owner 归属
+  if (isAdmin.value) return true // superuser 可编辑所有空间
+  if (space.value === 'baseline') return !!userStore.hasPermission('api:asset:baseline:edit')
+  if (space.value === 'test') return userStore.role === 'test' || !!userStore.hasPermission('api:asset:test:edit')
+  return false // dev 空间:走 owner 归属(canEditRow)
 })
 
 // 空间可写(导入/批量删除/批量标签等写操作按钮显隐;后端 _require_space_write 兜底)。
 // dev 空间仅「我的文件夹」视图可写(owner 过滤、勾选的都是本人资产);「他人文件夹」「按服务」
 // 视图混合了他人资产,按只读处理(仍可导出/复制到)。
 const canWriteSpace = computed(() => {
-  if (userStore.role === 'admin') return true
-  if (space.value === 'baseline') return false
-  if (space.value === 'test') return userStore.role === 'test'
+  if (isAdmin.value) return true
+  if (space.value === 'baseline') return !!userStore.hasPermission('api:asset:baseline:edit')
+  if (space.value === 'test') return userStore.role === 'test' || !!userStore.hasPermission('api:asset:test:edit')
   if (space.value === 'dev') return sidebarMode.value === 'folder'
   return false
 })
@@ -802,7 +814,7 @@ const copySpaceModuleId = ref<string | null>(null)
 const copySpaceServiceId = ref<string | null>(null)
 const copySpaceSaving = ref(false)
 // 目标测试空间需要 api:asset:test:edit(角色 test 或 admin)
-const canCopyToTest = computed(() => userStore.role === 'test' || userStore.role === 'admin')
+const canCopyToTest = computed(() => isAdmin.value || userStore.role === 'test' || !!userStore.hasPermission('api:asset:test:edit'))
 
 async function openCopySpace(record: any) {
   copySpaceSourceIds.value = [record.id]
@@ -854,8 +866,8 @@ async function handleCopySpace() {
 const mergeModalVisible = ref(false)
 const mergeItems = ref<{ asset_id: string; name: string; action: string; baseline_name?: string; checked: boolean }[]>([])
 const mergeSaving = ref(false)
-// 合入基线是 baseline 写操作(默认仅管理员)
-const canMergeToBaseline = computed(() => userStore.role === 'admin' || userStore.role === 'test')
+// 合入基线是 baseline 写操作(默认管理员或授 api:asset:baseline:edit)
+const canMergeToBaseline = computed(() => isAdmin.value || userStore.role === 'test' || !!userStore.hasPermission('api:asset:baseline:edit'))
 
 async function openMergeToBaseline() {
   if (!selectedAssetIds.value.length) return
@@ -1522,9 +1534,8 @@ watch(sidebarMode, () => {
   loadAssets()
 })
 
-// 监听空间切换:记住选择并重新加载资产(分类树共享,无需重建侧栏)
+// 监听空间切换:重新加载资产(记住选择已由 spaceStore 统一处理;分类树共享,无需重建侧栏)
 watch(space, () => {
-  localStorage.setItem(SPACE_CACHE_KEY, space.value)
   // 列配置按空间分别持久化,切换空间时重载对应空间的列配置
   assetColumnOrder.value = loadAssetColumnOrder(space.value)
   assetVisibleColumns.value = loadAssetVisibleColumns(space.value)
@@ -2626,6 +2637,9 @@ async function handleSendDebug() {
       execPayload = {
         protocol_type: 'mqtt',
         config,
+        env_id: selectedEnvId.value,
+        asset_id: debugAsset.value?.id,
+        space: space.value,
         variables: { ...envVariables.value },
         pre_script: debugConfig.pre_script || undefined,
         post_script: debugConfig.post_script || undefined,
@@ -2665,6 +2679,9 @@ async function handleSendDebug() {
           body_files: bodyFilesPayload,
           verify_ssl: debugConfig.verify_ssl,
         },
+        env_id: selectedEnvId.value,
+        asset_id: debugAsset.value?.id,
+        space: space.value,
         variables: { ...envVariables.value },
         pre_script: debugConfig.pre_script || undefined,
         post_script: debugConfig.post_script || undefined,
@@ -3041,6 +3058,8 @@ async function handleBatchDebug() {
   try {
     const res: any = await debugApi.batchDebug({
       asset_ids: selectedAssetIds.value,
+      env_id: selectedEnvId.value,
+      space: space.value,
       variables: envVariables.value,
     })
     const data = res.data ?? res
@@ -3676,22 +3695,14 @@ async function confirmBatchInjectScript() {
       <!-- 右侧内容 -->
       <a-layout-content class="main-content">
         <div class="content-header">
-          <div class="header-left">
+          <div class="header-left" style="display: flex; align-items: center; gap: 12px">
             <h2>{{ headerTitle() }}</h2>
-            <div class="mode-indicator">
-              <a-tag :color="sidebarMode === 'project' ? 'blue' : sidebarMode === 'module' ? 'purple' : 'cyan'">
-                {{ sidebarMode === 'project' ? '📁 按项目筛选' : sidebarMode === 'module' ? '📂 按模块筛选' : '📡 按服务筛选' }}
-              </a-tag>
-            </div>
+            <SpaceSwitcher v-model="space" size="small" />
           </div>
           <div class="header-right" style="display: flex; align-items: center; gap: 12px">
-            <div style="display: flex; align-items: center; gap: 4px">
-              <a-button :type="space === 'baseline' ? 'primary' : 'default'" size="small" @click="space = 'baseline'">基线空间</a-button>
-              <a-button :type="space === 'dev' ? 'primary' : 'default'" size="small" @click="space = 'dev'">开发空间</a-button>
-              <a-button :type="space === 'test' ? 'primary' : 'default'" size="small" @click="space = 'test'">测试空间</a-button>
-            </div>
             <EnvironmentSelector
               v-model="selectedEnvId"
+              :space="space"
               size="middle"
               width="200px"
               @change="handleEnvChange"
@@ -6388,11 +6399,10 @@ async function confirmBatchInjectScript() {
     .content-header {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      align-items: center;
       margin-bottom: 20px;
 
-      h2 { margin: 0 0 4px; font-size: 22px; color: rgba(255, 255, 255, 0.85); }
-      .mode-indicator { display: flex; align-items: center; gap: 8px; }
+      h2 { margin: 0; font-size: 22px; color: rgba(255, 255, 255, 0.85); }
       .header-desc { margin: 0; color: rgba(255, 255, 255, 0.45); font-size: 13px; }
     }
 

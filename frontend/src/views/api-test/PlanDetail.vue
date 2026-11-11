@@ -10,17 +10,23 @@ import {
   ArrowLeftOutlined, 
   PlusOutlined, 
   MenuOutlined,
-  PlayCircleOutlined
+  PlayCircleOutlined,
+  LockOutlined
 } from '@ant-design/icons-vue'
 import { planApi, planItemApi, scenarioApi, apiAssetApi } from '@/api/apiTestApi'
 import draggable from 'vuedraggable'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
+const currentUserId = computed(() => userStore.userInfo?.id)
 
 const route = useRoute()
 const router = useRouter()
 const planId = route.params.id as string
 
 const plan = ref<any>({})
+const canEdit = computed(() => plan.value?.can_edit !== false)
 const items = ref<any[]>([])
 const loading = ref(false)
 const selectedEnvId = ref<string | undefined>(undefined)
@@ -84,22 +90,27 @@ const handleEnvChange = (env: { id: string; name: string; variables: Record<stri
 
 // 记住上次选的环境,切换页面再回来不用重新选(EnvironmentSelector 收到已有的
 // modelValue 后会自动重新拉取一遍变量并 emit change,不需要在这里手动再拉一次)
-const ENV_CACHE_KEY = 'plan_detail_env_cache'
-try {
-  const cachedEnvId = localStorage.getItem(ENV_CACHE_KEY)
-  if (cachedEnvId) selectedEnvId.value = cachedEnvId
-} catch (e) {
-  console.error('加载环境变量缓存失败', e)
+const ENV_CACHE_PREFIX = 'plan_detail_env_cache'
+function loadCachedEnvForSpace(space?: string) {
+  try {
+    const key = `${ENV_CACHE_PREFIX}_${space || 'baseline'}`
+    const cachedEnvId = localStorage.getItem(key)
+    selectedEnvId.value = cachedEnvId || undefined
+  } catch (e) {
+    console.error('加载环境变量缓存失败', e)
+  }
 }
 watch(selectedEnvId, (val) => {
-  if (val) localStorage.setItem(ENV_CACHE_KEY, val)
-  else localStorage.removeItem(ENV_CACHE_KEY)
+  const key = `${ENV_CACHE_PREFIX}_${plan.value?.space || 'baseline'}`
+  if (val) localStorage.setItem(key, val)
+  else localStorage.removeItem(key)
 })
 
 const fetchPlanDetails = async () => {
   loading.value = true
   try {
     plan.value = await planApi.get(planId)
+    loadCachedEnvForSpace(plan.value?.space)
     // 根据 item_id 补充名称
     const richItems = []
     if (plan.value.items) {
@@ -138,12 +149,24 @@ const openAddModal = async () => {
 
 const loadSelectable = async () => {
     try {
+        const targetOwner = plan.value.owner_id || currentUserId.value
+        const isMyOwnDev = plan.value.space === 'dev' && targetOwner === currentUserId.value
         if (assetType.value === 'scenario') {
-            const data = await scenarioApi.list({ space: plan.value.space })
-            selectableList.value = (data as any) || []
+            const data: any = await scenarioApi.list({
+                space: plan.value.space,
+                owner: isMyOwnDev ? 'my' : undefined,
+                limit: 200,
+            })
+            const list = data || []
+            selectableList.value = plan.value.space === 'dev'
+                ? list.filter((s: any) => s.owner_id === targetOwner)
+                : list
         } else {
-            const data = await apiAssetApi.listAssets({ project_id: 'all', space: plan.value.space })
-            selectableList.value = (data as any) || []
+            const data: any = await apiAssetApi.listAssets({ project_id: 'all', space: plan.value.space })
+            const list = data || []
+            selectableList.value = plan.value.space === 'dev'
+                ? list.filter((a: any) => a.owner_id === targetOwner)
+                : list
         }
     } catch (e) {
         message.error('加载待选项失败')
@@ -218,8 +241,9 @@ const executePlan = async () => {
         return
     }
     try {
-        const envId = plan.value.environment_id || selectedEnvId.value
-        const vars = plan.value.environment_id ? {} : (envVariables.value || {})
+        const isOtherDev = plan.value.space === 'dev' && !!plan.value.owner_id && plan.value.owner_id !== currentUserId.value
+        const envId = plan.value.environment_id || (isOtherDev ? undefined : selectedEnvId.value)
+        const vars = (plan.value.environment_id || isOtherDev) ? {} : (envVariables.value || {})
         const res: any = await planApi.execute(planId, envId, vars)
         message.success(`已发起执行, execution_id: ${res.execution_id}`)
         router.push(`/api-test/executions?id=${res.execution_id}`)
@@ -236,17 +260,23 @@ const executePlan = async () => {
       <div class="header-title">
         <a-button type="link" @click="router.back()"><ArrowLeftOutlined /> 返回</a-button>
         <h2>{{ plan.name || '计划详情' }}</h2>
-        <a-tag :color="plan.space === 'test' ? 'green' : 'blue'">{{ plan.space === 'test' ? '测试' : '基线' }}</a-tag>
+        <a-tag :color="plan.space === 'dev' ? 'orange' : plan.space === 'test' ? 'green' : 'blue'">
+          {{ plan.space === 'dev' ? '开发空间' : plan.space === 'test' ? '测试空间' : '基线空间' }}
+        </a-tag>
+        <a-tag v-if="plan.space === 'dev' && plan.owner_name" color="default">归属人: {{ plan.owner_name }}</a-tag>
+        <a-tag v-if="!canEdit" color="warning"><LockOutlined /> 只读查看</a-tag>
         <a-tag :color="plan.status === 'running' ? 'blue' : 'default'">{{ plan.status }}</a-tag>
       </div>
       <a-space>
         <EnvironmentSelector
+          v-if="!(plan.space === 'dev' && plan.owner_id && plan.owner_id !== currentUserId)"
           v-model="selectedEnvId"
+          :space="plan.space"
           size="middle"
           width="200px"
           @change="handleEnvChange"
         />
-        <a-button type="primary" ghost @click="openAddModal"><PlusOutlined /> 添加测试项</a-button>
+        <a-button v-if="canEdit" type="primary" ghost @click="openAddModal"><PlusOutlined /> 添加测试项</a-button>
         <a-button type="primary" @click="executePlan"><PlayCircleOutlined /> 执行计划</a-button>
       </a-space>
     </div>
@@ -260,7 +290,7 @@ const executePlan = async () => {
               <th style="width: 180px;">类型</th>
               <th>名称</th>
               <th style="width: 100px;">启用状态</th>
-              <th style="text-align: center; width: 100px;">操作</th>
+              <th v-if="canEdit" style="text-align: center; width: 100px;">操作</th>
             </tr>
           </thead>
           <draggable
@@ -268,12 +298,14 @@ const executePlan = async () => {
             item-key="id"
             handle=".drag-handle"
             tag="tbody"
+            :disabled="!canEdit"
             @end="handleDragEnd"
           >
-            <template #item="{ element }">
+            <template #item="{ element, index }">
               <tr class="plan-item-row">
                 <td style="padding: 12px 16px; text-align: center; vertical-align: middle;">
-                  <MenuOutlined style="cursor: grab; color: rgba(255, 255, 255, 0.35);" class="drag-handle" />
+                  <MenuOutlined v-if="canEdit" style="cursor: grab; color: rgba(255, 255, 255, 0.35);" class="drag-handle" />
+                  <span v-else style="color: rgba(255, 255, 255, 0.45);">{{ index + 1 }}</span>
                 </td>
                 <td style="padding: 12px 16px; vertical-align: middle;">
                   <div style="display: flex; gap: 6px; align-items: center;">
@@ -291,7 +323,7 @@ const executePlan = async () => {
                 <td style="padding: 12px 16px; vertical-align: middle;">
                   <a-switch v-model:checked="element.is_enabled" size="small" disabled />
                 </td>
-                <td style="padding: 12px 16px; text-align: center; vertical-align: middle;">
+                <td v-if="canEdit" style="padding: 12px 16px; text-align: center; vertical-align: middle;">
                   <a-button danger type="link" size="small" @click="handleRemoveItem(element)">移除</a-button>
                 </td>
               </tr>
@@ -338,14 +370,56 @@ const executePlan = async () => {
 
 <style lang="less" scoped>
 .plan-detail {
-  .page-header {
-    display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;
-    .header-title {
-      display: flex; align-items: center; gap: 12px;
-      h2 { margin: 0; font-size: 20px; font-weight: 600; }
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 6px;
+  display: flex;
+  flex-direction: column;
+
+  &::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  &::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 3px;
+    &:hover {
+      background: rgba(255, 255, 255, 0.32);
     }
   }
-  .content-card { border-radius: 8px; }
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .page-header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: #1f1f1f;
+    padding-bottom: 16px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+
+    .header-title {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      h2 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 600;
+      }
+    }
+  }
+  .content-card {
+    border-radius: 8px;
+    background: #1f1f1f;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
 
   .plan-items-table {
     width: 100%;

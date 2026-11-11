@@ -96,6 +96,8 @@ class DebuggerRequest(BaseModel):
     protocol_type: str = Field(..., description="http/mqtt/websocket")
     config: Dict[str, Any] = Field(..., description="完整的请求配置")
     env_id: Optional[str] = None
+    asset_id: Optional[str] = None
+    space: Optional[str] = None
     variables: Dict[str, Any] = Field(default_factory=dict)
     pre_script: Optional[str] = Field(None, description="前置脚本")
     post_script: Optional[str] = Field(None, description="后置脚本")
@@ -124,24 +126,27 @@ class LogMessage(BaseModel):
 
 # ============== 辅助方法 ==============
 
-async def get_active_env_variables(db: AsyncSession) -> Dict[str, Any]:
+async def get_active_env_id(db: AsyncSession, space: str = "baseline", owner_id=None) -> str | None:
     """
-    获取当前激活环境的所有变量
+    取「同空间(dev 同归属人)」下当前激活的非全局环境 id,作为未指定环境时的兜底。
+
+    原先这里直接返回激活环境的变量字典(且不分空间),兜底变量不经过环境解析链路,
+    加密变量无法在快照里打码,也会跨空间串用;改为返回环境 id,统一走环境解析。
     """
     try:
-        # 查找 is_active=True 的环境
-        stmt = select(Environment).where(Environment.is_active == True).options(selectinload(Environment.variables))
-        result = await db.execute(stmt)
-        env = result.scalar_one_or_none()
-        
-        if not env:
-            return {}
-            
-        # 转换变量列表为字典
-        return {v.key: v.value for v in env.variables if v.key}
+        stmt = select(Environment.id).where(
+            Environment.is_active == True,  # noqa: E712
+            Environment.is_global == False,  # noqa: E712
+            Environment.is_deleted == False,  # noqa: E712
+            Environment.space == (space or "baseline"),
+        )
+        if space == "dev":
+            stmt = stmt.where(Environment.owner_id == owner_id)
+        env_id = (await db.execute(stmt.order_by(Environment.updated_at.desc()).limit(1))).scalar()
+        return str(env_id) if env_id else None
     except Exception as e:
-        print(f"DEBUG: 获取激活环境变量失败: {e}")
-        return {}
+        print(f"DEBUG: 获取激活环境失败: {e}")
+        return None
 
 
 async def resolve_execution_environment_id(db: AsyncSession, environment_id, scenario_id=None, plan_id=None):
@@ -159,6 +164,46 @@ async def resolve_execution_environment_id(db: AsyncSession, environment_id, sce
         if pl and pl.environment_id:
             return str(pl.environment_id)
     return None
+
+
+async def prepare_execution_environment(
+    db: AsyncSession, user: User | None, requested_env_id, scenario_id=None, plan_id=None, fallback_active: bool = True,
+) -> str | None:
+    """解析执行环境并做三空间边界校验(见隔离方案 4.2 A1):
+
+    1. 显式传入 > 场景/计划自配 > 同空间激活环境兜底;
+    2. 环境必须与场景/计划同空间(dev 下同归属人)——UI 类别不参与三空间隔离,跳过;
+    3. 执行者对含加密变量的环境(及其空间全局环境)必须有值可见权限,user=None(系统触发)放行。
+    """
+    from app.services.api_test.env_space import (
+        load_env, get_global_env, check_env_binding, check_env_usable,
+    )
+    obj_space, obj_owner, isolated = "baseline", None, True
+    if scenario_id:
+        sc = await db.get(TestScenario, scenario_id)
+        if sc:
+            obj_space, obj_owner = sc.space or "baseline", sc.owner_id
+            isolated = (sc.category or "api") != "ui"
+    elif plan_id:
+        pl = await db.get(TestPlan, plan_id)
+        if pl:
+            obj_space, obj_owner = pl.space or "baseline", pl.owner_id
+            isolated = str(getattr(pl.plan_type, "value", pl.plan_type)) != "ui"
+
+    environment_id = await resolve_execution_environment_id(db, requested_env_id, scenario_id, plan_id)
+    if not environment_id and fallback_active:
+        environment_id = await get_active_env_id(db, obj_space, obj_owner)
+
+    env = await load_env(db, environment_id)
+    if environment_id and env is None:
+        raise HTTPException(status_code=404, detail="执行环境不存在")
+    if env is not None and isolated:
+        check_env_binding(env, obj_space, obj_owner)
+    global_env = await get_global_env(
+        db, env.space if env else obj_space, env.owner_id if env else obj_owner,
+    )
+    check_env_usable(user, env, global_env)
+    return str(env.id) if env else None
 
 
 # ============== WebSocket 连接管理器 ==============
@@ -613,41 +658,30 @@ async def run_scenario_async(
 
             # ─── 变量优先级合并 ───────────────────────────────────────
             # 优先级(从低到高): 全局公共环境变量 < 指定环境变量 < 调用方传入 variables
-            merged_vars: Dict[str, Any] = {}
-
-            # (1) 全局公共变量 (is_global=True)，始终自动加载
-            global_env_res = await session.execute(
-                select(Environment)
-                .options(selectinload(Environment.variables))
-                .where(Environment.is_global == True)  # noqa: E712
+            # 全局环境按 (space, owner_id) 精确匹配:有指定环境取该环境所在空间的全局环境,
+            # 没指定环境取场景自身空间(dev 为场景归属人)的全局环境。
+            from app.services.api_test.env_space import load_env, resolve_env_context, mask_snapshot
+            sc_row = await session.get(TestScenario, uuid.UUID(str(scenario_id)))
+            spec_env = await load_env(session, environment_id)
+            _g_env, merged_vars, encrypted_keys = await resolve_env_context(
+                session, spec_env,
+                space=(sc_row.space if sc_row else "baseline"),
+                owner_id=(sc_row.owner_id if sc_row else None),
             )
-            global_env = global_env_res.scalars().first()
-            if global_env:
-                merged_vars.update({v.key: v.value for v in global_env.variables if v.key})
-
-            # (2) 指定环境变量（覆盖全局）
-            if environment_id:
-                env_res = await session.execute(
-                    select(Environment)
-                    .options(selectinload(Environment.variables))
-                    .where(Environment.id == environment_id)
-                )
-                spec_env = env_res.scalar_one_or_none()
-                if spec_env:
-                    merged_vars.update({v.key: v.value for v in spec_env.variables if v.key})
+            merged_vars = dict(merged_vars)
 
             # (3) 调用方传入变量（最高优先级）
             if variables:
                 merged_vars.update(variables)
 
-            # 更新 variables 为最终合并结果，并同步快照
+            # 更新 variables 为最终合并结果，并同步快照(快照里的加密变量打码,防历史执行详情泄露明文)
             variables = merged_vars
             from sqlalchemy import update as sql_update
             await session.execute(
                 sql_update(TestExecution)
                 .where(TestExecution.id == uuid.UUID(execution_id))
                 .values(
-                    environment_snapshot=variables,
+                    environment_snapshot=mask_snapshot(variables, encrypted_keys),
                     environment_id=environment_id
                 )
             )
@@ -813,7 +847,11 @@ def _get_runner(step_type: str):
 # ============== REST API ==============
 
 @router.post("/debugger/execute", response_model=DebuggerResponse)
-async def debug_execute(request_data: DebuggerRequest):
+async def debug_execute(
+    request_data: DebuggerRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
     """
     单接口调试执行
     
@@ -825,6 +863,9 @@ async def debug_execute(request_data: DebuggerRequest):
     import sys
     from app.core.executor.runners import get_runner, StepStatus
     from app.core.executor.context import ExecutionContext
+    from app.services.api_test.env_space import (
+        MASK, load_env, resolve_env_context, check_env_binding, check_env_usable,
+    )
     
     start_time = time.perf_counter()
     context = ExecutionContext()
@@ -838,10 +879,38 @@ async def debug_execute(request_data: DebuggerRequest):
         script_logs.append(line)
         # 同时输出到 stdout 方便服务端调试
         print(*args, **kwargs)
-    
-    # 注入变量
+
+    # 解析调试环境与三空间边界校验
+    asset_obj = None
+    if request_data.asset_id:
+        aid = safe_uuid(request_data.asset_id)
+        if aid:
+            asset_obj = await db.get(ApiAsset, aid)
+    env = await load_env(db, request_data.env_id) if request_data.env_id else None
+    if request_data.env_id and env is None:
+        raise HTTPException(status_code=404, detail="执行环境不存在")
+
+    has_space_ctx = bool(env is not None or asset_obj is not None or request_data.space)
+    merged_env_vars: dict[str, str] = {}
+    if has_space_ctx:
+        ctx_space = (asset_obj.space if asset_obj else request_data.space) or (env.space if env else "baseline")
+        ctx_owner = (env.owner_id if env and env.space == "dev" else (user.id if ctx_space == "dev" else None))
+        if env is not None and (asset_obj is not None or request_data.space):
+            if env.space != ctx_space:
+                raise HTTPException(status_code=400, detail=f"不能使用 {env.space} 空间的环境调试 {ctx_space} 空间的接口")
+            if ctx_space == "dev" and env.owner_id not in {user.id, getattr(asset_obj, "owner_id", None)}:
+                raise HTTPException(status_code=400, detail="开发空间调试只能使用本人或资产归属人的开发环境")
+        global_env, merged_env_vars, _ = await resolve_env_context(db, env, ctx_space, ctx_owner)
+        check_env_usable(user, env, global_env)
+
+    for k, v in merged_env_vars.items():
+        context.set(k, v, scope="global")
+
+    # 注入前端传入变量(忽略未改动的打码占位符避免覆盖服务端真实值)
     if request_data.variables:
         for k, v in request_data.variables.items():
+            if v == MASK and k in merged_env_vars:
+                continue
             context.set(k, v, scope="global")
 
     # 包装 Request 对象供脚本使用
@@ -1486,6 +1555,8 @@ async def mqtt_debugger_ws(websocket: WebSocket):
 class BatchDebugRequest(BaseModel):
     """批量调试请求"""
     asset_ids: List[str] = Field(..., description="资产 ID 列表")
+    env_id: Optional[str] = None
+    space: Optional[str] = None
     variables: Dict[str, Any] = Field(default_factory=dict, description="环境变量")
 
 
@@ -1511,7 +1582,8 @@ class BatchDebugResponse(BaseModel):
 @router.post("/debugger/batch", response_model=BatchDebugResponse)
 async def batch_debug_execute(
     request: BatchDebugRequest,
-    db: AsyncSession = Depends(get_async_session)
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
 ):
     """
     批量调试接口资产
@@ -1530,6 +1602,9 @@ async def batch_debug_execute(
     from app.core.executor.context import ExecutionContext, ScriptRequest, ScriptResponse
     from sqlalchemy import select
     from app.models.api_asset import ApiAsset
+    from app.services.api_test.env_space import (
+        MASK, load_env, resolve_env_context, check_env_binding, check_env_usable,
+    )
 
     results: List[BatchDebugItemResult] = []
     passed = 0
@@ -1538,6 +1613,29 @@ async def batch_debug_execute(
     stmt = select(ApiAsset).where(ApiAsset.id.in_([uuid.UUID(aid) for aid in request.asset_ids]))
     db_result = await db.execute(stmt)
     assets_map = {str(a.id): a for a in db_result.scalars().all()}
+
+    env = await load_env(db, request.env_id) if request.env_id else None
+    if request.env_id and env is None:
+        raise HTTPException(status_code=404, detail="执行环境不存在")
+    first_asset = next((assets_map.get(aid) for aid in request.asset_ids if aid in assets_map), None)
+    ctx_space = (request.space or (first_asset.space if first_asset else (env.space if env else "baseline"))) or "baseline"
+    # 校验批量调试中的所有资产均属于同一空间
+    for aid in request.asset_ids:
+        a = assets_map.get(aid)
+        if a and (a.space or "baseline") != ctx_space:
+            raise HTTPException(
+                status_code=400,
+                detail=f"接口资产「{a.name}」属于 {a.space} 空间，与当前批量调试空间({ctx_space})不一致",
+            )
+    ctx_owner = (env.owner_id if env and env.space == "dev" else (user.id if ctx_space == "dev" else None))
+    if env is not None and (first_asset is not None or request.space):
+        if env.space != ctx_space:
+            raise HTTPException(status_code=400, detail=f"不能使用 {env.space} 空间的环境调试 {ctx_space} 空间的接口")
+        allowed_owners = {user.id} | {a.owner_id for a in assets_map.values() if a.owner_id}
+        if ctx_space == "dev" and env.owner_id not in allowed_owners:
+            raise HTTPException(status_code=400, detail="开发空间调试只能使用本人或资产归属人的开发环境")
+    global_env, merged_env_vars, _ = await resolve_env_context(db, env, ctx_space, ctx_owner)
+    check_env_usable(user, env, global_env)
 
     for asset_id in request.asset_ids:
         asset = assets_map.get(asset_id)
@@ -1572,8 +1670,12 @@ async def batch_debug_execute(
             protocol_val = asset.protocol_type.value if hasattr(asset.protocol_type, "value") else str(asset.protocol_type)
 
             context = ExecutionContext()
+            for k, v in merged_env_vars.items():
+                context.set(k, v, scope="global")
             if request.variables:
                 for k, v in request.variables.items():
+                    if v == MASK and k in merged_env_vars:
+                        continue
                     context.set(k, v, scope="global")
 
             variables_dict = context.variables
@@ -1790,16 +1892,12 @@ async def execute_scenario(
     if not request.scenario_id and not request.plan_id:
         raise HTTPException(status_code=400, detail="必须提供 scenario_id 或 plan_id")
 
-    environment_id = await resolve_execution_environment_id(
-        db, request.environment_id,
+    environment_id = await prepare_execution_environment(
+        db, user, request.environment_id,
         scenario_id=request.scenario_id, plan_id=request.plan_id,
     )
 
     variables = request.variables
-    if not variables and not environment_id:
-        variables = await get_active_env_variables(db)
-        if variables:
-            print(f"DEBUG: Request variables empty, falling back to active env: {list(variables.keys())}")
 
     # 1. 创建执行记录
     exc_id = uuid.uuid4()
@@ -2685,13 +2783,21 @@ async def verify_self_healing_patch(
     if not execution or not execution.scenario_id:
         raise HTTPException(status_code=400, detail="找不到对应场景")
     scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    if scenario.category != "ui":
+        from app.services.api_test.space import require_space_write
+        require_space_write(user, scenario.space, scenario.owner_id)
     scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
 
+    from app.services.api_test.env_space import unmask_snapshot
+    runtime_vars = await unmask_snapshot(
+        db, execution.environment_snapshot, execution.environment_id,
+        space=scenario.space, owner_id=scenario.owner_id, user=user,
+    )
     verify_result = await self_healing.sandbox_verify(
         scenario_steps=scenario_steps,
         target_step_ids=list(request.step_overrides.keys()),
         step_overrides=request.step_overrides,
-        global_vars=execution.environment_snapshot or {},
+        global_vars=runtime_vars,
         # 同一轮诊断里其它已知失败、但本次没提交修改的步骤(比如批量诊断出3个失败,只改了1个
         # 就点调试试跑)不算这次改动导致的回归,排除掉,否则会误报"导致其他步骤变失败"
         known_failing_step_ids=attempt.target_step_ids,
@@ -2741,6 +2847,9 @@ async def approve_self_healing_patch(
     if not first_step:
         raise HTTPException(status_code=404, detail="找不到对应步骤")
     scenario = await _load_scenario_with_steps(db, str(first_step.scenario_id))
+    if scenario.category != "ui":
+        from app.services.api_test.space import require_space_write
+        require_space_write(user, scenario.space, scenario.owner_id)
 
     # 更新已有步骤:step_config/assertions/extractors 按 override 里实际带的key更新,
     # 没带的字段保持原值不变——update_assertion类补丁只改assertions、不动step_config,
@@ -2841,6 +2950,13 @@ async def reject_self_healing_patch(
     if attempt.merged_step_ids:
         raise HTTPException(status_code=400, detail="部分步骤已经单独合并过,不能整体拒绝(已合并的步骤对场景的修改不会被撤销)")
 
+    execution = await db.get(TestExecution, attempt.execution_id)
+    if execution and execution.scenario_id:
+        scenario = await db.get(TestScenario, execution.scenario_id)
+        if scenario and scenario.category != "ui":
+            from app.services.api_test.space import require_space_write
+            require_space_write(user, scenario.space, scenario.owner_id)
+
     for d in (attempt.patch_json or {}).get("diagnoses", []):
         if d.get("patch"):
             db.add(AiPatchDecision(
@@ -2870,10 +2986,12 @@ async def sync_self_healing_to_asset(
     if not attempt:
         raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
 
+    from app.services.api_test.space import require_space_write
     synced_ids = []
     for asset_id, config in request.asset_updates.items():
         asset = await db.get(ApiAsset, uuid.UUID(asset_id))
         if asset:
+            require_space_write(user, asset.space, asset.owner_id)
             asset.config = config
             synced_ids.append(asset_id)
 
@@ -2903,10 +3021,18 @@ async def revalidate_self_healing_patch(
     if not execution or not execution.scenario_id:
         raise HTTPException(status_code=400, detail="找不到对应场景")
     scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    if scenario.category != "ui":
+        from app.services.api_test.space import require_space_write
+        require_space_write(user, scenario.space, scenario.owner_id)
     scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
     verify_steps = self_healing.select_verify_steps(scenario_steps, attempt.target_step_ids, {})
 
-    context = ExecutionContext(global_vars=execution.environment_snapshot or {})
+    from app.services.api_test.env_space import unmask_snapshot
+    runtime_vars = await unmask_snapshot(
+        db, execution.environment_snapshot, execution.environment_id,
+        space=scenario.space, owner_id=scenario.owner_id, user=user,
+    )
+    context = ExecutionContext(global_vars=runtime_vars)
     scenario_result = await ScenarioExecutor().execute_scenario(
         scenario_id=str(scenario.id),
         scenario_name=f"{scenario.name}(局部重跑验证)",
@@ -3118,17 +3244,14 @@ async def execute_plan(
     """
     执行测试计划
     """
-    environment_id = await resolve_execution_environment_id(db, request.environment_id if request else None, plan_id=plan_id)
+    environment_id = await prepare_execution_environment(
+        db, user, request.environment_id if request else None, plan_id=plan_id,
+    )
 
     # 处理 variables
     variables = {}
     if request and request.variables:
         variables = request.variables
-
-    if not variables and not environment_id:
-        variables = await get_active_env_variables(db)
-        if variables:
-            print(f"DEBUG: Plan variables empty, falling back to active env: {list(variables.keys())}")
 
     # 创建执行记录
     exc_id = uuid.uuid4()
@@ -3196,12 +3319,13 @@ async def cicd_execute_plan(
     db: AsyncSession = Depends(get_async_session),
 ):
     """CI/CD 专属计划触发（X-API-Key 鉴权，不需要登录态）"""
-    environment_id = await resolve_execution_environment_id(db, request.environment_id if request else None, plan_id=plan_id)
+    # 系统触发(user=None):不做值可见权限校验,但仍校验环境与计划同空间
+    environment_id = await prepare_execution_environment(
+        db, None, request.environment_id if request else None, plan_id=plan_id,
+    )
     variables = {}
     if request and request.variables:
         variables = request.variables
-    if not variables and not environment_id:
-        variables = await get_active_env_variables(db)
 
     exc_id = uuid.uuid4()
     test_mode = await determine_test_mode(db, plan_id=plan_id)
@@ -3446,50 +3570,37 @@ async def run_plan_async(
 
             # 2.5 加载环境变量汇总
             # 优先级(从低到高): 全局公共变量 < 基础环境变量 < 计划级覆盖 < 执行传入变量
-            final_vars: Dict[str, Any] = {}
+            # 全局环境按 (space, owner_id) 精确匹配(有基础环境取其空间,否则取计划自身空间)
+            from app.services.api_test.env_space import load_env, resolve_env_context, mask_snapshot
 
-            # A. 全局公共变量 (is_global=True)，始终自动加载
-            from app.models.environment import Environment
-            global_env_res = await session.execute(
-                select(Environment)
-                .options(selectinload(Environment.variables))
-                .where(Environment.is_global == True)  # noqa: E712
-            )
-            global_env = global_env_res.scalars().first()
-            if global_env:
-                global_vars = {v.key: v.value for v in global_env.variables if v.key}
-                final_vars.update(global_vars)
-                if global_vars:
-                    await log_callback("info", f"已加载全局公共变量 {len(global_vars)} 个")
-
-            # B. 基础环境变量（覆盖全局）
             # 优先使用传入的 environment_id，否则使用 plan 原生的 environment_id
             target_env_id = environment_id or plan.environment_id
-            
-            if target_env_id:
-                env_stmt = select(Environment).where(Environment.id == target_env_id).options(selectinload(Environment.variables))
-                env_res = await session.execute(env_stmt)
-                env = env_res.scalar_one_or_none()
-                if env:
-                    final_vars.update({v.key: v.value for v in env.variables if v.key})
-                    await log_callback("info", f"已加载环境 [{env.name}] 的 {len(env.variables)} 个变量")
-                else:
-                    await log_callback("warning", f"环境 ID {target_env_id} 不存在，跳过基础变量加载")
-            
+            env = await load_env(session, target_env_id)
+            if target_env_id and env is None:
+                await log_callback("warning", f"环境 ID {target_env_id} 不存在，跳过基础变量加载")
+            global_env, final_vars, encrypted_keys = await resolve_env_context(
+                session, env, space=plan.space or "baseline", owner_id=plan.owner_id,
+            )
+            final_vars = dict(final_vars)
+            if global_env and global_env.variables and (env is None or global_env.id != env.id):
+                await log_callback("info", f"已加载全局公共变量 {len(global_env.variables)} 个")
+            if env:
+                await log_callback("info", f"已加载环境 [{env.name}] 的 {len(env.variables)} 个变量")
+
             # C. 计划级别覆盖
             if plan.env_overrides:
                 final_vars.update(plan.env_overrides)
-            
+
             # D. 执行传入变量 (最高优先级)
             if variables:
                 final_vars.update(variables)
-            
-            # 更新执行快照和环境 ID 追踪
+
+            # 更新执行快照和环境 ID 追踪(快照里的加密变量打码)
             await session.execute(
                 update(TestExecution)
                 .where(TestExecution.id == execution_id)
                 .values(
-                    environment_snapshot=final_vars,
+                    environment_snapshot=mask_snapshot(final_vars, encrypted_keys),
                     environment_id=target_env_id
                 )
             )

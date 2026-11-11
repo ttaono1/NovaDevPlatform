@@ -2099,7 +2099,11 @@ async def sync_asset_to_steps(
     scenario_ids = {s.scenario_id for s in steps}
     scenarios = (await db.execute(select(TestScenario).where(TestScenario.id.in_(scenario_ids)))).scalars().all()
     for sc in scenarios:
-        _require_space_write(user, sc.space)
+        if sc.category != "ui":
+            _require_space_write(user, sc.space, sc.owner_id)
+
+    new_config = asset.config or {}
+    opts = request.options
     
     updated_count = 0
     for step in steps:

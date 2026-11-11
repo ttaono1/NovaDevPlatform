@@ -38,8 +38,8 @@ class TestPlanBase(BaseSchema):
     name: str = Field(..., min_length=1, max_length=200, description="计划名称")
     description: str | None = Field(None, description="计划描述")
     plan_type: PlanType = Field(..., description="计划类型")
-    # 空间: 计划只能使用同空间的数据(baseline/test,没有 dev)
-    space: str = Field("baseline", description="空间: baseline/test")
+    # 空间: baseline/dev/test
+    space: str = Field("baseline", description="空间: baseline/dev/test")
 
 
 class TestPlanCreate(TestPlanBase):
@@ -91,4 +91,24 @@ class TestPlanRead(TestPlanBase, IDMixin, TimestampMixin):
     enable_self_healing: bool | None = None
     created_by: UserSimple | None = None
     updated_by: UserSimple | None = None
+    owner_id: UUID | None = None
+    owner_name: str | None = None
+    source_plan_id: UUID | None = None
+    can_edit: bool = False
     items: list[PlanItemRead] | None = None
+
+
+class TestPlanCopyRequest(BaseSchema):
+    """测试计划跨空间复制请求"""
+    target_space: str = Field(..., description="目标空间: dev / test")
+    name: str | None = Field(None, max_length=200, description="目标计划名称,留空自动生成")
+
+
+class TestPlanMergeResponse(BaseSchema):
+    """测试计划合入基线结果"""
+    plan_id: UUID
+    name: str
+    action: str = Field(..., description="create / update")
+    target_plan_id: UUID
+    baseline_name: str
+    reset_environment: bool = True

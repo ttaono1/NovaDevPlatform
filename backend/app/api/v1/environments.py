@@ -1,5 +1,10 @@
 """
 环境变量管理 API - 数据库持久化版
+
+三空间隔离(见 需求文档/接口测试_场景计划环境隔离方案.md 第四节):
+- 读全开:所有空间的环境都可见;加密变量对非本空间授权写者返回 ****,auth_config 整体不返回
+- 写受控:复用 require_space_write(dev=本人 / test=test 角色或权限点 / baseline=权限点 / admin 直通)
+- 全局环境按 (space, owner_id) 精确匹配:baseline/test 各 1 个,dev 每人 1 个(惰性创建)
 """
 
 import time
@@ -14,22 +19,40 @@ from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import select, and_, delete
+from sqlalchemy import select, and_, delete, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
 from app.models.environment import Environment, EnvironmentVariable, EnvironmentCertificate
+from app.models.user import User
 from app.schemas.environment import (
     EnvironmentCreate,
     EnvironmentUpdate,
     EnvironmentResponse,
-    ResolvedVariablesResponse,
+    EnvironmentCopyRequest,
+    EnvironmentCopyResult,
+    EnvironmentVariableCopyRequest,
     GenerateTokenRequest,
     GenerateTokenResponse,
     CertificateItem,
     CertVariableGroup,
+)
+from app.services.api_test.space import require_space_write
+from app.services.api_test.env_space import (
+    MASK,
+    SPACES,
+    can_edit_env,
+    can_view_env_secrets,
+    check_env_usable,
+    get_or_create_global_env,
+    is_env_selectable,
+    load_env,
+    load_owner_names,
+    resolve_env_context,
+    serialize_env,
 )
 from app.core.executor.context import ExecutionContext, ScriptRequest
 from app.core.executor.runners import get_runner, StepStatus
@@ -38,87 +61,132 @@ from app.core.executor.script_utils import install_script_dependencies
 router = APIRouter()
 
 
+def _check_space(space: str) -> None:
+    if space not in SPACES:
+        raise HTTPException(status_code=400, detail="space 只能是 baseline / dev / test")
+
+
+async def _get_env_or_404(db: AsyncSession, env_id: UUID) -> Environment:
+    env = await load_env(db, env_id)
+    if not env:
+        raise HTTPException(status_code=404, detail="环境不存在")
+    return env
+
+
+def _require_env_write(user: User, env: Environment) -> None:
+    require_space_write(user, env.space or "baseline", env.owner_id)
+
+
+async def _serialize_one(db: AsyncSession, env: Environment, user: User) -> dict:
+    owner_names = await load_owner_names(db, [env.owner_id])
+    return serialize_env(env, user, owner_names)
+
+
+async def _deactivate_siblings(db: AsyncSession, env: Environment) -> None:
+    """is_active 互斥范围收窄到「同项目 + 同空间(+ dev 同 owner)」的非全局环境,
+    不会把别的空间/别人的激活环境取消掉。"""
+    conds = [
+        Environment.id != env.id,
+        Environment.is_global == False,  # noqa: E712
+        Environment.space == (env.space or "baseline"),
+    ]
+    conds.append(
+        Environment.project_id.is_(None) if env.project_id is None else Environment.project_id == env.project_id
+    )
+    if env.space == "dev":
+        conds.append(Environment.owner_id == env.owner_id)
+    await db.execute(Environment.__table__.update().where(and_(*conds)).values(is_active=False))
+
+
 @router.get("/", response_model=List[EnvironmentResponse])
 async def list_environments(
     project_id: Optional[UUID] = Query(None, description="项目 ID"),
+    space: Optional[str] = Query(None, description="空间过滤: baseline/dev/test;不传返回全部空间"),
+    owner: Optional[str] = Query(None, description="dev 空间归属过滤: my=我的 / others=他人;不传全部"),
+    selectable: bool = Query(
+        False, description="true=只返回当前用户可用于执行/调试/绑定的环境(有写=值可见权限),供环境选择器使用"
+    ),
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
-    """获取环境列表"""
-    stmt = select(Environment).where(Environment.is_deleted == False)
+    """获取环境列表(读全开,加密变量按权限打码)"""
+    if space:
+        _check_space(space)
+        # 进入某空间时惰性保证该空间的全局环境存在(dev 为本人的)
+        await get_or_create_global_env(db, space, user.id if space == "dev" else None)
+        await db.commit()
+
+    stmt = select(Environment).where(Environment.is_deleted == False)  # noqa: E712
     if project_id:
         stmt = stmt.where(Environment.project_id == project_id)
-    
-    stmt = stmt.options(selectinload(Environment.variables)).order_by(Environment.is_global.desc(), Environment.created_at.asc())
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    if space:
+        stmt = stmt.where(Environment.space == space)
+        if space == "dev" and owner == "my":
+            stmt = stmt.where(Environment.owner_id == user.id)
+        elif space == "dev" and owner == "others":
+            stmt = stmt.where(or_(Environment.owner_id != user.id, Environment.owner_id.is_(None)))
+    stmt = stmt.options(selectinload(Environment.variables)).order_by(
+        Environment.is_global.desc(), Environment.created_at.asc()
+    )
+    envs = list((await db.execute(stmt)).scalars().all())
+    if selectable:
+        envs = [e for e in envs if is_env_selectable(user, e)]
+    owner_names = await load_owner_names(db, [e.owner_id for e in envs])
+    return [serialize_env(e, user, owner_names) for e in envs]
 
 
 @router.get("/{env_id}", response_model=EnvironmentResponse)
 async def get_environment(
     env_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """获取单个环境详情"""
-    stmt = select(Environment).where(
-        Environment.id == env_id,
-        Environment.is_deleted == False
-    ).options(selectinload(Environment.variables))
-    
-    result = await db.execute(stmt)
-    env = result.scalar_one_or_none()
-    if not env:
-        raise HTTPException(status_code=404, detail="环境不存在")
-    return env
+    env = await _get_env_or_404(db, env_id)
+    return await _serialize_one(db, env, user)
 
 
 @router.post("/", response_model=EnvironmentResponse, status_code=201)
 async def create_environment(
     data: EnvironmentCreate,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
-    """创建环境"""
-    # 1. 创建环境对象
+    """创建环境(全局环境由系统按空间惰性创建,不能通过本接口新建)"""
+    _check_space(data.space)
+    require_space_write(user, data.space, owner_id=user.id)
+
     env = Environment(
         name=data.name,
         description=data.description,
         is_active=data.is_active,
-        is_global=data.is_global,
-        project_id=data.project_id
+        is_global=False,
+        project_id=data.project_id,
+        space=data.space,
+        owner_id=user.id if data.space == "dev" else None,
     )
     db.add(env)
     await db.flush()
-    
-    # 2. 如果是激活状态且非全局，取消同项目其他环境的激活
-    if env.is_active and not env.is_global:
-        await db.execute(
-            Environment.__table__.update()
-            .where(and_(
-                Environment.project_id == data.project_id,
-                Environment.id != env.id,
-                Environment.is_global == False
-            ))
-            .values(is_active=False)
-        )
-    
-    # 3. 添加变量
-    if data.variables:
-        for idx, v in enumerate(data.variables):
-            var = EnvironmentVariable(
-                environment_id=env.id,
-                key=v.key,
-                value=v.value,
-                description=v.description,
-                sort_order=idx
-            )
-            db.add(var)
 
-    # 4. 认证配置
+    if env.is_active:
+        await _deactivate_siblings(db, env)
+
+    for idx, v in enumerate(data.variables or []):
+        db.add(EnvironmentVariable(
+            environment_id=env.id,
+            key=v.key,
+            value=v.value,
+            description=v.description,
+            is_encrypted=v.is_encrypted,
+            sort_order=idx,
+        ))
+
     if data.auth_config is not None:
         env.auth_config = data.auth_config.model_dump()
 
     await db.commit()
-    await db.refresh(env)
-    return env
+    env = await _get_env_or_404(db, env.id)
+    return await _serialize_one(db, env, user)
 
 
 @router.put("/{env_id}", response_model=EnvironmentResponse)
@@ -126,16 +194,12 @@ async def update_environment(
     env_id: UUID,
     data: EnvironmentUpdate,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """更新环境"""
-    stmt = select(Environment).where(Environment.id == env_id).options(selectinload(Environment.variables))
-    result = await db.execute(stmt)
-    env = result.scalar_one_or_none()
-    
-    if not env:
-        raise HTTPException(status_code=404, detail="环境不存在")
-    
-    # 更新基础字段
+    env = await _get_env_or_404(db, env_id)
+    _require_env_write(user, env)
+
     if data.name is not None:
         env.name = data.name
     if data.description is not None:
@@ -143,57 +207,52 @@ async def update_environment(
     if data.is_active is not None:
         env.is_active = data.is_active
         if env.is_active and not env.is_global:
-            await db.execute(
-                Environment.__table__.update()
-                .where(and_(
-                    Environment.project_id == env.project_id,
-                    Environment.id != env.id,
-                    Environment.is_global == False
-                ))
-                .values(is_active=False)
-            )
-    
-    # 更新变量（全量替换）
-    if data.variables is not None:
-        # 删除旧变量
-        await db.execute(delete(EnvironmentVariable).where(EnvironmentVariable.environment_id == env.id))
-        # 添加新变量（sort_order 按前端数组下标写入，保证顺序稳定）
-        for idx, v in enumerate(data.variables):
-            var = EnvironmentVariable(
-                environment_id=env.id,
-                key=v.key,
-                value=v.value,
-                description=v.description,
-                sort_order=idx
-            )
-            db.add(var)
+            await _deactivate_siblings(db, env)
 
-    # 更新认证配置
+    # 更新变量(全量替换)
+    if data.variables is not None:
+        # 打码覆盖真值防护:加密变量提交上来的值仍是 **** 时,保留库里的真值
+        old_values = {v.key: v.value for v in env.variables if v.key}
+        await db.execute(delete(EnvironmentVariable).where(EnvironmentVariable.environment_id == env.id))
+        seen_keys: set[str] = set()
+        for idx, v in enumerate(data.variables):
+            key = (v.key or "").strip()
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            value = v.value
+            if v.is_encrypted and value == MASK and key in old_values:
+                value = old_values[key]
+            db.add(EnvironmentVariable(
+                environment_id=env.id,
+                key=key,
+                value=value,
+                description=v.description,
+                is_encrypted=v.is_encrypted,
+                sort_order=idx,
+            ))
+
     if data.auth_config is not None:
         env.auth_config = data.auth_config.model_dump()
 
     await db.commit()
-    await db.refresh(env)
-    return env
+    db.expire(env)
+    env = await _get_env_or_404(db, env_id)
+    return await _serialize_one(db, env, user)
 
 
 @router.delete("/{env_id}")
 async def delete_environment(
     env_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """删除环境"""
-    stmt = select(Environment).where(Environment.id == env_id)
-    result = await db.execute(stmt)
-    env = result.scalar_one_or_none()
-    
-    if not env:
-        raise HTTPException(status_code=404, detail="环境不存在")
-    
+    env = await _get_env_or_404(db, env_id)
+    _require_env_write(user, env)
     if env.is_global:
         raise HTTPException(status_code=403, detail="全局环境不可删除")
-    
-    # 软删除
+
     env.is_deleted = True
     await db.commit()
     return {"message": "删除成功"}
@@ -203,27 +262,13 @@ async def delete_environment(
 async def activate_environment(
     env_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """激活环境"""
-    stmt = select(Environment).where(Environment.id == env_id)
-    result = await db.execute(stmt)
-    env = result.scalar_one_or_none()
-    
-    if not env:
-        raise HTTPException(status_code=404, detail="环境不存在")
-    
+    env = await _get_env_or_404(db, env_id)
+    _require_env_write(user, env)
     if not env.is_global:
-        # 取消对本项目其他非全局环境的激活
-        await db.execute(
-            Environment.__table__.update()
-            .where(and_(
-                Environment.project_id == env.project_id,
-                Environment.id != env.id,
-                Environment.is_global == False
-            ))
-            .values(is_active=False)
-        )
-    
+        await _deactivate_siblings(db, env)
     env.is_active = True
     await db.commit()
     return {"message": f"已激活环境: {env.name}"}
@@ -232,38 +277,210 @@ async def activate_environment(
 @router.get("/resolved/all")
 async def get_resolved_variables(
     project_id: Optional[UUID] = Query(None),
+    space: str = Query("baseline", description="空间: baseline/dev/test(dev 取本人的)"),
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
-    """获取合并后的变量（全局激活环境 + 项目激活环境）"""
-    resolved = {}
-    
-    # 1. 获取全局且激活的环境
-    global_stmt = select(Environment).where(
-        Environment.is_global == True,
-        Environment.is_active == True,
-        Environment.is_deleted == False
-    ).options(selectinload(Environment.variables))
-    
-    global_envs = (await db.execute(global_stmt)).scalars().all()
-    for env in global_envs:
-        for v in env.variables:
-            resolved[v.key] = v.value
-            
-    # 2. 获取项目激活的环境
-    if project_id:
-        proj_stmt = select(Environment).where(
-            Environment.project_id == project_id,
-            Environment.is_active == True,
-            Environment.is_global == False,
-            Environment.is_deleted == False
-        ).options(selectinload(Environment.variables))
-        
-        proj_envs = (await db.execute(proj_stmt)).scalars().all()
-        for env in proj_envs:
-            for v in env.variables:
-                resolved[v.key] = v.value
+    """获取合并后的变量(该空间全局环境 + 该空间项目激活环境),加密变量按权限打码"""
+    _check_space(space)
+    owner_id = user.id if space == "dev" else None
+    resolved: Dict[str, str] = {}
 
+    global_env, _, _ = await resolve_env_context(db, None, space, owner_id)
+    envs: list[Environment] = [global_env] if global_env else []
+
+    if project_id:
+        stmt = select(Environment).where(
+            Environment.project_id == project_id,
+            Environment.is_active == True,  # noqa: E712
+            Environment.is_global == False,  # noqa: E712
+            Environment.is_deleted == False,  # noqa: E712
+            Environment.space == space,
+        ).options(selectinload(Environment.variables))
+        if space == "dev":
+            stmt = stmt.where(Environment.owner_id == owner_id)
+        envs.extend((await db.execute(stmt)).scalars().all())
+
+    for env in envs:
+        can_view = can_view_env_secrets(user, env)
+        for v in env.variables:
+            resolved[v.key] = v.value if (can_view or not v.is_encrypted) else MASK
     return {"variables": resolved}
+
+
+# ============== 环境复制(→ 基线 / 基线·测试 → 我的 dev 模板) ==============
+
+def _check_copy_direction(source: Environment, target_space: str) -> None:
+    _check_space(target_space)
+    src_space = source.space or "baseline"
+    # 同空间内允许复制(本空间内环境复制副本、或 dev 空间复制他人环境到我的开发空间)
+    if target_space == src_space:
+        return
+    if target_space == "baseline":
+        return
+    if target_space == "dev":
+        if src_space in ("baseline", "test", "dev"):
+            return
+    raise HTTPException(status_code=400, detail="不支持从其他空间复制环境到测试空间,测试空间环境请独立维护")
+
+
+def _copy_value(source: Environment, var: EnvironmentVariable, can_view: bool, with_value: bool = True) -> tuple[str, bool]:
+    """返回 (要写入的值, 是否因无权限跳过了值)。加密变量无值可见权限 → 只带键不带值,防 **** 写进目标。"""
+    if var.is_encrypted and not can_view:
+        return "", True
+    return (var.value if with_value else ""), False
+
+
+@router.post("/{env_id}/copy", response_model=EnvironmentCopyResult, status_code=201)
+async def copy_environment(
+    env_id: UUID,
+    data: EnvironmentCopyRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """整套环境复制:变量(键+值)+ auth_config + 证书。
+
+    - → 基线:admin + 基线授权者(api:asset:baseline:edit)
+    - 基线/测试 → 我的 dev:模板拷贝,归属当前用户
+    - 目标空间已有同名环境:409,前端提示改名或传 merge_into_env_id 合并更新
+    - 加密变量复制者无值可见权限:只带键不带值;auth_config(含账密)同理不带
+    """
+    source = await _get_env_or_404(db, env_id)
+    if source.is_global:
+        raise HTTPException(status_code=400, detail="全局环境不支持整套复制,请用单变量复制")
+    target_space = data.target_space
+    _check_copy_direction(source, target_space)
+    target_owner = user.id if target_space == "dev" else None
+    require_space_write(user, target_space, owner_id=target_owner)
+
+    can_view = can_view_env_secrets(user, source)
+    skipped: list[str] = []
+
+    if data.merge_into_env_id:
+        target = await _get_env_or_404(db, data.merge_into_env_id)
+        if target.space != target_space or (target_space == "dev" and target.owner_id != user.id):
+            raise HTTPException(status_code=400, detail="合并目标环境不在目标空间(或不属于本人)")
+        if target.is_global:
+            raise HTTPException(status_code=400, detail="不能合并到全局环境")
+        _require_env_write(user, target)
+        existing = {v.key: v for v in target.variables}
+        next_order = max([v.sort_order or 0 for v in target.variables] + [-1]) + 1
+        for var in source.variables:
+            value, was_skipped = _copy_value(source, var, can_view)
+            if was_skipped:
+                skipped.append(var.key)
+            if var.key in existing:
+                ev = existing[var.key]
+                if not was_skipped:  # 无权限的加密变量不覆盖目标已有值
+                    ev.value = value
+                ev.is_encrypted = var.is_encrypted
+                if var.description is not None:
+                    ev.description = var.description
+            else:
+                db.add(EnvironmentVariable(
+                    environment_id=target.id, key=var.key, value=value, description=var.description,
+                    is_encrypted=var.is_encrypted, sort_order=next_order,
+                ))
+                next_order += 1
+        if source.auth_config and can_view:
+            target.auth_config = source.auth_config
+        await db.commit()
+        db.expire(target)
+        target = await _get_env_or_404(db, target.id)
+        return EnvironmentCopyResult(environment=await _serialize_one(db, target, user), skipped_value_keys=skipped)
+
+    name = (data.name or source.name).strip()
+    dup_stmt = select(Environment.id).where(
+        Environment.is_deleted == False,  # noqa: E712
+        Environment.space == target_space,
+        Environment.name == name,
+    )
+    if target_space == "dev":
+        dup_stmt = dup_stmt.where(Environment.owner_id == user.id)
+    if (await db.execute(dup_stmt)).first():
+        raise HTTPException(status_code=409, detail=f"目标空间已存在同名环境「{name}」,请改名或选择合并更新")
+
+    new_env = Environment(
+        name=name,
+        description=source.description,
+        is_active=False,
+        is_global=False,
+        project_id=source.project_id,
+        space=target_space,
+        owner_id=target_owner,
+        auth_config=source.auth_config if can_view else None,
+    )
+    db.add(new_env)
+    await db.flush()
+    for idx, var in enumerate(source.variables):
+        value, was_skipped = _copy_value(source, var, can_view)
+        if was_skipped:
+            skipped.append(var.key)
+        db.add(EnvironmentVariable(
+            environment_id=new_env.id, key=var.key, value=value, description=var.description,
+            is_encrypted=var.is_encrypted, sort_order=idx,
+        ))
+    # 证书是服务端公钥证书(公开信息),一起带
+    certs = (await db.execute(select(EnvironmentCertificate).where(
+        EnvironmentCertificate.environment_id == source.id,
+        EnvironmentCertificate.is_deleted == False,  # noqa: E712
+    ))).scalars().all()
+    for c in certs:
+        db.add(EnvironmentCertificate(
+            environment_id=new_env.id, variable_key=c.variable_key, filename=c.filename,
+            content=c.content, is_default=c.is_default,
+        ))
+    await db.commit()
+    new_env = await _get_env_or_404(db, new_env.id)
+    return EnvironmentCopyResult(environment=await _serialize_one(db, new_env, user), skipped_value_keys=skipped)
+
+
+@router.post("/{env_id}/variables/copy", response_model=EnvironmentCopyResult)
+async def copy_environment_variables(
+    env_id: UUID,
+    data: EnvironmentVariableCopyRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """单变量(可多选)复制到目标环境(基线环境,或本人 dev 环境做模板)。同 key 覆盖。"""
+    source = await _get_env_or_404(db, env_id)
+    target = await _get_env_or_404(db, data.target_env_id)
+    if target.id == source.id:
+        raise HTTPException(status_code=400, detail="目标环境不能是源环境")
+    _check_copy_direction(source, target.space)
+    _require_env_write(user, target)
+
+    can_view = can_view_env_secrets(user, source)
+    src_vars = {v.key: v for v in source.variables}
+    missing = [k for k in data.keys if k not in src_vars]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"源环境中不存在变量: {missing}")
+
+    existing = {v.key: v for v in target.variables}
+    next_order = max([v.sort_order or 0 for v in target.variables] + [-1]) + 1
+    skipped: list[str] = []
+    for key in dict.fromkeys(data.keys):
+        var = src_vars[key]
+        value, was_skipped = _copy_value(source, var, can_view, data.with_value)
+        if was_skipped:
+            skipped.append(key)
+        if key in existing:
+            ev = existing[key]
+            if not was_skipped:
+                ev.value = value
+            ev.is_encrypted = var.is_encrypted
+            if var.description is not None:
+                ev.description = var.description
+        else:
+            db.add(EnvironmentVariable(
+                environment_id=target.id, key=key, value=value, description=var.description,
+                is_encrypted=var.is_encrypted, sort_order=next_order,
+            ))
+            next_order += 1
+    await db.commit()
+    db.expire(target)
+    target = await _get_env_or_404(db, target.id)
+    return EnvironmentCopyResult(environment=await _serialize_one(db, target, user), skipped_value_keys=skipped)
 
 
 @router.post("/{env_id}/generate-token", response_model=GenerateTokenResponse)
@@ -271,21 +488,23 @@ async def generate_token(
     env_id: UUID,
     payload: Optional[GenerateTokenRequest] = None,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """
     执行环境认证配置里的登录请求,提取 token 并回写到本环境的变量里。
 
-    login_request 里的 {{变量}} 按"全局公共环境变量 < 本环境变量"合并解析,
+    login_request 里的 {{变量}} 按"本空间全局环境变量 < 本环境变量"合并解析,
     这样登录接口的 base_url/账号密码等也能引用环境变量,不同环境登录出不同的 token。
+
+    权限:有该环境写权限才回写 token,否则只在内存里返回;
+    无值可见权限者不能传自定义 auth_config(否则可以把加密变量拼进登录请求发到任意地址)。
     """
-    stmt = select(Environment).where(
-        Environment.id == env_id, Environment.is_deleted == False
-    ).options(selectinload(Environment.variables))
-    env = (await db.execute(stmt)).scalar_one_or_none()
-    if not env:
-        raise HTTPException(status_code=404, detail="环境不存在")
+    env = await _get_env_or_404(db, env_id)
+    can_write = can_edit_env(user, env)
 
     auth_config = (payload.auth_config if payload and payload.auth_config else None)
+    if auth_config is not None and not can_view_env_secrets(user, env):
+        raise HTTPException(status_code=403, detail="RBAC_ERROR: 无该环境值可见权限,不能使用自定义认证配置")
     auth_config_dict = auth_config.model_dump() if auth_config else env.auth_config
     if not auth_config_dict:
         raise HTTPException(status_code=400, detail="该环境未配置认证信息")
@@ -294,15 +513,9 @@ async def generate_token(
     token_extractor: Dict[str, Any] = auth_config_dict.get("token_extractor") or {}
     target_variable: str = auth_config_dict.get("target_variable") or "token"
 
-    # 变量合并: 全局公共环境变量 < 本环境变量
-    merged_vars: Dict[str, str] = {}
-    global_stmt = select(Environment).options(selectinload(Environment.variables)).where(
-        Environment.is_global == True, Environment.is_deleted == False  # noqa: E712
-    )
-    global_env = (await db.execute(global_stmt)).scalars().first()
-    if global_env and global_env.id != env.id:
-        merged_vars.update({v.key: v.value for v in global_env.variables if v.key})
-    merged_vars.update({v.key: v.value for v in env.variables if v.key})
+    # 变量合并: 本空间全局环境变量 < 本环境变量,并校验加密变量使用边界
+    global_env, merged_vars, _ = await resolve_env_context(db, env)
+    check_env_usable(user, env, global_env)
 
     context = ExecutionContext(global_vars=merged_vars)
 
@@ -387,8 +600,10 @@ async def generate_token(
         constraint="uq_environment_variables_env_key",
         set_={"value": upsert_stmt.excluded.value},
     )
-    await db.execute(upsert_stmt)
-    await db.commit()
+    # 无写权限者:只在内存里返回 token,不回写他人/他空间的环境
+    if can_write:
+        await db.execute(upsert_stmt)
+        await db.commit()
 
     return GenerateTokenResponse(variable=target_variable, value=str(token_value))
 
@@ -408,6 +623,7 @@ def _cert_to_item(cert: EnvironmentCertificate) -> CertificateItem:
 async def list_cert_variables(
     env_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """按 variable_key 分组列出该环境下所有证书变量及其证书。"""
     stmt = select(EnvironmentCertificate).where(
@@ -431,11 +647,11 @@ async def upload_cert(
     variable_key: str,
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """上传一个证书到指定证书变量；该证书变量不存在则自动新建。分组下第一个证书自动设为默认。"""
-    env_stmt = select(Environment).where(Environment.id == env_id, Environment.is_deleted == False)
-    if not (await db.execute(env_stmt)).scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="环境不存在")
+    env = await _get_env_or_404(db, env_id)
+    _require_env_write(user, env)
 
     if not file.filename or not file.filename.lower().endswith((".crt", ".pem")):
         raise HTTPException(status_code=400, detail="证书文件名需以 .crt 或 .pem 结尾")
@@ -474,8 +690,10 @@ async def set_default_cert(
     variable_key: str,
     cert_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """设为该证书变量分组下的默认证书（先清同组其余默认标记，再置位，事务内完成）。"""
+    _require_env_write(user, await _get_env_or_404(db, env_id))
     stmt = select(EnvironmentCertificate).where(
         EnvironmentCertificate.environment_id == env_id,
         EnvironmentCertificate.variable_key == variable_key,
@@ -498,8 +716,10 @@ async def delete_cert(
     variable_key: str,
     cert_id: UUID,
     db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
 ):
     """删除证书；如果删的是默认证书且分组内还有其他证书，自动把最近上传的一个提升为默认。"""
+    _require_env_write(user, await _get_env_or_404(db, env_id))
     stmt = select(EnvironmentCertificate).where(
         EnvironmentCertificate.environment_id == env_id,
         EnvironmentCertificate.variable_key == variable_key,

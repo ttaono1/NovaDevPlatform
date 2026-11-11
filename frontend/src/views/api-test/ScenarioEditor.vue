@@ -22,11 +22,19 @@ import {
   ApiOutlined,
   SettingOutlined,
   UploadOutlined,
+  LockOutlined,
 } from '@ant-design/icons-vue'
 import { scenarioApi, stepApi, apiAssetApi, testFileApi, environmentApi } from '@/api/apiTestApi'
 import { projectApi, settingsApi } from '@/api'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
+const currentUserId = computed(() => userStore.userInfo?.id)
+const canEdit = ref(true)
+const scenarioOwnerId = ref<string | null>(null)
+const scenarioOwnerName = ref<string | null>(null)
 
 // ============ 辅助函数：断言格式转换 ============
 function normalizeAssertionToForm(a: any) {
@@ -81,7 +89,7 @@ const envVariables = ref<Record<string, string>>({})
 const environments = ref<any[]>([])
 async function fetchEnvironments() {
   try {
-    const data: any = await environmentApi.list()
+    const data: any = await environmentApi.list({ space: settingsForm.value.space, selectable: true })
     environments.value = data || []
   } catch {}
 }
@@ -92,16 +100,20 @@ function handleEnvChange(env: { id: string; name: string; variables: Record<stri
 
 // 记住上次选的环境,切换页面再回来不用重新选(EnvironmentSelector 收到已有的
 // modelValue 后会自动重新拉取一遍变量并 emit change,不需要在这里手动再拉一次)
-const ENV_CACHE_KEY = 'scenario_editor_env_cache'
-try {
-  const cachedEnvId = localStorage.getItem(ENV_CACHE_KEY)
-  if (cachedEnvId) selectedEnvId.value = cachedEnvId
-} catch (e) {
-  console.error('加载环境变量缓存失败', e)
+const ENV_CACHE_PREFIX = 'scenario_editor_env_cache'
+function loadCachedEnvForSpace(space?: string) {
+  try {
+    const key = `${ENV_CACHE_PREFIX}_${space || 'baseline'}`
+    const cachedEnvId = localStorage.getItem(key)
+    selectedEnvId.value = cachedEnvId || undefined
+  } catch (e) {
+    console.error('加载环境变量缓存失败', e)
+  }
 }
 watch(selectedEnvId, (val) => {
-  if (val) localStorage.setItem(ENV_CACHE_KEY, val)
-  else localStorage.removeItem(ENV_CACHE_KEY)
+  const key = `${ENV_CACHE_PREFIX}_${settingsForm.value.space || 'baseline'}`
+  if (val) localStorage.setItem(key, val)
+  else localStorage.removeItem(key)
 })
 
 const route = useRoute()
@@ -258,7 +270,9 @@ watch(assetFilterProjectId, () => {
 })
 
 const filteredAssets = computed(() => {
+  const targetOwner = scenarioOwnerId.value || currentUserId.value
   return assets.value.filter(a => {
+    if (settingsForm.value.space === 'dev' && a.owner_id !== targetOwner) return false
     if (assetFilterProjectId.value && a.project_id !== assetFilterProjectId.value) return false
     if (assetFilterModuleId.value && a.module_id !== assetFilterModuleId.value) return false
     if (assetFilterTag.value.length && !assetFilterTag.value.every(t => a.tags?.includes(t))) return false
@@ -364,6 +378,9 @@ async function loadScenario() {
     const data: any = await scenarioApi.get(scenarioId.value)
     scenarioName.value = data.name || '未命名场景'
     scenarioCreatedAt.value = data.created_at || ''
+    canEdit.value = data.can_edit !== false
+    scenarioOwnerId.value = data.owner_id || null
+    scenarioOwnerName.value = data.owner_name || null
     
     // 初始化设置表单
     const vars = data.variables || {}
@@ -394,6 +411,9 @@ async function loadScenario() {
     }
     if (settingsForm.value.variables.length === 0) settingsForm.value.variables.push({ key: '', value: '' })
     scenarioEnvironmentId.value = data.environment_id || undefined
+    loadCachedEnvForSpace(settingsForm.value.space)
+    await fetchEnvironments()
+    await loadAssets()
   } catch {
     message.error('加载场景失败')
   }
@@ -459,10 +479,8 @@ async function loadAssets() {
 }
 
 onMounted(async () => {
-  fetchEnvironments()
   await loadScenario()
   await loadSteps()
-  loadAssets()
   loadCertificates()
   loadFilterProjects()
   loadFilterModules()
@@ -525,8 +543,7 @@ async function handleSaveSettings() {
     scenarioEnvironmentId.value = settingsForm.value.environment_id || undefined
     message.success('场景设置已保存')
     settingsDrawerVisible.value = false
-    await loadScenario() // 刷新场景名称等信息
-    loadAssets() // 空间变更后重新拉取对应空间的接口资产
+    await loadScenario() // 刷新场景名称等信息及对应空间的接口资产
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -1215,9 +1232,10 @@ async function handleRun() {
   executionStatus.value = 'running'
   executionLogs.value = ['🚀 开始执行场景...']
   try {
-    // 场景自配环境 > 顶部选择的环境 > 后端激活环境兜底
-    const envId = scenarioEnvironmentId.value || selectedEnvId.value
-    const vars = scenarioEnvironmentId.value ? {} : (envVariables.value || {})
+    // 场景自配环境 > 顶部选择的环境(他人 dev 场景不传本人顶部环境) > 后端激活环境兜底
+    const isOtherDev = settingsForm.value.space === 'dev' && !!scenarioOwnerId.value && scenarioOwnerId.value !== currentUserId.value
+    const envId = scenarioEnvironmentId.value || (isOtherDev ? undefined : selectedEnvId.value)
+    const vars = (scenarioEnvironmentId.value || isOtherDev) ? {} : (envVariables.value || {})
     const res: any = await scenarioApi.execute(scenarioId.value, envId, vars)
     executionLogs.value.push(`✅ 执行已启动，execution_id: ${res.execution_id || res.id || ''}`)
     executionStatus.value = 'success'
@@ -1247,6 +1265,11 @@ const methodColors: Record<string, string> = {
         <a-button @click="handleBack"><ArrowLeftOutlined /> 返回</a-button>
         <div class="title-block">
           <h2>{{ scenarioName || '加载中...' }}</h2>
+          <a-tag :color="settingsForm.space === 'dev' ? 'orange' : settingsForm.space === 'test' ? 'green' : 'blue'">
+            {{ settingsForm.space === 'dev' ? '开发空间' : settingsForm.space === 'test' ? '测试空间' : '基线空间' }}
+          </a-tag>
+          <a-tag v-if="settingsForm.space === 'dev' && scenarioOwnerName" color="default">归属人: {{ scenarioOwnerName }}</a-tag>
+          <a-tag v-if="!canEdit" color="warning"><LockOutlined /> 只读查看</a-tag>
           <a-tag color="blue">{{ steps.length }} 个步骤</a-tag>
           <a-tag color="green">{{ interfaceCount }} 个接口</a-tag>
           <a-tag v-if="settingsForm.is_perf_test" color="orange">压测模式</a-tag>
@@ -1258,18 +1281,20 @@ const methodColors: Record<string, string> = {
       </div>
       <a-space>
         <EnvironmentSelector
+          v-if="!(settingsForm.space === 'dev' && scenarioOwnerId && scenarioOwnerId !== currentUserId)"
           v-model="selectedEnvId"
+          :space="settingsForm.space"
           size="middle"
           width="200px"
           @change="handleEnvChange"
         />
         <a-button @click="handleOpenSettings" style="color:#faad14; border-color:#faad14">
-          <SettingOutlined /> 场景设置
+          <SettingOutlined /> {{ canEdit ? '场景设置' : '查看设置' }}
         </a-button>
-        <a-button @click="handleOpenAssetImport" style="background:#13c2c2; color:#fff; border:none">
+        <a-button v-if="canEdit" @click="handleOpenAssetImport" style="background:#13c2c2; color:#fff; border:none">
           <ApiOutlined /> 导入资产
         </a-button>
-        <a-button @click="handleAddStep" type="dashed">
+        <a-button v-if="canEdit" @click="handleAddStep" type="dashed">
           <PlusOutlined /> 添加步骤
         </a-button>
         <a-button type="primary" @click="handleRun" :loading="running">
@@ -1283,7 +1308,7 @@ const methodColors: Record<string, string> = {
       <div class="steps-panel">
         <a-card title="📋 步骤列表" :loading="loadingSteps" class="steps-card">
           <template #extra>
-            <a-space v-if="steps.length > 0" size="small">
+            <a-space v-if="canEdit && steps.length > 0" size="small">
               <a-checkbox
                 :checked="selectedStepIds.length > 0 && selectedStepIds.length === steps.length"
                 :indeterminate="selectedStepIds.length > 0 && selectedStepIds.length < steps.length"
@@ -1294,12 +1319,12 @@ const methodColors: Record<string, string> = {
               </a-button>
             </a-space>
           </template>
-          <a-empty v-if="steps.length === 0" description="暂无步骤，点击「添加步骤」开始编排" />
+          <a-empty v-if="steps.length === 0" :description="canEdit ? '暂无步骤，点击「添加步骤」开始编排' : '暂无步骤'" />
 
           <!-- 步骤列头：接口名称 / 用例名称（复用 .step-item 的 flex 结构保证列宽对齐） -->
           <div v-if="steps.length > 0" class="step-item step-column-header">
-            <span class="hdr-checkbox"></span>
-            <span class="hdr-drag"></span>
+            <span v-if="canEdit" class="hdr-checkbox"></span>
+            <span v-if="canEdit" class="hdr-drag"></span>
             <span class="hdr-index"></span>
             <div class="step-info">
               <div class="step-name">
@@ -1316,16 +1341,18 @@ const methodColors: Record<string, string> = {
             @end="handleDragEnd"
             item-key="id"
             handle=".drag-handle"
+            :disabled="!canEdit"
             class="steps-drag-list"
           >
             <template #item="{ element: step, index: idx }">
               <div class="step-item">
                 <a-checkbox
+                  v-if="canEdit"
                   class="step-checkbox"
                   :checked="selectedStepIds.includes(step.id)"
                   @change="(e: any) => toggleStepSelected(step.id, e.target.checked)"
                 />
-                <div class="drag-handle" title="按住拖动以排序" style="cursor: move; padding: 0 4px; color: rgba(255,255,255,0.3); font-size: 14px;">
+                <div v-if="canEdit" class="drag-handle" title="按住拖动以排序" style="cursor: move; padding: 0 4px; color: rgba(255,255,255,0.3); font-size: 14px;">
                   ☰
                 </div>
                 <div class="step-index">{{ idx + 1 }}</div>
@@ -1364,8 +1391,8 @@ const methodColors: Record<string, string> = {
                   </div>
                 </div>
                 <div class="step-actions">
-                  <a-button type="text" size="small" @click="handleEditStep(step)"><SettingOutlined /></a-button>
-                  <a-button type="text" size="small" danger @click="handleDeleteStep(step)"><DeleteOutlined /></a-button>
+                  <a-button type="text" size="small" :title="canEdit ? '编辑步骤' : '查看步骤'" @click="handleEditStep(step)"><SettingOutlined /></a-button>
+                  <a-button v-if="canEdit" type="text" size="small" danger @click="handleDeleteStep(step)"><DeleteOutlined /></a-button>
                 </div>
               </div>
             </template>
@@ -1392,12 +1419,13 @@ const methodColors: Record<string, string> = {
     <!-- 步骤编辑弹窗 -->
     <a-modal
       v-model:open="stepModalVisible"
-      :title="isCreatingStep ? '添加步骤' : '编辑步骤'"
+      :title="!canEdit ? '查看步骤（只读）' : (isCreatingStep ? '添加步骤' : '编辑步骤')"
       width="760px"
       @ok="handleSaveStep"
       ok-text="保存步骤"
+      :ok-button-props="{ style: canEdit ? {} : { display: 'none' } }"
     >
-      <a-form layout="vertical">
+      <a-form layout="vertical" :disabled="!canEdit">
         <a-form-item label="步骤名称" required>
           <a-input v-model:value="stepForm.name" placeholder="步骤名称" />
         </a-form-item>
@@ -1805,7 +1833,7 @@ const methodColors: Record<string, string> = {
     >
       <!-- 场景基础设置 -->
       <a-divider orientation="left">基础设置</a-divider>
-      <a-form layout="vertical">
+      <a-form layout="vertical" :disabled="!canEdit">
         <a-form-item label="场景名称" required>
           <a-input v-model:value="settingsForm.name" placeholder="请输入场景名称" />
         </a-form-item>
@@ -1823,11 +1851,11 @@ const methodColors: Record<string, string> = {
             </a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item label="空间">
-          <a-select v-model:value="settingsForm.space">
-            <a-select-option value="baseline">基线空间</a-select-option>
-            <a-select-option value="test">测试空间</a-select-option>
-          </a-select>
+        <a-form-item label="所属空间">
+          <a-tag :color="settingsForm.space === 'dev' ? 'orange' : settingsForm.space === 'test' ? 'green' : 'blue'">
+            {{ settingsForm.space === 'dev' ? '开发空间' : settingsForm.space === 'test' ? '测试空间' : '基线空间' }}
+          </a-tag>
+          <span style="color: #8c8c8c; font-size: 12px; margin-left: 8px">空间不可直接修改，请通过复制或合入流转</span>
         </a-form-item>
         <a-form-item label="失败时继续执行">
           <a-switch v-model:checked="settingsForm.continue_on_failure" />
@@ -1996,8 +2024,8 @@ const methodColors: Record<string, string> = {
       </a-form>
       <template #footer>
         <a-space style="display: flex; justify-content: flex-end;">
-          <a-button @click="settingsDrawerVisible = false">取消</a-button>
-          <a-button type="primary" @click="handleSaveSettings" :loading="settingsSaving">保存设置</a-button>
+          <a-button @click="settingsDrawerVisible = false">{{ canEdit ? '取消' : '关闭' }}</a-button>
+          <a-button v-if="canEdit" type="primary" @click="handleSaveSettings" :loading="settingsSaving">保存设置</a-button>
         </a-space>
       </template>
     </a-drawer>

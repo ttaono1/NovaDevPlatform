@@ -30,6 +30,8 @@ interface Environment {
 const props = defineProps<{
   /** 当前选中的环境 ID */
   modelValue?: string
+  /** 空间筛选 (baseline | dev | test) */
+  space?: string
   /** 选择器尺寸 */
   size?: 'small' | 'middle' | 'large'
   /** 选择器宽度 */
@@ -54,23 +56,26 @@ function isGlobalEnv(env: Environment): boolean {
 async function loadEnvironments() {
   loading.value = true
   try {
-    const res: any = await environmentApi.list()
+    const params: Record<string, any> = { selectable: true }
+    if (props.space) {
+      params.space = props.space
+    }
+    const res: any = await environmentApi.list(params)
     const all: Environment[] = Array.isArray(res) ? res : (res.items || [])
     // 过滤掉全局公共环境，它永远自动生效，不需要在选择器中出现
     environments.value = all.filter(e => !isGlobalEnv(e))
     
-    if (selectedId.value) {
-      // 外部已经传入选中值(比如父组件从 localStorage 恢复了上次选的环境 id)——
-      // 这时 selectedId 有值,但对应的变量还没加载,必须主动走一遍 handleChange
-      // 把 variables 解析出来 emit 出去,否则父组件拿到的还是空的 envVariables,
-      // 界面上看着"已经选中了环境",实际请求时变量并没有生效
+    if (selectedId.value && environments.value.some(e => e.id === selectedId.value)) {
       handleChange(selectedId.value)
     } else {
-      // 没有外部传入的选中值，则自动选中第一个 is_active 的环境
+      // 没有外部传入的有效选中值，则自动选中第一个 is_active 的环境
       const active = environments.value.find(e => e.is_active)
       if (active) {
         selectedId.value = active.id
         handleChange(active.id)
+      } else {
+        selectedId.value = undefined
+        handleChange(undefined)
       }
     }
   } catch (error) {
@@ -104,6 +109,11 @@ function handleChange(envId: string | undefined) {
 // 监听外部 modelValue 变化
 watch(() => props.modelValue, (val) => {
   selectedId.value = val
+})
+
+// 监听 space 变化重新加载环境列表
+watch(() => props.space, () => {
+  loadEnvironments()
 })
 
 onMounted(() => {

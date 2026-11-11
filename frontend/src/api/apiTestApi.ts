@@ -14,7 +14,9 @@ export const scenarioApi = {
     create: (data: any) => http.post('/test-scenarios', data),
     update: (id: string, data: any) => http.put(`/test-scenarios/${id}`, data),
     delete: (id: string) => http.delete(`/test-scenarios/${id}`),
-    copy: (id: string) => http.post(`/test-scenarios/${id}/copy`),
+    copy: (id: string, data?: { target_space?: string; name?: string }) =>
+        http.post(`/test-scenarios/${id}/copy`, data || {}),
+    mergeToBaseline: (id: string) => http.post(`/test-scenarios/${id}/merge-to-baseline`),
     execute: (id: string, environment_id?: string, variables?: any) =>
         http.post(`/executions/execute`, { scenario_id: id, environment_id, variables: variables || {} }),
 }
@@ -26,6 +28,7 @@ export const aiScenarioGenerateApi = {
     // 跟现有 aiGenerationApi.generate 一样单独放宽到 120s,不然请求还在跑就被前端提前判失败。
     generate: (payload: {
         project_id?: string
+        space?: string
         description: string
         conversation: { role: string; content: string }[]
         model_id?: string
@@ -53,6 +56,9 @@ export const planApi = {
     create: (data: any) => http.post('/test-plans', data),
     update: (id: string, data: any) => http.put(`/test-plans/${id}`, data),
     delete: (id: string) => http.delete(`/test-plans/${id}`),
+    copy: (id: string, data?: { target_space?: string; name?: string }) =>
+        http.post(`/test-plans/${id}/copy`, data || {}),
+    mergeToBaseline: (id: string) => http.post(`/test-plans/${id}/merge-to-baseline`),
     execute: (planId: string, environment_id?: string, variables?: any) =>
         http.post(`/executions/plan/${planId}/execute`, { environment_id, variables: variables || {} }),
 }
@@ -246,6 +252,10 @@ export const environmentApi = {
     create: (data: any) => http.post('/environments/', data),
     update: (id: string, data: any) => http.put(`/environments/${id}`, data),
     delete: (id: string) => http.delete(`/environments/${id}`),
+    copyEnvironment: (id: string, data?: { target_space?: string; name?: string; merge_into_env_id?: string }) =>
+        http.post(`/environments/${id}/copy`, data || {}),
+    copyVariables: (id: string, data: { keys: string[]; target_env_id: string; with_value?: boolean }) =>
+        http.post(`/environments/${id}/variables/copy`, data),
     // authConfigOverride: 保存前先用当前表单值测试生成,不传则用该环境已保存的认证配置
     generateToken: (id: string, authConfigOverride?: any) =>
         http.post(`/environments/${id}/generate-token`, authConfigOverride ? { auth_config: authConfigOverride } : {}),
@@ -271,6 +281,6 @@ export const environmentApi = {
 
 export const debugApi = {
     execute: (data: any) => http.post('/executions/debugger/execute', data),
-    batchDebug: (data: { asset_ids: string[]; variables?: any }) =>
+    batchDebug: (data: { asset_ids: string[]; env_id?: string; space?: string; variables?: any }) =>
         http.post('/executions/debugger/batch', data),
 }

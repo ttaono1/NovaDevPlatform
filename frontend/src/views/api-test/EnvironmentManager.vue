@@ -2,14 +2,16 @@
 环境变量管理页面
 
 功能：
-- 多套环境 CRUD（对接真实后端 API）
-- 切换当前激活环境
-- Key-Value 变量表格编辑
-- 全局公共环境：始终生效，无需激活，无法重命名/删除
+- 三空间隔离（基线空间 / 开发空间 / 测试空间）
+- 空间切换器 SpaceSwitcher 集成
+- 开发空间「我的环境」与「他人环境」分组
+- 加密变量标记与脱敏打码展示
+- 复制到基线空间 / 复制到我的开发空间 (模板复制)
+- 证书变量管理与认证配置 (Token 提取)
 -->
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import {
   GlobalOutlined,
@@ -20,14 +22,23 @@ import {
   InfoCircleOutlined,
   CopyOutlined,
   MoreOutlined,
+  LockOutlined,
+  SendOutlined,
+  EyeInvisibleOutlined,
+  FolderOutlined,
+  UserOutlined,
 } from '@ant-design/icons-vue'
 import { environmentApi } from '@/api/apiTestApi'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
+import SpaceSwitcher, { type SpaceType } from '@/components/common/SpaceSwitcher.vue'
+import { useUserStore } from '@/stores/user'
+import { useSpaceStore } from '@/stores/space'
 
 interface EnvironmentVariable {
   id?: string
   key: string
   value: string
+  is_encrypted?: boolean
   description?: string
 }
 
@@ -37,57 +48,119 @@ interface Environment {
   description?: string
   is_active: boolean
   is_global?: boolean
+  space?: SpaceType
+  owner_id?: string | null
+  owner_name?: string | null
+  can_edit?: boolean
+  can_view_secrets?: boolean
   variables: EnvironmentVariable[]
   auth_config?: any
 }
 
-/** 判断是否是全局公共环境 */
-function isGlobalEnv(env: Environment): boolean {
-  return !!(env.is_global || env.name === '全局公共')
+interface EditVarItem {
+  id?: string
+  key: string
+  value: string
+  is_encrypted: boolean
+  description: string
 }
 
+const userStore = useUserStore()
+const currentUserId = computed(() => userStore.userInfo?.id)
+const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInfo?.is_superuser)
+const isTest = computed(() => userStore.role === 'test')
+const canWriteBaseline = computed(() => isAdmin.value || !!userStore.hasPermission('api:asset:baseline:edit'))
+const canWriteTest = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:test:edit'))
+
+const spaceStore = useSpaceStore()
+const currentSpace = computed<SpaceType>({
+  get: () => spaceStore.currentSpace,
+  set: (v: SpaceType) => spaceStore.setSpace(v),
+})
 const loading = ref(false)
 const environments = ref<Environment[]>([])
 const selectedEnvId = ref('')
 
+/** 判断是否是全局公共环境 */
+function isGlobalEnv(env: Environment): boolean {
+  return !!(env.is_global || env.name.startsWith('全局公共'))
+}
+
 const selectedEnv = computed(() => environments.value.find(e => e.id === selectedEnvId.value))
 const activeEnv = computed(() => environments.value.find(e => e.is_active && !isGlobalEnv(e)))
 
-// 将 variables 数组转为编辑用的数组 (去掉 id 字段)
-const editVars = ref<{ key: string; value: string; description: string }[]>([])
+// 开发空间分组（严格按 owner_id === currentUserId 区分我的/他人，can_edit 仅控制写按钮）
+const myDevEnvs = computed(() => {
+  if (currentSpace.value !== 'dev') return environments.value
+  return environments.value.filter(e => e.owner_id === currentUserId.value)
+})
+
+const othersDevEnvsByOwner = computed(() => {
+  if (currentSpace.value !== 'dev') return []
+  const others = environments.value.filter(e => e.owner_id !== currentUserId.value)
+  const map = new Map<string, { owner_id: string; owner_name: string; envs: Environment[] }>()
+  for (const env of others) {
+    const oId = env.owner_id || 'unknown'
+    const oName = env.owner_name || '其他用户'
+    if (!map.has(oId)) {
+      map.set(oId, { owner_id: oId, owner_name: oName, envs: [] })
+    }
+    map.get(oId)!.envs.push(env)
+  }
+  return Array.from(map.values())
+})
+
+// 他人环境折叠状态（localStorage 持久化）
+const expandedOwners = ref<string[]>(
+  JSON.parse(localStorage.getItem('agy_env_expanded_owners') || '[]')
+)
+
+watch(expandedOwners, (val) => {
+  localStorage.setItem('agy_env_expanded_owners', JSON.stringify(val))
+}, { deep: true })
+
+// 将 variables 数组转为编辑用的数组
+const editVars = ref<EditVarItem[]>([])
 
 function syncVarsToEdit() {
   if (!selectedEnv.value) { editVars.value = []; return }
   const vars = selectedEnv.value.variables || []
-  editVars.value = vars.map(v => ({ key: v.key, value: v.value, description: v.description || '' }))
+  editVars.value = vars.map(v => ({
+    id: v.id,
+    key: v.key,
+    value: v.value,
+    is_encrypted: !!v.is_encrypted,
+    description: v.description || '',
+  }))
 }
 
-function varsToArray(): { key: string; value: string; description: string }[] {
-  return editVars.value.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, description: v.description || '' }))
+function varsToArray(): { key: string; value: string; is_encrypted: boolean; description: string }[] {
+  return editVars.value.filter(v => v.key.trim()).map(v => ({
+    key: v.key.trim(),
+    value: v.value,
+    is_encrypted: !!v.is_encrypted,
+    description: v.description || '',
+  }))
 }
 
 async function fetchEnvironments() {
   loading.value = true
   try {
-    const res: any = await environmentApi.list()
+    const res: any = await environmentApi.list({ space: currentSpace.value })
     environments.value = res.items || res || []
-    
-    // 自动创建「全局公共」环境（如果不存在）
-    const hasGlobal = environments.value.some(e => isGlobalEnv(e))
-    if (!hasGlobal) {
-      try {
-        await environmentApi.create({ name: '全局公共', variables: [], is_global: true })
-        const refreshed = await environmentApi.list()
-        environments.value = (refreshed as any) || []
-      } catch { /* 可能后端不支持 is_global 字段，忽略 */ }
-    }
-    
-    // 默认选中全局公共环境，以便用户能看到它并编辑其变量
-    if (environments.value.length > 0 && !selectedEnvId.value) {
-      const globalEnv = environments.value.find(e => isGlobalEnv(e))
-      selectedEnvId.value = globalEnv?.id || environments.value[0].id
+
+    // 默认选中
+    if (environments.value.length > 0) {
+      if (!selectedEnvId.value || !environments.value.some(e => e.id === selectedEnvId.value)) {
+        const globalEnv = environments.value.find(e => isGlobalEnv(e))
+        selectedEnvId.value = globalEnv?.id || environments.value[0].id
+      }
       syncVarsToEdit()
       fetchCertGroups()
+    } else {
+      selectedEnvId.value = ''
+      editVars.value = []
+      certGroups.value = []
     }
   } catch {
     message.error('加载环境失败')
@@ -95,6 +168,11 @@ async function fetchEnvironments() {
     loading.value = false
   }
 }
+
+watch(currentSpace, () => {
+  selectedEnvId.value = ''
+  fetchEnvironments()
+})
 
 onMounted(fetchEnvironments)
 
@@ -104,10 +182,7 @@ function handleSelectEnv(envId: string) {
   fetchCertGroups()
 }
 
-// ============== 证书变量（给「专项测试」E2EE 用） ==============
-// 一个环境下可以配多个命名证书变量(variable_key)，每个下面可以挂多个证书文件、设默认。
-// 证书内容是服务端公钥证书(X.509)，公开信息，不敏感。
-
+// ============== 证书变量 ==============
 interface CertItem { id: string; filename: string; is_default: boolean; size: number }
 interface CertGroup { variable_key: string; certs: CertItem[] }
 
@@ -181,14 +256,14 @@ function handleNewCertVarUpload(file: File) {
 }
 
 function addVariable() {
-  editVars.value.push({ key: '', value: '', description: '' })
+  editVars.value.push({ key: '', value: '', is_encrypted: false, description: '' })
 }
 
 function removeVariable(index: number) {
   editVars.value.splice(index, 1)
 }
 
-// ===== 拖动排序:原生 HTML5 拖拽手柄列,拖完直接重排 editVars,保存时按数组顺序持久化 =====
+// 拖动排序
 const varDragIndex = ref(-1)
 function onVarDragStart(index: number) {
   varDragIndex.value = index
@@ -213,9 +288,8 @@ async function handleSave() {
     await environmentApi.update(selectedEnv.value.id, {
       variables: varsToArray(),
     })
-    // update local cache
-    selectedEnv.value.variables = varsToArray().map(v => ({ key: v.key, value: v.value, description: v.description }))
     message.success('环境变量保存成功')
+    await fetchEnvironments()
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -229,7 +303,11 @@ const newEnvName = ref('')
 async function handleAddEnv() {
   if (!newEnvName.value.trim()) { message.warning('请输入环境名称'); return }
   try {
-    await environmentApi.create({ name: newEnvName.value.trim(), variables: [] })
+    await environmentApi.create({
+      name: newEnvName.value.trim(),
+      variables: [],
+      space: currentSpace.value,
+    })
     newEnvName.value = ''
     addEnvModalVisible.value = false
     message.success('环境创建成功')
@@ -253,8 +331,8 @@ async function handleDeleteEnv(envId: string) {
     }
     message.success('删除成功')
     fetchEnvironments()
-  } catch {
-    message.error('删除失败')
+  } catch (e: any) {
+    message.error('删除失败: ' + (e.response?.data?.detail || e.message))
   }
 }
 
@@ -262,9 +340,9 @@ async function handleActivateEnv(envId: string) {
   try {
     await environmentApi.update(envId, { is_active: true })
     environments.value.forEach(e => { e.is_active = e.id === envId })
-    message.success('已切换环境')
-  } catch {
-    message.error('切换失败')
+    message.success('已切换当前空间激活环境')
+  } catch (e: any) {
+    message.error('切换失败: ' + (e.response?.data?.detail || e.message))
   }
 }
 
@@ -295,7 +373,7 @@ async function handleRenameEnv() {
   }
 }
 
-// ============ 复制环境（整组变量一起复制，方便快速新建同类环境） ============
+// ============ 同空间复制环境 ============
 const duplicateModalVisible = ref(false)
 const duplicateSourceEnv = ref<Environment | null>(null)
 const duplicateEnvName = ref('')
@@ -311,12 +389,9 @@ async function handleDuplicateEnv() {
   if (!source) return
   if (!duplicateEnvName.value.trim()) { message.warning('请输入新环境名称'); return }
   try {
-    await environmentApi.create({
+    await environmentApi.copyEnvironment(source.id, {
+      target_space: currentSpace.value,
       name: duplicateEnvName.value.trim(),
-      // 变量整组复制，key/value/description 保留，去掉原来的 id（新环境要生成自己的）
-      variables: (source.variables || []).map(v => ({ key: v.key, value: v.value, description: v.description })),
-      // 认证配置（登录取Token）一起带过去，避免复制完还要重新配一遍
-      auth_config: source.auth_config || null,
     })
     message.success(`已复制「${source.name}」为「${duplicateEnvName.value.trim()}」`)
     duplicateModalVisible.value = false
@@ -326,10 +401,175 @@ async function handleDuplicateEnv() {
   }
 }
 
-// 环境列表操作按钮太多放不下，收进一个"更多"下拉菜单，删除需要二次确认，走 Modal.confirm
+// ============ 跨空间复制：模板拷贝到我的开发空间 ============
+const copyToDevModalVisible = ref(false)
+const copyToDevName = ref('')
+const copyToDevSource = ref<Environment | null>(null)
+
+function openCopyToDevModal(env: Environment) {
+  copyToDevSource.value = env
+  copyToDevName.value = `${env.name} (草稿副本)`
+  copyToDevModalVisible.value = true
+}
+
+async function handleCopyToDev() {
+  if (!copyToDevSource.value) return
+  if (!copyToDevName.value.trim()) { message.warning('请输入环境名称'); return }
+  try {
+    await environmentApi.copyEnvironment(copyToDevSource.value.id, {
+      target_space: 'dev',
+      name: copyToDevName.value.trim(),
+    })
+    message.success('已复制到我的开发空间')
+    copyToDevModalVisible.value = false
+    if (currentSpace.value === 'dev') {
+      await fetchEnvironments()
+    } else {
+      currentSpace.value = 'dev'
+    }
+  } catch (e: any) {
+    message.error('复制失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+// ============ 跨空间复制：整套/变量复制到基线 ============
+const copyToBaselineModalVisible = ref(false)
+const copyToBaselineType = ref<'all' | 'variables'>('all')
+const copyToBaselineName = ref('')
+const copyToBaselineTargetEnvId = ref('')
+const copyToBaselineSelectedKeys = ref<string[]>([])
+const copyToBaselineWithValue = ref(true)
+const baselineEnvs = ref<Environment[]>([])
+const loadingBaselineEnvs = ref(false)
+
+async function openCopyToBaselineModal() {
+  if (!selectedEnv.value) return
+  copyToBaselineType.value = isGlobalEnv(selectedEnv.value) ? 'variables' : 'all'
+  copyToBaselineName.value = selectedEnv.value.name
+  copyToBaselineSelectedKeys.value = (selectedEnv.value.variables || []).map(v => v.key)
+  copyToBaselineWithValue.value = true
+  copyToBaselineModalVisible.value = true
+
+  loadingBaselineEnvs.value = true
+  try {
+    const res: any = await environmentApi.list({ space: 'baseline' })
+    baselineEnvs.value = res.items || res || []
+    if (baselineEnvs.value.length > 0) {
+      copyToBaselineTargetEnvId.value = baselineEnvs.value[0].id
+    }
+  } catch {
+    baselineEnvs.value = []
+  } finally {
+    loadingBaselineEnvs.value = false
+  }
+}
+
+async function handleCopyToBaseline() {
+  if (!selectedEnv.value) return
+  try {
+    if (copyToBaselineType.value === 'all') {
+      const targetName = copyToBaselineName.value.trim()
+      if (!targetName) {
+        message.warning('请输入基线环境名称')
+        return
+      }
+      const existingSameName = baselineEnvs.value.find(
+        e => !isGlobalEnv(e) && e.name.trim() === targetName
+      )
+      if (existingSameName) {
+        Modal.confirm({
+          title: `基线空间已存在同名环境「${targetName}」`,
+          content: '确认合并更新该基线环境的变量与认证配置吗？（同名变量将被覆盖，新增变量将追加）',
+          okText: '确认合并更新',
+          cancelText: '取消',
+          onOk: async () => {
+            try {
+              const res: any = await environmentApi.copyEnvironment(selectedEnv.value!.id, {
+                target_space: 'baseline',
+                merge_into_env_id: existingSameName.id,
+              })
+              const skipped = res?.skipped_value_keys || []
+              message.success(
+                skipped.length
+                  ? `已合并更新到基线环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+                  : '已合并更新到基线环境'
+              )
+              copyToBaselineModalVisible.value = false
+            } catch (err: any) {
+              message.error('合并到基线失败: ' + (err.response?.data?.detail || err.message))
+            }
+          },
+        })
+        return
+      }
+      const res: any = await environmentApi.copyEnvironment(selectedEnv.value.id, {
+        target_space: 'baseline',
+        name: targetName,
+      })
+      const skipped = res?.skipped_value_keys || []
+      message.success(
+        skipped.length
+          ? `已复制整套环境到基线空间（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+          : '已复制整套环境到基线空间'
+      )
+      copyToBaselineModalVisible.value = false
+    } else {
+      if (!copyToBaselineTargetEnvId.value) {
+        message.warning('请选择目标基线环境')
+        return
+      }
+      if (copyToBaselineSelectedKeys.value.length === 0) {
+        message.warning('请勾选至少一个变量')
+        return
+      }
+      const targetEnv = baselineEnvs.value.find(e => e.id === copyToBaselineTargetEnvId.value)
+      const targetKeys = new Set((targetEnv?.variables || []).map(v => v.key))
+      const conflictKeys = copyToBaselineSelectedKeys.value.filter(k => targetKeys.has(k))
+
+      const doCopyVars = async () => {
+        try {
+          const res: any = await environmentApi.copyVariables(selectedEnv.value!.id, {
+            target_env_id: copyToBaselineTargetEnvId.value,
+            keys: copyToBaselineSelectedKeys.value,
+            with_value: copyToBaselineWithValue.value,
+          })
+          const skipped = res?.skipped_value_keys || []
+          message.success(
+            skipped.length
+              ? `变量已复制到基线环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+              : '变量已复制到基线环境'
+          )
+          copyToBaselineModalVisible.value = false
+        } catch (err: any) {
+          message.error('复制到基线失败: ' + (err.response?.data?.detail || err.message))
+        }
+      }
+
+      if (conflictKeys.length > 0) {
+        Modal.confirm({
+          title: '目标基线环境已存在同名变量',
+          content: `以下变量在「${targetEnv?.name}」中已存在，确认覆盖吗？(${conflictKeys.join(', ')})`,
+          okText: '确认覆盖',
+          cancelText: '取消',
+          onOk: doCopyVars,
+        })
+        return
+      }
+      await doCopyVars()
+    }
+  } catch (e: any) {
+    message.error('复制到基线失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
 function handleEnvMenuClick(key: string, env: Environment) {
   if (key === 'rename') openRenameModal(env)
   else if (key === 'duplicate') openDuplicateModal(env)
+  else if (key === 'copyToDev') openCopyToDevModal(env)
+  else if (key === 'copyToBaseline') {
+    handleSelectEnv(env.id)
+    openCopyToBaselineModal()
+  }
   else if (key === 'delete') {
     Modal.confirm({
       title: `确定要删除环境「${env.name}」吗？`,
@@ -457,25 +697,60 @@ async function saveAuthConfig() {
       <div class="header-title">
         <GlobalOutlined class="header-icon" />
         <div>
-          <h2>环境变量</h2>
+          <div style="display: flex; align-items: center; gap: 12px">
+            <h2>环境变量</h2>
+            <SpaceSwitcher v-model="currentSpace" />
+          </div>
           <p class="header-desc">管理多套环境变量，使用 <code>{<!-- -->{变量名}}</code> 语法在接口中引用</p>
         </div>
       </div>
       <a-space>
         <a-tag v-if="activeEnv" color="green">
-          <CheckCircleOutlined /> 当前: {{ activeEnv.name }}
+          <CheckCircleOutlined /> 当前激活: {{ activeEnv.name }}
         </a-tag>
-        <a-button @click="addEnvModalVisible = true"><PlusOutlined /> 新建环境</a-button>
-        <a-button type="primary" @click="handleSave" :loading="saving"><SaveOutlined /> 保存</a-button>
+        <a-button
+          v-if="selectedEnv && (currentSpace !== 'dev' || !selectedEnv.can_edit)"
+          @click="openCopyToDevModal(selectedEnv)"
+        >
+          <CopyOutlined /> 复制到我的开发空间
+        </a-button>
+        <a-button
+          v-if="selectedEnv && canWriteBaseline && currentSpace !== 'baseline'"
+          @click="openCopyToBaselineModal"
+        >
+          <SendOutlined /> 复制到基线
+        </a-button>
+        <a-button
+          v-if="currentSpace === 'dev' || (currentSpace === 'test' && canWriteTest) || (currentSpace === 'baseline' && canWriteBaseline)"
+          @click="addEnvModalVisible = true"
+        >
+          <PlusOutlined /> 新建环境
+        </a-button>
+        <a-button
+          type="primary"
+          @click="handleSave"
+          :loading="saving"
+          :disabled="!selectedEnv?.can_edit"
+        >
+          <SaveOutlined /> 保存
+        </a-button>
       </a-space>
     </div>
 
     <a-row :gutter="16" class="env-content-row">
       <!-- 左侧环境列表 -->
       <a-col :span="6" class="env-left-col">
-        <a-card title="🌐 环境列表" size="small" class="env-list-card">
+        <a-card size="small" class="env-list-card">
+          <template #title>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>🌐 环境列表</span>
+              <a-tag color="blue" size="small">{{ environments.length }} 个环境</a-tag>
+            </div>
+          </template>
+
           <a-spin :spinning="loading">
-            <div class="env-list">
+            <!-- 场景 A：非 dev 空间（baseline / test），平铺展示 -->
+            <div v-if="currentSpace !== 'dev'" class="env-list">
               <div
                 v-for="env in environments"
                 :key="env.id"
@@ -487,27 +762,46 @@ async function saveAuthConfig() {
                   <span class="env-name">
                     {{ env.name }}
                     <a-tag v-if="isGlobalEnv(env)" color="orange" size="small" style="margin-left: 4px">全局</a-tag>
+                    <a-tag v-if="!env.can_edit" color="default" size="small" style="margin-left: 4px">
+                      <LockOutlined /> 只读
+                    </a-tag>
                   </span>
                   <span class="env-count">{{ (env.variables || []).length }} 个变量</span>
                 </div>
                 <div class="env-actions">
-                  <!-- 全局公共环境: 无激活/编辑按钮 -->
                   <template v-if="!isGlobalEnv(env)">
                     <a-tag v-if="env.is_active" color="success" size="small">激活</a-tag>
-                    <a-button v-else type="link" size="small" @click.stop="handleActivateEnv(env.id)">激活</a-button>
-                    <a-button type="text" size="small" @click.stop="openAuthConfig(env)" title="认证配置(登录取Token)">🔑</a-button>
+                    <a-button
+                      v-else-if="env.can_edit"
+                      type="link"
+                      size="small"
+                      @click.stop="handleActivateEnv(env.id)"
+                    >
+                      激活
+                    </a-button>
+                    <a-button
+                      v-if="env.can_edit"
+                      type="text"
+                      size="small"
+                      @click.stop="openAuthConfig(env)"
+                      title="认证配置(登录取Token)"
+                    >
+                      🔑
+                    </a-button>
                     <a-dropdown :trigger="['click']">
                       <a-button type="text" size="small" @click.stop>
                         <MoreOutlined />
                       </a-button>
                       <template #overlay>
                         <a-menu @click="(info: any) => handleEnvMenuClick(info.key, env)">
-                          <a-menu-item key="rename">✏️ 重命名</a-menu-item>
-                          <a-menu-item key="duplicate">
-                            <CopyOutlined /> 复制为新环境
+                          <a-menu-item v-if="env.can_edit" key="rename">✏️ 重命名</a-menu-item>
+                          <a-menu-item v-if="env.can_edit" key="duplicate"><CopyOutlined /> 同空间复制</a-menu-item>
+                          <a-menu-item key="copyToDev"><CopyOutlined /> 复制到我的开发空间</a-menu-item>
+                          <a-menu-item v-if="canWriteBaseline && currentSpace !== 'baseline'" key="copyToBaseline">
+                            <SendOutlined /> 复制到基线
                           </a-menu-item>
-                          <a-menu-divider />
-                          <a-menu-item key="delete" danger>
+                          <a-menu-divider v-if="env.can_edit" />
+                          <a-menu-item v-if="env.can_edit" key="delete" danger>
                             <DeleteOutlined /> 删除
                           </a-menu-item>
                         </a-menu>
@@ -515,6 +809,95 @@ async function saveAuthConfig() {
                     </a-dropdown>
                   </template>
                 </div>
+              </div>
+            </div>
+
+            <!-- 场景 B：dev 空间，区分「我的环境」和「他人环境」 -->
+            <div v-else class="dev-env-groups">
+              <!-- 1. 我的环境 -->
+              <div class="group-header">
+                <UserOutlined /> 我的环境 ({{ myDevEnvs.length }})
+              </div>
+              <div class="env-list">
+                <div
+                  v-for="env in myDevEnvs"
+                  :key="env.id"
+                  class="env-item"
+                  :class="{ active: selectedEnvId === env.id, 'is-global': isGlobalEnv(env) }"
+                  @click="handleSelectEnv(env.id)"
+                >
+                  <div class="env-info">
+                    <span class="env-name">
+                      {{ env.name }}
+                      <a-tag v-if="isGlobalEnv(env)" color="orange" size="small" style="margin-left: 4px">全局</a-tag>
+                    </span>
+                    <span class="env-count">{{ (env.variables || []).length }} 个变量</span>
+                  </div>
+                  <div class="env-actions">
+                    <template v-if="!isGlobalEnv(env)">
+                      <a-tag v-if="env.is_active" color="success" size="small">激活</a-tag>
+                      <a-button v-else type="link" size="small" @click.stop="handleActivateEnv(env.id)">激活</a-button>
+                      <a-button type="text" size="small" @click.stop="openAuthConfig(env)" title="认证配置(登录取Token)">🔑</a-button>
+                      <a-dropdown :trigger="['click']">
+                        <a-button type="text" size="small" @click.stop>
+                          <MoreOutlined />
+                        </a-button>
+                        <template #overlay>
+                          <a-menu @click="(info: any) => handleEnvMenuClick(info.key, env)">
+                            <a-menu-item key="rename">✏️ 重命名</a-menu-item>
+                            <a-menu-item key="duplicate"><CopyOutlined /> 复制环境</a-menu-item>
+                            <a-menu-item v-if="canWriteBaseline" key="copyToBaseline"><SendOutlined /> 复制到基线</a-menu-item>
+                            <a-menu-divider />
+                            <a-menu-item key="delete" danger><DeleteOutlined /> 删除</a-menu-item>
+                          </a-menu>
+                        </template>
+                      </a-dropdown>
+                    </template>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 2. 他人环境 (按 owner 分组，折叠手风琴) -->
+              <div v-if="othersDevEnvsByOwner.length > 0" style="margin-top: 16px">
+                <div class="group-header" style="color: #8c8c8c">
+                  <FolderOutlined /> 他人环境 (只读)
+                </div>
+                <a-collapse v-model:activeKey="expandedOwners" ghost size="small">
+                  <a-collapse-panel
+                    v-for="grp in othersDevEnvsByOwner"
+                    :key="grp.owner_id"
+                    :header="`${grp.owner_name} (${grp.envs.length})`"
+                  >
+                    <div class="env-list">
+                      <div
+                        v-for="env in grp.envs"
+                        :key="env.id"
+                        class="env-item is-readonly"
+                        :class="{ active: selectedEnvId === env.id }"
+                        @click="handleSelectEnv(env.id)"
+                      >
+                        <div class="env-info">
+                          <span class="env-name">
+                            {{ env.name }}
+                            <a-tag v-if="isGlobalEnv(env)" color="orange" size="small" style="margin-left: 4px">全局</a-tag>
+                            <a-tag color="default" size="small" style="margin-left: 4px"><LockOutlined /> 只读</a-tag>
+                          </span>
+                          <span class="env-count">{{ (env.variables || []).length }} 个变量</span>
+                        </div>
+                        <div class="env-actions">
+                          <a-button
+                            type="link"
+                            size="small"
+                            @click.stop="openCopyToDevModal(env)"
+                            title="复制到我的开发空间"
+                          >
+                            <CopyOutlined /> 复制
+                          </a-button>
+                        </div>
+                      </div>
+                    </div>
+                  </a-collapse-panel>
+                </a-collapse>
               </div>
             </div>
           </a-spin>
@@ -525,15 +908,28 @@ async function saveAuthConfig() {
       <a-col :span="18" class="env-right-col">
         <a-card v-if="selectedEnv" size="small" class="var-card">
           <template #title>
-            <span>📝 {{ selectedEnv.name }} - 变量编辑</span>
-            <a-typography-text
-              copyable
-              type="secondary"
-              style="font-family: monospace; font-size: 12px; margin-left: 12px; font-weight: normal"
-            >
-              {{ selectedEnv.id }}
-            </a-typography-text>
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span>📝 {{ selectedEnv.name }} - 变量列表</span>
+              <a-tag v-if="!selectedEnv.can_edit" color="orange"><LockOutlined /> 只读模式</a-tag>
+              <a-tag v-else color="green">可编辑</a-tag>
+              <a-typography-text
+                copyable
+                type="secondary"
+                style="font-family: monospace; font-size: 12px; margin-left: 12px; font-weight: normal"
+              >
+                {{ selectedEnv.id }}
+              </a-typography-text>
+            </div>
           </template>
+
+          <!-- 只读提示横幅 -->
+          <a-alert
+            v-if="!selectedEnv.can_edit"
+            type="warning"
+            show-icon
+            style="margin-bottom: 12px"
+            message="当前环境为只读模式（他人环境或无写权限空间）。敏感加密变量已打码脱敏为 ****。如需自定义，请点击上方「复制到我的开发空间」作为模板使用。"
+          />
 
           <!-- 全局公共环境说明横幅 -->
           <a-alert
@@ -541,17 +937,30 @@ async function saveAuthConfig() {
             type="info"
             show-icon
             style="margin-bottom: 12px"
-            message="全局公共变量将自动应用于所有执行，不需要在执行时选择。优先级最低，会被指定环境的同名变量覆盖。"
+            message="当前为本空间的全局公共环境。变量将自动应用于同空间的所有执行，不需要在执行时单独选择。优先级低于指定环境的同名变量。"
           >
             <template #icon><InfoCircleOutlined /></template>
           </a-alert>
 
           <template #extra>
-            <a-button size="small" @click="addVariable"><PlusOutlined /> 添加变量</a-button>
+            <a-space>
+              <a-button
+                v-if="selectedEnv.can_edit"
+                size="small"
+                @click="addVariable"
+              >
+                <PlusOutlined /> 添加变量
+              </a-button>
+            </a-space>
           </template>
 
-          <a-table :data-source="editVars" :pagination="false" :row-key="(_record: any, index: number) => index" size="small">
-            <a-table-column key="drag" width="36">
+          <a-table
+            :data-source="editVars"
+            :pagination="false"
+            :row-key="(_record: any, index: number) => index"
+            size="small"
+          >
+            <a-table-column v-if="selectedEnv.can_edit" key="drag" width="36">
               <template #default="{ index }">
                 <span
                   class="drag-handle"
@@ -565,22 +974,59 @@ async function saveAuthConfig() {
                 >☰</span>
               </template>
             </a-table-column>
-            <a-table-column title="变量名" key="key">
+
+            <a-table-column title="变量名 (Key)" key="key" width="220">
               <template #default="{ record }">
-                <a-input v-model:value="record.key" size="small" placeholder="KEY" style="font-family: monospace" />
+                <a-input
+                  v-model:value="record.key"
+                  :disabled="!selectedEnv?.can_edit"
+                  size="small"
+                  placeholder="KEY"
+                  style="font-family: monospace"
+                />
               </template>
             </a-table-column>
-            <a-table-column title="值" key="value">
+
+            <a-table-column title="变量值 (Value)" key="value">
               <template #default="{ record }">
-                <a-input v-model:value="record.value" size="small" placeholder="VALUE" style="font-family: monospace" />
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <a-input
+                    v-model:value="record.value"
+                    :disabled="!selectedEnv?.can_edit || (record.is_encrypted && record.value === '****')"
+                    size="small"
+                    :placeholder="record.is_encrypted && record.value === '****' ? '(已脱敏打码)' : 'VALUE'"
+                    style="font-family: monospace; flex: 1"
+                  />
+                  <a-tag v-if="record.is_encrypted && record.value === '****'" color="orange" size="small">
+                    <EyeInvisibleOutlined /> 脱敏
+                  </a-tag>
+                </div>
               </template>
             </a-table-column>
-            <a-table-column title="变量说明" key="description" width="220">
+
+            <a-table-column title="敏感加密" key="is_encrypted" width="100">
               <template #default="{ record }">
-                <a-input v-model:value="record.description" size="small" placeholder="用途说明(可选)" />
+                <a-checkbox
+                  v-model:checked="record.is_encrypted"
+                  :disabled="!selectedEnv?.can_edit"
+                >
+                  <span style="font-size: 12px">加密</span>
+                </a-checkbox>
               </template>
             </a-table-column>
-            <a-table-column title="操作" key="action" width="60">
+
+            <a-table-column title="变量说明" key="description" width="200">
+              <template #default="{ record }">
+                <a-input
+                  v-model:value="record.description"
+                  :disabled="!selectedEnv?.can_edit"
+                  size="small"
+                  placeholder="用途说明(可选)"
+                />
+              </template>
+            </a-table-column>
+
+            <a-table-column v-if="selectedEnv.can_edit" title="操作" key="action" width="60">
               <template #default="{ index }">
                 <a-popconfirm
                   title="确定要删除该变量吗？"
@@ -600,26 +1046,31 @@ async function saveAuthConfig() {
             <h4>💡 使用说明</h4>
             <p>在接口 URL、Header、Body 中使用 <code>{<!-- -->{变量名}}</code> 引用变量。</p>
             <p>优先级: 步骤变量 &gt; 场景变量 &gt; 指定环境变量 &gt; 全局公共变量</p>
-            <p>拖动每行最左侧的 <code>☰</code> 手柄可调整变量顺序。</p>
+            <p>勾选「敏感加密」的变量只对空间授权者展示真值，他人只读查看及执行历史快照均打码为 <code>****</code>。</p>
           </div>
         </a-card>
 
-        <!-- 证书变量：给「专项测试」E2EE 用，独立区域维护，不跟普通 key/value 变量混在一起 -->
+        <!-- 证书变量 -->
         <a-card v-if="selectedEnv" title="🔐 证书变量" size="small" class="cert-card" style="margin-top: 16px">
           <template #extra>
-            <a-button size="small" @click="openNewCertVarModal"><PlusOutlined /> 新增证书变量</a-button>
+            <a-button
+              v-if="selectedEnv.can_edit"
+              size="small"
+              @click="openNewCertVarModal"
+            >
+              <PlusOutlined /> 新增证书变量
+            </a-button>
           </template>
           <a-alert
             type="info" show-icon style="margin-bottom: 12px; font-size: 12px"
-            message="证书管理。一个环境可以配多个证书变量（比如按用途区分），每个下面能传多份证书、设默认；压测时按选中的证书变量使用其默认证书。"
+            message="证书管理。一个环境可以配多个证书变量（比如按用途区分），每个下面能传多份证书、设默认；专项测试时按选中的证书变量使用其默认证书。"
           />
           <a-empty v-if="!certGroups.length" description="还没有证书变量" />
           <a-collapse v-else>
             <a-collapse-panel v-for="g in certGroups" :key="g.variable_key">
               <template #header>{{ g.variable_key }}（{{ g.certs.length }} 个证书）</template>
-              <!-- 上传按钮放在面板正文里，不放 collapse 标题的 #extra——那里点击容易被
-                   面板自身的展开/折叠逻辑吃掉，导致点了没反应。 -->
               <a-upload
+                v-if="selectedEnv.can_edit"
                 :file-list="[]"
                 :before-upload="(f: File) => handleCertUpload(g.variable_key, f)"
                 accept=".crt,.pem"
@@ -632,7 +1083,7 @@ async function saveAuthConfig() {
                   <a-list-item>
                     <span>{{ item.filename }}</span>
                     <span v-if="item.is_default" style="color: #52c41a; margin-left: 8px">（默认）</span>
-                    <template #actions>
+                    <template #actions v-if="selectedEnv.can_edit">
                       <a v-if="!item.is_default" @click="handleSetDefaultCert(g.variable_key, item.id)">设为默认</a>
                       <a style="color: #ff4d4f" @click="confirmDeleteCert(g.variable_key, item)">删除</a>
                     </template>
@@ -645,14 +1096,19 @@ async function saveAuthConfig() {
       </a-col>
     </a-row>
 
+    <!-- 新建环境 Modal -->
     <a-modal v-model:open="addEnvModalVisible" title="新建环境" @ok="handleAddEnv">
       <a-form layout="vertical">
+        <a-form-item label="当前目标空间">
+          <a-tag color="blue">{{ currentSpace === 'baseline' ? '基线空间' : currentSpace === 'dev' ? '开发空间 (我的)' : '测试空间' }}</a-tag>
+        </a-form-item>
         <a-form-item label="环境名称" required>
-          <a-input v-model:value="newEnvName" placeholder="如：开发环境、测试环境" />
+          <a-input v-model:value="newEnvName" placeholder="如：测试环境、预发环境" />
         </a-form-item>
       </a-form>
     </a-modal>
 
+    <!-- 重命名 Modal -->
     <a-modal v-model:open="renameModalVisible" title="重命名环境" @ok="handleRenameEnv">
       <a-form layout="vertical">
         <a-form-item label="环境名称" required>
@@ -661,17 +1117,88 @@ async function saveAuthConfig() {
       </a-form>
     </a-modal>
 
+    <!-- 同空间复制 Modal -->
     <a-modal v-model:open="duplicateModalVisible" title="复制环境" @ok="handleDuplicateEnv">
       <a-form layout="vertical">
         <a-form-item label="新环境名称" required>
           <a-input v-model:value="duplicateEnvName" placeholder="输入新环境名称" />
         </a-form-item>
         <a-typography-text type="secondary" style="font-size: 12px">
-          会把「{{ duplicateSourceEnv?.name }}」下的全部变量（{{ (duplicateSourceEnv?.variables || []).length }} 个）和认证配置原样复制到新环境，复制后两边互不影响，可以分别修改。
+          会把「{{ duplicateSourceEnv?.name }}」下的全部变量与认证配置复制到当前空间的新环境中。
         </a-typography-text>
       </a-form>
     </a-modal>
 
+    <!-- 复制到我的开发空间 Modal -->
+    <a-modal v-model:open="copyToDevModalVisible" title="复制到我的开发空间 (模板拷贝)" @ok="handleCopyToDev">
+      <a-form layout="vertical">
+        <a-form-item label="源环境">
+          <span>{{ copyToDevSource?.name }} ({{ copyToDevSource?.space }} 空间)</span>
+        </a-form-item>
+        <a-form-item label="新环境名称 (我的开发空间)" required>
+          <a-input v-model:value="copyToDevName" placeholder="输入开发空间新环境名称" />
+        </a-form-item>
+        <a-typography-text type="secondary" style="font-size: 12px">
+          将把源环境变量作为模板复制到您的个人开发空间中。若源环境包含无权查看的加密变量，将只带变量名不带敏感值。
+        </a-typography-text>
+      </a-form>
+    </a-modal>
+
+    <!-- 复制到基线空间 Modal -->
+    <a-modal
+      v-model:open="copyToBaselineModalVisible"
+      title="复制到基线空间"
+      width="600px"
+      @ok="handleCopyToBaseline"
+    >
+      <a-form layout="vertical">
+        <a-form-item label="复制粒度">
+          <a-radio-group v-model:value="copyToBaselineType">
+            <a-radio value="all" :disabled="selectedEnv ? isGlobalEnv(selectedEnv) : false">整套环境新建/覆盖</a-radio>
+            <a-radio value="variables">挑选变量合入基线已有环境</a-radio>
+          </a-radio-group>
+        </a-form-item>
+
+        <template v-if="copyToBaselineType === 'all'">
+          <a-form-item label="基线环境名称" required>
+            <a-input v-model:value="copyToBaselineName" placeholder="如：基线标准环境" />
+          </a-form-item>
+          <a-alert
+            type="info"
+            show-icon
+            style="font-size: 12px"
+            message="若基线空间已存在同名环境，将提示确认后合并更新其变量；若不存在则新建。"
+          />
+        </template>
+
+        <template v-else>
+          <a-form-item label="目标基线环境" required>
+            <a-select v-model:value="copyToBaselineTargetEnvId" :loading="loadingBaselineEnvs">
+              <a-select-option v-for="b in baselineEnvs" :key="b.id" :value="b.id">
+                {{ b.name }}{{ isGlobalEnv(b) ? ' (全局公共)' : '' }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="勾选要复制的变量">
+            <a-checkbox-group v-model:value="copyToBaselineSelectedKeys" style="width: 100%">
+              <div v-for="v in (selectedEnv?.variables || [])" :key="v.key" style="margin-bottom: 4px">
+                <a-checkbox :value="v.key">
+                  <span style="font-family: monospace">{{ v.key }}</span>
+                  <span v-if="v.description" style="color: #8c8c8c; margin-left: 8px">({{ v.description }})</span>
+                </a-checkbox>
+              </div>
+            </a-checkbox-group>
+          </a-form-item>
+          <a-form-item>
+            <a-checkbox v-model:checked="copyToBaselineWithValue">
+              同时复制变量值（取消勾选则仅复制变量名作为空值占位）
+            </a-checkbox>
+          </a-form-item>
+        </template>
+      </a-form>
+    </a-modal>
+
+    <!-- 新增证书变量 Modal -->
     <a-modal v-model:open="newCertVarVisible" title="新增证书变量" :footer="null">
       <a-form layout="vertical">
         <a-form-item label="证书变量名">
@@ -685,7 +1212,7 @@ async function saveAuthConfig() {
       </a-form>
     </a-modal>
 
-    <!-- 认证配置(登录取Token) -->
+    <!-- 认证配置(登录取Token) Modal -->
     <a-modal v-model:open="authConfigVisible" title="认证配置(登录取Token)" width="720px" :footer="null">
       <a-alert
         type="info" show-icon style="margin-bottom: 12px"
@@ -831,6 +1358,16 @@ async function saveAuthConfig() {
 
   .env-list-card { border-radius: 8px; }
 
+  .group-header {
+    font-size: 12px;
+    font-weight: 600;
+    color: #1890ff;
+    margin: 8px 0 6px 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .env-list {
     .env-item {
       display: flex; justify-content: space-between; align-items: center;
@@ -839,6 +1376,7 @@ async function saveAuthConfig() {
       &:hover { background: rgba(255,255,255,0.04); }
       &.active { background: rgba(24,144,255,0.1); border-left: 3px solid #1890ff; }
       &.is-global { border-left: 3px solid #fa8c16; }
+      &.is-readonly { opacity: 0.85; }
       .env-name { font-weight: 500; font-size: 13px; }
       .env-count { font-size: 11px; color: #8c8c8c; }
       .env-info { display: flex; flex-direction: column; gap: 2px; }

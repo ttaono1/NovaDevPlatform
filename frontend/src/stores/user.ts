@@ -52,6 +52,9 @@ export const useUserStore = defineStore('user', {
             this.permissions = []
             this.role = null
             localStorage.removeItem('token')
+            import('./space').then(({ useSpaceStore }) => {
+                useSpaceStore().reset()
+            }).catch(() => {})
         },
     },
 })

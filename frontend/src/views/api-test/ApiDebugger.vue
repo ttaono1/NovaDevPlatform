@@ -302,6 +302,7 @@ async function handleSendHttp() {
   const payload = {
     protocol_type: 'http',
     config,
+    env_id: selectedEnvId.value,
     variables: { ...envVariables.value }, // 注入环境变量
     pre_script: preScript.value || undefined,
     post_script: postScript.value || undefined,
@@ -1090,6 +1091,7 @@ async function handleSendMqttTest() {
   const payload = {
     protocol_type: 'mqtt',
     config,
+    env_id: selectedEnvId.value,
     variables: { ...envVariables.value },
     pre_script: preScript.value || undefined,
     post_script: postScript.value || undefined,

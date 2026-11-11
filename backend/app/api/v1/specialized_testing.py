@@ -69,29 +69,16 @@ router = APIRouter(tags=["Specialized Testing"])
 # （不同项目变量命名不一样，不能靠固定名字硬猜，所以要求前端传映射关系）。
 # Token 支持 {{变量名}} 引用，复用 execution.py 同款的 ExecutionContext.substitute()。
 
-async def _resolve_env_vars(environment_id: str) -> tuple[str, Dict[str, str]]:
-    """全局环境变量 + 指定环境变量合并（指定环境优先），跟 environments.py 的
-    generate-token 端点用的是同一套合并规则，保持行为一致。返回 (环境名, 合并后的变量字典)。"""
+async def _resolve_env_vars(environment_id: str, user: Optional[User] = None) -> tuple[str, Dict[str, str]]:
+    """全局环境变量(按指定环境所在 space/owner_id 精确匹配) + 指定环境变量合并（指定环境优先），
+    跟 environments.py 的 generate-token 端点用的是同一套合并规则，保持行为一致。返回 (环境名, 合并后的变量字典)。"""
+    from app.services.api_test.env_space import load_env, resolve_env_context, check_env_usable
     async with async_session_factory() as db:
-        stmt = (
-            select(Environment)
-            .where(Environment.id == uuid.UUID(environment_id), Environment.is_deleted == False)
-            .options(selectinload(Environment.variables))
-        )
-        env = (await db.execute(stmt)).scalar_one_or_none()
+        env = await load_env(db, environment_id)
         if not env:
             raise HTTPException(404, "环境不存在")
-
-        merged: Dict[str, str] = {}
-        global_stmt = (
-            select(Environment)
-            .options(selectinload(Environment.variables))
-            .where(Environment.is_global == True, Environment.is_deleted == False)  # noqa: E712
-        )
-        global_env = (await db.execute(global_stmt)).scalars().first()
-        if global_env and global_env.id != env.id:
-            merged.update({v.key: v.value for v in global_env.variables if v.key})
-        merged.update({v.key: v.value for v in env.variables if v.key})
+        global_env, merged, _ = await resolve_env_context(db, env)
+        check_env_usable(user, env, global_env)
         return env.name, merged
 
 
@@ -620,7 +607,7 @@ async def run_sse_stress(
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    env_name, all_vars = await _resolve_env_vars(req.environment_id)
+    env_name, all_vars = await _resolve_env_vars(req.environment_id, user=user)
     cred = _pick_credentials(all_vars, req.base_url_var, req.app_key_var, req.secret_key_var)
     token_val = _resolve_token(req.token, all_vars)
 
@@ -784,7 +771,7 @@ async def upload_asr_oss(
     """独立的"先传 OSS 拿 URL"动作，对应 api-test 原版 UI 里 FunASR(断网) 模式下的
     "上传到 OSS 并填入 URL"按钮——跟"开始压测"是两步交互，不是压测请求本身的一部分。
     上传成功后前端把返回的 URL 填进 audioUrl 输入框，供后续压测直接复用。"""
-    _, all_vars = await _resolve_env_vars(environment_id)
+    _, all_vars = await _resolve_env_vars(environment_id, user=user)
     cred = _pick_credentials(all_vars, base_url_var, app_key_var, secret_key_var)
     token_val = _resolve_token(token, all_vars)
     content = await audio_file.read()
@@ -865,7 +852,7 @@ async def run_asr_stress(
     if req.mode == "url" and not req.audio_url:
         raise HTTPException(400, "mode=url 需要提供 audio_url")
 
-    env_name, all_vars = await _resolve_env_vars(req.environment_id)
+    env_name, all_vars = await _resolve_env_vars(req.environment_id, user=user)
     cred = _pick_credentials(all_vars, req.base_url_var, req.app_key_var, req.secret_key_var)
     token_val = _resolve_token(req.token, all_vars)
 
