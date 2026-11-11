@@ -30,9 +30,8 @@ import {
 } from '@ant-design/icons-vue'
 import { environmentApi } from '@/api/apiTestApi'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
-import SpaceSwitcher, { type SpaceType } from '@/components/common/SpaceSwitcher.vue'
 import { useUserStore } from '@/stores/user'
-import { useSpaceStore } from '@/stores/space'
+import { useSpaceStore, type SpaceType } from '@/stores/space'
 
 interface EnvironmentVariable {
   id?: string
@@ -697,10 +696,7 @@ async function saveAuthConfig() {
       <div class="header-title">
         <GlobalOutlined class="header-icon" />
         <div>
-          <div style="display: flex; align-items: center; gap: 12px">
-            <h2>环境变量</h2>
-            <SpaceSwitcher v-model="currentSpace" />
-          </div>
+          <h2>环境变量</h2>
           <p class="header-desc">管理多套环境变量，使用 <code>{<!-- -->{变量名}}</code> 语法在接口中引用</p>
         </div>
       </div>

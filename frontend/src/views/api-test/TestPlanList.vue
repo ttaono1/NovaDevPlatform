@@ -29,9 +29,8 @@ import {
 } from '@ant-design/icons-vue'
 import { planApi, environmentApi } from '@/api/apiTestApi'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
-import SpaceSwitcher, { type SpaceType } from '@/components/common/SpaceSwitcher.vue'
 import { useUserStore } from '@/stores/user'
-import { useSpaceStore } from '@/stores/space'
+import { useSpaceStore, type SpaceType } from '@/stores/space'
 
 const userStore = useUserStore()
 const currentUserId = computed(() => userStore.userInfo?.id)
@@ -391,10 +390,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
       <div class="header-title">
         <OrderedListOutlined class="header-icon" />
         <div>
-          <div style="display: flex; align-items: center; gap: 12px">
-            <h2>测试计划</h2>
-            <SpaceSwitcher v-model="currentSpace" />
-          </div>
+          <h2>测试计划</h2>
           <p class="header-desc">编排场景与单接口的执行计划，支持串行执行与数据驱动</p>
         </div>
       </div>

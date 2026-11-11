@@ -32,10 +32,9 @@ import {
 import { scenarioApi, environmentApi } from '@/api/apiTestApi'
 import { executionApi } from '@/api/index'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
-import SpaceSwitcher, { type SpaceType } from '@/components/common/SpaceSwitcher.vue'
 import AIScenarioGenerateModal from './AIScenarioGenerateModal.vue'
 import { useUserStore } from '@/stores/user'
-import { useSpaceStore } from '@/stores/space'
+import { useSpaceStore, type SpaceType } from '@/stores/space'
 
 const userStore = useUserStore()
 const currentUserId = computed(() => userStore.userInfo?.id)
@@ -407,10 +406,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
       <div class="header-title">
         <ApartmentOutlined class="header-icon" />
         <div>
-          <div style="display: flex; align-items: center; gap: 12px">
-            <h2>测试场景</h2>
-            <SpaceSwitcher v-model="currentSpace" />
-          </div>
+          <h2>测试场景</h2>
           <p class="header-desc">管理接口测试场景，支持数据驱动与多步骤编排</p>
         </div>
       </div>

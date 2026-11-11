@@ -30,11 +30,14 @@ import { debugApi, apiAssetApi, scenarioApi, stepApi, environmentApi, testFileAp
 import { projectApi } from '@/api'
 import { useProjectStore } from '@/stores/project'
 import { useUserStore } from '@/stores/user'
+import { useSpaceStore, type SpaceType } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 
 const projectStore = useProjectStore()
 const userStore = useUserStore()
+const spaceStore = useSpaceStore()
+const currentSpace = computed<SpaceType>(() => spaceStore.currentSpace)
 
 // 断言执行结果里的 operator 是后端存的原始值(eq/ne/...),只读展示时映射成中文,
 // 避免用户在调试结果面板里看到 "ne" 这种看不懂的英文缩写
@@ -51,6 +54,25 @@ const selectedEnvId = ref<string | undefined>(undefined)
 const selectedEnvName = ref<string>('')
 const envVariables = ref<Record<string, string>>({})
 const regenerateTokenBeforeRun = ref(false)
+
+const ENV_CACHE_PREFIX = 'api_debugger_env_cache'
+function loadCachedEnvForSpace(space: string) {
+  try {
+    const cachedEnvId = localStorage.getItem(`${ENV_CACHE_PREFIX}_${space}`)
+    selectedEnvId.value = cachedEnvId || undefined
+  } catch (e) {
+    console.error('加载环境变量缓存失败', e)
+  }
+}
+loadCachedEnvForSpace(currentSpace.value)
+watch(currentSpace, (newSpace) => {
+  loadCachedEnvForSpace(newSpace)
+})
+watch(selectedEnvId, (val) => {
+  const key = `${ENV_CACHE_PREFIX}_${currentSpace.value}`
+  if (val) localStorage.setItem(key, val)
+  else localStorage.removeItem(key)
+})
 
 function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
   envVariables.value = env?.variables || {}
@@ -441,7 +463,8 @@ async function handleOpenSaveDialog() {
   saveForm.value.module_id = undefined
   saveForm.value.service_id = undefined
   saveForm.value.name = ''
-  saveForm.value.space = 'dev'
+  const canUseCurrent = saveSpaceOptions.value.some(o => o.value === currentSpace.value)
+  saveForm.value.space = canUseCurrent ? currentSpace.value : 'dev'
   saveForm.value.folder_id = undefined
   try {
     const res: any = await projectApi.list({ page: 1, size: 100 })
@@ -574,7 +597,7 @@ async function handleOpenSaveStepDialog() {
   saveStepForm.value = { scenario_id: undefined, name: httpUrl.value.split('/').pop() || '新步骤' }
   scenariosLoading.value = true
   try {
-    const res: any = await scenarioApi.list({ page: 1, size: 100 })
+    const res: any = await scenarioApi.list({ page: 1, size: 100, space: currentSpace.value })
     scenarios.value = res.items || res || []
   } catch { /* ignore */ }
   finally { scenariosLoading.value = false }
@@ -1343,6 +1366,7 @@ function handleReset() {
       <div style="display: flex; align-items: center; gap: 12px">
         <EnvironmentSelector
           v-model="selectedEnvId"
+          :space="currentSpace"
           size="middle"
           width="200px"
           @change="handleEnvChange"

@@ -58,7 +58,6 @@ import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTes
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
-import SpaceSwitcher from '@/components/common/SpaceSwitcher.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
@@ -3697,7 +3696,6 @@ async function confirmBatchInjectScript() {
         <div class="content-header">
           <div class="header-left" style="display: flex; align-items: center; gap: 12px">
             <h2>{{ headerTitle() }}</h2>
-            <SpaceSwitcher v-model="space" size="small" />
           </div>
           <div class="header-right" style="display: flex; align-items: center; gap: 12px">
             <EnvironmentSelector
@@ -5650,8 +5648,9 @@ async function confirmBatchInjectScript() {
 
 <style lang="less" scoped>
 .api-asset-page {
-  height: calc(100vh - 100px);
-  margin: -16px;
+  height: 100%;
+  width: 100%;
+  margin: 0;
 
   .layout-container {
     height: 100%;

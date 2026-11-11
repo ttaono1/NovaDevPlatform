@@ -103,99 +103,98 @@ const routes: RouteRecordRaw[] = [
             },
 
             // ==================== 3. 接口测试 ====================
-            // /api-test 本身没有对应组件，只有 api-test/* 这些扁平子路由——之前没有这条
-            // redirect，直接访问 /api-test（或者权限守卫兜底跳转到这里时）会因为路由匹配不上
-            // 落到最后的 404 通配符路由。跳到 api-test/scenarios，跟下面 ORDERED_PERMISSION_ROUTES
-            // 里 '/api-test' 那条用的是同一个权限(api:scenario:view)，语义一致。
             {
                 path: 'api-test',
-                redirect: 'api-test/scenarios',
-            },
-            {
-                path: 'api-test/projects',
-                name: 'ApiProjects',
-                component: () => import('@/views/api-test/ApiProjectManager.vue'),
-                meta: { title: '项目与集合', permission: 'api:asset:view' }
-            },
-            {
-                path: 'api-test/debug',
-                name: 'ApiDebug',
-                component: () => import('@/views/api-test/ApiDebugger.vue'),
-                meta: { title: '接口调试', permission: 'api:debug:view' }
-            },
-            {
-                path: 'api-test/scenarios',
-                name: 'ApiScenarios',
-                component: () => import('@/views/api-test/ScenarioList.vue'),
-                meta: { title: '测试场景', permission: 'api:scenario:view' }
-            },
-            {
-                path: 'api-test/scenarios/:id/edit',
-                name: 'ScenarioEditor',
-                component: () => import('@/views/api-test/ScenarioEditor.vue'),
-                meta: { title: '场景编辑', permission: 'api:scenario:view' }
-            },
-            {
-                path: 'api-test/plans',
-                name: 'ApiPlans',
-                component: () => import('@/views/api-test/TestPlanList.vue'),
-                meta: { title: '测试计划', permission: 'api:plan:view' }
-            },
-            {
-                path: 'api-test/plans/:id',
-                name: 'PlanDetail',
-                component: () => import('@/views/api-test/PlanDetail.vue'),
-                meta: { title: '测试计划详情', permission: 'api:plan:view' }
-            },
-            {
-                path: 'api-test/executions',
-                name: 'ApiExecutions',
-                component: () => import('@/views/api-test/ApiExecutions.vue'),
-                meta: { title: '执行记录', permission: 'api:execution:view' }
-            },
-            {
-                path: 'api-test/environments',
-                name: 'ApiEnvironments',
-                component: () => import('@/views/api-test/EnvironmentManager.vue'),
-                meta: { title: '环境变量', permission: 'api:env:view' }
-            },
-            {
-                path: 'api-test/schedules',
-                name: 'ApiSchedules',
-                component: () => import('@/views/api-test/ApiSchedules.vue'),
-                meta: { title: '定时任务', permission: 'api:schedule:view' }
-            },
-            {
-                path: 'api-test/documents',
-                name: 'ApiDocuments',
-                component: () => import('@/views/api-test/ApiDocumentManager.vue'),
-                meta: { title: '接口文档管理', permission: 'api:asset:view' }
-            },
-            {
-                path: 'api-test/generate',
-                name: 'ApiCaseGenerator',
-                component: () => import('@/views/api-test/ApiCaseGenerator.vue'),
-                meta: { title: 'AI用例生成', permission: 'api:asset:view' }
-            },
-            {
-                path: 'api-test/generation-records',
-                name: 'ApiGenerationRecords',
-                component: () => import('@/views/api-test/ApiGenerationRecords.vue'),
-                meta: { title: 'AI生成记录', permission: 'api:asset:view' }
-            },
-            {
-                path: 'api-test/settings',
-                name: 'ApiTestSettings',
-                component: () => import('@/views/api-test/ApiTestSettings.vue'),
-                meta: { title: '接口测试配置', permission: 'api:asset:view' }
-            },
-
-            // ==================== 3.5 专项测试（收在接口测试下的子模块） ====================
-            {
-                path: 'api-test/specialized-test',
-                name: 'SpecializedTest',
-                component: () => import('@/views/specialized-test/SpecializedTest.vue'),
-                meta: { title: '专项测试', permission: 'specialized:test:view' }
+                name: 'ApiTestRoot',
+                component: () => import('@/layouts/ApiTestLayout.vue'),
+                redirect: '/api-test/scenarios',
+                children: [
+                    {
+                        path: 'projects',
+                        name: 'ApiProjects',
+                        component: () => import('@/views/api-test/ApiProjectManager.vue'),
+                        meta: { title: '项目与集合', permission: 'api:asset:view', showSpaceRail: true, flushLayout: true }
+                    },
+                    {
+                        path: 'debug',
+                        name: 'ApiDebug',
+                        component: () => import('@/views/api-test/ApiDebugger.vue'),
+                        meta: { title: '接口调试', permission: 'api:debug:view', showSpaceRail: true }
+                    },
+                    {
+                        path: 'scenarios',
+                        name: 'ApiScenarios',
+                        component: () => import('@/views/api-test/ScenarioList.vue'),
+                        meta: { title: '测试场景', permission: 'api:scenario:view', showSpaceRail: true }
+                    },
+                    {
+                        path: 'scenarios/:id/edit',
+                        name: 'ScenarioEditor',
+                        component: () => import('@/views/api-test/ScenarioEditor.vue'),
+                        meta: { title: '场景编辑', permission: 'api:scenario:view' }
+                    },
+                    {
+                        path: 'plans',
+                        name: 'ApiPlans',
+                        component: () => import('@/views/api-test/TestPlanList.vue'),
+                        meta: { title: '测试计划', permission: 'api:plan:view', showSpaceRail: true }
+                    },
+                    {
+                        path: 'plans/:id',
+                        name: 'PlanDetail',
+                        component: () => import('@/views/api-test/PlanDetail.vue'),
+                        meta: { title: '测试计划详情', permission: 'api:plan:view' }
+                    },
+                    {
+                        path: 'executions',
+                        name: 'ApiExecutions',
+                        component: () => import('@/views/api-test/ApiExecutions.vue'),
+                        meta: { title: '执行记录', permission: 'api:execution:view' }
+                    },
+                    {
+                        path: 'environments',
+                        name: 'ApiEnvironments',
+                        component: () => import('@/views/api-test/EnvironmentManager.vue'),
+                        meta: { title: '环境变量', permission: 'api:env:view', showSpaceRail: true }
+                    },
+                    {
+                        path: 'schedules',
+                        name: 'ApiSchedules',
+                        component: () => import('@/views/api-test/ApiSchedules.vue'),
+                        meta: { title: '定时任务', permission: 'api:schedule:view' }
+                    },
+                    {
+                        path: 'documents',
+                        name: 'ApiDocuments',
+                        component: () => import('@/views/api-test/ApiDocumentManager.vue'),
+                        meta: { title: '接口文档管理', permission: 'api:asset:view' }
+                    },
+                    {
+                        path: 'generate',
+                        name: 'ApiCaseGenerator',
+                        component: () => import('@/views/api-test/ApiCaseGenerator.vue'),
+                        meta: { title: 'AI用例生成', permission: 'api:asset:view' }
+                    },
+                    {
+                        path: 'generation-records',
+                        name: 'ApiGenerationRecords',
+                        component: () => import('@/views/api-test/ApiGenerationRecords.vue'),
+                        meta: { title: 'AI生成记录', permission: 'api:asset:view' }
+                    },
+                    {
+                        path: 'settings',
+                        name: 'ApiTestSettings',
+                        component: () => import('@/views/api-test/ApiTestSettings.vue'),
+                        meta: { title: '接口测试配置', permission: 'api:asset:view' }
+                    },
+                    // 3.5 专项测试（收在接口测试下的子模块）
+                    {
+                        path: 'specialized-test',
+                        name: 'SpecializedTest',
+                        component: () => import('@/views/specialized-test/SpecializedTest.vue'),
+                        meta: { title: '专项测试', permission: 'specialized:test:view' }
+                    },
+                ]
             },
 
             // ==================== 4. UI 自动化测试 ====================
