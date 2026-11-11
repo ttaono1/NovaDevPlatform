@@ -31,9 +31,12 @@ async def upsert_shadow_user(db: AsyncSession, info: WebtmuxUserInfo) -> User:
     user = result.scalars().first()
 
     is_superuser = info.role == "admin"
-    # 尝试把 webtmux role 映射成本地空间角色;识别不了就保留用户已自选的值(不覆盖)
+    # 尝试把 webtmux role 映射成本地空间角色;识别不了就保留用户已自选的值(不覆盖)。
+    # webtmux 主服务的角色常量是 developer/tester(见 ai-work-main/.../store.go),本地空间
+    # 角色只有 dev/test,做显式映射;保留旧 dev/test 直传以兼容历史影子数据。
     webtmux_role = (info.role or "").lower()
-    space_role = webtmux_role if webtmux_role in ("dev", "test") else None
+    _webtmux_to_space = {"developer": "dev", "tester": "test", "dev": "dev", "test": "test"}
+    space_role = _webtmux_to_space.get(webtmux_role)
 
     if user is not None:
         user.full_name = info.full_name or user.full_name
