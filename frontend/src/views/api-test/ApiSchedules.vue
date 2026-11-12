@@ -2,14 +2,14 @@
 接口测试 - 定时任务管理
 
 功能：
-- 绑定测试计划定时执行
+- 绑定测试计划定时执行，按空间划分权限与环境
 - Cron 表达式或快速选择
 - 启用/禁用/编辑/删除/手动触发
 -->
 
 <script setup lang="ts">
 import { ref, onMounted, watch, computed } from 'vue'
-import { message, Modal } from 'ant-design-vue'
+import { message } from 'ant-design-vue'
 import dayjs from 'dayjs'
 import {
   ClockCircleOutlined,
@@ -17,9 +17,14 @@ import {
   DeleteOutlined,
   CaretRightOutlined,
   SettingOutlined,
+  DatabaseOutlined,
+  ExperimentOutlined,
+  CodeOutlined,
+  GlobalOutlined,
 } from '@ant-design/icons-vue'
 import { scheduleApi, planApi, environmentApi } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
+import { useSpaceStore, type SpaceType } from '@/stores/space'
 
 interface ScheduleTask {
   id: string
@@ -27,23 +32,37 @@ interface ScheduleTask {
   description?: string
   plan_id: string
   plan_name?: string
+  plan_space?: string
   cron_expression: string
   is_active: boolean
   last_run_at: string | null
   last_run_env_name: string | null
   next_run_at: string | null
   environment_id?: string
+  environment_name?: string
   notification_config?: any
+  created_by?: any
 }
 
 const loading = ref(false)
 const tasks = ref<ScheduleTask[]>([])
 const plans = ref<any[]>([])
 const userStore = useUserStore()
+const spaceStore = useSpaceStore()
 
+// 空间权限计算
+const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInfo?.is_superuser)
+const isTest = computed(() => userStore.role === 'test')
+const currentUserId = computed(() => userStore.userInfo?.id)
+
+const canWriteBaseline = computed(() => isAdmin.value || !!userStore.hasPermission('api:asset:baseline:edit'))
+const canWriteTest = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:test:edit'))
+
+// 弹窗表单状态
 const modalVisible = ref(false)
 const isCreating = ref(true)
 const editingId = ref<string | null>(null)
+const formSpace = ref<SpaceType>('baseline')
 const editForm = ref({
   name: '',
   plan_id: '',
@@ -53,17 +72,61 @@ const editForm = ref({
 })
 const saving = ref(false)
 const environments = ref<any[]>([])
-const activeEnvironmentId = ref<string | undefined>(undefined)
 
+// 列表空间 Tab 过滤
+const activeSpaceTab = ref<string>('all')
+
+const filteredTasks = computed(() => {
+  if (activeSpaceTab.value === 'all') return tasks.value
+  return tasks.value.filter(t => getTaskSpace(t) === activeSpaceTab.value)
+})
+
+const countBySpace = computed(() => {
+  const counts = { all: tasks.value.length, baseline: 0, test: 0, dev: 0 }
+  for (const t of tasks.value) {
+    const s = getTaskSpace(t)
+    if (s === 'baseline') counts.baseline++
+    else if (s === 'test') counts.test++
+    else if (s === 'dev') counts.dev++
+  }
+  return counts
+})
+
+// 根据当前所选空间过滤有效计划（包含权限校验）
+const filteredPlansBySpace = computed(() => {
+  return plans.value.filter(p => {
+    if (p.space !== formSpace.value) return false
+    if (p.can_edit === false) return false
+    if (p.space === 'baseline' && !canWriteBaseline.value) return false
+    if (p.space === 'test' && !canWriteTest.value) return false
+    if (p.space === 'dev' && p.owner_id && currentUserId.value && p.owner_id !== currentUserId.value) return false
+    return true
+  })
+})
+
+const selectedPlan = computed(() => {
+  if (!editForm.value.plan_id) return null
+  return plans.value.find(p => p.id === editForm.value.plan_id) || null
+})
+
+const selectedEnvironment = computed(() => {
+  if (!editForm.value.environment_id) return null
+  return environments.value.find(e => e.id === editForm.value.environment_id) || null
+})
+
+function getTaskPlan(record: any) {
+  return plans.value.find((p: any) => p.id === record.plan_id) || null
+}
 
 const columns = ref([
   { title: '序号', key: 'index', width: 70, align: 'center', fixed: 'left', resizable: true },
   { title: '任务ID', dataIndex: 'id', key: 'id', width: 100, resizable: true, ellipsis: true },
   { title: '任务名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
-  { title: '测试计划', dataIndex: 'plan_name', key: 'plan_name', width: 200, minWidth: 150, resizable: true },
+  { title: '所属空间', key: 'space', width: 105, align: 'center', resizable: true },
+  { title: '测试计划', dataIndex: 'plan_name', key: 'plan_name', width: 220, minWidth: 160, resizable: true },
   { title: '执行频率', key: 'cron', width: 180, resizable: true },
-  { title: '环境', key: 'environment', width: 120, resizable: true },
-  { title: '状态', key: 'is_active', width: 80, resizable: true },
+  { title: '执行环境', key: 'environment', width: 160, resizable: true },
+  { title: '状态', key: 'is_active', width: 80, align: 'center', resizable: true },
   { title: '上次执行', key: 'last_run_at', width: 180, resizable: true },
   { title: '创建人', key: 'created_by', width: 120, resizable: true },
   { title: '操作', key: 'action', width: 220, fixed: 'right' },
@@ -77,7 +140,6 @@ const computedColumns = computed(() => {
     return columns.value.filter(col => col.key !== 'action')
   }
 
-  // 根据权限动态计算操作列宽度：全有约 140px，仅单权限约 90px
   let actionWidth = 140
   if ((hasEdit && !hasDelete) || (!hasEdit && hasDelete)) {
     actionWidth = 90
@@ -104,7 +166,6 @@ function updateCronFromUI() {
   if (scheduleType.value === 'custom') return
   
   const [hour, minute] = scheduleTime.value.split(':')
-  // parseInt 去除前导0，例如 "09" -> "9"
   const m = parseInt(minute, 10)
   const h = parseInt(hour, 10)
   
@@ -127,7 +188,6 @@ function parseCronToUI(cron: string) {
   const parts = cron.split(' ')
   if (parts.length >= 5) {
     const [minute, hour, dom, month, dow] = parts
-    
     const timeStr = `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`
     
     if (dom === '*' && month === '*' && dow === '*' && !hour.includes('*') && !minute.includes('*') && !hour.includes('/') && !minute.includes('/')) {
@@ -152,7 +212,7 @@ function parseCronToUI(cron: string) {
 }
 
 watch([scheduleType, scheduleTime, scheduleDayOfWeek, scheduleDayOfMonth], () => {
-    if (scheduleType.value !== 'custom') {
+  if (scheduleType.value !== 'custom') {
     updateCronFromUI()
   }
 })
@@ -183,11 +243,29 @@ function formatDate(dateStr: string | null) {
   return d.format('YYYY-MM-DD HH:mm:ss')
 }
 
+function getTaskSpace(record: any): string {
+  if (record.plan_space) return record.plan_space
+  const p = plans.value.find((x: any) => x.id === record.plan_id)
+  return p?.space || 'baseline'
+}
+
+function getSpaceTagColor(space: string | undefined): string {
+  if (space === 'dev') return 'orange'
+  if (space === 'test') return 'green'
+  return 'blue'
+}
+
+function getSpaceTagLabel(space: string | undefined): string {
+  if (space === 'dev') return '开发'
+  if (space === 'test') return '测试'
+  return '基线'
+}
+
 async function fetchTasks() {
   loading.value = true
   try {
     const data = await scheduleApi.list()
-    tasks.value = data as any
+    tasks.value = (data as any) || []
   } catch (e: any) {
     message.error('加载定时任务失败')
   } finally {
@@ -197,20 +275,30 @@ async function fetchTasks() {
 
 async function fetchPlans() {
   try {
-    const data = await planApi.list()
-    plans.value = data as any
+    const data: any = await planApi.list({ limit: 500 })
+    plans.value = data || []
   } catch { /* ignore */ }
 }
 
-async function fetchEnvironments() {
+function isGlobalEnv(env: any): boolean {
+  return !!(env.is_global || env.name === '全局公共')
+}
+
+async function fetchEnvironments(space?: string) {
   try {
-    const data: any = await environmentApi.list()
-    environments.value = data || []
-    const activeEnv = environments.value.find(e => e.is_active)
-    if (activeEnv) {
-      activeEnvironmentId.value = activeEnv.id
+    const targetSpace = space || formSpace.value
+    const params: any = { selectable: true }
+    if (targetSpace) {
+      params.space = targetSpace
+      if (targetSpace === 'dev') params.owner = 'my'
     }
-  } catch { /* ignore */ }
+    const data: any = await environmentApi.list(params)
+    const all = data || []
+    // 排除「全局公共」环境：全局公共变量会在执行阶段自动作为底座合并，无需在此手动单选
+    environments.value = all.filter((e: any) => !isGlobalEnv(e))
+  } catch {
+    environments.value = []
+  }
 }
 
 onMounted(() => {
@@ -219,13 +307,28 @@ onMounted(() => {
   fetchEnvironments()
 })
 
+function onFormSpaceChange() {
+  editForm.value.plan_id = ''
+  editForm.value.environment_id = undefined
+  fetchEnvironments(formSpace.value)
+}
+
 function handleCreate() {
   isCreating.value = true
   editingId.value = null
+  let defaultSpace: SpaceType = (spaceStore.currentSpace as SpaceType) || 'baseline'
+  if (defaultSpace === 'baseline' && !canWriteBaseline.value) {
+    defaultSpace = canWriteTest.value ? 'test' : 'dev'
+  } else if (defaultSpace === 'test' && !canWriteTest.value) {
+    defaultSpace = canWriteBaseline.value ? 'baseline' : 'dev'
+  }
+  formSpace.value = defaultSpace
+  fetchEnvironments(defaultSpace)
+
   editForm.value = { 
     name: '', 
     plan_id: '', 
-    environment_id: activeEnvironmentId.value,
+    environment_id: undefined,
     cron_expression: '0 22 * * *', 
     description: '' 
   }
@@ -237,6 +340,11 @@ function handleCreate() {
 function handleEdit(task: ScheduleTask) {
   isCreating.value = false
   editingId.value = task.id
+  const p = plans.value.find(x => x.id === task.plan_id)
+  const taskSpace = ((p?.space || task.plan_space || 'baseline') as SpaceType)
+  formSpace.value = taskSpace
+  fetchEnvironments(taskSpace)
+
   editForm.value = {
     name: task.name,
     plan_id: task.plan_id,
@@ -290,24 +398,15 @@ async function handleTrigger(task: ScheduleTask) {
   }
 }
 
-function handleDelete(task: ScheduleTask) {
-  Modal.confirm({
-    title: '删除定时任务',
-    content: `确定删除「${task.name}」？`,
-    okType: 'danger',
-    async onOk() {
-      try {
-        await scheduleApi.delete(task.id)
-        message.success('删除成功')
-        fetchTasks()
-      } catch {
-        message.error('删除失败')
-      }
-    },
-  })
+async function handleDelete(task: ScheduleTask) {
+  try {
+    await scheduleApi.delete(task.id)
+    message.success('删除成功')
+    fetchTasks()
+  } catch (e: any) {
+    message.error('删除失败: ' + (e.response?.data?.detail || e.message))
+  }
 }
-
-
 </script>
 
 <template>
@@ -324,7 +423,17 @@ function handleDelete(task: ScheduleTask) {
     </div>
 
     <a-card class="schedule-card">
-      <a-table :columns="computedColumns" :data-source="tasks" :loading="loading" row-key="id"
+      <!-- 空间分类 Tab -->
+      <div class="space-tabs-bar">
+        <a-radio-group v-model:value="activeSpaceTab" button-style="solid" size="small">
+          <a-radio-button value="all">全部空间 ({{ countBySpace.all }})</a-radio-button>
+          <a-radio-button value="baseline">基线空间 ({{ countBySpace.baseline }})</a-radio-button>
+          <a-radio-button value="test">测试空间 ({{ countBySpace.test }})</a-radio-button>
+          <a-radio-button value="dev">开发空间 ({{ countBySpace.dev }})</a-radio-button>
+        </a-radio-group>
+      </div>
+
+      <a-table :columns="computedColumns" :data-source="filteredTasks" :loading="loading" row-key="id"
         :pagination="{ pageSize: 10, showTotal: (total: number) => `共 ${total} 条` }"
         :scroll="{ x: 1300 }"
         @resizeColumn="handleResizeColumn">
@@ -341,6 +450,16 @@ function handleDelete(task: ScheduleTask) {
             <a-typography-text code copyable style="font-size: 12px">{{ record.id.substring(0, 8) }}</a-typography-text>
           </template>
 
+          <template v-if="column.key === 'space'">
+            <a-tag :color="getSpaceTagColor(getTaskSpace(record))" style="border-radius: 4px; font-weight: 500; font-size: 12px; margin: 0">
+              {{ getSpaceTagLabel(getTaskSpace(record)) }}
+            </a-tag>
+          </template>
+
+          <template v-if="column.key === 'plan_name'">
+            <span style="font-weight: 500; color: #ffffff">{{ record.plan_name || '-' }}</span>
+          </template>
+
           <template v-if="column.key === 'cron'">
             <div style="display: flex; flex-direction: column; gap: 2px;">
               <span style="font-weight: 600; color: #ffffff">{{ getCronDescription(record.cron_expression) }}</span>
@@ -349,10 +468,18 @@ function handleDelete(task: ScheduleTask) {
           </template>
 
           <template v-if="column.key === 'environment'">
-            <a-tag v-if="record.environment_name" color="blue" style="border-radius: 4px; font-weight: 500;">
-              {{ record.environment_name }}
-            </a-tag>
-            <span v-else style="color: #595959">-</span>
+            <div v-if="record.environment_name" style="display: flex; align-items: center; gap: 4px;">
+              <a-tag color="blue" style="border-radius: 4px; font-weight: 500; margin: 0">
+                {{ record.environment_name }}
+              </a-tag>
+            </div>
+            <div v-else-if="getTaskPlan(record)?.environment_name" style="display: flex; align-items: center; gap: 4px;">
+              <span style="color: #8c8c8c; font-size: 11px;">跟随计划:</span>
+              <a-tag color="cyan" size="small" style="margin: 0; font-size: 11px;">
+                {{ getTaskPlan(record)?.environment_name }}
+              </a-tag>
+            </div>
+            <span v-else style="color: #8c8c8c; font-size: 12px;">跟随计划 (未指定)</span>
           </template>
 
           <template v-if="column.key === 'is_active'">
@@ -389,7 +516,7 @@ function handleDelete(task: ScheduleTask) {
                   <SettingOutlined />
                 </a-button>
               </a-tooltip>
-              <a-popconfirm title="确定删除此任务吗？" @confirm="handleDelete(record.id)">
+              <a-popconfirm :title="'确定删除任务「' + record.name + '」吗？'" @confirm="handleDelete(record)">
                 <a-tooltip title="删除任务" v-if="userStore.hasPermission('api:schedule:delete')">
                   <a-button type="link" size="small" danger class="action-icon-btn">
                     <DeleteOutlined />
@@ -403,33 +530,116 @@ function handleDelete(task: ScheduleTask) {
     </a-card>
 
     <a-modal v-model:open="modalVisible" :title="isCreating ? '新建定时任务' : '编辑定时任务'"
-      @ok="handleSave" :confirm-loading="saving">
+      @ok="handleSave" :confirm-loading="saving" width="600px">
       <a-form layout="vertical">
         <a-form-item label="任务名称" required>
           <a-input v-model:value="editForm.name" placeholder="输入任务名称" />
         </a-form-item>
+
+        <!-- 空间选择与权限隔离 -->
+        <a-form-item label="所属空间" required>
+          <a-radio-group v-model:value="formSpace" button-style="solid" @change="onFormSpaceChange" style="width: 100%;">
+            <a-radio-button value="baseline" :disabled="!canWriteBaseline">
+              <DatabaseOutlined /> 基线空间
+            </a-radio-button>
+            <a-radio-button value="test" :disabled="!canWriteTest">
+              <ExperimentOutlined /> 测试空间
+            </a-radio-button>
+            <a-radio-button value="dev">
+              <CodeOutlined /> 开发空间 (我的)
+            </a-radio-button>
+          </a-radio-group>
+        </a-form-item>
+
+        <!-- 按空间隔离筛选测试计划 -->
         <a-form-item label="选择测试计划" required>
-          <a-select v-model:value="editForm.plan_id" placeholder="选择计划" show-search
-            :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())">
-            <a-select-option v-for="p in plans" :key="p.id" :value="p.id" :label="p.name">
-              <div style="display:flex;justify-content:space-between;align-items:center;width:100%">
-                <span>{{ p.name }}</span>
-                <a-tag :color="p.space === 'test' ? 'green' : 'blue'" style="margin-left:8px">{{ p.space === 'test' ? '测试' : '基线' }}</a-tag>
+          <a-select
+            v-model:value="editForm.plan_id"
+            placeholder="请选择对应空间下的测试计划"
+            show-search
+            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())"
+          >
+            <a-select-option
+              v-for="p in filteredPlansBySpace"
+              :key="p.id"
+              :value="p.id"
+              :label="p.name"
+            >
+              <div style="display:flex; justify-content:space-between; align-items:center; width:100%">
+                <span style="font-weight: 500">{{ p.name }}</span>
+                <span style="color: #8c8c8c; font-size: 11px">
+                  <span v-if="p.owner_name && formSpace === 'dev'" style="margin-right: 4px;">{{ p.owner_name }} ·</span>
+                  <span>{{ p.item_count ?? (p.items?.length || 0) }} 个场景</span>
+                </span>
               </div>
             </a-select-option>
           </a-select>
+          <div v-if="filteredPlansBySpace.length === 0" style="margin-top: 4px; font-size: 12px; color: #faad14;">
+            当前空间下暂无可用测试计划，请先在测试计划中创建或切换空间
+          </div>
+          <div v-else-if="selectedPlan" style="margin-top: 6px; font-size: 12px; color: #8c8c8c;">
+            💡 计划默认执行环境:
+            <span style="color: #38bdf8; font-weight: 500;">
+              {{ selectedPlan.environment_name || '未配置 (跟随全局/任务指定)' }}
+            </span>
+          </div>
         </a-form-item>
-        <a-form-item label="选择运行环境">
-          <a-select v-model:value="editForm.environment_id" placeholder="跟随计划默认环境或选择特定环境" allow-clear show-search
-            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())">
-            <a-select-option v-for="env in environments" :key="env.id" :value="env.id" :label="env.name">
-              <div style="display: flex; justify-content: space-between">
-                <span>{{ env.name }}</span>
-                <a-tag v-if="env.is_active" color="green" size="small">当前激活</a-tag>
+
+        <!-- 按空间严格隔离运行环境，规避跨空间绑定错误 -->
+        <a-form-item label="运行环境">
+          <a-select
+            v-model:value="editForm.environment_id"
+            placeholder="选择该空间下的运行环境"
+            allow-clear
+            show-search
+            :filter-option="(input: string, option: any) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())"
+          >
+            <a-select-option :value="undefined" label="跟随计划默认配置">
+              <div style="display: flex; justify-content: space-between; align-items: center; color: #8c8c8c;">
+                <span>跟随计划默认配置</span>
+                <span v-if="selectedPlan?.environment_name" style="font-size: 11px; color: #38bdf8;">
+                  默认: {{ selectedPlan.environment_name }}
+                </span>
+                <span v-else style="font-size: 11px; color: #a6a6a6;">未在计划指定环境</span>
+              </div>
+            </a-select-option>
+            <a-select-option
+              v-for="env in environments"
+              :key="env.id"
+              :value="env.id"
+              :label="env.name"
+            >
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-weight: 500">{{ env.name }}</span>
+                <div style="display: flex; gap: 4px; align-items: center;">
+                  <a-tag v-if="env.is_active" color="green" size="small" style="margin: 0">当前激活</a-tag>
+                  <span v-if="env.variables?.length" style="font-size: 11px; color: #8c8c8c">
+                    {{ env.variables.length }} 个变量
+                  </span>
+                </div>
               </div>
             </a-select-option>
           </a-select>
+
+          <!-- 选中环境后的轻量化卡片，展示环境属性与变量数 -->
+          <div v-if="selectedEnvironment" class="selected-env-badge">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <GlobalOutlined style="color: #38bdf8" />
+              <span style="color: #ffffff; font-weight: 500">{{ selectedEnvironment.name }}</span>
+              <a-tag size="small" :color="getSpaceTagColor(selectedEnvironment.space)" style="margin: 0">
+                {{ getSpaceTagLabel(selectedEnvironment.space) }}
+              </a-tag>
+            </div>
+            <div style="color: #8c8c8c; font-size: 11px;">
+              <span v-if="selectedEnvironment.base_url" style="margin-right: 8px; font-family: monospace;">{{ selectedEnvironment.base_url }}</span>
+              <span>{{ selectedEnvironment.variables?.length || 0 }} 个环境变量</span>
+            </div>
+          </div>
+          <div v-else style="margin-top: 6px; font-size: 12px; color: #8c8c8c;">
+            💡 全局公共环境已由引擎作为底座自动合并，此处仅选择当前空间下的特定业务环境或跟随计划。
+          </div>
         </a-form-item>
+
         <a-form-item label="执行频率" required>
           <a-radio-group v-model:value="scheduleType" button-style="solid" style="margin-bottom: 12px">
             <a-radio-button value="daily">每天</a-radio-button>
@@ -492,13 +702,32 @@ function handleDelete(task: ScheduleTask) {
   }
   .schedule-card { border-radius: 8px; }
 
+  .space-tabs-bar {
+    margin-bottom: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .selected-env-badge {
+    margin-top: 8px;
+    padding: 6px 12px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+
   .schedule-setter {
     display: flex;
     align-items: center;
-    background: #fbfbfb;
+    background: #262626;
     padding: 12px;
     border-radius: 6px;
-    border: 1px solid #f0f0f0;
+    border: 1px solid #434343;
   }
 
   .action-icon-btn {

@@ -69,6 +69,7 @@ async def list_scheduled_tasks(
         data = ScheduledTaskRead.model_validate(task)
         if task.plan:
             data.plan_name = task.plan.name
+            data.plan_space = task.plan.space
         if task.environment_id and task.environment_id in env_map:
             data.environment_name = env_map[task.environment_id]
         read_list.append(data)
@@ -90,6 +91,7 @@ async def get_scheduled_task(
     data = ScheduledTaskRead.model_validate(task)
     if task.plan:
         data.plan_name = task.plan.name
+        data.plan_space = task.plan.space
     
     if task.environment_id:
         from app.models.environment import Environment
@@ -130,6 +132,7 @@ async def create_scheduled_task(
 
     data = ScheduledTaskRead.model_validate(task)
     data.plan_name = plan.name
+    data.plan_space = plan.space
 
     # 同步到调度器
     from app.services.scheduler import scheduler_service
@@ -183,6 +186,7 @@ async def update_scheduled_task(
     data = ScheduledTaskRead.model_validate(task)
     if task.plan:
         data.plan_name = task.plan.name
+        data.plan_space = task.plan.space
 
     # 同步到调度器
     from app.services.scheduler import scheduler_service

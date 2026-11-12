@@ -47,6 +47,7 @@ class ScheduledTaskRead(IDMixin, TimestampMixin, UserTrackingReadMixin):
     description: str | None = None
     plan_id: UUID
     plan_name: str | None = None
+    plan_space: str | None = None
     environment_id: UUID | None = None
     environment_name: str | None = None
     cron_expression: str
