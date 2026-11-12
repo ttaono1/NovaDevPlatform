@@ -14,9 +14,9 @@ import dayjs from 'dayjs'
 import {
   ClockCircleOutlined,
   PlusOutlined,
-  EditOutlined,
   DeleteOutlined,
   CaretRightOutlined,
+  SettingOutlined,
 } from '@ant-design/icons-vue'
 import { scheduleApi, planApi, environmentApi } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
@@ -70,14 +70,25 @@ const columns = ref([
 ])
 
 const computedColumns = computed(() => {
-  const hasAnyActionPermission = 
-    userStore.hasPermission('api:schedule:edit') || 
-    userStore.hasPermission('api:schedule:delete')
+  const hasEdit = userStore.hasPermission('api:schedule:edit')
+  const hasDelete = userStore.hasPermission('api:schedule:delete')
   
-  if (!hasAnyActionPermission) {
+  if (!hasEdit && !hasDelete) {
     return columns.value.filter(col => col.key !== 'action')
   }
-  return columns.value
+
+  // 根据权限动态计算操作列宽度：全有约 140px，仅单权限约 90px
+  let actionWidth = 140
+  if ((hasEdit && !hasDelete) || (!hasEdit && hasDelete)) {
+    actionWidth = 90
+  }
+
+  return columns.value.map(col => {
+    if (col.key === 'action') {
+      return { ...col, width: actionWidth }
+    }
+    return col
+  })
 })
 
 function handleResizeColumn(w: number, col: any) {
@@ -367,17 +378,23 @@ function handleDelete(task: ScheduleTask) {
           </template>
 
           <template v-if="column.key === 'action'">
-            <a-space>
-              <a-button type="link" size="small" @click="handleTrigger(record)" v-if="userStore.hasPermission('api:schedule:edit')">
-                <CaretRightOutlined /> 执行
-              </a-button>
-              <a-button type="link" size="small" @click="handleEdit(record)" v-if="userStore.hasPermission('api:schedule:edit')">
-                <EditOutlined /> 编辑
-              </a-button>
-              <a-popconfirm title="确定删除此任务吗？" @confirm="handleDelete(record.id)">
-                <a-button type="link" size="small" danger v-if="userStore.hasPermission('api:schedule:delete')">
-                  <DeleteOutlined /> 删除
+            <a-space size="small">
+              <a-tooltip title="立即手动触发一次执行" v-if="userStore.hasPermission('api:schedule:edit')">
+                <a-button type="primary" size="small" ghost class="schedule-action-btn" @click="handleTrigger(record)">
+                  <CaretRightOutlined /> 执行
                 </a-button>
+              </a-tooltip>
+              <a-tooltip title="编辑任务" v-if="userStore.hasPermission('api:schedule:edit')">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleEdit(record)">
+                  <SettingOutlined />
+                </a-button>
+              </a-tooltip>
+              <a-popconfirm title="确定删除此任务吗？" @confirm="handleDelete(record.id)">
+                <a-tooltip title="删除任务" v-if="userStore.hasPermission('api:schedule:delete')">
+                  <a-button type="link" size="small" danger class="action-icon-btn">
+                    <DeleteOutlined />
+                  </a-button>
+                </a-tooltip>
               </a-popconfirm>
             </a-space>
           </template>
@@ -482,6 +499,24 @@ function handleDelete(task: ScheduleTask) {
     padding: 12px;
     border-radius: 6px;
     border: 1px solid #f0f0f0;
+  }
+
+  .action-icon-btn {
+    padding: 0 4px !important;
+    font-size: 14px;
+    height: 24px;
+    line-height: 24px;
+    color: rgba(255, 255, 255, 0.7);
+    transition: all 0.2s;
+
+    &:hover {
+      color: #1677ff;
+      transform: scale(1.15);
+    }
+
+    &.ant-btn-dangerous:hover {
+      color: #ff4d4f;
+    }
   }
 }
 </style>

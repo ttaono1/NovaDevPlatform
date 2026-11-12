@@ -19,8 +19,6 @@ import { message, Modal } from 'ant-design-vue'
 import {
   ApartmentOutlined,
   PlusOutlined,
-  EditOutlined,
-  CopyOutlined,
   DeleteOutlined,
   PlayCircleOutlined,
   RobotOutlined,
@@ -28,6 +26,10 @@ import {
   FolderOutlined,
   DownOutlined,
   UpOutlined,
+  SettingOutlined,
+  CopyOutlined,
+  ImportOutlined,
+  EyeOutlined,
 } from '@ant-design/icons-vue'
 import { scenarioApi, environmentApi } from '@/api/apiTestApi'
 import { executionApi } from '@/api/index'
@@ -176,8 +178,25 @@ const columns = ref([
   { title: '创建人', key: 'created_by', width: 100, resizable: true },
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170, resizable: true },
   { title: '更新时间', dataIndex: 'updated_at', key: 'updated_at', width: 170, resizable: true },
-  { title: '操作', key: 'action', width: 280, fixed: 'right' },
+  { title: '操作', key: 'action', width: 200, fixed: 'right' },
 ])
+
+const computedColumns = computed(() => {
+  let actionWidth = 230
+  if (currentSpace.value === 'baseline') {
+    actionWidth = canWriteTest.value ? 230 : 190
+  } else if (currentSpace.value === 'test') {
+    actionWidth = (isTest.value || canWriteBaseline.value) ? 230 : 190
+  } else if (currentSpace.value === 'dev') {
+    actionWidth = devSubView.value === 'others' ? 140 : 230
+  }
+  return columns.value.map(col => {
+    if (col.key === 'action') {
+      return { ...col, width: actionWidth }
+    }
+    return col
+  })
+})
 
 async function fetchScenarios() {
   loading.value = true
@@ -437,7 +456,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
     <!-- 非 dev 空间：直接展示表格 -->
     <a-card v-if="currentSpace !== 'dev'" class="scenario-card">
       <a-table
-        :columns="columns"
+        :columns="computedColumns"
         :data-source="scenarios"
         :loading="loading"
         row-key="id"
@@ -488,62 +507,54 @@ const onResizeStart = (e: MouseEvent, column: any) => {
           </template>
 
           <template v-if="column.key === 'action'">
-            <a-space>
+            <a-space size="small">
+              <!-- 执行按钮：保留微型文字+图标 -->
               <a-button type="primary" size="small" ghost @click="handleRun(record)">
                 <PlayCircleOutlined /> 执行
               </a-button>
-              <a-button type="link" size="small" @click="handleOpenEditor(record)">
-                <EditOutlined /> {{ record.can_edit ? '编辑步骤' : '查看步骤' }}
-              </a-button>
 
-              <!-- 基线空间特定动作 -->
-              <a-button
-                v-if="currentSpace === 'baseline' && canWriteTest"
-                type="link"
-                size="small"
-                @click="handleCopyToTest(record)"
-              >
-                <SendOutlined /> 拷贝至测试
-              </a-button>
+              <!-- 编排步骤 / 查看步骤 -->
+              <a-tooltip :title="record.can_edit ? '编排步骤' : '查看步骤'">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleOpenEditor(record)">
+                  <ApartmentOutlined v-if="record.can_edit" />
+                  <EyeOutlined v-else />
+                </a-button>
+              </a-tooltip>
 
-              <!-- 测试空间特定动作 -->
-              <a-button
-                v-if="currentSpace === 'test' && (isTest || canWriteBaseline)"
-                type="link"
-                size="small"
-                @click="handleMergeToBaseline(record)"
-              >
-                <SendOutlined /> 合入基线
-              </a-button>
+              <!-- 基线空间特定动作：拷贝至测试 -->
+              <a-tooltip title="拷贝至测试空间" v-if="currentSpace === 'baseline' && canWriteTest">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleCopyToTest(record)">
+                  <SendOutlined style="color: #52c41a" />
+                </a-button>
+              </a-tooltip>
 
-              <!-- 复制按钮 -->
-              <a-button
-                v-if="record.can_edit"
-                type="link"
-                size="small"
-                @click="handleCopy(record)"
-              >
-                <CopyOutlined /> 复制
-              </a-button>
+              <!-- 测试空间特定动作：合入基线 -->
+              <a-tooltip title="合入基线空间" v-if="currentSpace === 'test' && (isTest || canWriteBaseline)">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleMergeToBaseline(record)">
+                  <SendOutlined style="color: #1677ff" />
+                </a-button>
+              </a-tooltip>
 
-              <a-button
-                v-if="record.can_edit"
-                type="link"
-                size="small"
-                @click="handleEdit(record)"
-              >
-                编辑
-              </a-button>
+              <!-- 克隆场景 -->
+              <a-tooltip title="克隆场景" v-if="record.can_edit">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleCopy(record)">
+                  <CopyOutlined />
+                </a-button>
+              </a-tooltip>
 
-              <a-button
-                v-if="record.can_edit"
-                type="link"
-                size="small"
-                danger
-                @click="handleDelete(record)"
-              >
-                <DeleteOutlined />
-              </a-button>
+              <!-- 修改基本信息（设置） -->
+              <a-tooltip title="修改基本信息 (名称/环境)" v-if="record.can_edit">
+                <a-button type="link" size="small" class="action-icon-btn" @click="handleEdit(record)">
+                  <SettingOutlined />
+                </a-button>
+              </a-tooltip>
+
+              <!-- 删除 -->
+              <a-tooltip title="删除场景" v-if="record.can_edit">
+                <a-button type="link" size="small" danger class="action-icon-btn" @click="handleDelete(record)">
+                  <DeleteOutlined />
+                </a-button>
+              </a-tooltip>
             </a-space>
           </template>
         </template>
@@ -585,7 +596,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
           <span style="color: #8c8c8c; font-size: 12px">共 {{ myScenarios.length }} 条，支持完整编辑与执行</span>
         </template>
         <a-table
-          :columns="columns"
+          :columns="computedColumns"
           :data-source="myScenarios"
           :loading="loading"
           row-key="id"
@@ -636,22 +647,39 @@ const onResizeStart = (e: MouseEvent, column: any) => {
             </template>
 
             <template v-if="column.key === 'action'">
-              <a-space>
+              <a-space size="small">
+                <!-- 执行 -->
                 <a-button type="primary" size="small" ghost @click="handleRun(record)">
                   <PlayCircleOutlined /> 执行
                 </a-button>
-                <a-button type="link" size="small" @click="handleOpenEditor(record)">
-                  <EditOutlined /> 编辑步骤
-                </a-button>
-                <a-button type="link" size="small" @click="handleCopy(record)">
-                  <CopyOutlined /> 复制场景
-                </a-button>
-                <a-button type="link" size="small" @click="handleEdit(record)">
-                  编辑
-                </a-button>
-                <a-button type="link" size="small" danger @click="handleDelete(record)">
-                  <DeleteOutlined />
-                </a-button>
+
+                <!-- 编排步骤 -->
+                <a-tooltip title="编排步骤">
+                  <a-button type="link" size="small" class="action-icon-btn" @click="handleOpenEditor(record)">
+                    <ApartmentOutlined />
+                  </a-button>
+                </a-tooltip>
+
+                <!-- 克隆场景 -->
+                <a-tooltip title="克隆场景">
+                  <a-button type="link" size="small" class="action-icon-btn" @click="handleCopy(record)">
+                    <CopyOutlined />
+                  </a-button>
+                </a-tooltip>
+
+                <!-- 修改基本信息 -->
+                <a-tooltip title="修改基本信息 (名称/环境)">
+                  <a-button type="link" size="small" class="action-icon-btn" @click="handleEdit(record)">
+                    <SettingOutlined />
+                  </a-button>
+                </a-tooltip>
+
+                <!-- 删除 -->
+                <a-tooltip title="删除场景">
+                  <a-button type="link" size="small" danger class="action-icon-btn" @click="handleDelete(record)">
+                    <DeleteOutlined />
+                  </a-button>
+                </a-tooltip>
               </a-space>
             </template>
           </template>
@@ -682,7 +710,7 @@ const onResizeStart = (e: MouseEvent, column: any) => {
               </div>
             </template>
             <a-table
-              :columns="columns"
+              :columns="computedColumns"
               :data-source="grp.scenarios"
               row-key="id"
               size="small"
@@ -721,16 +749,25 @@ const onResizeStart = (e: MouseEvent, column: any) => {
                 </template>
 
                 <template v-if="column.key === 'action'">
-                  <a-space>
+                  <a-space size="small">
+                    <!-- 执行 -->
                     <a-button type="primary" size="small" ghost @click="handleRun(record)">
                       <PlayCircleOutlined /> 执行
                     </a-button>
-                    <a-button type="link" size="small" @click="handleOpenEditor(record)">
-                      <EditOutlined /> 查看步骤
-                    </a-button>
-                    <a-button type="link" size="small" @click="handleCopyToMyDev(record)">
-                      <CopyOutlined /> 复制到我的开发空间
-                    </a-button>
+
+                    <!-- 查看步骤 -->
+                    <a-tooltip title="查看步骤 (只读)">
+                      <a-button type="link" size="small" class="action-icon-btn" @click="handleOpenEditor(record)">
+                        <EyeOutlined />
+                      </a-button>
+                    </a-tooltip>
+
+                    <!-- 复制到我的开发空间 -->
+                    <a-tooltip title="克隆到我的开发空间">
+                      <a-button type="link" size="small" class="action-icon-btn" @click="handleCopyToMyDev(record)">
+                        <ImportOutlined style="color: #fa8c16" />
+                      </a-button>
+                    </a-tooltip>
                   </a-space>
                 </template>
               </template>
@@ -955,6 +992,24 @@ const onResizeStart = (e: MouseEvent, column: any) => {
       &:hover, &:active {
         border-right: 2px solid #1890ff;
       }
+    }
+  }
+
+  .action-icon-btn {
+    padding: 0 4px !important;
+    font-size: 15px;
+    height: 24px;
+    line-height: 24px;
+    color: rgba(255, 255, 255, 0.7);
+    transition: all 0.2s;
+
+    &:hover {
+      color: #1677ff;
+      transform: scale(1.15);
+    }
+
+    &.ant-btn-dangerous:hover {
+      color: #ff4d4f;
     }
   }
 }

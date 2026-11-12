@@ -50,6 +50,7 @@ import {
   VerticalAlignTopOutlined,
   VerticalAlignBottomOutlined,
   KeyOutlined,
+  BugOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -1063,7 +1064,11 @@ const computedAssetColumns = computed(() => {
   cols.push(...business)
   if (hasAction) {
     const actionCol = byKey('action')
-    if (actionCol) cols.push(actionCol)
+    if (actionCol) {
+      // 调试大按钮(约60px) + 克隆 + 复制到 + 同步 + 删除 + 更多，预留充足不换行宽度
+      const dynamicWidth = canEditSpace.value ? 240 : 160
+      cols.push({ ...actionCol, width: dynamicWidth })
+    }
   }
   return cols
 })
@@ -4172,20 +4177,29 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 {{ formatDate(record.updated_at) }}
               </template>
               <template v-if="column.key === 'action'">
-                <a-space>
-                  <a-button type="link" size="small" @click="handleEditAsset(record)"><EditOutlined /> 编辑 / 调试</a-button>
-                  <a-tooltip title="复制" v-if="canEditRow(record)">
-                    <a-button type="link" size="small" @click="handleCopyAsset(record)"><CopyOutlined /></a-button>
+                <a-space size="small" class="asset-action-space">
+                  <!-- 突出放大的主功能按钮：调试 -->
+                  <a-tooltip title="调试接口 (打开编辑与调试工作台)">
+                    <a-button type="primary" size="small" ghost class="action-btn-debug" @click="handleEditAsset(record)">
+                      <BugOutlined /> 调试
+                    </a-button>
+                  </a-tooltip>
+                  <a-tooltip title="克隆接口资产" v-if="canEditRow(record)">
+                    <a-button type="link" size="small" class="action-icon-btn" @click="handleCopyAsset(record)"><CopyOutlined /></a-button>
                   </a-tooltip>
                   <a-tooltip title="复制到我的开发文件夹 / 测试空间">
-                    <a-button type="link" size="small" @click="openCopySpace(record)"><SendOutlined /></a-button>
+                    <a-button type="link" size="small" class="action-icon-btn" @click="openCopySpace(record)"><SendOutlined /></a-button>
                   </a-tooltip>
-                  <a-tooltip title="同步" v-if="space !== 'dev'">
-                    <a-button type="link" size="small" @click="handleManualSync(record)"><SyncOutlined /></a-button>
+                  <a-tooltip title="同步接口" v-if="space !== 'dev'">
+                    <a-button type="link" size="small" class="action-icon-btn" @click="handleManualSync(record)"><SyncOutlined /></a-button>
                   </a-tooltip>
-                  <a-button type="link" size="small" danger v-if="canEditRow(record)" @click="handleDeleteAsset(record)">删除</a-button>
+                  <a-tooltip title="删除接口" v-if="canEditRow(record)">
+                    <a-button type="link" size="small" danger class="action-icon-btn" @click="handleDeleteAsset(record)"><DeleteOutlined /></a-button>
+                  </a-tooltip>
                   <a-dropdown :trigger="['click']" v-if="canEditRow(record)">
-                    <a-button type="link" size="small"><MoreOutlined /> 更多</a-button>
+                    <a-tooltip title="更多排序动作">
+                      <a-button type="link" size="small" class="action-icon-btn"><MoreOutlined /></a-button>
+                    </a-tooltip>
                     <template #overlay>
                       <a-menu>
                         <a-menu-item key="top" @click="moveAsset(record, 'top')"><VerticalAlignTopOutlined /> 置顶</a-menu-item>
@@ -7451,6 +7465,39 @@ const toolbarActions = computed<ActionItem[]>(() => {
       max-width: 320px;
       margin: 0 auto;
       line-height: 1.5;
+    }
+  }
+
+  .action-btn-debug {
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px;
+    height: 24px;
+    line-height: 22px;
+    border-radius: 4px;
+  }
+
+  .action-icon-btn {
+    padding: 0 4px !important;
+    font-size: 15px;
+    height: 24px;
+    line-height: 24px;
+    color: rgba(255, 255, 255, 0.85);
+    transition: all 0.2s;
+
+    &:hover {
+      color: #1677ff;
+      transform: scale(1.15);
+    }
+
+    &--primary {
+      color: #1890ff;
+    }
+
+    &.ant-btn-dangerous:hover {
+      color: #ff4d4f;
     }
   }
 }
