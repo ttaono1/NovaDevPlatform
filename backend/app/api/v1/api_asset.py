@@ -1623,6 +1623,30 @@ async def move_asset(
         .values(sort_key=case(positions, value=ApiAsset.id, else_=ApiAsset.sort_key))
         .execution_options(synchronize_session=False)
     )
+
+    # 开发空间且资产在文件夹下时，若锚点也在同一文件夹，同步维护 folder_sort_key
+    if asset.space == "dev" and asset.folder_id is not None:
+        anchor_asset = await db.get(ApiAsset, anchor)
+        if anchor_asset and anchor_asset.folder_id == asset.folder_id:
+            f_rows = (await db.execute(
+                select(ApiAsset.id).where(
+                    ApiAsset.space == "dev",
+                    ApiAsset.folder_id == asset.folder_id,
+                ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+            )).scalars().all()
+            f_ids = list(f_rows)
+            if asset_id in f_ids and anchor in f_ids:
+                f_ids.remove(asset_id)
+                ins = f_ids.index(anchor) if move_in.before_id is not None else f_ids.index(anchor) + 1
+                f_ids.insert(ins, asset_id)
+                f_pos = {aid: pos for pos, aid in enumerate(f_ids, start=1)}
+                await db.execute(
+                    update(ApiAsset)
+                    .where(ApiAsset.id.in_(f_ids))
+                    .values(folder_sort_key=case(f_pos, value=ApiAsset.id, else_=ApiAsset.folder_sort_key))
+                    .execution_options(synchronize_session=False)
+                )
+
     await db.commit()
     await db.refresh(asset)
     return asset
@@ -1638,11 +1662,7 @@ async def move_asset_in_folder(
 ) -> Any:
     """
     文件夹内拖动排序:把开发空间资产移动到同一文件夹下某锚点之前(before_id)或之后(after_id),
-    重排 folder_sort_key。
-
-    与 move_asset 一致采用「锚点 + 重排」,但排序维度是同一 folder_id、字段是 folder_sort_key,
-    与跨空间的 sort_key 相互独立。只重排目标资产所在文件夹,其他文件夹互不影响;锚点也必须
-    属于同一文件夹。
+    重排 folder_sort_key。支持跨文件夹排序(自动移入目标文件夹并重排)。
     """
     if (move_in.before_id is None) == (move_in.after_id is None):
         raise HTTPException(status_code=400, detail="必须且只能提供 before_id 或 after_id 之一")
@@ -1654,20 +1674,31 @@ async def move_asset_in_folder(
         raise HTTPException(status_code=404, detail="Asset not found")
     if asset.space != "dev":
         raise HTTPException(status_code=400, detail="只有开发空间资产支持文件夹内排序")
-    if asset.folder_id is None:
-        raise HTTPException(status_code=400, detail="该资产未挂在文件夹下,不支持文件夹内排序")
     _require_space_write(user, asset.space, asset.owner_id)
+
+    anchor_id = move_in.before_id if move_in.before_id is not None else move_in.after_id
+    anchor_asset = await db.get(ApiAsset, anchor_id)
+    if not anchor_asset or anchor_asset.space != "dev":
+        raise HTTPException(status_code=400, detail="排序锚点不存在")
+
+    target_folder_id = anchor_asset.folder_id
+    if target_folder_id is None:
+        raise HTTPException(status_code=400, detail="锚点资产未挂在文件夹下,不支持文件夹内排序")
+
+    if asset.folder_id != target_folder_id:
+        asset.folder_id = target_folder_id
+        await db.flush()
 
     rows = (await db.execute(
         select(ApiAsset.id).where(
             ApiAsset.space == "dev",
-            ApiAsset.folder_id == asset.folder_id,
+            ApiAsset.folder_id == target_folder_id,
         ).order_by(ApiAsset.folder_sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
     )).scalars().all()
     ids: list[uuid.UUID] = list(rows)
 
     if asset_id not in ids:
-        raise HTTPException(status_code=404, detail="Asset not found in current folder")
+        ids.append(asset_id)
     ids.remove(asset_id)
     if move_in.before_id is not None:
         anchor = move_in.before_id
@@ -1929,6 +1960,25 @@ async def list_assets(
         ordered_folder_ids = await _get_ordered_sub_folder_ids(db, folder_id)
         folder_rank = {fid: rank for rank, fid in enumerate(ordered_folder_ids)}
         query = query.where(ApiAsset.folder_id.in_(ordered_folder_ids))
+    elif space == "dev":
+        all_dev_folders = (await db.execute(
+            select(
+                ApiPersonalFolder.id,
+                ApiPersonalFolder.parent_id,
+                ApiPersonalFolder.sort_order,
+                ApiPersonalFolder.created_at,
+            )
+        )).all()
+        children_map: dict[uuid.UUID | None, list] = {}
+        for c in all_dev_folders:
+            children_map.setdefault(c.parent_id, []).append(c)
+        ordered_folder_ids = []
+        def visit_dev(fid: uuid.UUID | None) -> None:
+            for c in sorted(children_map.get(fid, []), key=lambda x: (x.sort_order or 0, x.created_at)):
+                ordered_folder_ids.append(c.id)
+                visit_dev(c.id)
+        visit_dev(None)
+        folder_rank = {fid: rank for rank, fid in enumerate(ordered_folder_ids)}
     
     if project_id == "all" or project_id is None:
         # 不限制 project_id
@@ -2006,7 +2056,7 @@ async def list_assets(
     #   按 folder_sort_key 排会交错;先按「文件夹树前序」分组,组内再按 folder_sort_key 排,
     #   实现父接口在前、各子文件夹接口依次铺开。
     # - 其余视图按空间内全局 sort_key 排。两套键空值均排最后,created_at 作次级稳定排序。
-    if folder_id:
+    if folder_id or space == "dev":
         query = query.order_by(ApiAsset.created_at.asc())
         result = await db.execute(query)
         assets = result.scalars().all()

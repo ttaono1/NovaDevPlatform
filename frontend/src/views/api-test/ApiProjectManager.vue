@@ -1065,8 +1065,10 @@ const computedAssetColumns = computed(() => {
   if (hasAction) {
     const actionCol = byKey('action')
     if (actionCol) {
-      // 调试大按钮(约60px) + 克隆 + 复制到 + 同步 + 删除 + 更多，预留充足不换行宽度
-      const dynamicWidth = canEditSpace.value ? 240 : 160
+      // 只要空间允许编辑，或者在 dev 空间且不是纯他人文件夹视图(可能包含本人资产，有5个操作按钮)，操作列预留 240px
+      // 纯他人资产(只读，仅调试+复制到 2 个按钮)时收窄为 130px
+      const hasEditableRows = canEditSpace.value || (space.value === 'dev' && sidebarMode.value !== 'other-folder')
+      const dynamicWidth = hasEditableRows ? 240 : 130
       cols.push({ ...actionCol, width: dynamicWidth })
     }
   }
@@ -1641,21 +1643,33 @@ async function handleCopyAsset(asset: any) {
 }
 
 async function moveAsset(record: any, position: 'top' | 'up' | 'down' | 'bottom') {
-  const list = assets.value
-  const idx = list.findIndex((a: any) => a.id === record.id)
+  const isDevFolder = space.value === 'dev' && !!record.folder_id
+  const targetList = isDevFolder
+    ? assets.value.filter((a: any) => a.folder_id === record.folder_id)
+    : assets.value
+
+  const idx = targetList.findIndex((a: any) => a.id === record.id)
   if (idx === -1) return
   if (position === 'top' && idx === 0) return
   if (position === 'up' && idx === 0) return
-  if (position === 'down' && idx === list.length - 1) return
-  if (position === 'bottom' && idx === list.length - 1) return
+  if (position === 'down' && idx === targetList.length - 1) return
+  if (position === 'bottom' && idx === targetList.length - 1) return
+
   const payload: { before_id?: string; after_id?: string } = {}
-  if (position === 'top') payload.before_id = list[0].id
-  else if (position === 'up') payload.before_id = list[idx - 1].id
-  else if (position === 'down') payload.after_id = list[idx + 1].id
-  else payload.after_id = list[list.length - 1].id
+  if (position === 'top') payload.before_id = targetList[0].id
+  else if (position === 'up') payload.before_id = targetList[idx - 1].id
+  else if (position === 'down') payload.after_id = targetList[idx + 1].id
+  else payload.after_id = targetList[targetList.length - 1].id
+
   try {
-    await apiAssetApi.move(record.id, payload)
+    if (isDevFolder) {
+      await apiAssetApi.moveAssetInFolder(record.id, payload)
+      await loadMyFolders()
+    } else {
+      await apiAssetApi.move(record.id, payload)
+    }
     await loadAssets()
+    message.success('排序已更新')
   } catch (e: any) {
     message.error('排序失败: ' + (e.response?.data?.detail || e.message))
   }
@@ -1677,7 +1691,10 @@ function onAssetDragEnd() {
 
 function assetCustomRow(record: any) {
   return {
-    onDragover: (e: DragEvent) => { e.preventDefault() },
+    onDragover: (e: DragEvent) => {
+      e.preventDefault()
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+    },
     onDragenter: (e: DragEvent) => { e.preventDefault() },
     onDrop: (e: DragEvent) => handleAssetDrop(record, e),
   }
@@ -1685,18 +1702,34 @@ function assetCustomRow(record: any) {
 
 async function handleAssetDrop(target: any, e: DragEvent) {
   e.preventDefault()
-  const sourceId = dragAssetId.value
+  const sourceId = dragAssetId.value || (dragFolderSource.value?.type === 'asset' ? dragFolderSource.value.id : null)
   dragAssetId.value = null
+  dragFolderSource.value = null
   if (!sourceId || sourceId === target.id) return
-  const rowEl = e.currentTarget as HTMLElement
-  const rect = rowEl.getBoundingClientRect()
-  const before = (e.clientY - rect.top) < rect.height / 2
+
+  const rowEl = (e.currentTarget as HTMLElement) || (e.target as HTMLElement)?.closest('tr')
+  const rect = rowEl ? rowEl.getBoundingClientRect() : null
+  const before = rect && rect.height > 0 ? (e.clientY - rect.top) < rect.height / 2 : true
   const payload: { before_id?: string; after_id?: string } = {}
   if (before) payload.before_id = target.id
   else payload.after_id = target.id
+
+  const source = assets.value.find((a: any) => a.id === sourceId)
+  const isDevFolder = space.value === 'dev' && (sidebarMode.value === 'folder' || !!source?.folder_id || !!target?.folder_id)
+
   try {
-    await apiAssetApi.move(sourceId, payload)
+    if (isDevFolder && (target?.folder_id || source?.folder_id)) {
+      // 跨文件夹拖拽时，先将 source 更新到 target 所在文件夹
+      if (source && target && (source.folder_id ?? null) !== (target.folder_id ?? null) && target.folder_id) {
+        await apiAssetApi.updateAsset(sourceId, { folder_id: target.folder_id })
+      }
+      await apiAssetApi.moveAssetInFolder(sourceId, payload)
+      await loadMyFolders()
+    } else {
+      await apiAssetApi.move(sourceId, payload)
+    }
     await loadAssets()
+    message.success('排序已更新')
   } catch (err: any) {
     message.error('排序失败: ' + (err.response?.data?.detail || err.message))
   }
@@ -1874,19 +1907,51 @@ function getServiceNameByAsset(asset: any): string {
   return names.length ? names.join(' / ') : target.service_id
 }
 
-function getFolderName(folderId: string | null | undefined): string {
-  if (!folderId) return '未归类'
-  const findFolder = (list: PersonalFolder[]): string | null => {
+// 缓存所有个人文件夹节点(我的 + 他人)，方便沿 parent_id 溯源拼出完整路径
+const allPersonalFolderMap = computed(() => {
+  const map = new Map<string, { folder: PersonalFolder; isMy: boolean }>()
+  const collect = (list: PersonalFolder[], isMy: boolean) => {
     for (const f of list) {
-      if (f.id === folderId) return f.name
+      map.set(f.id, { folder: f, isMy })
       if (f.children && f.children.length) {
-        const found = findFolder(f.children)
-        if (found) return found
+        collect(f.children, isMy)
       }
     }
-    return null
   }
-  return findFolder(myFolderTree.value) || findFolder(otherFolderTree.value) || '默认文件夹'
+  collect(myFolderTree.value, true)
+  collect(otherFolderTree.value, false)
+  return map
+})
+
+// 获取文件夹全路径，包含所属人前缀(如 "luoqi / 一级 / 二级")
+function getFolderPath(folderId: string | null | undefined): string {
+  if (!folderId) return '未归类'
+  const map = allPersonalFolderMap.value
+  const item = map.get(folderId)
+  if (!item) return '未归类'
+
+  const pathParts: string[] = []
+  let cur: { folder: PersonalFolder; isMy: boolean } | undefined = item
+  let rootOwner = ''
+  let guard = 0
+
+  while (cur && guard < 50) {
+    pathParts.unshift(cur.folder.name)
+    if (cur.folder.owner_name) {
+      rootOwner = cur.folder.owner_name
+    }
+    if (cur.isMy && !rootOwner) {
+      rootOwner = userStore.userInfo?.username || '我的文件夹'
+    }
+    cur = cur.folder.parent_id ? map.get(cur.folder.parent_id) : undefined
+    guard++
+  }
+
+  if (rootOwner) {
+    pathParts.unshift(rootOwner)
+  }
+
+  return pathParts.join(' / ')
 }
 
 const showDevMetaEdit = ref(false)
@@ -4007,12 +4072,15 @@ const toolbarActions = computed<ActionItem[]>(() => {
           >
             <template #bodyCell="{ column, record, index }">
               <template v-if="column.key === 'drag'">
-                <HolderOutlined
+                <div
                   draggable="true"
-                  style="cursor: grab; color: #999"
+                  style="cursor: grab; display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 4px;"
                   @dragstart="onAssetDragStart($event, record)"
                   @dragend="onAssetDragEnd"
-                />
+                  title="按住拖拽调整排序"
+                >
+                  <HolderOutlined style="color: #999; font-size: 14px;" />
+                </div>
               </template>
               <template v-if="column.key === 'index'">
                 {{ String(index + 1).padStart(3, '0') }}
@@ -4023,13 +4091,22 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 </a-typography-text>
               </template>
               <template v-if="column.key === 'name'">
-                <a
-                  style="font-weight: 500; color: #38bdf8; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-block;"
-                  :title="'点击进入编辑/调试: ' + record.name"
-                  @click.stop="handleEditAsset(record)"
-                >
-                  {{ record.name }}
-                </a>
+                <div style="display: flex; flex-direction: column; min-width: 0; justify-content: center;">
+                  <a
+                    style="font-weight: 500; color: #38bdf8; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-block;"
+                    :title="'点击进入编辑/调试: ' + record.name"
+                    @click.stop="handleEditAsset(record)"
+                  >
+                    {{ record.name }}
+                  </a>
+                  <div
+                    v-if="space === 'dev' && (sidebarMode === 'service' || sidebarMode === 'other-folder')"
+                    style="font-size: 11px; color: #8c8c8c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; margin-top: 2px;"
+                    :title="'所属文件夹: ' + getFolderPath(record.folder_id)"
+                  >
+                    📁 {{ getFolderPath(record.folder_id) }}
+                  </div>
+                </div>
               </template>
               <template v-if="column.key === 'case_name'">
                 <span v-if="record.case_name">{{ record.case_name }}</span>
@@ -4566,8 +4643,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <a-tag v-if="assetForm.version" color="cyan" :title="'版本: ' + assetForm.version" style="margin: 0">
                 {{ assetForm.version }}
               </a-tag>
-              <a-tag v-if="assetForm.folder_id" color="orange" :title="'所属文件夹: ' + getFolderName(assetForm.folder_id)" style="margin: 0">
-                📁 {{ getFolderName(assetForm.folder_id) }}
+              <a-tag v-if="assetForm.folder_id" color="orange" :title="'所属文件夹: ' + getFolderPath(assetForm.folder_id)" style="margin: 0">
+                📁 {{ getFolderPath(assetForm.folder_id) }}
               </a-tag>
 
               <!-- 元数据信息提示 Popover -->
@@ -4591,7 +4668,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                       <div class="meta-item"><span class="meta-k">所属项目:</span><span class="meta-v">{{ getProjectName(assetForm.project_id) || '全局接口' }}</span></div>
                       <div class="meta-item"><span class="meta-k">所属模块:</span><span class="meta-v">{{ getModuleNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
                       <div class="meta-item"><span class="meta-k">所属服务:</span><span class="meta-v">{{ getServiceNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
-                      <div class="meta-item" v-if="space === 'dev'"><span class="meta-k">所属文件夹:</span><span class="meta-v">{{ getFolderName(assetForm.folder_id) }}</span></div>
+                      <div class="meta-item" v-if="space === 'dev'"><span class="meta-k">所属文件夹:</span><span class="meta-v">{{ getFolderPath(assetForm.folder_id) }}</span></div>
                       <div class="meta-item"><span class="meta-k">用例类型:</span><span class="meta-v">{{ caseTypeLabel[assetForm.case_type] || '未设置' }}</span></div>
                       <div class="meta-item"><span class="meta-k">用例名称:</span><span class="meta-v">{{ assetForm.case_name || '未设置' }}</span></div>
                       <div class="meta-item full"><span class="meta-k">用例描述:</span><span class="meta-v">{{ assetForm.case_description || '无描述' }}</span></div>
@@ -4613,7 +4690,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 </span>
               </a-popover>
 
-              <a-button type="link" size="small" class="dev-meta-edit-btn" @click="showDevMetaEdit = !showDevMetaEdit">
+              <a-button
+                v-if="!editingAsset || canEditRow(editingAsset)"
+                type="link"
+                size="small"
+                class="dev-meta-edit-btn"
+                @click="showDevMetaEdit = !showDevMetaEdit"
+              >
                 {{ showDevMetaEdit ? '收起属性 ▴' : '修改属性 ▾' }}
               </a-button>
             </div>
@@ -4628,6 +4711,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
               placeholder="记录接口调试说明、依赖关系、测试上下文等备注描述..."
               size="small"
               allow-clear
+              :disabled="editingAsset && !canEditRow(editingAsset)"
               class="dev-remark-input"
             />
           </div>
@@ -5359,7 +5443,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
         <a-button type="primary" :loading="debugSending" @click="handleSendDebug">
           <SendOutlined /> {{ debugAsset?.protocol_type === 'mqtt' ? '执行' : '发送' }}
         </a-button>
-        <a-button type="default" :loading="debugSaving" @click="handleSaveDebugConfig" style="color: #52c41a; border-color: #52c41a">
+        <a-button
+          v-if="!debugAsset || canEditRow(debugAsset)"
+          type="default"
+          :loading="debugSaving"
+          @click="handleSaveDebugConfig"
+          style="color: #52c41a; border-color: #52c41a"
+        >
           <SaveOutlined /> 保存调试参数
         </a-button>
         <a-checkbox v-model:checked="regenerateTokenBeforeRun" style="white-space: nowrap">执行前重新生成Token</a-checkbox>
@@ -5688,7 +5778,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
       <template #footer>
         <div style="text-align: right">
           <a-button style="margin-right: 8px" @click="debugDrawerVisible = false">关闭</a-button>
-          <a-button type="primary" :loading="debugSaving" @click="handleSaveDebugConfig" style="background: #52c41a; border-color: #52c41a">
+          <a-button
+            v-if="!debugAsset || canEditRow(debugAsset)"
+            type="primary"
+            :loading="debugSaving"
+            @click="handleSaveDebugConfig"
+            style="background: #52c41a; border-color: #52c41a"
+          >
             💾 保存调试参数
           </a-button>
         </div>
@@ -6112,19 +6208,20 @@ const toolbarActions = computed<ActionItem[]>(() => {
           }
 
           &.ant-menu-item-selected {
-            background: rgba(56, 189, 248, 0.12) !important;
+            background: rgba(56, 189, 248, 0.22) !important;
+            border: 1px solid rgba(56, 189, 248, 0.45) !important;
             color: #38bdf8 !important;
 
             .node-title {
               color: #38bdf8 !important;
-              font-weight: 500;
+              font-weight: 600;
             }
             .folder-icon,
             .module-icon {
               color: #38bdf8 !important;
             }
             .node-tail .asset-count {
-              background: rgba(56, 189, 248, 0.2);
+              background: rgba(56, 189, 248, 0.25);
               color: #7dd3fc;
             }
           }
@@ -7055,6 +7152,50 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
 :global(.dev-meta-popover .ant-popover-arrow) {
   display: none !important;
+}
+
+// 提高下拉树在暗黑模式下的高亮可见度
+:global(.ant-select-tree-dropdown) {
+  .ant-select-tree {
+    background: transparent !important;
+    color: rgba(255, 255, 255, 0.85) !important;
+
+    .ant-select-tree-node-content-wrapper {
+      transition: all 0.2s;
+      border-radius: 4px;
+
+      &:hover {
+        background: rgba(56, 189, 248, 0.15) !important;
+        color: #38bdf8 !important;
+      }
+
+      &.ant-select-tree-node-selected {
+        background: rgba(56, 189, 248, 0.28) !important;
+        color: #38bdf8 !important;
+        font-weight: 600 !important;
+        border: 1px solid rgba(56, 189, 248, 0.55) !important;
+      }
+    }
+  }
+}
+
+:global(.ant-tree) {
+  .ant-tree-node-content-wrapper {
+    transition: all 0.2s;
+    border-radius: 4px;
+
+    &:hover {
+      background: rgba(56, 189, 248, 0.15) !important;
+      color: #38bdf8 !important;
+    }
+
+    &.ant-tree-node-selected {
+      background: rgba(56, 189, 248, 0.28) !important;
+      color: #38bdf8 !important;
+      font-weight: 600 !important;
+      border: 1px solid rgba(56, 189, 248, 0.55) !important;
+    }
+  }
 }
 
 .dev-meta-card {
