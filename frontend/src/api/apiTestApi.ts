@@ -103,9 +103,43 @@ export const executionDrillApi = {
     /** 步骤执行列表 */
     getSteps: (executionId: string, iterationExecId: string) =>
         http.get(`/executions/${executionId}/iterations/${iterationExecId}/steps`),
-    /** 结果详情"调试"入口:失败步骤当前配置 + 执行时真实变量快照,供跳转接口资产调试面板预填 */
-    getStepDebugContext: (executionId: string, stepId: string) =>
-        http.get(`/executions/${executionId}/steps/${stepId}/debug-context`),
+    /** 结果详情"调试"入口:失败步骤当前配置 + 执行时真实变量快照,供内嵌调试抽屉预填 */
+    getStepDebugContext: (executionId: string, stepId: string, stepExecutionId?: string) =>
+        http.get(`/executions/${executionId}/steps/${stepId}/debug-context`, {
+            params: stepExecutionId ? { step_execution_id: stepExecutionId } : undefined,
+        }),
+    /** P2: 人工调试通过后修正步骤执行结果并级联重算报告 */
+    manualFixStep: (executionId: string, stepId: string, data: {
+        step_execution_id?: string
+        status?: string
+        duration_ms?: number
+        request_data?: Record<string, any> | null
+        response_data?: Record<string, any> | null
+        extracted_vars?: Record<string, any> | null
+        assertions_result?: any[] | null
+        error_message?: string | null
+    }) => http.post(`/executions/${executionId}/steps/${stepId}/manual-fix`, data),
+    /** P2: 还原人工修改过的步骤为原始失败快照并重算报告 */
+    revertStepFix: (executionId: string, stepId: string, stepExecutionId?: string) =>
+        http.post(`/executions/${executionId}/steps/${stepId}/revert-fix`, {
+            step_execution_id: stepExecutionId,
+        }),
+    /** P3: 将调试后的配置同步到场景步骤(scenario)和/或接口资产(asset) */
+    syncStepConfig: (executionId: string, stepId: string, data: {
+        targets: ('scenario' | 'asset')[]
+        step_execution_id?: string
+        asset_id?: string
+        step_config?: Record<string, any>
+        config?: Record<string, any>
+        headers?: Record<string, any>
+        params?: Record<string, any>
+        body?: any
+        body_type?: string
+        assertions?: any[]
+        extractors?: any[]
+        pre_script?: string
+        post_script?: string
+    }) => http.post(`/executions/${executionId}/steps/${stepId}/sync`, data),
 }
 
 // ============== AI 分析报告(异步生成HTML报告 + 免登录脱敏分享) ==============

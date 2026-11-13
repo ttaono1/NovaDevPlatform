@@ -371,15 +371,31 @@ async def list_executions(
     # ai_reports 表按 execution_id 建 map，不要在下面的循环里挨条查（每页最多 20 条
     # 还好，但这是列表接口，N+1 是要避免的坏习惯）。
     ai_report_status_map: dict[str, str] = {}
+    manual_override_count_map: dict[str, int] = {}
     if executions:
+        exec_ids = [e.id for e in executions]
         ai_report_rows = (
             await db.execute(
                 select(AiReport.execution_id, AiReport.status).where(
-                    AiReport.execution_id.in_([e.id for e in executions])
+                    AiReport.execution_id.in_(exec_ids)
                 )
             )
         ).all()
         ai_report_status_map = {str(eid): status for eid, status in ai_report_rows}
+
+        manual_rows = (
+            await db.execute(
+                select(ScenarioExecution.execution_id, func.count(StepExecution.id))
+                .join(IterationExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+                .join(StepExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+                .where(
+                    ScenarioExecution.execution_id.in_(exec_ids),
+                    StepExecution.manually_debugged.is_(True),
+                )
+                .group_by(ScenarioExecution.execution_id)
+            )
+        ).all()
+        manual_override_count_map = {str(eid): int(cnt) for eid, cnt in manual_rows}
 
     items = [
         {
@@ -408,6 +424,8 @@ async def list_executions(
             "scheduled_task_id": str(e.scheduled_task_id) if e.scheduled_task_id else None,
             # None=从没生成过；pending/generating/completed/failed 见 AiReport.status
             "ai_report_status": ai_report_status_map.get(str(e.id)),
+            "has_manual_override": manual_override_count_map.get(str(e.id), 0) > 0 or bool((e.report_data or {}).get("has_manual_override", False)),
+            "manual_override_count": manual_override_count_map.get(str(e.id), (e.report_data or {}).get("manual_override_count", 0)),
         }
         for e in executions
     ]
@@ -1979,6 +1997,226 @@ async def get_execution(
     return execution.to_dict()
 
 
+async def rebuild_execution_report(db: AsyncSession, execution_id: str | uuid.UUID) -> dict[str, Any] | None:
+    """
+    基于 step_executions 表实时重算执行统计与报告数据(用于人工调试改写/还原步骤结果后同步)。
+    级联重算四层状态: StepExecution -> IterationExecution -> ScenarioExecution -> TestExecution,
+    并对齐 ExecutionEngine.compute_step_stats / compute_overall_perf_stats 的百分位数口径。
+    case_count / interface_count 不受单步状态翻转影响,保持原值不动。
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    exec_uuid = uuid.UUID(str(execution_id))
+    execution = await db.get(TestExecution, exec_uuid)
+    if not execution:
+        return None
+
+    scen_rows = (
+        await db.execute(
+            select(ScenarioExecution)
+            .where(ScenarioExecution.execution_id == exec_uuid)
+            .order_by(ScenarioExecution.order_index.asc(), ScenarioExecution.created_at.asc())
+        )
+    ).scalars().all()
+
+    scen_ids = [s.id for s in scen_rows]
+    iter_rows: list[IterationExecution] = []
+    if scen_ids:
+        iter_rows = (
+            await db.execute(
+                select(IterationExecution)
+                .where(IterationExecution.scenario_execution_id.in_(scen_ids))
+                .order_by(IterationExecution.iteration_index.asc(), IterationExecution.created_at.asc())
+            )
+        ).scalars().all()
+
+    iter_ids = [i.id for i in iter_rows]
+    step_rows: list[StepExecution] = []
+    if iter_ids:
+        step_rows = (
+            await db.execute(
+                select(StepExecution)
+                .where(StepExecution.iteration_execution_id.in_(iter_ids))
+                .order_by(StepExecution.created_at.asc())
+            )
+        ).scalars().all()
+
+    def _status_str(val: Any) -> str:
+        return val.value if hasattr(val, "value") else str(val or "pending")
+
+    steps_by_iter: dict[uuid.UUID, list[StepExecution]] = {}
+    for st in step_rows:
+        steps_by_iter.setdefault(st.iteration_execution_id, []).append(st)
+
+    iters_by_scen: dict[uuid.UUID, list[IterationExecution]] = {}
+    for it in iter_rows:
+        iters_by_scen.setdefault(it.scenario_execution_id, []).append(it)
+        it_steps = steps_by_iter.get(it.id, [])
+        if it_steps:
+            it_passed = all(_status_str(s.status) == "passed" for s in it_steps)
+            it.status = "passed" if it_passed else "failed"
+            if it_passed:
+                it.error_message = None
+            else:
+                it.error_message = next(
+                    (s.error_message for s in it_steps if _status_str(s.status) != "passed" and s.error_message),
+                    it.error_message,
+                )
+
+    for sc in scen_rows:
+        sc_iters = iters_by_scen.get(sc.id, [])
+        sc_steps = [s for it in sc_iters for s in steps_by_iter.get(it.id, [])]
+        if sc_steps:
+            sc_passed = all(_status_str(s.status) == "passed" for s in sc_steps)
+            sc.status = "passed" if sc_passed else "failed"
+            if sc_passed:
+                sc.error_message = None
+            else:
+                sc.error_message = next(
+                    (s.error_message for s in sc_steps if _status_str(s.status) != "passed" and s.error_message),
+                    sc.error_message,
+                )
+
+    report_data = dict(execution.report_data or {})
+    old_step_stats_map: dict[str, dict[str, Any]] = {}
+    for old_st in report_data.get("step_stats", []) or []:
+        k = str(old_st.get("step_id") or old_st.get("step_name") or "unknown")
+        old_step_stats_map[k] = old_st
+
+    total_wall_ms = sum((sc.duration_ms or 0) for sc in scen_rows) or (execution.duration_ms or 0)
+    groups: dict[str, dict[str, Any]] = {}
+    for st in step_rows:
+        sid_str = str(st.step_id) if st.step_id else None
+        key = sid_str or st.step_name or "unknown"
+        old_entry = old_step_stats_map.get(key)
+        inferred_wall_ms = None
+        if old_entry and old_entry.get("tps") and old_entry.get("count"):
+            try:
+                inferred_wall_ms = round((old_entry["count"] / old_entry["tps"]) * 1000)
+            except Exception:
+                inferred_wall_ms = None
+        g = groups.setdefault(key, {
+            "step_id": sid_str,
+            "step_name": st.step_name,
+            "durations": [],
+            "passed": 0,
+            "failed": 0,
+            "manually_debugged_count": 0,
+            "ttfb_list": [],
+            "ttc_list": [],
+            "token_speed_list": [],
+            "wall_ms": inferred_wall_ms,
+        })
+        dur = st.duration_ms or 0
+        g["durations"].append(dur)
+        if _status_str(st.status) == "passed":
+            g["passed"] += 1
+        else:
+            g["failed"] += 1
+        if bool(st.manually_debugged):
+            g["manually_debugged_count"] += 1
+        resp_data = st.response_data or {}
+        if isinstance(resp_data, dict) and resp_data.get("ttfb_ms") is not None:
+            g["ttfb_list"].append(resp_data["ttfb_ms"])
+            g["ttc_list"].append(resp_data.get("ttc_ms", dur))
+            if resp_data.get("token_speed") is not None:
+                g["token_speed_list"].append(resp_data["token_speed"])
+
+    new_step_stats: list[dict[str, Any]] = []
+    for g in groups.values():
+        durations = sorted(g["durations"])
+        count = len(durations)
+        wall_ms = g["wall_ms"] if g["wall_ms"] else total_wall_ms
+        wall_seconds = wall_ms / 1000 if wall_ms else 0
+        is_stream = bool(g["ttfb_list"])
+        entry: dict[str, Any] = {
+            "step_id": g["step_id"],
+            "step_name": g["step_name"],
+            "is_stream": is_stream,
+            "count": count,
+            "passed": g["passed"],
+            "failed": g["failed"],
+            "manually_debugged": g["manually_debugged_count"] > 0,
+            "manually_debugged_count": g["manually_debugged_count"],
+            "success_rate": round(g["passed"] / count * 100, 2) if count else 0,
+            "tps": round(count / wall_seconds, 2) if wall_seconds > 0 else 0,
+            "avg_ms": round(sum(durations) / count) if count else 0,
+            "min_ms": durations[0] if durations else 0,
+            "max_ms": durations[-1] if durations else 0,
+            "p90_ms": ExecutionEngine._percentile(durations, 90),
+            "p95_ms": ExecutionEngine._percentile(durations, 95),
+            "p99_ms": ExecutionEngine._percentile(durations, 99),
+        }
+        if is_stream:
+            ttfb_sorted = sorted(g["ttfb_list"])
+            entry["avg_ttfb_ms"] = round(sum(ttfb_sorted) / len(ttfb_sorted))
+            entry["p95_ttfb_ms"] = ExecutionEngine._percentile(ttfb_sorted, 95)
+            entry["avg_ttc_ms"] = round(sum(g["ttc_list"]) / len(g["ttc_list"])) if g["ttc_list"] else None
+            entry["avg_token_speed"] = (
+                round(sum(g["token_speed_list"]) / len(g["token_speed_list"]), 2)
+                if g["token_speed_list"] else None
+            )
+        new_step_stats.append(entry)
+
+    all_durations = sorted([(s.duration_ms or 0) for s in step_rows])
+    total_steps = len(step_rows)
+    passed_steps = sum(1 for s in step_rows if _status_str(s.status) == "passed")
+    failed_steps = total_steps - passed_steps
+    manual_override_count = sum(1 for s in step_rows if bool(s.manually_debugged))
+    has_manual_override = manual_override_count > 0
+
+    wall_seconds_overall = total_wall_ms / 1000 if total_wall_ms else 0
+    new_overall_perf_stats = {
+        "total_requests": total_steps,
+        "passed": passed_steps,
+        "failed": failed_steps,
+        "success_rate": round(passed_steps / total_steps * 100, 2) if total_steps else 0,
+        "tps": round(total_steps / wall_seconds_overall, 2) if wall_seconds_overall > 0 else 0,
+        "avg_ms": round(sum(all_durations) / total_steps) if total_steps else 0,
+        "min_ms": all_durations[0] if all_durations else 0,
+        "max_ms": all_durations[-1] if all_durations else 0,
+        "p90_ms": ExecutionEngine._percentile(all_durations, 90),
+        "p95_ms": ExecutionEngine._percentile(all_durations, 95),
+        "p99_ms": ExecutionEngine._percentile(all_durations, 99),
+    }
+
+    total_scenarios = len(scen_rows) or execution.total_scenarios
+    passed_scenarios = sum(1 for sc in scen_rows if _status_str(sc.status) == "passed") if scen_rows else execution.passed_scenarios
+    failed_scenarios = (total_scenarios - passed_scenarios) if scen_rows else execution.failed_scenarios
+
+    execution.total_steps = total_steps
+    execution.passed_steps = passed_steps
+    execution.failed_steps = failed_steps
+    execution.total_scenarios = total_scenarios
+    execution.passed_scenarios = passed_scenarios
+    execution.failed_scenarios = failed_scenarios
+    if total_steps > 0:
+        execution.status = "passed" if failed_steps == 0 else "failed"
+        if failed_steps == 0:
+            execution.error_message = None
+
+    report_data["step_stats"] = new_step_stats
+    report_data["overall_perf_stats"] = new_overall_perf_stats
+    report_data["has_manual_override"] = has_manual_override
+    report_data["manual_override_count"] = manual_override_count
+    if isinstance(report_data.get("summary"), dict):
+        report_data["summary"].update({
+            "total_scenarios": total_scenarios,
+            "passed_scenarios": passed_scenarios,
+            "failed_scenarios": failed_scenarios,
+            "total_steps": total_steps,
+            "passed_steps": passed_steps,
+            "failed_steps": failed_steps,
+            "pass_rate": round(passed_steps / total_steps * 100, 2) if total_steps > 0 else 0,
+            "has_manual_override": has_manual_override,
+            "manual_override_count": manual_override_count,
+        })
+    execution.report_data = report_data
+    flag_modified(execution, "report_data")
+    await db.flush()
+    return await build_execution_report_data(db, str(execution.id))
+
+
 async def build_execution_report_data(db: AsyncSession, execution_id: str) -> dict[str, Any] | None:
     """
     测试报告:域名 + 开始/结束时间 + 总用例数/通过率 + 按接口统计(含P90/95/99)。
@@ -2086,6 +2324,46 @@ async def build_execution_report_data(db: AsyncSession, execution_id: str) -> di
             }
         failure_groups[key]["occurrence_count"] += 1
 
+    # 人工调试修改过的步骤明细(报告页展示「人工改过」标记与明细用)
+    manual_rows = (await db.execute(
+        select(StepExecution, User.username, User.full_name)
+        .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+        .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+        .outerjoin(User, User.id == StepExecution.debugged_by_id)
+        .where(
+            ScenarioExecution.execution_id == uuid.UUID(execution_id),
+            StepExecution.manually_debugged.is_(True),
+        )
+        .order_by(StepExecution.debugged_at.desc().nullslast(), StepExecution.created_at.asc())
+    )).all()
+
+    manual_overrides: list[dict[str, Any]] = []
+    manual_by_step_key: dict[str, int] = {}
+    for st, u_name, u_full in manual_rows:
+        sid_str = str(st.step_id) if st.step_id else None
+        s_key = sid_str or st.step_name or "unknown"
+        manual_by_step_key[s_key] = manual_by_step_key.get(s_key, 0) + 1
+        manual_overrides.append({
+            "step_execution_id": str(st.id),
+            "step_id": sid_str,
+            "step_name": st.step_name,
+            "status": st.status.value if hasattr(st.status, "value") else st.status,
+            "original_status": st.original_status,
+            "original_error_message": st.original_error_message,
+            "debugged_by_id": str(st.debugged_by_id) if st.debugged_by_id else None,
+            "debugged_by_name": (u_full or u_name) if (u_full or u_name) else None,
+            "debugged_at": st.debugged_at.isoformat() if st.debugged_at else None,
+        })
+
+    step_stats_out: list[dict[str, Any]] = []
+    for st_entry in (report_data.get("step_stats", []) or []):
+        entry_copy = dict(st_entry)
+        s_key = str(entry_copy.get("step_id") or entry_copy.get("step_name") or "unknown")
+        cnt = manual_by_step_key.get(s_key, entry_copy.get("manually_debugged_count", 0))
+        entry_copy["manually_debugged"] = bool(cnt > 0 or entry_copy.get("manually_debugged"))
+        entry_copy["manually_debugged_count"] = cnt
+        step_stats_out.append(entry_copy)
+
     return {
         "id": str(execution.id),
         "report_title": report_title,
@@ -2109,11 +2387,14 @@ async def build_execution_report_data(db: AsyncSession, execution_id: str) -> di
         # 老执行记录的 report_data 里没有这两个字段,前端拿到 None 时自行回退到 total_steps
         "case_count": report_data.get("case_count"),
         "interface_count": report_data.get("interface_count"),
-        "step_stats": report_data.get("step_stats", []),
+        "step_stats": step_stats_out,
         "overall_perf_stats": report_data.get("overall_perf_stats"),
         "data_rows": report_data.get("data_rows", []),
         "trend": trend,
         "failures": list(failure_groups.values()),
+        "has_manual_override": len(manual_overrides) > 0 or bool(report_data.get("has_manual_override", False)),
+        "manual_override_count": len(manual_overrides) or int(report_data.get("manual_override_count", 0)),
+        "manual_overrides": manual_overrides,
     }
 
 
@@ -2656,30 +2937,260 @@ async def run_self_healing_diagnosis_finish_async(
             traceback.print_exc()
 
 
+async def _resolve_step_and_execution_context(
+    db: AsyncSession,
+    execution_id: str,
+    step_id: str,
+    step_execution_id: str | None = None,
+) -> tuple[TestExecution, StepExecution | None, IterationExecution | None, ScenarioExecution | None, TestStep | None, ApiAsset | None]:
+    """
+    统一解析执行记录下的步骤上下文：
+    兼容传入 StepExecution.id 或 TestStep.id，兼容场景步骤、无资产自定义步骤、计划内单接口(single_api)。
+    """
+    from app.models.plan_item import PlanItem
+
+    exec_uuid = safe_uuid(execution_id)
+    if not exec_uuid:
+        raise HTTPException(status_code=400, detail="无效的 execution_id")
+    execution = await db.get(TestExecution, exec_uuid)
+    if not execution:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
+
+    step_exec: StepExecution | None = None
+    iter_exec: IterationExecution | None = None
+    scen_exec: ScenarioExecution | None = None
+
+    target_se_uuid = safe_uuid(step_execution_id) if step_execution_id else None
+    step_uuid = safe_uuid(step_id)
+
+    if target_se_uuid:
+        row = (await db.execute(
+            select(StepExecution, IterationExecution, ScenarioExecution)
+            .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+            .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+            .where(
+                ScenarioExecution.execution_id == exec_uuid,
+                StepExecution.id == target_se_uuid,
+            )
+        )).first()
+        if row:
+            step_exec, iter_exec, scen_exec = row
+
+    if not step_exec and step_uuid:
+        # 1) 先把 step_id 当作 StepExecution.id 匹配（支持 single_api 等 step_id 为空的步骤）
+        row = (await db.execute(
+            select(StepExecution, IterationExecution, ScenarioExecution)
+            .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+            .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+            .where(
+                ScenarioExecution.execution_id == exec_uuid,
+                StepExecution.id == step_uuid,
+            )
+        )).first()
+        if row:
+            step_exec, iter_exec, scen_exec = row
+        else:
+            # 2) 再按 StepExecution.step_id == step_uuid 匹配（取最新一条）
+            row = (await db.execute(
+                select(StepExecution, IterationExecution, ScenarioExecution)
+                .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+                .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+                .where(
+                    ScenarioExecution.execution_id == exec_uuid,
+                    StepExecution.step_id == step_uuid,
+                )
+                .order_by(StepExecution.created_at.desc())
+            )).first()
+            if row:
+                step_exec, iter_exec, scen_exec = row
+
+    step: TestStep | None = None
+    if step_exec and step_exec.step_id:
+        step = await db.get(TestStep, step_exec.step_id)
+    elif step_uuid:
+        step = await db.get(TestStep, step_uuid)
+
+    asset: ApiAsset | None = None
+    if step and getattr(step, "asset_id", None):
+        asset = await db.get(ApiAsset, step.asset_id)
+    elif scen_exec and scen_exec.scenario_id is None and execution.plan_id:
+        # 计划中的 single_api 项：按 order_index 找 PlanItem.item_id
+        plan_item = (await db.execute(
+            select(PlanItem).where(
+                PlanItem.plan_id == execution.plan_id,
+                PlanItem.item_type == "single_api",
+                PlanItem.order_index == scen_exec.order_index,
+            )
+        )).scalar_one_or_none()
+        if plan_item and plan_item.item_id:
+            asset = await db.get(ApiAsset, plan_item.item_id)
+        if not asset:
+            # 兜底：按计划下所有 single_api 项匹配名称
+            single_items = (await db.execute(
+                select(PlanItem, ApiAsset)
+                .join(ApiAsset, ApiAsset.id == PlanItem.item_id)
+                .where(
+                    PlanItem.plan_id == execution.plan_id,
+                    PlanItem.item_type == "single_api",
+                )
+            )).all()
+            for _, cand_asset in single_items:
+                if step_exec and cand_asset.name == step_exec.step_name:
+                    asset = cand_asset
+                    break
+
+    return execution, step_exec, iter_exec, scen_exec, step, asset
+
+
 @router.get("/{execution_id}/steps/{step_id}/debug-context")
 async def get_step_debug_context(
     execution_id: str,
     step_id: str,
+    step_execution_id: str | None = None,
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     """
-    结果详情页"调试"入口用:把失败步骤的当前配置 + 该次执行时的真实变量快照打包返回,
-    供前端跳转到接口资产的调试面板时预填——不需要先有一条自愈诊断记录(跟 self-healing/diff
-    不一样,那个必须先有 attempt 才能查),这里是纯粹"把参数带过去手动调"的轻量入口,
-    不涉及AI、不写库。
+    结果详情页"内嵌调试"入口用:把步骤的当前配置 + 该次执行时的完整运行时变量上下文打包返回,
+    支持场景步骤(有/无关联资产)、计划单接口(single_api)以及步骤已被删除时的执行快照回退。
     """
-    step = await db.get(TestStep, uuid.UUID(step_id))
-    if not step:
+    from app.models.plan_item import PlanItem
+    from app.services.api_test.env_space import unmask_snapshot
+
+    execution, step_exec, iter_exec, scen_exec, step, asset = await _resolve_step_and_execution_context(
+        db, execution_id, step_id, step_execution_id
+    )
+    if not step and not asset and not step_exec:
         raise HTTPException(status_code=404, detail="步骤不存在")
 
-    execution = await db.get(TestExecution, uuid.UUID(execution_id))
-    if not execution:
-        raise HTTPException(status_code=404, detail="执行记录不存在")
+    # 解析所属空间与 owner_id 用于解密环境快照及前端空间上下文
+    space = execution.space or "baseline"
+    owner_id = None
+    scenario: TestScenario | None = None
+    if scen_exec and scen_exec.scenario_id:
+        scenario = await db.get(TestScenario, scen_exec.scenario_id)
+    elif step and step.scenario_id:
+        scenario = await db.get(TestScenario, step.scenario_id)
+    elif execution.scenario_id:
+        scenario = await db.get(TestScenario, execution.scenario_id)
+
+    if scenario:
+        space = scenario.space or space
+        owner_id = scenario.owner_id
+    elif asset:
+        space = asset.space or space
+        owner_id = asset.owner_id
+    elif execution.plan_id:
+        plan = await db.get(TestPlan, execution.plan_id)
+        if plan:
+            space = plan.space or space
+            owner_id = plan.owner_id
+
+    # 1. 基础环境快照变量（有权限时还原掩码值）
+    runtime_vars: dict[str, Any] = await unmask_snapshot(
+        db,
+        execution.environment_snapshot or {},
+        execution.environment_id,
+        space=space,
+        owner_id=owner_id,
+        user=user,
+    )
+
+    # 2. 合并场景级静态变量
+    if scenario and scenario.variables:
+        runtime_vars.update(scenario.variables)
+
+    # 3. 合并计划项级覆盖变量 (PlanItem.override_variables)
+    if execution.plan_id and scen_exec:
+        plan_item = (await db.execute(
+            select(PlanItem).where(
+                PlanItem.plan_id == execution.plan_id,
+                PlanItem.order_index == scen_exec.order_index,
+            )
+        )).scalar_one_or_none()
+        if plan_item and plan_item.override_variables:
+            runtime_vars.update(plan_item.override_variables)
+
+    # 4. 合并同一 ScenarioExecution 下前置步骤及当前迭代在目标步骤之前的提取变量 + DDT 数据行
+    if scen_exec and iter_exec:
+        all_iters = (await db.execute(
+            select(IterationExecution)
+            .where(IterationExecution.scenario_execution_id == scen_exec.id)
+            .order_by(IterationExecution.iteration_index.asc(), IterationExecution.created_at.asc())
+        )).scalars().all()
+        for it in all_iters:
+            if it.id != iter_exec.id and it.iteration_index != 0:
+                continue
+            if it.id == iter_exec.id and it.data_row and isinstance(it.data_row, dict):
+                runtime_vars.update(it.data_row)
+            it_steps = (await db.execute(
+                select(StepExecution)
+                .where(StepExecution.iteration_execution_id == it.id)
+                .order_by(StepExecution.created_at.asc())
+            )).scalars().all()
+            for se in it_steps:
+                if it.id == iter_exec.id and step_exec and se.id == step_exec.id:
+                    break
+                if se.extracted_vars and isinstance(se.extracted_vars, dict):
+                    runtime_vars.update(se.extracted_vars)
+
+    # 构造 step 配置字典
+    if step:
+        step_dict = _step_to_engine_dict(step)
+    elif asset:
+        cfg = dict(asset.config or {})
+        protocol = asset.protocol_type.value if hasattr(asset.protocol_type, "value") else (asset.protocol_type or "http")
+        step_dict = {
+            "id": str(step_exec.id) if step_exec else f"api-{asset.id}",
+            "name": asset.name,
+            "step_type": protocol,
+            "step_config": cfg,
+            "extractors": cfg.get("extractors") or [],
+            "assertions": cfg.get("assertions") or [],
+            "pre_script": cfg.get("pre_script") or "",
+            "post_script": cfg.get("post_script") or "",
+            "is_enabled": True,
+            "is_run_once": False,
+            "timeout_seconds": cfg.get("timeout", 60),
+            "asset_id": str(asset.id),
+        }
+    else:
+        # 兜底：从 StepExecution.request_data 还原调试配置
+        req = (step_exec.request_data or {}) if step_exec else {}
+        step_dict = {
+            "id": str(step_exec.id) if step_exec else step_id,
+            "name": step_exec.step_name if step_exec else "未命名步骤",
+            "step_type": (step_exec.step_type if step_exec else "http") or "http",
+            "step_config": {
+                "method": req.get("method", "GET"),
+                "url": req.get("url", ""),
+                "headers": req.get("headers") or {},
+                "params": req.get("params") or {},
+                "body": req.get("body"),
+                "verify_ssl": False,
+            },
+            "extractors": [],
+            "assertions": [],
+            "pre_script": "",
+            "post_script": "",
+            "is_enabled": True,
+            "is_run_once": False,
+            "timeout_seconds": 60,
+            "asset_id": None,
+        }
+
+    if asset and not step_dict.get("asset_id"):
+        step_dict["asset_id"] = str(asset.id)
 
     return {
-        "step": _step_to_engine_dict(step),
-        "variables": execution.environment_snapshot or {},
+        "step": step_dict,
+        "step_execution_id": str(step_exec.id) if step_exec else None,
+        "has_scenario_step": step is not None,
+        "asset_id": str(asset.id) if asset else step_dict.get("asset_id"),
+        "asset_name": asset.name if asset else None,
+        "asset_case_name": asset.case_name if asset else None,
+        "space": space,
+        "variables": runtime_vars,
         "environment_id": str(execution.environment_id) if execution.environment_id else None,
     }
 
@@ -2858,12 +3369,7 @@ async def approve_self_healing_patch(
         step = await db.get(TestStep, uuid.UUID(step_id))
         if not step:
             continue
-        if "step_config" in override:
-            step.step_config = override["step_config"]
-        if "assertions" in override:
-            step.assertions = override["assertions"]
-        if "extractors" in override:
-            step.extractors = override["extractors"]
+        _apply_step_override(step, override)
 
     # 新增步骤(add_setup_step类补丁)
     max_order = max([s.order_index for s in scenario.steps], default=-1)
@@ -2970,6 +3476,45 @@ async def reject_self_healing_patch(
     return {"message": "已拒绝"}
 
 
+def _apply_step_override(step: TestStep, override: dict[str, Any]) -> None:
+    """公共步骤写函数：按 override 中提供的字段增量更新 TestStep，未提供的字段保留原值。"""
+    if "step_config" in override and override["step_config"] is not None:
+        merged_cfg = dict(step.step_config or {})
+        merged_cfg.update(override["step_config"])
+        step.step_config = merged_cfg
+    for top_key in ("headers", "params", "body", "body_type", "body_files", "method", "url", "verify_ssl"):
+        if top_key in override and override[top_key] is not None:
+            merged_cfg = dict(step.step_config or {})
+            merged_cfg[top_key] = override[top_key]
+            step.step_config = merged_cfg
+    if "assertions" in override and override["assertions"] is not None:
+        step.assertions = override["assertions"]
+    if "extractors" in override and override["extractors"] is not None:
+        step.extractors = override["extractors"]
+    if "pre_script" in override and override["pre_script"] is not None:
+        step.pre_script = override["pre_script"]
+    if "post_script" in override and override["post_script"] is not None:
+        step.post_script = override["post_script"]
+
+
+def _apply_asset_config(asset: ApiAsset, config_update: dict[str, Any]) -> None:
+    """
+    公共接口资产写函数：ApiAsset.config 是扁平 JSONB（含 method/url/headers/params/body
+    以及 pre_script/post_script/assertions/extractors），合并时保留已有字段不被意外冲掉。
+    """
+    merged = dict(asset.config or {})
+    if "step_config" in config_update and isinstance(config_update["step_config"], dict):
+        merged.update(config_update["step_config"])
+    if "config" in config_update and isinstance(config_update["config"], dict):
+        merged.update(config_update["config"])
+    for k, v in config_update.items():
+        if k in ("step_config", "config", "targets", "step_execution_id", "asset_id"):
+            continue
+        if v is not None:
+            merged[k] = v
+    asset.config = merged
+
+
 @router.post("/self-healing/attempts/{attempt_id}/sync-to-asset")
 async def sync_self_healing_to_asset(
     attempt_id: str,
@@ -2992,12 +3537,285 @@ async def sync_self_healing_to_asset(
         asset = await db.get(ApiAsset, uuid.UUID(asset_id))
         if asset:
             require_space_write(user, asset.space, asset.owner_id)
-            asset.config = config
+            _apply_asset_config(asset, config if isinstance(config, dict) else {"config": config})
             synced_ids.append(asset_id)
 
     attempt.synced_asset_ids = list(set((attempt.synced_asset_ids or []) + synced_ids))
     await db.commit()
     return {"synced_asset_ids": attempt.synced_asset_ids}
+
+
+class ManualStepFixRequest(BaseModel):
+    step_execution_id: str | None = Field(default=None, description="指定具体 StepExecution.id（兼容 DDT 多轮迭代或 single_api）")
+    status: str = Field(default="passed", description="修正后的步骤状态: passed / failed / error")
+    duration_ms: int | None = None
+    request_data: dict[str, Any] | None = None
+    response_data: dict[str, Any] | None = None
+    extracted_vars: dict[str, Any] | None = None
+    assertions_result: list[dict[str, Any]] | None = None
+    error_message: str | None = None
+
+
+class ManualStepRevertRequest(BaseModel):
+    step_execution_id: str | None = Field(default=None, description="指定具体 StepExecution.id")
+
+
+class StepSyncConfigRequest(BaseModel):
+    targets: list[str] = Field(default_factory=lambda: ["scenario"], description="同步目标: ['scenario', 'asset']")
+    step_execution_id: str | None = None
+    asset_id: str | None = None
+    step_config: dict[str, Any] | None = None
+    config: dict[str, Any] | None = None
+    headers: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+    body: Any = None
+    body_type: str | None = None
+    assertions: list[dict[str, Any]] | None = None
+    extractors: list[dict[str, Any]] | None = None
+    pre_script: str | None = None
+    post_script: str | None = None
+
+
+async def _require_execution_step_write(
+    db: AsyncSession,
+    user: User,
+    execution: TestExecution,
+    scen_exec: ScenarioExecution | None,
+    step: TestStep | None,
+    asset: ApiAsset | None,
+) -> None:
+    """校验当前用户对该执行记录关联空间/资源的写权限。"""
+    from app.services.api_test.space import require_space_write
+
+    space = execution.space or "baseline"
+    owner_id = None
+
+    if scen_exec and scen_exec.scenario_id:
+        scen = await db.get(TestScenario, scen_exec.scenario_id)
+        if scen:
+            if scen.category == "ui":
+                return
+            space = scen.space or space
+            owner_id = scen.owner_id
+    elif step and step.scenario_id:
+        scen = await db.get(TestScenario, step.scenario_id)
+        if scen:
+            if scen.category == "ui":
+                return
+            space = scen.space or space
+            owner_id = scen.owner_id
+    elif execution.scenario_id:
+        scen = await db.get(TestScenario, execution.scenario_id)
+        if scen:
+            if scen.category == "ui":
+                return
+            space = scen.space or space
+            owner_id = scen.owner_id
+    elif execution.plan_id:
+        plan = await db.get(TestPlan, execution.plan_id)
+        if plan:
+            space = plan.space or space
+            owner_id = plan.owner_id
+    elif asset:
+        space = asset.space or space
+        owner_id = asset.owner_id
+
+    # dev 空间下如果执行记录本身是当前用户触发的，也允许修改自己的执行报告
+    if space == "dev" and owner_id is None and execution.trigger_by == user.username:
+        owner_id = user.id
+
+    require_space_write(user, space, owner_id)
+
+
+@router.post("/{execution_id}/steps/{step_id}/manual-fix")
+async def manual_fix_step_execution(
+    execution_id: str,
+    step_id: str,
+    request: ManualStepFixRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    P2: 调试通过后人工修正步骤执行结果，自动保留首次原始失败快照，并级联重算四级状态与报告。
+    """
+    execution, step_exec, iter_exec, scen_exec, step, asset = await _resolve_step_and_execution_context(
+        db, execution_id, step_id, request.step_execution_id
+    )
+    if not step_exec:
+        raise HTTPException(status_code=404, detail="未找到对应的步骤执行记录")
+
+    await _require_execution_step_write(db, user, execution, scen_exec, step, asset)
+
+    # 首次人工修改时保存原始执行结果快照（后续再次人工修改不覆盖首次原始快照）
+    if not step_exec.manually_debugged and step_exec.original_status is None:
+        step_exec.original_status = step_exec.status.value if hasattr(step_exec.status, "value") else str(step_exec.status)
+        step_exec.original_duration_ms = step_exec.duration_ms
+        step_exec.original_request_data = step_exec.request_data
+        step_exec.original_response_data = step_exec.response_data
+        step_exec.original_extracted_vars = step_exec.extracted_vars
+        step_exec.original_assertions_result = step_exec.assertions_result
+        step_exec.original_error_message = step_exec.error_message
+
+    step_exec.status = request.status or "passed"
+    if request.duration_ms is not None:
+        step_exec.duration_ms = request.duration_ms
+    if request.request_data is not None:
+        step_exec.request_data = request.request_data
+    if request.response_data is not None:
+        step_exec.response_data = request.response_data
+    if request.extracted_vars is not None:
+        step_exec.extracted_vars = request.extracted_vars
+    if request.assertions_result is not None:
+        step_exec.assertions_result = request.assertions_result
+    step_exec.error_message = request.error_message
+
+    step_exec.manually_debugged = True
+    step_exec.debugged_by_id = user.id if user else None
+    step_exec.debugged_at = datetime.now(timezone.utc)
+
+    await db.flush()
+    rebuilt_report = await rebuild_execution_report(db, execution_id)
+    await db.commit()
+    await db.refresh(step_exec)
+    await db.refresh(execution)
+
+    return {
+        "message": "步骤结果已更新并同步重算报告",
+        "step_execution_id": str(step_exec.id),
+        "step_status": step_exec.status,
+        "manually_debugged": step_exec.manually_debugged,
+        "debugged_by_name": (user.full_name or user.username) if user else None,
+        "debugged_at": step_exec.debugged_at.isoformat() if step_exec.debugged_at else None,
+        "execution_status": execution.status,
+        "passed_steps": execution.passed_steps,
+        "failed_steps": execution.failed_steps,
+        "total_steps": execution.total_steps,
+        "passed_scenarios": execution.passed_scenarios,
+        "failed_scenarios": execution.failed_scenarios,
+        "total_scenarios": execution.total_scenarios,
+        "report": rebuilt_report,
+    }
+
+
+@router.post("/{execution_id}/steps/{step_id}/revert-fix")
+async def revert_manual_fix_step_execution(
+    execution_id: str,
+    step_id: str,
+    request: ManualStepRevertRequest | None = None,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    P2: 还原人工改过的步骤结果为原始失败快照，并重新聚合计算执行报告。
+    """
+    se_id = request.step_execution_id if request else None
+    execution, step_exec, iter_exec, scen_exec, step, asset = await _resolve_step_and_execution_context(
+        db, execution_id, step_id, se_id
+    )
+    if not step_exec:
+        raise HTTPException(status_code=404, detail="未找到对应的步骤执行记录")
+    if not step_exec.manually_debugged or step_exec.original_status is None:
+        raise HTTPException(status_code=400, detail="该步骤没有可还原的原始快照")
+
+    await _require_execution_step_write(db, user, execution, scen_exec, step, asset)
+
+    step_exec.status = step_exec.original_status
+    step_exec.duration_ms = step_exec.original_duration_ms or 0
+    step_exec.request_data = step_exec.original_request_data
+    step_exec.response_data = step_exec.original_response_data
+    step_exec.extracted_vars = step_exec.original_extracted_vars
+    step_exec.assertions_result = step_exec.original_assertions_result
+    step_exec.error_message = step_exec.original_error_message
+
+    step_exec.manually_debugged = False
+    step_exec.debugged_by_id = None
+    step_exec.debugged_at = None
+    step_exec.original_status = None
+    step_exec.original_duration_ms = None
+    step_exec.original_request_data = None
+    step_exec.original_response_data = None
+    step_exec.original_extracted_vars = None
+    step_exec.original_assertions_result = None
+    step_exec.original_error_message = None
+
+    await db.flush()
+    rebuilt_report = await rebuild_execution_report(db, execution_id)
+    await db.commit()
+    await db.refresh(step_exec)
+    await db.refresh(execution)
+
+    return {
+        "message": "已还原为原始执行结果并重算报告",
+        "step_execution_id": str(step_exec.id),
+        "step_status": step_exec.status,
+        "manually_debugged": False,
+        "execution_status": execution.status,
+        "passed_steps": execution.passed_steps,
+        "failed_steps": execution.failed_steps,
+        "total_steps": execution.total_steps,
+        "passed_scenarios": execution.passed_scenarios,
+        "failed_scenarios": execution.failed_scenarios,
+        "total_scenarios": execution.total_scenarios,
+        "report": rebuilt_report,
+    }
+
+
+@router.post("/{execution_id}/steps/{step_id}/sync")
+async def sync_step_debug_config(
+    execution_id: str,
+    step_id: str,
+    request: StepSyncConfigRequest,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """
+    P3: 将内嵌调试抽屉中调通的配置直接同步回场景步骤(TestStep)和/或接口资产(ApiAsset)。
+    - 不依赖 SelfHealingAttempt
+    - 同步到场景时直接覆盖，不生成 ScenarioRevision 版本快照
+    - 逐个目标执行 require_space_write 权限校验
+    """
+    from app.services.api_test.space import require_space_write
+
+    if not request.targets:
+        raise HTTPException(status_code=400, detail="请至少指定一个同步目标 (scenario 或 asset)")
+
+    execution, step_exec, iter_exec, scen_exec, step, asset = await _resolve_step_and_execution_context(
+        db, execution_id, step_id, request.step_execution_id
+    )
+
+    if request.asset_id and not asset:
+        cand_uuid = safe_uuid(request.asset_id)
+        if cand_uuid:
+            asset = await db.get(ApiAsset, cand_uuid)
+
+    payload = request.model_dump(exclude_none=True)
+    synced_targets: list[str] = []
+
+    if "scenario" in request.targets:
+        if not step:
+            raise HTTPException(status_code=400, detail="当前步骤未关联场景步骤(如单接口计划项)，无法同步到场景")
+        scenario = await db.get(TestScenario, step.scenario_id)
+        if not scenario:
+            raise HTTPException(status_code=404, detail="关联场景不存在")
+        if scenario.category != "ui":
+            require_space_write(user, scenario.space, scenario.owner_id)
+        _apply_step_override(step, payload)
+        synced_targets.append("scenario")
+
+    if "asset" in request.targets:
+        if not asset:
+            raise HTTPException(status_code=400, detail="当前步骤未关联接口资产，无法同步到接口资产库")
+        require_space_write(user, asset.space, asset.owner_id)
+        _apply_asset_config(asset, payload)
+        synced_targets.append("asset")
+
+    await db.commit()
+    return {
+        "message": "同步成功",
+        "synced_targets": synced_targets,
+        "step_id": str(step.id) if step else None,
+        "asset_id": str(asset.id) if asset else None,
+    }
 
 
 @router.post("/self-healing/attempts/{attempt_id}/revalidate")
@@ -3863,37 +4681,54 @@ async def get_iteration_steps(
 ):
     """获取迭代执行的步骤列表 (第 4 级下钻)"""
     from sqlalchemy import select
-    from app.models.execution_details import StepExecution
+    from app.models.execution_details import StepExecution, IterationExecution, ScenarioExecution
     from app.models.test_step import TestStep
     from app.models.api_asset import ApiAsset
+    from app.models.plan_item import PlanItem
+    from app.models.user import User
 
-    # 顺带 outer join 一下步骤当前关联的接口资产名——级联全景报告之前只显示
-    # step_name，同一个接口被多条用例反复调用时看不出这条数据是哪个接口打的。
-    # 注意 step_name(TestStep.name) 不是真正的"用例名称"：场景编辑器从资产库导入
-    # 步骤时(ScenarioEditor.vue::handleConfirmAssetImport)直接把 asset.name(接口
-    # 名称)拿来当步骤名，没手动改过名字的步骤 step_name 跟接口名称是同一个字符串——
-    # 真正的"用例名称"是 ApiAsset.case_name(区分同一接口下不同用例，见
-    # api_asset.py 的字段说明)，前端要用这个字段而不是 step_name 来拼"用例名称
-    # （接口名称）"，不然会拼出"接口名称（接口名称）"这种重复。outer join 是因为
-    # 手动录入的步骤没有 asset_id，或者关联的资产/步骤后来被删了，都要能正常返回
-    # （为空即可，不能整条记录查不出来）；显示的是资产"当前"名称，不是执行那一刻
-    # 的名称快照——接口改名后旧报告会跟着变，这里只是给人看好定位是哪条用例，
-    # 不是审计用途，可以接受
+    # 若是计划中的单接口用例(scenario_id 为空)，预取关联的 ApiAsset
+    single_api_asset: ApiAsset | None = None
+    iter_scen_row = (await db.execute(
+        select(IterationExecution, ScenarioExecution, TestExecution)
+        .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+        .join(TestExecution, ScenarioExecution.execution_id == TestExecution.id)
+        .where(IterationExecution.id == iteration_exec_id)
+    )).first()
+    if iter_scen_row:
+        _, scen_exec, test_exec = iter_scen_row
+        if scen_exec.scenario_id is None and test_exec.plan_id:
+            pi = (await db.execute(
+                select(PlanItem).where(
+                    PlanItem.plan_id == test_exec.plan_id,
+                    PlanItem.item_type == "single_api",
+                    PlanItem.order_index == scen_exec.order_index,
+                )
+            )).scalar_one_or_none()
+            if pi and pi.item_id:
+                single_api_asset = await db.get(ApiAsset, pi.item_id)
+
     result = await db.execute(
-        select(StepExecution, ApiAsset.name, ApiAsset.case_name)
+        select(StepExecution, ApiAsset.id, ApiAsset.name, ApiAsset.case_name, User.username, User.full_name)
         .outerjoin(TestStep, TestStep.id == StepExecution.step_id)
         .outerjoin(ApiAsset, ApiAsset.id == TestStep.asset_id)
+        .outerjoin(User, User.id == StepExecution.debugged_by_id)
         .where(StepExecution.iteration_execution_id == iteration_exec_id)
         .order_by(StepExecution.created_at.asc())
     )
     rows = result.all()
-    return [
-        {
+    items = []
+    for s, asset_id, asset_name, asset_case_name, dbg_username, dbg_fullname in rows:
+        final_asset_id = str(asset_id) if asset_id else (str(single_api_asset.id) if single_api_asset else None)
+        final_asset_name = asset_name or (single_api_asset.name if single_api_asset else None)
+        final_asset_case = asset_case_name or (single_api_asset.case_name if single_api_asset else None)
+        items.append({
             "id": str(s.id),
             "step_id": str(s.step_id) if s.step_id else None,
             "step_name": s.step_name,
-            "asset_name": asset_name,
-            "asset_case_name": asset_case_name,
+            "asset_id": final_asset_id,
+            "asset_name": final_asset_name,
+            "asset_case_name": final_asset_case,
             "step_type": s.step_type,
             "status": s.status.value if hasattr(s.status, 'value') else s.status,
             "duration_ms": s.duration_ms,
@@ -3902,7 +4737,17 @@ async def get_iteration_steps(
             "extracted_vars": s.extracted_vars,
             "assertions_result": s.assertions_result,
             "error_message": s.error_message,
-        }
-        for s, asset_name, asset_case_name in rows
-    ]
+            "manually_debugged": bool(s.manually_debugged),
+            "debugged_by_id": str(s.debugged_by_id) if s.debugged_by_id else None,
+            "debugged_by_name": (dbg_fullname or dbg_username) if (dbg_fullname or dbg_username) else None,
+            "debugged_at": s.debugged_at.isoformat() if s.debugged_at else None,
+            "original_status": s.original_status,
+            "original_duration_ms": s.original_duration_ms,
+            "original_request_data": s.original_request_data,
+            "original_response_data": s.original_response_data,
+            "original_extracted_vars": s.original_extracted_vars,
+            "original_assertions_result": s.original_assertions_result,
+            "original_error_message": s.original_error_message,
+        })
+    return items
 
