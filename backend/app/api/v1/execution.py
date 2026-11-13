@@ -906,7 +906,7 @@ async def debug_execute(
             asset_obj = await db.get(ApiAsset, aid)
     env = await load_env(db, request_data.env_id) if request_data.env_id else None
     if request_data.env_id and env is None:
-        raise HTTPException(status_code=404, detail="执行环境不存在")
+        raise HTTPException(status_code=404, detail="所选执行环境不存在或已被删除")
 
     has_space_ctx = bool(env is not None or asset_obj is not None or request_data.space)
     merged_env_vars: dict[str, str] = {}
@@ -3182,6 +3182,30 @@ async def get_step_debug_context(
     if asset and not step_dict.get("asset_id"):
         step_dict["asset_id"] = str(asset.id)
 
+    # 5. 校验快照中记录的环境是否仍有效，若已被软删除或不存在，安全回退到当前空间的激活环境
+    active_env_id: str | None = None
+    if execution.environment_id:
+        from app.services.api_test.env_space import load_env
+        live_env = await load_env(db, execution.environment_id)
+        if live_env:
+            active_env_id = str(live_env.id)
+
+    if not active_env_id:
+        from app.models.environment import Environment
+        stmt = (
+            select(Environment.id)
+            .where(
+                Environment.space == space,
+                Environment.is_deleted == False,  # noqa: E712
+                Environment.is_global == False,  # noqa: E712
+            )
+            .order_by(Environment.is_active.desc(), Environment.created_at.asc())
+            .limit(1)
+        )
+        fallback_env = (await db.execute(stmt)).scalar_one_or_none()
+        if fallback_env:
+            active_env_id = str(fallback_env)
+
     return {
         "step": step_dict,
         "step_execution_id": str(step_exec.id) if step_exec else None,
@@ -3191,7 +3215,7 @@ async def get_step_debug_context(
         "asset_case_name": asset.case_name if asset else None,
         "space": space,
         "variables": runtime_vars,
-        "environment_id": str(execution.environment_id) if execution.environment_id else None,
+        "environment_id": active_env_id,
     }
 
 

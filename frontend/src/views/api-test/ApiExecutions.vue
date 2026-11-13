@@ -552,7 +552,7 @@ const mainCols = ref([
   { title: '类型', key: 'type', width: 80 },
   { title: '运行环境', key: 'environment', width: 120 },
   { title: '空间', dataIndex: 'space', key: 'space', width: 90 },
-  { title: '总状态', dataIndex: 'status', key: 'status', width: 100 },
+  { title: '总状态', dataIndex: 'status', key: 'status', width: 140 },
   { title: '模式', key: 'test_mode', width: 90 },
   { title: '通过/失败', key: 'scenarios', width: 120 },
   { title: '用例/压测指标', key: 'case_stats', width: 200 },
@@ -717,10 +717,12 @@ const getStepTypeInfo = (stepType?: string) => {
             </a-tag>
           </template>
           <template v-if="column.key === 'status'">
-            <a-tag :color="statusConfig[record.status]?.color">{{ statusConfig[record.status]?.text }}</a-tag>
-            <a-tooltip v-if="record.has_manual_override" :title="`包含 ${record.manual_override_count || 1} 个人工改过的步骤`">
-              <a-tag color="warning" size="small" style="margin-left: 4px">人工改过</a-tag>
-            </a-tooltip>
+            <div class="status-cell-wrap">
+              <a-tag :color="statusConfig[record.status]?.color" style="margin: 0">{{ statusConfig[record.status]?.text }}</a-tag>
+              <a-tooltip v-if="record.has_manual_override" :title="`包含 ${record.manual_override_count || 1} 个人工改过的步骤`">
+                <a-tag color="warning" size="small" style="margin: 0; cursor: pointer">人工改过</a-tag>
+              </a-tooltip>
+            </div>
           </template>
           <template v-if="column.key === 'test_mode'">
             <a-tag :color="testModeConfig[record.test_mode || 'normal']?.color">{{ testModeConfig[record.test_mode || 'normal']?.text }}</a-tag>
@@ -815,8 +817,10 @@ const getStepTypeInfo = (stepType?: string) => {
               </div>
             </template>
             <template v-if="column.key === 'status'">
-              <a-tag size="small" :color="statusConfig[record.status]?.color">{{ statusConfig[record.status]?.text }}</a-tag>
-              <a-tag v-if="getStepNode(record).manually_debugged" size="small" color="warning" style="margin-left: 4px">人工改过</a-tag>
+              <div class="status-cell-wrap">
+                <a-tag size="small" :color="statusConfig[record.status]?.color" style="margin: 0">{{ statusConfig[record.status]?.text }}</a-tag>
+                <a-tag v-if="getStepNode(record).manually_debugged" size="small" color="warning" style="margin: 0">人工改过</a-tag>
+              </div>
             </template>
             <template v-if="column.key === 'duration'">{{ formatDuration(record.duration_ms) }}</template>
           </template>
@@ -1149,6 +1153,12 @@ const getStepTypeInfo = (stepType?: string) => {
 </template>
 
 <style scoped>
+.status-cell-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .api-executions { padding: 24px; background: #000; min-height: 100vh; color: #eee; }
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; color: #fff; }
 .header-title h2 { margin: 0; color: #fff; letter-spacing: 1px; }

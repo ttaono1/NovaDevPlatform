@@ -314,7 +314,7 @@ export const environmentApi = {
 // ============== 调试执行 ==============
 
 export const debugApi = {
-    execute: (data: any) => http.post('/executions/debugger/execute', data),
+    execute: (data: any) => http.post('/executions/debugger/execute', data, { skipErrorMessage: true } as any),
     batchDebug: (data: { asset_ids: string[]; env_id?: string; space?: string; variables?: any }) =>
-        http.post('/executions/debugger/batch', data),
+        http.post('/executions/debugger/batch', data, { skipErrorMessage: true } as any),
 }

@@ -638,11 +638,19 @@ async function handleEnvChange(envId: string | undefined) {
   try {
     const res: any = await environmentApi.get(envId)
     const env = res?.data ?? res
-    if (env?.variables && typeof env.variables === 'object') {
+    if (env?.variables) {
       const existingMap = new Map(runtimeVarsList.value.map(item => [item.key, item.value]))
-      Object.entries(env.variables).forEach(([k, v]) => {
-        existingMap.set(k, v !== null && v !== undefined ? String(v) : '')
-      })
+      if (Array.isArray(env.variables)) {
+        env.variables.forEach((v: any) => {
+          if (v && v.key) {
+            existingMap.set(v.key, v.value !== null && v.value !== undefined ? String(v.value) : '')
+          }
+        })
+      } else if (typeof env.variables === 'object') {
+        Object.entries(env.variables).forEach(([k, v]) => {
+          if (k) existingMap.set(k, v !== null && v !== undefined ? String(v) : '')
+        })
+      }
       runtimeVarsList.value = Array.from(existingMap.entries()).map(([key, value]) => ({ key, value }))
     }
   } catch {
@@ -741,10 +749,27 @@ function hydrateFromContext(ctx: any) {
 
 watch(
   () => [props.open, props.debugContext],
-  ([isOpen, ctx]) => {
+  async ([isOpen, ctx]) => {
     if (isOpen) {
-      loadEnvironments()
+      await loadEnvironments()
       hydrateFromContext(ctx)
+      // 校验 selectedEnvId 是否有效，若已失效或未选，自动回退到激活环境或列表首个环境
+      if (selectedEnvId.value) {
+        const exists = environments.value.some((e: any) => e.id === selectedEnvId.value)
+        if (!exists) {
+          const activeEnv = environments.value.find((e: any) => e.is_active)
+          selectedEnvId.value = activeEnv?.id || environments.value[0]?.id || undefined
+          if (selectedEnvId.value) {
+            await handleEnvChange(selectedEnvId.value)
+          }
+        }
+      } else if (environments.value.length > 0) {
+        const activeEnv = environments.value.find((e: any) => e.is_active)
+        selectedEnvId.value = activeEnv?.id || environments.value[0]?.id || undefined
+        if (selectedEnvId.value) {
+          await handleEnvChange(selectedEnvId.value)
+        }
+      }
     }
   },
   { immediate: true }

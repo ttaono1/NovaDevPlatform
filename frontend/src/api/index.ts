@@ -102,6 +102,8 @@ http.interceptors.response.use(
             || error.message
         // skipAuthRedirect: 登录接口标记不走全局 401 跳转
         const skipRedirect = (error.config as any)?.skipAuthRedirect
+        // skipErrorMessage: 由调用方自行捕获并弹窗提示，不走全局 message.error，避免双重提示
+        const skipErrorMessage = (error.config as any)?.skipErrorMessage || (error.config as any)?.skipToast
 
         console.error(`DEBUG INTERCEPTOR: Request failed [${error.config?.url}]`, {
             status,
@@ -118,16 +120,16 @@ http.interceptors.response.use(
                 }
                 break
             case 403:
-                if (!skipRedirect) message.error(errorMessage || '没有权限访问该资源')
+                if (!skipErrorMessage && !skipRedirect) message.error(errorMessage || '没有权限访问该资源')
                 break
             case 404:
-                if (!skipRedirect) message.error(errorMessage || '请求的资源不存在')
+                if (!skipErrorMessage && !skipRedirect) message.error(errorMessage || '请求的资源不存在')
                 break
             case 500:
-                if (!skipRedirect) message.error(errorMessage || '服务器内部错误')
+                if (!skipErrorMessage && !skipRedirect) message.error(errorMessage || '服务器内部错误')
                 break
             default:
-                if (!skipRedirect) message.error(errorMessage || '请求失败')
+                if (!skipErrorMessage && !skipRedirect) message.error(errorMessage || '请求失败')
         }
 
         return Promise.reject(error)
