@@ -1363,6 +1363,11 @@ const methodColors: Record<string, string> = {
                     <span class="step-remark" :title="stepRemark(step)">{{ stepRemark(step) || '-' }}</span>
                   </div>
                   <div class="step-meta">
+                    <a-typography-text
+                      v-if="step.asset_id"
+                      :copyable="{ text: step.asset_id.substring(0, 8) }"
+                      style="font-family: monospace; font-size: 11px; color: #8c8c8c; margin-right: 10px;"
+                    >ID {{ step.asset_id.substring(0, 8) }}</a-typography-text>
                     <template v-if="step.step_type === 'mqtt_publish'">
                       <a-tag color="cyan" style="font-size:11px;padding:0 5px">PUBLISH</a-tag>
                       <span class="step-url">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>

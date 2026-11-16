@@ -3961,7 +3961,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </a-select>
             </a-col>
             <a-col :span="5">
-              <a-input v-model:value="searchText" placeholder="搜索接口名称..." @pressEnter="handleSearch">
+              <a-input v-model:value="searchText" placeholder="搜索接口名称/ID" @pressEnter="handleSearch">
                 <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
               </a-input>
             </a-col>

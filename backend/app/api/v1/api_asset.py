@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
-from sqlalchemy import select, func, or_, delete, case, update
+from sqlalchemy import select, func, or_, delete, case, update, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -2016,7 +2016,11 @@ async def list_assets(
             pass
 
     if keyword:
-        query = query.where(ApiAsset.name.ilike(f"%{keyword}%"))
+        kw = f"%{keyword}%"
+        query = query.where(or_(
+            ApiAsset.name.ilike(kw),
+            cast(ApiAsset.id, String).ilike(kw),
+        ))
 
     if url_keyword:
         # 按请求 URL 模糊搜索：URL 存在 config JSONB 的 url 字段(HTTP 资产)。
