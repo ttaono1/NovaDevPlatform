@@ -1321,17 +1321,15 @@ const methodColors: Record<string, string> = {
           </template>
           <a-empty v-if="steps.length === 0" :description="canEdit ? '暂无步骤，点击「添加步骤」开始编排' : '暂无步骤'" />
 
-          <!-- 步骤列头：接口名称 / 用例名称（复用 .step-item 的 flex 结构保证列宽对齐） -->
+          <!-- 步骤列头：接口名称 / 用例名称 / 备注（复用 .step-item 的 flex 结构保证列宽对齐） -->
           <div v-if="steps.length > 0" class="step-item step-column-header">
             <span v-if="canEdit" class="hdr-checkbox"></span>
             <span v-if="canEdit" class="hdr-drag"></span>
             <span class="hdr-index"></span>
             <div class="step-info">
-              <div class="step-name">
-                <span class="step-interface-name">接口名称</span>
-                <span class="step-case-name">用例名称</span>
-                <span class="step-remark">备注</span>
-              </div>
+              <div class="col-interface header-col">接口名称</div>
+              <div class="col-case header-col">用例名称</div>
+              <div class="col-remark header-col">备注</div>
             </div>
             <span class="hdr-actions"></span>
           </div>
@@ -1357,42 +1355,51 @@ const methodColors: Record<string, string> = {
                 </div>
                 <div class="step-index">{{ idx + 1 }}</div>
                 <div class="step-info">
-                  <div class="step-name">
-                    <span class="step-interface-name" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</span>
-                    <span class="step-case-name" :title="stepCaseName(step)">{{ stepCaseName(step) || '-' }}</span>
-                    <span class="step-remark" :title="stepRemark(step)">{{ stepRemark(step) || '-' }}</span>
-                  </div>
-                  <div class="step-meta">
-                    <a-typography-text
-                      v-if="step.asset_id"
-                      :copyable="{ text: step.asset_id.substring(0, 8) }"
-                      style="font-family: monospace; font-size: 11px; color: #8c8c8c; margin-right: 10px;"
-                    >ID {{ step.asset_id.substring(0, 8) }}</a-typography-text>
-                    <template v-if="step.step_type === 'mqtt_publish'">
-                      <a-tag color="cyan" style="font-size:11px;padding:0 5px">PUBLISH</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_subscribe'">
-                      <a-tag color="purple" style="font-size:11px;padding:0 5px">SUBSCRIBE</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_wait'">
-                      <a-tag color="orange" style="font-size:11px;padding:0 5px">WAIT MSG</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} (Timeout: {{ step.step_config?.timeout_seconds || 30 }}s)</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_pub_sub'">
-                      <a-tag color="blue" style="font-size:11px;padding:0 5px">PUB & SUB</a-tag>
-                      <span class="step-url">Pub: {{ step.step_config?.pub_topic || step.step_config?.topic || '' }} ➔ Sub: {{ step.step_config?.sub_topic || '' }}</span>
-                    </template>
-                    <template v-else>
-                      <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px">
-                        {{ step.step_config?.method || 'HTTP' }}
+                  <!-- 第一列：接口名称与请求信息（ID、请求方式、URL/Topic 均收纳在此列内） -->
+                  <div class="col-interface">
+                    <div class="step-interface-title" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</div>
+                    <div class="step-meta">
+                      <a-typography-text
+                        v-if="step.asset_id"
+                        :copyable="{ text: step.asset_id.substring(0, 8) }"
+                        style="font-family: monospace; font-size: 11px; color: #8c8c8c; margin-right: 6px; flex-shrink: 0;"
+                      >ID {{ step.asset_id.substring(0, 8) }}</a-typography-text>
+                      <template v-if="step.step_type === 'mqtt_publish'">
+                        <a-tag color="cyan" style="font-size:11px;padding:0 5px; flex-shrink: 0;">PUBLISH</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_subscribe'">
+                        <a-tag color="purple" style="font-size:11px;padding:0 5px; flex-shrink: 0;">SUBSCRIBE</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_wait'">
+                        <a-tag color="orange" style="font-size:11px;padding:0 5px; flex-shrink: 0;">WAIT MSG</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} (Timeout: {{ step.step_config?.timeout_seconds || 30 }}s)</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_pub_sub'">
+                        <a-tag color="blue" style="font-size:11px;padding:0 5px; flex-shrink: 0;">PUB & SUB</a-tag>
+                        <span class="step-url" :title="step.step_config?.pub_topic || ''">Pub: {{ step.step_config?.pub_topic || step.step_config?.topic || '' }} ➔ Sub: {{ step.step_config?.sub_topic || '' }}</span>
+                      </template>
+                      <template v-else>
+                        <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px; flex-shrink: 0;">
+                          {{ step.step_config?.method || 'HTTP' }}
+                        </a-tag>
+                        <span class="step-url" :title="step.step_config?.url">{{ step.step_config?.url || '' }}</span>
+                      </template>
+                      <a-tag v-if="step.is_run_once" color="orange" style="font-size:10px; padding:0 4px; margin-left: 4px; flex-shrink: 0;">
+                        仅执行一次
                       </a-tag>
-                      <span class="step-url">{{ step.step_config?.url || '' }}</span>
-                    </template>
-                    <a-tag v-if="step.is_run_once" color="orange" style="font-size:10px; padding:0 4px; margin-left: 8px">
-                      仅执行一次
-                    </a-tag>
+                    </div>
+                  </div>
+
+                  <!-- 第二列：用例名称 -->
+                  <div class="col-case">
+                    <span class="step-case-name" :title="stepCaseName(step)">{{ stepCaseName(step) || '-' }}</span>
+                  </div>
+
+                  <!-- 第三列：备注 -->
+                  <div class="col-remark">
+                    <span class="step-remark" :title="stepRemark(step)">{{ stepRemark(step) || '-' }}</span>
                   </div>
                 </div>
                 <div class="step-actions">
@@ -2222,43 +2229,74 @@ const methodColors: Record<string, string> = {
     .step-info {
       flex: 1;
       min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 16px;
 
-      .step-name {
+      .col-interface {
+        flex: 2.2;
+        min-width: 0;
         display: flex;
-        align-items: baseline;
-        gap: 12px;
-        font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.85);
-        .step-interface-name {
-          flex: 2;
-          min-width: 0;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        flex-direction: column;
+        justify-content: center;
+        gap: 3px;
+
+        .step-interface-title {
+          font-size: 14px;
+          font-weight: 500;
+          color: rgba(255, 255, 255, 0.85);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
+
+        .step-meta {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+
+          .step-url {
+            font-size: 11px;
+            color: rgba(255, 255, 255, 0.4);
+            font-family: monospace;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+            flex: 1;
+          }
+        }
+      }
+
+      .col-case {
+        flex: 1.2;
+        min-width: 0;
+
         .step-case-name {
-          flex: 1;
-          min-width: 0;
-          color: rgba(255,255,255,0.45); font-weight: 400;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          font-size: 13px;
+          color: rgba(255, 255, 255, 0.65);
+          font-weight: 400;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          display: block;
         }
+      }
+
+      .col-remark {
+        flex: 0.8;
+        min-width: 0;
+
         .step-remark {
-          flex: 1;
-          min-width: 0;
-          color: rgba(255,255,255,0.45); font-weight: 400;
-          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          font-size: 13px;
+          color: rgba(255, 255, 255, 0.45);
+          font-weight: 400;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          display: block;
         }
-      }
-      .step-meta {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        margin-top: 3px;
-      }
-      .step-url {
-        font-size: 11px;
-        color: rgba(255,255,255,0.4);
-        font-family: monospace;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
       }
     }
 
@@ -2281,9 +2319,14 @@ const methodColors: Record<string, string> = {
       border: none;
       background: transparent;
       &:hover { border-color: transparent; background: transparent; }
-      .step-name {
-        font-size: 12px; font-weight: 400; color: rgba(255,255,255,0.4);
-        .step-interface-name, .step-case-name, .step-remark { color: rgba(255,255,255,0.4); font-weight: 400; }
+
+      .header-col {
+        font-size: 12px;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.4);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
     }
   }
