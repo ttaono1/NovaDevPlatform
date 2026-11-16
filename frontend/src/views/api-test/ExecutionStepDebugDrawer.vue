@@ -21,7 +21,7 @@
             :copyable="{ text: (effectiveAssetId || '').slice(0, 8) }"
             style="font-family: monospace; font-size: 12px; color: #8c8c8c; margin-left: 6px;"
           >ID {{ (effectiveAssetId || '').slice(0, 8) }}</a-typography-text>
-          <a-tag v-else color="default" style="margin: 0">
+          <a-tag v-if="!effectiveAssetName" color="default" style="margin: 0">
             自定义步骤 (无关联资产)
           </a-tag>
           <a-tag v-if="appliedManualFix" color="warning" style="margin: 0">
