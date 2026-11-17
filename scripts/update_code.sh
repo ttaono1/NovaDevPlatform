@@ -47,11 +47,11 @@ pull_repo() {
     current_branch=$(git rev-parse --abbrev-ref HEAD)
     echo -e "当前分支: ${YELLOW}${current_branch}${NC}"
 
-    # 特殊处理：保存本地对环境配置文件的修改（如 160 上的特定 .env）
+    # 特殊处理：保存本地对环境配置文件的修改（如 160 上的特定 .env）与未跟踪文件
     local has_stash=0
     if [ -n "$(git status --porcelain)" ]; then
-        echo -e "${YELLOW}检测到本地未提交修改，临时保存至 stash...${NC}"
-        git stash push -m "update_code_auto_stash_$(date +%Y%m%d%H%M%S)"
+        echo -e "${YELLOW}检测到本地修改/未跟踪文件，临时保存至 stash...${NC}"
+        git stash push -u -m "update_code_auto_stash_$(date +%Y%m%d%H%M%S)"
         has_stash=1
     fi
 
