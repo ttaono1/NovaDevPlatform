@@ -8,7 +8,7 @@
 -->
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, watch, computed } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, nextTick, watch, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import dayjs from 'dayjs'
@@ -1144,6 +1144,30 @@ function handleResizeAssetColumn(w: number, col: any) {
   col.width = w;
 }
 
+// === 表格滚动条与视口高度自适应适配 ===
+const assetTableWrapRef = ref<HTMLElement | null>(null)
+const dynamicTableHeight = ref(typeof window !== 'undefined' ? window.innerHeight - 380 : 500)
+
+const tableScrollX = computed(() => {
+  const sum = computedAssetColumns.value.reduce((total: number, col: any) => {
+    return total + (typeof col.width === 'number' ? col.width : 120)
+  }, 0)
+  return Math.max(sum, 1500)
+})
+
+const tableScrollY = computed(() => {
+  return `${dynamicTableHeight.value}px`
+})
+
+function updateTableHeight() {
+  if (assetTableWrapRef.value) {
+    const wrapHeight = assetTableWrapRef.value.clientHeight
+    // 扣除表头高度 (~45px) 与 底部分页条高度及边距 (~50px)
+    const available = wrapHeight - 95
+    dynamicTableHeight.value = Math.max(available, 180)
+  }
+}
+
 // === 弹窗 ===
 const moduleModalVisible = ref(false)
 const isCreatingModule = ref(true)
@@ -1579,6 +1603,8 @@ async function consumeDebugHandoff() {
   }
 }
 
+let tableResizeObserver: ResizeObserver | null = null
+
 onMounted(async () => {
   await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadAllServices(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
   if (space.value === 'dev') {
@@ -1588,6 +1614,26 @@ onMounted(async () => {
   }
   loadAssets()
   consumeDebugHandoff()
+
+  nextTick(() => {
+    updateTableHeight()
+    if (assetTableWrapRef.value && typeof ResizeObserver !== 'undefined') {
+      tableResizeObserver = new ResizeObserver(() => {
+        updateTableHeight()
+      })
+      tableResizeObserver.observe(assetTableWrapRef.value)
+    }
+  })
+  window.addEventListener('resize', updateTableHeight)
+})
+
+onUnmounted(() => {
+  if (tableResizeObserver) tableResizeObserver.disconnect()
+  window.removeEventListener('resize', updateTableHeight)
+})
+
+watch(collapsed, () => {
+  nextTick(() => updateTableHeight())
 })
 
 // 监听侧边栏 Tab 切换: 重置所有筛选，然后加载资产，并记住这次选择供下次进入使用
@@ -4199,19 +4245,20 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </a-popover>
             </div>
           </div>
-          <a-table
-            :columns="computedAssetColumns"
-            @resizeColumn="handleResizeAssetColumn"
-            :scroll="{ x: 1600 }"
-            :data-source="assets"
-            :loading="loadingAssets"
-            row-key="id"
-            :custom-row="assetCustomRow"
-            size="middle"
-            :row-selection="rowSelection"
-            :pagination="assetPagination"
-            @change="handleAssetTableChange"
-          >
+          <div class="asset-table-wrap" ref="assetTableWrapRef">
+            <a-table
+              :columns="computedAssetColumns"
+              @resizeColumn="handleResizeAssetColumn"
+              :scroll="{ x: tableScrollX, y: tableScrollY }"
+              :data-source="assets"
+              :loading="loadingAssets"
+              row-key="id"
+              :custom-row="assetCustomRow"
+              size="middle"
+              :row-selection="rowSelection"
+              :pagination="assetPagination"
+              @change="handleAssetTableChange"
+            >
             <template #bodyCell="{ column, record, index }">
               <template v-if="column.key === 'drag'">
                 <div
@@ -4445,7 +4492,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
             </template>
           </a-table>
-        </a-card>
+        </div>
+      </a-card>
       </a-layout-content>
     </a-layout>
 
@@ -6737,17 +6785,22 @@ const toolbarActions = computed<ActionItem[]>(() => {
   }
 
   .main-content {
-    padding: 24px;
-    overflow-y: auto;
+    padding: 14px 18px;
+    height: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
     background: #141414;
+    min-width: 0;
 
     .content-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 20px;
+      margin-bottom: 10px;
       gap: 16px;
       min-width: 0;
+      flex-shrink: 0;
 
       .header-left {
         flex: 0 1 auto;
@@ -6852,8 +6905,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
     }
 
     .asset-filter-bar {
-      margin-bottom: 16px;
-      padding: 12px 16px;
+      margin-bottom: 10px;
+      padding: 10px 14px;
       background: #1f1f1f;
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 8px;
@@ -6861,7 +6914,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
+      flex-shrink: 0;
 
       .filter-inputs {
         display: flex;
@@ -6890,14 +6944,28 @@ const toolbarActions = computed<ActionItem[]>(() => {
       background: #1f1f1f;
       border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: 8px;
-      :deep(.ant-card-body) { padding: 0; }
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+
+      :deep(.ant-card-body) {
+        padding: 0;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        overflow: hidden;
+      }
 
       .asset-table-toolbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 12px 16px;
+        padding: 10px 14px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        flex-shrink: 0;
 
         .case-type-pills {
           display: flex;
@@ -7015,61 +7083,125 @@ const toolbarActions = computed<ActionItem[]>(() => {
         }
       }
 
-      .asset-request-cell {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        max-width: 100%;
+      .asset-table-wrap {
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
 
-        .method-badge {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-          font-size: 11px;
-          font-weight: 700;
-          padding: 1px 6px;
-          border-radius: 3px;
-          letter-spacing: 0.5px;
-          flex-shrink: 0;
+        :deep(.ant-table-wrapper) {
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          min-height: 0;
+        }
 
-          &.method-get {
-            background: rgba(82, 196, 26, 0.15);
-            color: #52c41a;
-            border: 1px solid rgba(82, 196, 26, 0.3);
+        :deep(.ant-spin-nested-loading) {
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          min-height: 0;
+        }
+
+        :deep(.ant-spin-container) {
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          min-height: 0;
+        }
+
+        :deep(.ant-table) {
+          flex: 1;
+          min-height: 0;
+        }
+
+        :deep(.ant-table-header) {
+          background: #1f1f1f;
+        }
+
+        :deep(.ant-table-body) {
+          scrollbar-width: thin;
+          scrollbar-color: rgba(255, 255, 255, 0.25) rgba(0, 0, 0, 0.2);
+
+          &::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
           }
-          &.method-post {
-            background: rgba(24, 144, 255, 0.15);
-            color: #1890ff;
-            border: 1px solid rgba(24, 144, 255, 0.3);
+          &::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.22);
+            border-radius: 4px;
+            &:hover {
+              background: rgba(255, 255, 255, 0.4);
+            }
           }
-          &.method-put {
-            background: rgba(250, 140, 22, 0.15);
-            color: #fa8c16;
-            border: 1px solid rgba(250, 140, 22, 0.3);
-          }
-          &.method-delete {
-            background: rgba(255, 77, 79, 0.15);
-            color: #ff4d4f;
-            border: 1px solid rgba(255, 77, 79, 0.3);
-          }
-          &.method-patch {
-            background: rgba(114, 46, 209, 0.15);
-            color: #b37feb;
-            border: 1px solid rgba(114, 46, 209, 0.3);
-          }
-          &.method-ws {
-            background: rgba(19, 194, 194, 0.15);
-            color: #13c2c2;
-            border: 1px solid rgba(19, 194, 194, 0.3);
+          &::-webkit-scrollbar-track {
+            background: rgba(0, 0, 0, 0.15);
+            border-radius: 4px;
           }
         }
 
-        .url-text {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-          font-size: 12px;
-          color: rgba(255, 255, 255, 0.85);
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-          min-width: 0;
+        :deep(.ant-pagination) {
+          margin: 10px 16px !important;
+          flex-shrink: 0;
+        }
+
+        .asset-request-cell {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          max-width: 100%;
+
+          .method-badge {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 1px 6px;
+            border-radius: 3px;
+            letter-spacing: 0.5px;
+            flex-shrink: 0;
+
+            &.method-get {
+              background: rgba(82, 196, 26, 0.15);
+              color: #52c41a;
+              border: 1px solid rgba(82, 196, 26, 0.3);
+            }
+            &.method-post {
+              background: rgba(24, 144, 255, 0.15);
+              color: #1890ff;
+              border: 1px solid rgba(24, 144, 255, 0.3);
+            }
+            &.method-put {
+              background: rgba(250, 140, 22, 0.15);
+              color: #fa8c16;
+              border: 1px solid rgba(250, 140, 22, 0.3);
+            }
+            &.method-delete {
+              background: rgba(255, 77, 79, 0.15);
+              color: #ff4d4f;
+              border: 1px solid rgba(255, 77, 79, 0.3);
+            }
+            &.method-patch {
+              background: rgba(114, 46, 209, 0.15);
+              color: #b37feb;
+              border: 1px solid rgba(114, 46, 209, 0.3);
+            }
+            &.method-ws {
+              background: rgba(19, 194, 194, 0.15);
+              color: #13c2c2;
+              border: 1px solid rgba(19, 194, 194, 0.3);
+            }
+          }
+
+          .url-text {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            color: rgba(255, 255, 255, 0.85);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            min-width: 0;
+          }
         }
       }
     }
