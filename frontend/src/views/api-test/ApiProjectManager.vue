@@ -3880,7 +3880,6 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <span class="tree-caret-placeholder" />
                 <ThunderboltOutlined class="node-icon asset-icon" style="color: #10b981" />
                 <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
-                <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
                 <div class="node-tail">
                   <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
                 </div>
@@ -3972,7 +3971,6 @@ const toolbarActions = computed<ActionItem[]>(() => {
                     <span class="tree-caret-placeholder" />
                     <ThunderboltOutlined class="node-icon asset-icon" style="color: #a855f7" />
                     <span class="node-title asset-title" :title="item.asset.name">{{ item.asset.name }}</span>
-                    <span v-if="item.asset.case_name" class="asset-case-badge" :title="item.asset.case_name">{{ item.asset.case_name }}</span>
                     <div class="node-tail">
                       <span class="debug-hint-icon" title="点击调试"><PlayCircleOutlined /></span>
                     </div>
