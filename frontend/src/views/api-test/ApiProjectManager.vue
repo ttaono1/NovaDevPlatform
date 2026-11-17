@@ -51,6 +51,9 @@ import {
   VerticalAlignBottomOutlined,
   KeyOutlined,
   BugOutlined,
+  ReloadOutlined,
+  ClearOutlined,
+  TagOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -708,6 +711,68 @@ const urlSearchText = ref('')
 const tagFilter = ref<string[]>([])
 const caseTypeFilter = ref<string | undefined>(undefined)
 
+// 原始资产列表缓存(用于实时用例类型统计和秒级客户端过滤)
+const rawAssets = ref<any[]>([])
+
+const caseTypeCounts = computed(() => {
+  const counts: Record<string, number> = {
+    all: rawAssets.value.length,
+    positive: 0,
+    negative: 0,
+    boundary: 0,
+    exception: 0,
+  }
+  for (const item of rawAssets.value) {
+    if (item.case_type && counts[item.case_type] !== undefined) {
+      counts[item.case_type]++
+    }
+  }
+  return counts
+})
+
+const hasActiveFilters = computed(() => {
+  return !!(
+    (sidebarMode.value === 'project' ? filterModuleId.value : filterProjectId.value) ||
+    activeProtocol.value ||
+    searchText.value ||
+    urlSearchText.value ||
+    (tagFilter.value && tagFilter.value.length > 0) ||
+    versionFilter.value ||
+    caseTypeFilter.value
+  )
+})
+
+function applyClientFilters() {
+  if (caseTypeFilter.value) {
+    assets.value = rawAssets.value.filter((a: any) => a.case_type === caseTypeFilter.value)
+  } else {
+    assets.value = rawAssets.value
+  }
+}
+
+function handleToggleCaseType(key?: string) {
+  if (!key || caseTypeFilter.value === key) {
+    caseTypeFilter.value = undefined
+  } else {
+    caseTypeFilter.value = key
+  }
+  assetPagination.current = 1
+  applyClientFilters()
+}
+
+function resetFilters() {
+  filterModuleId.value = undefined
+  filterProjectId.value = undefined
+  activeProtocol.value = undefined
+  searchText.value = ''
+  urlSearchText.value = ''
+  tagFilter.value = []
+  versionFilter.value = undefined
+  caseTypeFilter.value = undefined
+  assetPagination.current = 1
+  loadAssets()
+}
+
 // 列表"标签"列行内编辑:点哪一行的标签单元格就把那一行的 id 记下来,
 // 编辑态用同一个 draft 数组暂存,失焦/回车再提交保存,避免逐字符触发接口更新
 const editingTagsRowId = ref<string | null>(null)
@@ -932,13 +997,13 @@ const assetColumns = ref([
   { title: '序号', key: 'index', width: 70, align: 'center', fixed: 'left', resizable: true },
   { title: '接口ID', dataIndex: 'id', key: 'id', width: 100, resizable: true, ellipsis: true },
   { title: '接口名称', dataIndex: 'name', key: 'name', width: 200, minWidth: 150, resizable: true },
+  { title: '请求', key: 'request', width: 320, resizable: true },
   { title: '用例名称', dataIndex: 'case_name', key: 'case_name', width: 180, resizable: true, ellipsis: true },
-  { title: '版本', dataIndex: 'version', key: 'version', width: 100, resizable: true, ellipsis: true },
-  { title: '备注', dataIndex: 'remark', key: 'remark', width: 200, resizable: true },
   { title: '用例类型', key: 'case_type', width: 90, resizable: true },
   { title: '调试状态', key: 'debug_status', width: 100, resizable: true },
+  { title: '版本', dataIndex: 'version', key: 'version', width: 100, resizable: true, ellipsis: true },
+  { title: '备注', dataIndex: 'remark', key: 'remark', width: 200, resizable: true },
   { title: '协议', dataIndex: 'protocol_type', key: 'protocol', width: 90, resizable: true },
-  { title: '请求', key: 'request', width: 300, resizable: true },
   { title: '所属项目', dataIndex: 'project_id', key: 'project', width: 140, resizable: true },
   { title: '模块', dataIndex: 'module_id', key: 'module', width: 140, resizable: true },
   { title: '所属服务', dataIndex: 'service_id', key: 'service', width: 140, resizable: true },
@@ -952,11 +1017,11 @@ const assetColumns = ref([
 
 // === 列配置:显示/隐藏 + 拖拽排序(localStorage 持久化,沿用 DefectList 惯例,按空间分别保存) ===
 // 业务列(可配置)基准顺序,与 assetColumns 中除 index/action 外的 key 一致
-const ASSET_BUSINESS_KEYS = ['id', 'name', 'case_name', 'version', 'remark', 'case_type', 'debug_status', 'protocol',
-  'request', 'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
+const ASSET_BUSINESS_KEYS = ['id', 'name', 'request', 'case_name', 'case_type', 'debug_status', 'version', 'remark', 'protocol',
+  'project', 'module', 'service', 'tags', 'created_by', 'created_at', 'updated_by', 'updated_at']
 
-const assetColVisibleKey = (s: string) => `asset_list_visible_columns_v1_${s}`
-const assetColOrderKey = (s: string) => `asset_list_column_order_v1_${s}`
+const assetColVisibleKey = (s: string) => `asset_list_visible_columns_v2_${s}`
+const assetColOrderKey = (s: string) => `asset_list_column_order_v2_${s}`
 
 // dev 空间默认不展示「所属项目」「模块」两列(用户可在列配置里勾选回来);其它空间默认全显
 function defaultAssetVisibleColumns(s: string): string[] {
@@ -1413,7 +1478,6 @@ async function loadAssets() {
     }
     if (urlSearchText.value) params.url_keyword = urlSearchText.value
     if (tagFilter.value.length) params.tags = tagFilter.value.join(',')
-    if (caseTypeFilter.value) params.case_type = caseTypeFilter.value
     if (versionFilter.value) params.version = versionFilter.value
 
     if (sidebarMode.value === 'project') {
@@ -1464,7 +1528,8 @@ async function loadAssets() {
       else if (sidebarMode.value === 'other-folder') filtered = filtered.filter((a: any) => a.owner_id !== me)
     }
     if (activeProtocol.value) filtered = filtered.filter((a: any) => a.protocol_type === activeProtocol.value)
-    assets.value = filtered
+    rawAssets.value = filtered
+    applyClientFilters()
     // 用后端落库的调试状态初始化「调试状态」列(刷新后仍能显示)
     filtered.forEach((a: any) => {
       if (a.debug_status) {
@@ -1571,7 +1636,10 @@ watch(selectedProjectId, () => {
 // 监听其他过滤器
 watch([selectedModuleKeys, selectedServiceKeys, filterModuleId, filterProjectId, activeProtocol, caseTypeFilter, tagFilter], () => loadAssets())
 
-function handleSearch() { loadAssets() }
+function handleSearch() {
+  assetPagination.current = 1
+  loadAssets()
+}
 
 // 新建模块
 function handleCreateModule() {
@@ -3932,78 +4000,163 @@ const toolbarActions = computed<ActionItem[]>(() => {
           </div>
         </div>
 
-        <!-- 过滤器 - 动态互换 -->
-        <a-card class="filter-card">
-          <a-row :gutter="16" align="middle">
+        <!-- 过滤器栏 - 一体化紧凑响应式设计 -->
+        <div class="asset-filter-bar">
+          <div class="filter-inputs">
             <!-- 按项目模式：右侧显示模块筛选 -->
             <template v-if="sidebarMode === 'project'">
-              <a-col :span="6">
-                <a-select v-model:value="filterModuleId" placeholder="按模块筛选" style="width: 100%" allow-clear>
-                  <a-select-option v-for="m in modules" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
-                </a-select>
-              </a-col>
+              <a-select
+                v-model:value="filterModuleId"
+                placeholder="全部模块"
+                allow-clear
+                style="width: 150px"
+                @change="loadAssets"
+              >
+                <a-select-option v-for="m in modules" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
+              </a-select>
             </template>
             <!-- 按模块模式：右侧显示项目筛选 -->
-            <template v-else>
-              <a-col :span="6">
-                <a-select v-model:value="filterProjectId" placeholder="按项目筛选" style="width: 100%" allow-clear>
-                  <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
-                </a-select>
-              </a-col>
+            <template v-else-if="sidebarMode === 'module' || sidebarMode === 'service'">
+              <a-select
+                v-model:value="filterProjectId"
+                placeholder="全部项目"
+                allow-clear
+                style="width: 150px"
+                @change="loadAssets"
+              >
+                <a-select-option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              </a-select>
             </template>
 
-            <!-- 公共过滤项 -->
-            <a-col :span="4">
-              <a-select v-model:value="activeProtocol" placeholder="协议类型" style="width: 100%" allow-clear>
-                <a-select-option value="http">HTTP</a-select-option>
-                <a-select-option value="mqtt">MQTT</a-select-option>
-                <a-select-option value="websocket">WebSocket</a-select-option>
-              </a-select>
-            </a-col>
-            <a-col :span="5">
-              <a-input v-model:value="searchText" placeholder="搜索接口名称/ID" @pressEnter="handleSearch">
-                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
-              </a-input>
-            </a-col>
-            <a-col :span="5">
-              <a-input v-model:value="urlSearchText" placeholder="按 URL 模糊搜索..." @pressEnter="loadAssets">
-                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
-              </a-input>
-            </a-col>
-            <a-col :span="4">
-              <a-button block @click="loadAssets">刷新</a-button>
-            </a-col>
-          </a-row>
-          <a-row :gutter="16" align="middle" style="margin-top: 12px">
-            <a-col :span="6">
-              <a-select
-                v-model:value="tagFilter"
-                mode="tags"
-                :options="presetTagOptions"
-                show-search
-                placeholder="按标签筛选(需包含全部选中标签)"
-                style="width: 100%"
-                @change="loadAssets"
-              />
-            </a-col>
-            <a-col :span="6">
-              <a-input v-model:value="versionFilter" placeholder="按版本筛选..." @pressEnter="loadAssets" allow-clear>
-                <template #prefix><SearchOutlined style="color: rgba(0,0,0,0.25)" /></template>
-              </a-input>
-            </a-col>
-            <a-col :span="6">
-              <a-select
-                v-model:value="caseTypeFilter"
-                placeholder="按用例类型筛选"
-                allow-clear
-                style="width: 100%"
+            <!-- 协议类型 -->
+            <a-select
+              v-model:value="activeProtocol"
+              placeholder="协议类型"
+              allow-clear
+              style="width: 110px"
+              @change="loadAssets"
+            >
+              <a-select-option value="http">HTTP</a-select-option>
+              <a-select-option value="mqtt">MQTT</a-select-option>
+              <a-select-option value="websocket">WebSocket</a-select-option>
+            </a-select>
+
+            <!-- 综合搜索框 (集成接口名称、URL、用例名与 ID 多字段检索) -->
+            <a-input
+              v-model:value="searchText"
+              placeholder="搜索接口名称 / URL / 用例名 / ID..."
+              allow-clear
+              class="filter-item-search"
+              @pressEnter="handleSearch"
+              @clear="handleSearch"
+            >
+              <template #prefix><SearchOutlined style="color: rgba(255, 255, 255, 0.35)" /></template>
+            </a-input>
+
+            <!-- 标签筛选 -->
+            <a-select
+              v-model:value="tagFilter"
+              mode="tags"
+              :options="presetTagOptions"
+              show-search
+              placeholder="按标签筛选..."
+              allow-clear
+              style="width: 180px"
+              @change="handleSearch"
+            >
+              <template #suffixIcon><TagOutlined style="color: rgba(255, 255, 255, 0.35)" /></template>
+            </a-select>
+
+            <!-- 版本筛选 -->
+            <a-input
+              v-model:value="versionFilter"
+              placeholder="按版本筛选..."
+              allow-clear
+              style="width: 120px"
+              @pressEnter="handleSearch"
+              @clear="handleSearch"
+            />
+          </div>
+
+          <!-- 操作按钮组 -->
+          <div class="filter-actions">
+            <a-button type="primary" :loading="loadingAssets" @click="handleSearch">
+              <SearchOutlined /> 查询
+            </a-button>
+            <a-button :disabled="!hasActiveFilters" @click="resetFilters">
+              <ClearOutlined /> 重置
+            </a-button>
+            <a-tooltip title="重新加载列表">
+              <a-button :loading="loadingAssets" @click="loadAssets">
+                <ReloadOutlined />
+              </a-button>
+            </a-tooltip>
+          </div>
+        </div>
+
+        <!-- 资产表 -->
+        <a-card class="asset-card">
+          <div class="asset-table-toolbar">
+            <!-- 左侧：用例类型交互式筛选胶囊标签 (Pill Tabs) -->
+            <div class="case-type-pills">
+              <span class="pills-label">用例类型:</span>
+              <button
+                type="button"
+                class="case-pill-btn"
+                :class="{ active: !caseTypeFilter }"
+                @click="handleToggleCaseType(undefined)"
               >
-                <a-select-option v-for="(label, key) in caseTypeLabel" :key="key" :value="key">
-                  {{ label }}
-                </a-select-option>
-              </a-select>
-            </a-col>
-            <a-col :span="6" style="display: flex; justify-content: flex-end">
+                全部
+                <span class="pill-count">{{ caseTypeCounts.all }}</span>
+              </button>
+              <button
+                type="button"
+                class="case-pill-btn pill-positive"
+                :class="{ active: caseTypeFilter === 'positive' }"
+                @click="handleToggleCaseType('positive')"
+              >
+                <span class="pill-dot"></span>
+                正向
+                <span class="pill-count">{{ caseTypeCounts.positive }}</span>
+              </button>
+              <button
+                type="button"
+                class="case-pill-btn pill-negative"
+                :class="{ active: caseTypeFilter === 'negative' }"
+                @click="handleToggleCaseType('negative')"
+              >
+                <span class="pill-dot"></span>
+                反向
+                <span class="pill-count">{{ caseTypeCounts.negative }}</span>
+              </button>
+              <button
+                type="button"
+                class="case-pill-btn pill-boundary"
+                :class="{ active: caseTypeFilter === 'boundary' }"
+                @click="handleToggleCaseType('boundary')"
+              >
+                <span class="pill-dot"></span>
+                边界
+                <span class="pill-count">{{ caseTypeCounts.boundary }}</span>
+              </button>
+              <button
+                type="button"
+                class="case-pill-btn pill-exception"
+                :class="{ active: caseTypeFilter === 'exception' }"
+                @click="handleToggleCaseType('exception')"
+              >
+                <span class="pill-dot"></span>
+                异常
+                <span class="pill-count">{{ caseTypeCounts.exception }}</span>
+              </button>
+
+              <a-tooltip title="接口名称保持不变；同一个接口下若有多条正向/反向/边界/异常用例，点击胶囊标签可实时筛选对应的用例类型。">
+                <InfoCircleOutlined style="color: #8c8c8c; cursor: help; margin-left: 4px;" />
+              </a-tooltip>
+            </div>
+
+            <!-- 右侧：列设置 Popover -->
+            <div class="table-toolbar-right">
               <a-popover title="自定义显示列" trigger="click" placement="bottomRight" overlayClassName="column-config-popover">
                 <template #content>
                   <div class="column-picker-container">
@@ -4042,20 +4195,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                     <a-button size="small" block @click="resetAssetColumnConfig">恢复默认</a-button>
                   </div>
                 </template>
-                <a-button><SettingOutlined /> 列设置</a-button>
+                <a-button size="small" class="btn-col-settings"><SettingOutlined /> 列设置</a-button>
               </a-popover>
-            </a-col>
-          </a-row>
-        </a-card>
-
-        <!-- 资产表 -->
-        <a-card class="asset-card">
-          <div class="case-type-legend">
-            <span>用例类型:</span>
-            <a-tag v-for="(label, key) in caseTypeLabel" :key="key" :color="caseTypeColor[key]">{{ label }}</a-tag>
-            <a-tooltip title="接口名称保持不变;同一个接口下如果有多条正向/反向/边界/异常用例分别采纳,靠“用例名称”“用例类型”区分。想标记冒烟用例等自定义分类,用上面的“标签”筛选即可,不用等这里的类型。">
-              <InfoCircleOutlined style="color: #8c8c8c; cursor: help" />
-            </a-tooltip>
+            </div>
           </div>
           <a-table
             :columns="computedAssetColumns"
@@ -4135,21 +4277,26 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </template>
               <template v-if="column.key === 'request'">
                 <!-- HTTP -->
-                <div v-if="record.protocol_type === 'http' && record.config && record.config.method">
-                  <a-tag :color="record.config.method === 'GET' ? 'success' : record.config.method === 'POST' ? 'processing' : 'warning'" size="small">
+                <div v-if="record.protocol_type === 'http' && record.config && record.config.method" class="asset-request-cell">
+                  <span
+                    class="method-badge"
+                    :class="`method-${(record.config.method || 'GET').toLowerCase()}`"
+                  >
                     {{ record.config.method }}
-                  </a-tag>
-                  <span style="font-family: monospace; font-size: 12px; margin-left: 4px; word-break: break-all" :title="record.config.url">
-                    {{ record.config.url || '-' }}
                   </span>
+                  <a-tooltip :title="record.config.url" placement="topLeft">
+                    <span class="url-text">
+                      {{ record.config.url || '-' }}
+                    </span>
+                  </a-tooltip>
                 </div>
                 <!-- MQTT -->
-                <div v-else-if="record.protocol_type === 'mqtt' && record.config" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; row-gap: 4px;">
-                  <a-tag color="cyan" size="small" style="margin: 0; flex-shrink: 0;">📡 {{ record.config.broker || '-' }}</a-tag>
+                <div v-else-if="record.protocol_type === 'mqtt' && record.config" class="asset-request-cell mqtt-cell">
+                  <a-tag color="cyan" size="small" style="margin: 0; flex-shrink: 0; font-weight: 500;">📡 {{ record.config.broker || '-' }}</a-tag>
                   <span v-if="record.config.pub_topic" style="white-space: nowrap; display: inline-flex; align-items: center; gap: 2px;">
                     <span style="font-family: monospace; font-size: 11px; color: #faad14; font-weight: bold;">↑</span>
                     <a-tooltip :title="record.config.pub_topic" placement="top">
-                      <span style="font-family: monospace; font-size: 11px; color: #faad14; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
+                      <span style="font-family: monospace; font-size: 11px; color: #faad14; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
                         {{ record.config.pub_topic }}
                       </span>
                     </a-tooltip>
@@ -4157,13 +4304,20 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <span v-if="record.config.sub_topic" style="white-space: nowrap; display: inline-flex; align-items: center; gap: 2px;">
                     <span style="font-family: monospace; font-size: 11px; color: #52c41a; font-weight: bold;">↓</span>
                     <a-tooltip :title="record.config.sub_topic" placement="top">
-                      <span style="font-family: monospace; font-size: 11px; color: #52c41a; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
+                      <span style="font-family: monospace; font-size: 11px; color: #52c41a; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle;">
                         {{ record.config.sub_topic }}
                       </span>
                     </a-tooltip>
                   </span>
                 </div>
-                <div v-else>-</div>
+                <!-- WebSocket -->
+                <div v-else-if="record.protocol_type === 'websocket' && record.config" class="asset-request-cell">
+                  <span class="method-badge method-ws">WS</span>
+                  <a-tooltip :title="record.config.url" placement="topLeft">
+                    <span class="url-text">{{ record.config.url || '-' }}</span>
+                  </a-tooltip>
+                </div>
+                <div v-else style="color: #8c8c8c">-</div>
               </template>
               <template v-if="column.key === 'project'">
                 <a-select
@@ -6697,24 +6851,226 @@ const toolbarActions = computed<ActionItem[]>(() => {
       .header-desc { margin: 0; color: rgba(255, 255, 255, 0.45); font-size: 13px; }
     }
 
-    .filter-card {
+    .asset-filter-bar {
       margin-bottom: 16px;
+      padding: 12px 16px;
       background: #1f1f1f;
-      border: 1px solid rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+
+      .filter-inputs {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        flex: 1;
+        min-width: 0;
+
+        .filter-item-search {
+          flex: 1;
+          min-width: 240px;
+          max-width: 420px;
+        }
+      }
+
+      .filter-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
     }
 
     .asset-card {
       background: #1f1f1f;
-      border: 1px solid rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
       :deep(.ant-card-body) { padding: 0; }
 
-      .case-type-legend {
+      .asset-table-toolbar {
         display: flex;
         align-items: center;
+        justify-content: space-between;
+        padding: 12px 16px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+
+        .case-type-pills {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+
+          .pills-label {
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.45);
+            margin-right: 4px;
+          }
+
+          .case-pill-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 3px 10px;
+            border-radius: 14px;
+            font-size: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.04);
+            color: rgba(255, 255, 255, 0.7);
+            cursor: pointer;
+            transition: all 0.2s ease;
+            outline: none;
+
+            .pill-dot {
+              width: 6px;
+              height: 6px;
+              border-radius: 50%;
+              background: currentColor;
+            }
+
+            .pill-count {
+              display: inline-block;
+              padding: 0 5px;
+              border-radius: 10px;
+              font-size: 11px;
+              line-height: 16px;
+              background: rgba(255, 255, 255, 0.08);
+              color: rgba(255, 255, 255, 0.6);
+            }
+
+            &:hover {
+              border-color: rgba(255, 255, 255, 0.25);
+              color: #fff;
+              background: rgba(255, 255, 255, 0.08);
+            }
+
+            &.active {
+              background: #177ddc;
+              border-color: #177ddc;
+              color: #fff;
+              font-weight: 500;
+
+              .pill-count {
+                background: rgba(0, 0, 0, 0.25);
+                color: #fff;
+              }
+            }
+
+            &.pill-positive {
+              &.active {
+                background: rgba(82, 196, 26, 0.2);
+                border-color: #52c41a;
+                color: #52c41a;
+                .pill-count { background: rgba(82, 196, 26, 0.3); color: #52c41a; }
+              }
+            }
+
+            &.pill-negative {
+              &.active {
+                background: rgba(255, 77, 79, 0.2);
+                border-color: #ff4d4f;
+                color: #ff4d4f;
+                .pill-count { background: rgba(255, 77, 79, 0.3); color: #ff4d4f; }
+              }
+            }
+
+            &.pill-boundary {
+              &.active {
+                background: rgba(250, 173, 20, 0.2);
+                border-color: #faad14;
+                color: #faad14;
+                .pill-count { background: rgba(250, 173, 20, 0.3); color: #faad14; }
+              }
+            }
+
+            &.pill-exception {
+              &.active {
+                background: rgba(250, 140, 22, 0.2);
+                border-color: #fa8c16;
+                color: #fa8c16;
+                .pill-count { background: rgba(250, 140, 22, 0.3); color: #fa8c16; }
+              }
+            }
+          }
+        }
+
+        .table-toolbar-right {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+
+          .btn-col-settings {
+            background: rgba(255, 255, 255, 0.04);
+            border-color: rgba(255, 255, 255, 0.12);
+            color: rgba(255, 255, 255, 0.75);
+            &:hover {
+              color: #177ddc;
+              border-color: #177ddc;
+            }
+          }
+        }
+      }
+
+      .asset-request-cell {
+        display: inline-flex;
+        align-items: center;
         gap: 8px;
-        padding: 12px 16px 0;
-        font-size: 12px;
-        color: #8c8c8c;
+        max-width: 100%;
+
+        .method-badge {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 11px;
+          font-weight: 700;
+          padding: 1px 6px;
+          border-radius: 3px;
+          letter-spacing: 0.5px;
+          flex-shrink: 0;
+
+          &.method-get {
+            background: rgba(82, 196, 26, 0.15);
+            color: #52c41a;
+            border: 1px solid rgba(82, 196, 26, 0.3);
+          }
+          &.method-post {
+            background: rgba(24, 144, 255, 0.15);
+            color: #1890ff;
+            border: 1px solid rgba(24, 144, 255, 0.3);
+          }
+          &.method-put {
+            background: rgba(250, 140, 22, 0.15);
+            color: #fa8c16;
+            border: 1px solid rgba(250, 140, 22, 0.3);
+          }
+          &.method-delete {
+            background: rgba(255, 77, 79, 0.15);
+            color: #ff4d4f;
+            border: 1px solid rgba(255, 77, 79, 0.3);
+          }
+          &.method-patch {
+            background: rgba(114, 46, 209, 0.15);
+            color: #b37feb;
+            border: 1px solid rgba(114, 46, 209, 0.3);
+          }
+          &.method-ws {
+            background: rgba(19, 194, 194, 0.15);
+            color: #13c2c2;
+            border: 1px solid rgba(19, 194, 194, 0.3);
+          }
+        }
+
+        .url-text {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 12px;
+          color: rgba(255, 255, 255, 0.85);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          min-width: 0;
+        }
       }
     }
   }

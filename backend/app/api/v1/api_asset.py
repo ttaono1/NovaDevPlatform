@@ -2020,6 +2020,8 @@ async def list_assets(
         query = query.where(or_(
             ApiAsset.name.ilike(kw),
             cast(ApiAsset.id, String).ilike(kw),
+            ApiAsset.case_name.ilike(kw),
+            ApiAsset.config["url"].astext.ilike(kw),
         ))
 
     if url_keyword:

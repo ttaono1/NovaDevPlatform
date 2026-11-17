@@ -1321,13 +1321,13 @@ const methodColors: Record<string, string> = {
           </template>
           <a-empty v-if="steps.length === 0" :description="canEdit ? '暂无步骤，点击「添加步骤」开始编排' : '暂无步骤'" />
 
-          <!-- 步骤列头：接口名称 / 用例名称 / 备注（复用 .step-item 的 flex 结构保证列宽对齐） -->
+          <!-- 步骤列头：接口与请求 / 用例名称 / 备注（复用 .step-item 的 flex 结构保证列宽对齐） -->
           <div v-if="steps.length > 0" class="step-item step-column-header">
             <span v-if="canEdit" class="hdr-checkbox"></span>
             <span v-if="canEdit" class="hdr-drag"></span>
             <span class="hdr-index"></span>
             <div class="step-info">
-              <div class="col-interface header-col">接口名称</div>
+              <div class="col-interface header-col">接口 / 请求</div>
               <div class="col-case header-col">用例名称</div>
               <div class="col-remark header-col">备注</div>
             </div>
@@ -1355,15 +1355,17 @@ const methodColors: Record<string, string> = {
                 </div>
                 <div class="step-index">{{ idx + 1 }}</div>
                 <div class="step-info">
-                  <!-- 第一列：接口名称与请求信息（ID、请求方式、URL/Topic 均收纳在此列内） -->
+                  <!-- 第一列：接口名称与请求信息（ID 放名称右侧，请求方式与 URL 独占第二行居左） -->
                   <div class="col-interface">
-                    <div class="step-interface-title" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</div>
-                    <div class="step-meta">
+                    <div class="step-interface-head">
+                      <span class="step-interface-title" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</span>
                       <a-typography-text
                         v-if="step.asset_id"
                         :copyable="{ text: step.asset_id.substring(0, 8) }"
-                        style="font-family: monospace; font-size: 11px; color: #8c8c8c; margin-right: 6px; flex-shrink: 0;"
+                        style="font-family: monospace; font-size: 11px; color: #8c8c8c; flex-shrink: 0;"
                       >ID {{ step.asset_id.substring(0, 8) }}</a-typography-text>
+                    </div>
+                    <div class="step-meta">
                       <template v-if="step.step_type === 'mqtt_publish'">
                         <a-tag color="cyan" style="font-size:11px;padding:0 5px; flex-shrink: 0;">PUBLISH</a-tag>
                         <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
@@ -1381,7 +1383,7 @@ const methodColors: Record<string, string> = {
                         <span class="step-url" :title="step.step_config?.pub_topic || ''">Pub: {{ step.step_config?.pub_topic || step.step_config?.topic || '' }} ➔ Sub: {{ step.step_config?.sub_topic || '' }}</span>
                       </template>
                       <template v-else>
-                        <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px; flex-shrink: 0;">
+                        <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px; flex-shrink: 0; font-weight: 600;">
                           {{ step.step_config?.method || 'HTTP' }}
                         </a-tag>
                         <span class="step-url" :title="step.step_config?.url">{{ step.step_config?.url || '' }}</span>
@@ -2240,14 +2242,23 @@ const methodColors: Record<string, string> = {
         flex-direction: column;
         justify-content: center;
         gap: 3px;
+        padding-right: 12px;
 
-        .step-interface-title {
-          font-size: 14px;
-          font-weight: 500;
-          color: rgba(255, 255, 255, 0.85);
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
+        .step-interface-head {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+
+          .step-interface-title {
+            font-size: 14px;
+            font-weight: 500;
+            color: rgba(255, 255, 255, 0.85);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+          }
         }
 
         .step-meta {
@@ -2258,7 +2269,7 @@ const methodColors: Record<string, string> = {
 
           .step-url {
             font-size: 11px;
-            color: rgba(255, 255, 255, 0.4);
+            color: rgba(255, 255, 255, 0.45);
             font-family: monospace;
             white-space: nowrap;
             overflow: hidden;
