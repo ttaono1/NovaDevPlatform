@@ -1023,9 +1023,9 @@ const ASSET_BUSINESS_KEYS = ['id', 'name', 'request', 'case_name', 'case_type', 
 const assetColVisibleKey = (s: string) => `asset_list_visible_columns_v2_${s}`
 const assetColOrderKey = (s: string) => `asset_list_column_order_v2_${s}`
 
-// dev 空间默认不展示「所属项目」「模块」两列(用户可在列配置里勾选回来);其它空间默认全显
+// dev 空间默认不展示「所属项目」「模块」「用例名称」列(用户可在列配置里勾选回来);其它空间默认全显
 function defaultAssetVisibleColumns(s: string): string[] {
-  if (s === 'dev') return ASSET_BUSINESS_KEYS.filter(k => k !== 'project' && k !== 'module')
+  if (s === 'dev') return ASSET_BUSINESS_KEYS.filter(k => k !== 'project' && k !== 'module' && k !== 'case_name')
   return [...ASSET_BUSINESS_KEYS]
 }
 
@@ -1099,9 +1099,15 @@ function resetAssetColumnConfig() {
 // draggable 的 v-model:业务列对象数组(隐藏列也保留在弹窗里参与排序)
 const draggableAssetColumns = computed({
   get() {
+    const isDevFolder = space.value === 'dev' && sidebarMode.value === 'folder'
     return assetColumnOrder.value
       .map(k => assetColumns.value.find(c => c.key === k))
-      .filter(c => !!c) as any[]
+      .filter(c => {
+        if (!c) return false
+        // 开发环境-我的文件夹下不展示用例名称
+        if (isDevFolder && c.key === 'case_name') return false
+        return true
+      }) as any[]
   },
   set(val: any[]) {
     assetColumnOrder.value = val.map(c => c.key)
@@ -1115,11 +1121,16 @@ const computedAssetColumns = computed(() => {
     userStore.hasPermission('api:debug:view')
 
   const byKey = (k: string) => assetColumns.value.find(c => c.key === k)
+  const isDevFolder = space.value === 'dev' && sidebarMode.value === 'folder'
 
-  // 业务列:严格按 assetColumnOrder 排序,只保留勾选的
+  // 业务列:严格按 assetColumnOrder 排序,只保留勾选的; 开发环境-我的文件夹下不展示「用例名称」列
   const business = assetColumnOrder.value
     .map(k => byKey(k))
-    .filter((c): c is any => !!c && assetVisibleColumns.value.includes(c.key))
+    .filter((c): c is any => {
+      if (!c) return false
+      if (isDevFolder && c.key === 'case_name') return false
+      return assetVisibleColumns.value.includes(c.key)
+    })
 
   const cols: any[] = []
   const dragCol = byKey('drag')
@@ -4090,7 +4101,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <!-- 综合搜索框 (集成接口名称、URL、用例名与 ID 多字段检索) -->
             <a-input
               v-model:value="searchText"
-              placeholder="搜索接口名称 / URL / 用例名 / ID..."
+              :placeholder="space === 'dev' && sidebarMode === 'folder' ? '搜索接口名称 / URL / ID...' : '搜索接口名称 / URL / 用例名 / ID...'"
               allow-clear
               class="filter-item-search"
               @pressEnter="handleSearch"
