@@ -731,7 +731,11 @@ async function confirmBatchInject() {
           option-filter-prop="label"
           style="width: 100%"
         >
-          <a-select-option v-for="p in adoptProjects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
+          <a-select-option v-for="p in adoptProjects" :key="p.id" :value="p.id" :label="p.name">
+            <span>{{ p.name }}</span>
+            <a-tag v-if="!p.webtmux_project_id" color="green" style="margin-left: 6px; font-size: 11px; line-height: 18px">自建</a-tag>
+            <a-tag v-else color="default" style="margin-left: 6px; font-size: 11px; line-height: 18px">同步</a-tag>
+          </a-select-option>
         </a-select>
       </a-form-item>
       <a-form-item v-else label="文件夹">
