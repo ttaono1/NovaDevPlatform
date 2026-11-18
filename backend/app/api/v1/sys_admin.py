@@ -39,7 +39,7 @@ async def list_users(
         select(UserModel).options(
             selectinload(UserModel.groups).selectinload(GroupModel.permissions),
             selectinload(UserModel.direct_permissions)
-        )
+        ).order_by(UserModel.username.asc())
     )
     return result.scalars().all()
 
@@ -384,11 +384,34 @@ async def init_groups(
             results.append(existing)
             
     await db.commit()
-    
+
+    # QA 组默认授予「测试空间编辑」权限(接口测试整改:测试人员可编辑测试空间)。
+    # 单独查一次带 permissions 预加载的 QA 组,避免异步下懒加载关系抛 MissingGreenlet。
+    test_edit_perm = (
+        await db.execute(
+            select(PermissionModel).where(PermissionModel.code == "api:asset:test:edit")
+        )
+    ).scalars().first()
+    if test_edit_perm is not None:
+        qa_stmt = (
+            select(GroupModel)
+            .where(
+                and_(
+                    GroupModel.group_code == "QA",
+                    GroupModel.tenant_id == current_user.tenant_id,
+                )
+            )
+            .options(selectinload(GroupModel.permissions))
+        )
+        qa_group = (await db.execute(qa_stmt)).scalars().first()
+        if qa_group is not None and test_edit_perm not in qa_group.permissions:
+            qa_group.permissions.append(test_edit_perm)
+            await db.commit()
+
     # 刷新所有对象以确保字段已加载用于响应序列化
     for group in results:
         await db.refresh(group)
-        
+
     return results
 
 

@@ -19,6 +19,8 @@ class TestScenarioBase(BaseSchema):
     retry_count: int = Field(default=0, ge=0, le=5, description="失败重试次数")
     continue_on_failure: bool = Field(default=True, description="失败是否继续执行")
     category: str = Field("api", description="场景类别: api/ui")
+    # 空间: baseline/dev/test
+    space: str = Field("baseline", description="空间: baseline/dev/test")
     # UI 自动化多端配置（category=ui 时生效），对应模型层同名字段（见
     # app/models/test_scenario.py）——当初加数据库列时漏了同步这几个 schema 类，
     # 导致 platform/device_requirement 一直存不进去、也读不出来，这里补上
@@ -80,6 +82,7 @@ class TestScenarioUpdate(BaseSchema):
     retry_count: int | None = Field(None, ge=0, le=5)
     continue_on_failure: bool | None = None
     category: str | None = None
+    space: str | None = None
     platform: str | None = None
     device_requirement: dict | None = None
     app_launch_policy: dict | None = None
@@ -140,6 +143,11 @@ class TestScenarioRead(TestScenarioBase, IDMixin, TimestampMixin, UserTrackingRe
     self_healing_prompt_content: str | None = None
     # 关联
     steps: list[StepReadBrief] | None = None
+    # 空间归属与溯源
+    owner_id: UUID | None = None
+    owner_name: str | None = None
+    source_scenario_id: UUID | None = None
+    can_edit: bool = False
     # 聚合统计(查询时算好附加上去,不是数据库列):静态展示"涉及多少接口/多少用例"用
     step_count: int = Field(default=0, description="步骤数")
     interface_count: int = Field(default=0, description="涉及的不同接口数(按 asset_id 去重,手动录入的步骤各自算一个)")
@@ -147,3 +155,20 @@ class TestScenarioRead(TestScenarioBase, IDMixin, TimestampMixin, UserTrackingRe
         default=0,
         description="预估用例数 = 步骤数 x 数据驱动行数(没配数据驱动就是步骤数本身);压测模式下这个数字没有意义,前端应改显示“压测模式”",
     )
+
+
+class TestScenarioCopyRequest(BaseSchema):
+    """场景跨空间复制请求: dev->dev(分享/自用副本) 或 baseline->test(拷贝)"""
+    target_space: str = Field(..., description="目标空间: dev / test")
+    name: str | None = Field(None, max_length=200, description="目标场景名称,留空自动生成")
+
+
+class TestScenarioMergeResponse(BaseSchema):
+    """测试空间 -> 基线空间合入结果"""
+    scenario_id: UUID
+    name: str
+    action: str = Field(..., description="create / update")
+    target_scenario_id: UUID
+    baseline_name: str
+    reset_environment: bool = True
+

@@ -173,9 +173,16 @@ async def get_current_user(
             from app.services.webtmux_client import WebtmuxUserInfo
             from app.services.webtmux_sync import upsert_shadow_user
 
+            # Go 侧 interface_test_proxy 把 UTF-8 中文名按原始字节写进 header；HTTP header
+            # 按规范是 Latin-1，uvicorn 也按 Latin-1 解码成乱码。这里 latin-1 编回字节、
+            # 再 utf-8 解码即可还原（latin-1 双射无损）。errors="replace" 兜底异常字节，
+            # 避免解码失败直接炸掉整个鉴权路径。
+            raw_full_name = request.headers.get("X-Webtmux-Full-Name") or ""
+            full_name = raw_full_name.encode("latin-1").decode("utf-8", errors="replace")
+
             info = WebtmuxUserInfo(
                 username=username,
-                full_name=request.headers.get("X-Webtmux-Full-Name") or "",
+                full_name=full_name,
                 role=request.headers.get("X-Webtmux-Role") or "",
             )
             return await upsert_shadow_user(db, info)
@@ -217,9 +224,7 @@ def check_permission(required_permission: str):
             return current_user
         
         user_perms = current_user.all_permissions
-        print(f"DEBUG PERM: User {current_user.username} (superuser={current_user.is_superuser}) has perms: {user_perms}")
-        print(f"DEBUG PERM: Checking for: {required_permission}")
-        
+
         if required_permission in user_perms:
             return current_user
             
@@ -228,6 +233,28 @@ def check_permission(required_permission: str):
             detail=f"RBAC_ERROR: Permission '{required_permission}' missing for user '{current_user.username}'.",
         )
     return permission_checker
+
+
+def get_user_role(user: User) -> str | None:
+    """计算用户在「接口测试空间」下的有效角色。
+
+    优先级:is_superuser -> 'admin';所属 Group.group_code 'DEV' -> 'dev';'QA' -> 'test';
+    user.role(自选兜底) -> dev/test;否则 None(前端提示首次进入自选)。
+    影子用户(widget-token)未预加载 groups,访问关系可能抛 MissingGreenlet,这里兜底跳过。
+    """
+    if user.is_superuser:
+        return "admin"
+    try:
+        for g in user.groups:
+            if g.group_code == "DEV":
+                return "dev"
+            if g.group_code == "QA":
+                return "test"
+    except Exception:
+        pass
+    if user.role in ("dev", "test"):
+        return user.role
+    return None
 
 
 # ============== CI/CD 触发接口专用鉴权 ==============

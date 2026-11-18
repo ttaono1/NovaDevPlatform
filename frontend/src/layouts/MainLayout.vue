@@ -641,7 +641,7 @@ const handleUpdatePwd = async () => {
       <a-layout-content class="content">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in">
-            <component :is="Component" :key="route.path" />
+            <component :is="Component" :key="route.matched[1]?.path || route.path" />
           </transition>
         </router-view>
       </a-layout-content>

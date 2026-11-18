@@ -157,6 +157,30 @@ class TestScenario(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         comment="场景类别: api/ui",
     )
 
+    # ============== 空间 ==============
+    space: Mapped[str] = mapped_column(
+        String(20),
+        default="baseline",
+        server_default="baseline",
+        nullable=False,
+        comment="空间: baseline/dev/test",
+    )
+
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="归属人ID(dev 空间=个人场景归属人;baseline/test 回填为创建人,仅作展示)",
+    )
+
+    source_scenario_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_scenarios.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="来源场景ID(baseline↔test 拷贝/合入溯源锚点,与 ApiAsset.source_asset_id 同构)",
+    )
+
     # ============== UI 自动化多端配置（category=ui 时生效） ==============
     platform: Mapped[str] = mapped_column(
         String(20),

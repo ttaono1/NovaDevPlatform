@@ -22,11 +22,19 @@ import {
   ApiOutlined,
   SettingOutlined,
   UploadOutlined,
+  LockOutlined,
 } from '@ant-design/icons-vue'
 import { scenarioApi, stepApi, apiAssetApi, testFileApi, environmentApi } from '@/api/apiTestApi'
 import { projectApi, settingsApi } from '@/api'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
+const currentUserId = computed(() => userStore.userInfo?.id)
+const canEdit = ref(true)
+const scenarioOwnerId = ref<string | null>(null)
+const scenarioOwnerName = ref<string | null>(null)
 
 // ============ 辅助函数：断言格式转换 ============
 function normalizeAssertionToForm(a: any) {
@@ -81,7 +89,7 @@ const envVariables = ref<Record<string, string>>({})
 const environments = ref<any[]>([])
 async function fetchEnvironments() {
   try {
-    const data: any = await environmentApi.list()
+    const data: any = await environmentApi.list({ space: settingsForm.value.space, selectable: true })
     environments.value = data || []
   } catch {}
 }
@@ -92,16 +100,20 @@ function handleEnvChange(env: { id: string; name: string; variables: Record<stri
 
 // 记住上次选的环境,切换页面再回来不用重新选(EnvironmentSelector 收到已有的
 // modelValue 后会自动重新拉取一遍变量并 emit change,不需要在这里手动再拉一次)
-const ENV_CACHE_KEY = 'scenario_editor_env_cache'
-try {
-  const cachedEnvId = localStorage.getItem(ENV_CACHE_KEY)
-  if (cachedEnvId) selectedEnvId.value = cachedEnvId
-} catch (e) {
-  console.error('加载环境变量缓存失败', e)
+const ENV_CACHE_PREFIX = 'scenario_editor_env_cache'
+function loadCachedEnvForSpace(space?: string) {
+  try {
+    const key = `${ENV_CACHE_PREFIX}_${space || 'baseline'}`
+    const cachedEnvId = localStorage.getItem(key)
+    selectedEnvId.value = cachedEnvId || undefined
+  } catch (e) {
+    console.error('加载环境变量缓存失败', e)
+  }
 }
 watch(selectedEnvId, (val) => {
-  if (val) localStorage.setItem(ENV_CACHE_KEY, val)
-  else localStorage.removeItem(ENV_CACHE_KEY)
+  const key = `${ENV_CACHE_PREFIX}_${settingsForm.value.space || 'baseline'}`
+  if (val) localStorage.setItem(key, val)
+  else localStorage.removeItem(key)
 })
 
 const route = useRoute()
@@ -115,6 +127,9 @@ const loadingSteps = ref(false)
 
 // 步骤列表
 const steps = ref<any[]>([])
+
+// 批量删除：勾选的步骤 id 集合（后端暂无批量删除接口，前端逐个调单条删除）
+const selectedStepIds = ref<string[]>([])
 
 // 涉及的接口数:按"接口身份"(HTTP 的 method+url、MQTT 的 broker+topic)去重,
 // 同一接口的多个用例(正向/逆向)只算一个接口;脚本/等待/断言等非接口步骤不计入
@@ -199,8 +214,36 @@ const stepFormMode = ref<'asset' | 'manual'>('manual')
 const assetFilterProjectId = ref<string | undefined>(undefined)
 const assetFilterModuleId = ref<string | undefined>(undefined)
 const assetFilterTag = ref<string[]>([])
-const filterProjects = ref<{ id: string; name: string }[]>([])
+const assetFilterCaseType = ref<string | undefined>(undefined)
+// 用例类型值域/文案/颜色,与 ApiProjectManager.vue 保持一致
+const caseTypeLabel: Record<string, string> = { positive: '正向', negative: '反向', boundary: '边界', exception: '异常' }
+const caseTypeColor: Record<string, string> = { positive: 'green', negative: 'red', boundary: 'gold', exception: 'orange' }
+const caseTypeOptions = Object.entries(caseTypeLabel).map(([value, label]) => ({ value, label }))
+const filterProjects = ref<{ id: string; name: string; webtmux_project_id?: string | null }[]>([])
 const filterModules = ref<any[]>([])
+
+// 资产统计数据，用于按接口资产规则过滤项目
+const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>({ total: 0, by_project: {}, by_module: {}, by_service: {} })
+async function loadAssetCounts() {
+  try {
+    const data: any = await apiAssetApi.getCounts(settingsForm.value.space)
+    assetCounts.value = {
+      total: data.total || 0,
+      by_project: data.by_project || {},
+      by_module: data.by_module || {},
+      by_service: data.by_service || {},
+    }
+  } catch { /* ignore */ }
+}
+
+// 按照接口资产规则过滤项目：
+// 影子同步项目(webtmux_project_id 非空)若接口数为 0 则默认隐藏;
+// 本地自建项目(webtmux_project_id 为空)即使接口数为 0 也显示。
+const visibleFilterProjects = computed(() => filterProjects.value.filter(p => {
+  if (!p.webtmux_project_id) return true
+  const count = assetCounts.value.by_project[p.id] ?? assets.value.filter(a => a.project_id === p.id).length
+  return (count || 0) > 0
+}))
 
 // 预设标签候选,与 ApiProjectManager.vue 同一套聚合接口(现有接口资产已用过的标签,
 // 按使用频率降序),两个导入入口共用同一份
@@ -236,10 +279,13 @@ async function loadFilterModules() {
   } catch { /* ignore */ }
 }
 
-// 选了具体项目时，模块下拉也只列该项目下的模块，避免列出其他项目的模块造成误选
+// 选了具体项目时，模块下拉也只列该项目下的模块；未选具体项目时，只列可见项目下的模块或全局模块
 const filterModuleOptions = computed(() => {
-  if (!assetFilterProjectId.value) return filterModules.value
-  return filterModules.value.filter(m => m.project_id === assetFilterProjectId.value)
+  if (assetFilterProjectId.value) {
+    return filterModules.value.filter(m => m.project_id === assetFilterProjectId.value)
+  }
+  const visibleProjectIds = new Set(visibleFilterProjects.value.map(p => p.id))
+  return filterModules.value.filter(m => !m.project_id || visibleProjectIds.has(m.project_id))
 })
 
 // 切换项目筛选后，如果当前选中的模块不属于新项目，清空模块筛选
@@ -249,11 +295,21 @@ watch(assetFilterProjectId, () => {
   }
 })
 
+// 若可见项目列表变化导致当前选中的项目不再可见，清空项目筛选
+watch(visibleFilterProjects, (newVisible) => {
+  if (assetFilterProjectId.value && !newVisible.some(p => p.id === assetFilterProjectId.value)) {
+    assetFilterProjectId.value = undefined
+  }
+})
+
 const filteredAssets = computed(() => {
+  const targetOwner = scenarioOwnerId.value || currentUserId.value
   return assets.value.filter(a => {
+    if (settingsForm.value.space === 'dev' && a.owner_id !== targetOwner) return false
     if (assetFilterProjectId.value && a.project_id !== assetFilterProjectId.value) return false
     if (assetFilterModuleId.value && a.module_id !== assetFilterModuleId.value) return false
     if (assetFilterTag.value.length && !assetFilterTag.value.every(t => a.tags?.includes(t))) return false
+    if (assetFilterCaseType.value && a.case_type !== assetFilterCaseType.value) return false
     return true
   })
 })
@@ -264,6 +320,28 @@ const filteredAssets = computed(() => {
 // 顺带也会被搜索框(filter-option 比对的是 option.label)用来匹配，用例名称也能搜到
 function assetDisplayLabel(a: any): string {
   return a.case_name ? `${a.case_name}（${a.name}）` : a.name
+}
+
+// 步骤列表同时展示「接口名称」和「用例名称」：步骤本身只存 asset_id 和 name
+// （name 在导入资产时被写成 case_name || name，分不清是接口名还是用例名），
+// 所以从已加载的 assets 里反查关联资产的 name（接口名称）/ case_name（用例名称）。
+// 手动录入（无 asset_id）或资产已被删除的步骤没有接口/用例之分，退回用步骤名展示。
+const assetMap = computed<Record<string, any>>(() => {
+  const m: Record<string, any> = {}
+  for (const a of assets.value) m[a.id] = a
+  return m
+})
+function stepInterfaceName(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.name || step.name || '') : (step.name || '')
+}
+function stepCaseName(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.case_name || '') : ''
+}
+function stepRemark(step: any): string {
+  const asset = step.asset_id ? assetMap.value[step.asset_id] : undefined
+  return asset ? (asset.remark || '') : ''
 }
 
 // 场景设置
@@ -288,6 +366,7 @@ const settingsForm = ref({
   self_healing_model_id: undefined as string | undefined,
   self_healing_prompt_content: undefined as string | undefined,
   environment_id: undefined as string | undefined,
+  space: 'baseline',
 })
 
 // 已保存的场景自配环境(执行时优先于顶部选择的环境)
@@ -332,6 +411,9 @@ async function loadScenario() {
     const data: any = await scenarioApi.get(scenarioId.value)
     scenarioName.value = data.name || '未命名场景'
     scenarioCreatedAt.value = data.created_at || ''
+    canEdit.value = data.can_edit !== false
+    scenarioOwnerId.value = data.owner_id || null
+    scenarioOwnerName.value = data.owner_name || null
     
     // 初始化设置表单
     const vars = data.variables || {}
@@ -358,9 +440,14 @@ async function loadScenario() {
       self_healing_model_id: data.self_healing_model_id || undefined,
       self_healing_prompt_content: data.self_healing_prompt_content || undefined,
       environment_id: data.environment_id || undefined,
+      space: data.space || 'baseline',
     }
     if (settingsForm.value.variables.length === 0) settingsForm.value.variables.push({ key: '', value: '' })
     scenarioEnvironmentId.value = data.environment_id || undefined
+    loadCachedEnvForSpace(settingsForm.value.space)
+    await fetchEnvironments()
+    await loadAssets()
+    await loadAssetCounts()
   } catch {
     message.error('加载场景失败')
   }
@@ -376,6 +463,8 @@ async function loadSteps(preserveScroll = false) {
   try {
     const data: any = await stepApi.list(scenarioId.value)
     steps.value = data || []
+    const stepIds = new Set((data || []).map((s: any) => s.id))
+    selectedStepIds.value = selectedStepIds.value.filter(id => stepIds.has(id))
   } catch {
     message.error('加载步骤失败')
   } finally {
@@ -417,21 +506,20 @@ async function loadCertificates() {
 async function loadAssets() {
   assetsLoading.value = true
   try {
-    const data: any = await apiAssetApi.listAssets({ project_id: 'all' })
+    const data: any = await apiAssetApi.listAssets({ project_id: 'all', space: settingsForm.value.space })
     assets.value = data || []
   } catch { /* ignore */ }
   finally { assetsLoading.value = false }
 }
 
 onMounted(async () => {
-  fetchEnvironments()
   await loadScenario()
   await loadSteps()
-  loadAssets()
   loadCertificates()
   loadFilterProjects()
   loadFilterModules()
   loadPresetTags()
+  loadAssetCounts()
 })
 
 onUnmounted(() => {
@@ -485,11 +573,12 @@ async function handleSaveSettings() {
       self_healing_model_id: settingsForm.value.enable_self_healing ? settingsForm.value.self_healing_model_id : null,
       self_healing_prompt_content: settingsForm.value.enable_self_healing ? (settingsForm.value.self_healing_prompt_content || null) : null,
       environment_id: settingsForm.value.environment_id || null,
+      space: settingsForm.value.space,
     })
     scenarioEnvironmentId.value = settingsForm.value.environment_id || undefined
     message.success('场景设置已保存')
     settingsDrawerVisible.value = false
-    loadScenario() // 刷新场景名称等信息
+    await loadScenario() // 刷新场景名称等信息及对应空间的接口资产
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -518,6 +607,7 @@ const assetImportLoading = ref(false)
 const assetColumns = [
   { title: '接口名称', dataIndex: 'name', key: 'name' },
   { title: '用例名称', dataIndex: 'case_name', key: 'case_name', ellipsis: true },
+  { title: '用例类型', key: 'case_type', width: 80 },
   { title: '请求方式', key: 'method', width: 90 },
   { title: '路径', key: 'url', ellipsis: true },
 ]
@@ -541,6 +631,8 @@ function handleAssetImportTableChange(pag: { current?: number; pageSize?: number
 function handleOpenAssetImport() {
   assetImportVisible.value = true
   assetImportSelectedRowKeys.value = []
+  loadAssetCounts()
+  loadFilterProjects()
 }
 
 async function importCreateStep(payload: any): Promise<{ ok: boolean; reason?: string }> {
@@ -1139,14 +1231,48 @@ function handleDeleteStep(step: any) {
   })
 }
 
+// ============== 批量删除步骤 ==============
+function toggleStepSelected(id: string, checked: boolean) {
+  selectedStepIds.value = checked
+    ? Array.from(new Set([...selectedStepIds.value, id]))
+    : selectedStepIds.value.filter(x => x !== id)
+}
+function toggleSelectAll(checked?: boolean) {
+  const allIds = steps.value.map((s: any) => s.id)
+  const wantAll = checked !== undefined ? checked : selectedStepIds.value.length !== allIds.length
+  selectedStepIds.value = wantAll ? allIds : []
+}
+function handleBatchDeleteSteps() {
+  const count = selectedStepIds.value.length
+  if (count === 0) return
+  Modal.confirm({
+    title: '批量删除步骤',
+    content: `确定删除选中的 ${count} 个步骤？删除后不可恢复。`,
+    okType: 'danger',
+    async onOk() {
+      const ids = [...selectedStepIds.value]
+      const failed: string[] = []
+      for (const id of ids) {
+        try { await stepApi.delete(id) } catch { failed.push(id) }
+      }
+      const deleted = ids.length - failed.length
+      selectedStepIds.value = []
+      await loadSteps(true)
+      if (failed.length === 0) message.success(`已删除 ${deleted} 个步骤`)
+      else message.warning(`已删除 ${deleted} 个步骤，${failed.length} 个删除失败`)
+    },
+  })
+}
+
 async function handleRun() {
   running.value = true
   executionStatus.value = 'running'
   executionLogs.value = ['🚀 开始执行场景...']
   try {
-    // 场景自配环境 > 顶部选择的环境 > 后端激活环境兜底
-    const envId = scenarioEnvironmentId.value || selectedEnvId.value
-    const vars = scenarioEnvironmentId.value ? {} : (envVariables.value || {})
+    // 场景自配环境 > 顶部选择的环境(他人 dev 场景不传本人顶部环境) > 后端激活环境兜底
+    const isOtherDev = settingsForm.value.space === 'dev' && !!scenarioOwnerId.value && scenarioOwnerId.value !== currentUserId.value
+    const envId = scenarioEnvironmentId.value || (isOtherDev ? undefined : selectedEnvId.value)
+    const vars = (scenarioEnvironmentId.value || isOtherDev) ? {} : (envVariables.value || {})
     const res: any = await scenarioApi.execute(scenarioId.value, envId, vars)
     executionLogs.value.push(`✅ 执行已启动，execution_id: ${res.execution_id || res.id || ''}`)
     executionStatus.value = 'success'
@@ -1176,6 +1302,11 @@ const methodColors: Record<string, string> = {
         <a-button @click="handleBack"><ArrowLeftOutlined /> 返回</a-button>
         <div class="title-block">
           <h2>{{ scenarioName || '加载中...' }}</h2>
+          <a-tag :color="settingsForm.space === 'dev' ? 'orange' : settingsForm.space === 'test' ? 'green' : 'blue'">
+            {{ settingsForm.space === 'dev' ? '开发空间' : settingsForm.space === 'test' ? '测试空间' : '基线空间' }}
+          </a-tag>
+          <a-tag v-if="settingsForm.space === 'dev' && scenarioOwnerName" color="default">归属人: {{ scenarioOwnerName }}</a-tag>
+          <a-tag v-if="!canEdit" color="warning"><LockOutlined /> 只读查看</a-tag>
           <a-tag color="blue">{{ steps.length }} 个步骤</a-tag>
           <a-tag color="green">{{ interfaceCount }} 个接口</a-tag>
           <a-tag v-if="settingsForm.is_perf_test" color="orange">压测模式</a-tag>
@@ -1187,18 +1318,20 @@ const methodColors: Record<string, string> = {
       </div>
       <a-space>
         <EnvironmentSelector
+          v-if="!(settingsForm.space === 'dev' && scenarioOwnerId && scenarioOwnerId !== currentUserId)"
           v-model="selectedEnvId"
+          :space="settingsForm.space"
           size="middle"
           width="200px"
           @change="handleEnvChange"
         />
         <a-button @click="handleOpenSettings" style="color:#faad14; border-color:#faad14">
-          <SettingOutlined /> 场景设置
+          <SettingOutlined /> {{ canEdit ? '场景设置' : '查看设置' }}
         </a-button>
-        <a-button @click="handleOpenAssetImport" style="background:#13c2c2; color:#fff; border:none">
+        <a-button v-if="canEdit" @click="handleOpenAssetImport" style="background:#13c2c2; color:#fff; border:none">
           <ApiOutlined /> 导入资产
         </a-button>
-        <a-button @click="handleAddStep" type="dashed">
+        <a-button v-if="canEdit" @click="handleAddStep" type="dashed">
           <PlusOutlined /> 添加步骤
         </a-button>
         <a-button type="primary" @click="handleRun" :loading="running">
@@ -1211,54 +1344,106 @@ const methodColors: Record<string, string> = {
       <!-- 左侧步骤列表 -->
       <div class="steps-panel">
         <a-card title="📋 步骤列表" :loading="loadingSteps" class="steps-card">
-          <a-empty v-if="steps.length === 0" description="暂无步骤，点击「添加步骤」开始编排" />
+          <template #extra>
+            <a-space v-if="canEdit && steps.length > 0" size="small">
+              <a-checkbox
+                :checked="selectedStepIds.length > 0 && selectedStepIds.length === steps.length"
+                :indeterminate="selectedStepIds.length > 0 && selectedStepIds.length < steps.length"
+                @change="(e: any) => toggleSelectAll(e.target.checked)"
+              >全选</a-checkbox>
+              <a-button v-if="selectedStepIds.length > 0" size="small" danger @click="handleBatchDeleteSteps">
+                <DeleteOutlined /> 批量删除({{ selectedStepIds.length }})
+              </a-button>
+            </a-space>
+          </template>
+          <a-empty v-if="steps.length === 0" :description="canEdit ? '暂无步骤，点击「添加步骤」开始编排' : '暂无步骤'" />
+
+          <!-- 步骤列头：接口与请求 / 用例名称 / 备注（复用 .step-item 的 flex 结构保证列宽对齐） -->
+          <div v-if="steps.length > 0" class="step-item step-column-header">
+            <span v-if="canEdit" class="hdr-checkbox"></span>
+            <span v-if="canEdit" class="hdr-drag"></span>
+            <span class="hdr-index"></span>
+            <div class="step-info">
+              <div class="col-interface header-col">接口 / 请求</div>
+              <div class="col-case header-col">用例名称</div>
+              <div class="col-remark header-col">备注</div>
+            </div>
+            <span class="hdr-actions"></span>
+          </div>
 
           <draggable
             v-model="steps"
             @end="handleDragEnd"
             item-key="id"
             handle=".drag-handle"
+            :disabled="!canEdit"
             class="steps-drag-list"
           >
             <template #item="{ element: step, index: idx }">
               <div class="step-item">
-                <div class="drag-handle" title="按住拖动以排序" style="cursor: move; padding: 0 4px; color: rgba(255,255,255,0.3); font-size: 14px;">
+                <a-checkbox
+                  v-if="canEdit"
+                  class="step-checkbox"
+                  :checked="selectedStepIds.includes(step.id)"
+                  @change="(e: any) => toggleStepSelected(step.id, e.target.checked)"
+                />
+                <div v-if="canEdit" class="drag-handle" title="按住拖动以排序" style="cursor: move; padding: 0 4px; color: rgba(255,255,255,0.3); font-size: 14px;">
                   ☰
                 </div>
                 <div class="step-index">{{ idx + 1 }}</div>
                 <div class="step-info">
-                  <div class="step-name">{{ step.name }}</div>
-                  <div class="step-meta">
-                    <template v-if="step.step_type === 'mqtt_publish'">
-                      <a-tag color="cyan" style="font-size:11px;padding:0 5px">PUBLISH</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_subscribe'">
-                      <a-tag color="purple" style="font-size:11px;padding:0 5px">SUBSCRIBE</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_wait'">
-                      <a-tag color="orange" style="font-size:11px;padding:0 5px">WAIT MSG</a-tag>
-                      <span class="step-url">Topic: {{ step.step_config?.topic || '' }} (Timeout: {{ step.step_config?.timeout_seconds || 30 }}s)</span>
-                    </template>
-                    <template v-else-if="step.step_type === 'mqtt_pub_sub'">
-                      <a-tag color="blue" style="font-size:11px;padding:0 5px">PUB & SUB</a-tag>
-                      <span class="step-url">Pub: {{ step.step_config?.pub_topic || step.step_config?.topic || '' }} ➔ Sub: {{ step.step_config?.sub_topic || '' }}</span>
-                    </template>
-                    <template v-else>
-                      <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px">
-                        {{ step.step_config?.method || 'HTTP' }}
+                  <!-- 第一列：接口名称与请求信息（ID 放名称右侧，请求方式与 URL 独占第二行居左） -->
+                  <div class="col-interface">
+                    <div class="step-interface-head">
+                      <span class="step-interface-title" :title="stepInterfaceName(step)">{{ stepInterfaceName(step) }}</span>
+                      <a-typography-text
+                        v-if="step.asset_id"
+                        :copyable="{ text: step.asset_id.substring(0, 8) }"
+                        style="font-family: monospace; font-size: 11px; color: #8c8c8c; flex-shrink: 0;"
+                      >ID {{ step.asset_id.substring(0, 8) }}</a-typography-text>
+                    </div>
+                    <div class="step-meta">
+                      <template v-if="step.step_type === 'mqtt_publish'">
+                        <a-tag color="cyan" style="font-size:11px;padding:0 5px; flex-shrink: 0;">PUBLISH</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_subscribe'">
+                        <a-tag color="purple" style="font-size:11px;padding:0 5px; flex-shrink: 0;">SUBSCRIBE</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} ({{ step.step_config?.broker || '' }})</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_wait'">
+                        <a-tag color="orange" style="font-size:11px;padding:0 5px; flex-shrink: 0;">WAIT MSG</a-tag>
+                        <span class="step-url" :title="step.step_config?.topic || ''">Topic: {{ step.step_config?.topic || '' }} (Timeout: {{ step.step_config?.timeout_seconds || 30 }}s)</span>
+                      </template>
+                      <template v-else-if="step.step_type === 'mqtt_pub_sub'">
+                        <a-tag color="blue" style="font-size:11px;padding:0 5px; flex-shrink: 0;">PUB & SUB</a-tag>
+                        <span class="step-url" :title="step.step_config?.pub_topic || ''">Pub: {{ step.step_config?.pub_topic || step.step_config?.topic || '' }} ➔ Sub: {{ step.step_config?.sub_topic || '' }}</span>
+                      </template>
+                      <template v-else>
+                        <a-tag :color="methodColors[step.step_config?.method] || '#8c8c8c'" style="font-size:11px;padding:0 5px; flex-shrink: 0; font-weight: 600;">
+                          {{ step.step_config?.method || 'HTTP' }}
+                        </a-tag>
+                        <span class="step-url" :title="step.step_config?.url">{{ step.step_config?.url || '' }}</span>
+                      </template>
+                      <a-tag v-if="step.is_run_once" color="orange" style="font-size:10px; padding:0 4px; margin-left: 4px; flex-shrink: 0;">
+                        仅执行一次
                       </a-tag>
-                      <span class="step-url">{{ step.step_config?.url || '' }}</span>
-                    </template>
-                    <a-tag v-if="step.is_run_once" color="orange" style="font-size:10px; padding:0 4px; margin-left: 8px">
-                      仅执行一次
-                    </a-tag>
+                    </div>
+                  </div>
+
+                  <!-- 第二列：用例名称 -->
+                  <div class="col-case">
+                    <span class="step-case-name" :title="stepCaseName(step)">{{ stepCaseName(step) || '-' }}</span>
+                  </div>
+
+                  <!-- 第三列：备注 -->
+                  <div class="col-remark">
+                    <span class="step-remark" :title="stepRemark(step)">{{ stepRemark(step) || '-' }}</span>
                   </div>
                 </div>
                 <div class="step-actions">
-                  <a-button type="text" size="small" @click="handleEditStep(step)"><SettingOutlined /></a-button>
-                  <a-button type="text" size="small" danger @click="handleDeleteStep(step)"><DeleteOutlined /></a-button>
+                  <a-button type="text" size="small" :title="canEdit ? '编辑步骤' : '查看步骤'" @click="handleEditStep(step)"><SettingOutlined /></a-button>
+                  <a-button v-if="canEdit" type="text" size="small" danger @click="handleDeleteStep(step)"><DeleteOutlined /></a-button>
                 </div>
               </div>
             </template>
@@ -1285,12 +1470,13 @@ const methodColors: Record<string, string> = {
     <!-- 步骤编辑弹窗 -->
     <a-modal
       v-model:open="stepModalVisible"
-      :title="isCreatingStep ? '添加步骤' : '编辑步骤'"
+      :title="!canEdit ? '查看步骤（只读）' : (isCreatingStep ? '添加步骤' : '编辑步骤')"
       width="760px"
       @ok="handleSaveStep"
       ok-text="保存步骤"
+      :ok-button-props="{ style: canEdit ? {} : { display: 'none' } }"
     >
-      <a-form layout="vertical">
+      <a-form layout="vertical" :disabled="!canEdit">
         <a-form-item label="步骤名称" required>
           <a-input v-model:value="stepForm.name" placeholder="步骤名称" />
         </a-form-item>
@@ -1306,7 +1492,7 @@ const methodColors: Record<string, string> = {
         <a-form-item v-if="stepFormMode === 'asset'" label="选择接口资产">
           <a-space style="margin-bottom: 8px">
             <a-select v-model:value="assetFilterProjectId" placeholder="按项目筛选" allow-clear style="width: 160px" size="small">
-              <a-select-option v-for="p in filterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              <a-select-option v-for="p in visibleFilterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
             </a-select>
             <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 160px" size="small">
               <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
@@ -1321,6 +1507,9 @@ const methodColors: Record<string, string> = {
               style="width: 160px"
               size="small"
             />
+            <a-select v-model:value="assetFilterCaseType" placeholder="按用例类型筛选" allow-clear style="width: 140px" size="small">
+              <a-select-option v-for="opt in caseTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+            </a-select>
           </a-space>
           <a-select
             v-model:value="stepForm.asset_id"
@@ -1695,7 +1884,7 @@ const methodColors: Record<string, string> = {
     >
       <!-- 场景基础设置 -->
       <a-divider orientation="left">基础设置</a-divider>
-      <a-form layout="vertical">
+      <a-form layout="vertical" :disabled="!canEdit">
         <a-form-item label="场景名称" required>
           <a-input v-model:value="settingsForm.name" placeholder="请输入场景名称" />
         </a-form-item>
@@ -1712,6 +1901,12 @@ const methodColors: Record<string, string> = {
               </div>
             </a-select-option>
           </a-select>
+        </a-form-item>
+        <a-form-item label="所属空间">
+          <a-tag :color="settingsForm.space === 'dev' ? 'orange' : settingsForm.space === 'test' ? 'green' : 'blue'">
+            {{ settingsForm.space === 'dev' ? '开发空间' : settingsForm.space === 'test' ? '测试空间' : '基线空间' }}
+          </a-tag>
+          <span style="color: #8c8c8c; font-size: 12px; margin-left: 8px">空间不可直接修改，请通过复制或合入流转</span>
         </a-form-item>
         <a-form-item label="失败时继续执行">
           <a-switch v-model:checked="settingsForm.continue_on_failure" />
@@ -1880,8 +2075,8 @@ const methodColors: Record<string, string> = {
       </a-form>
       <template #footer>
         <a-space style="display: flex; justify-content: flex-end;">
-          <a-button @click="settingsDrawerVisible = false">取消</a-button>
-          <a-button type="primary" @click="handleSaveSettings" :loading="settingsSaving">保存设置</a-button>
+          <a-button @click="settingsDrawerVisible = false">{{ canEdit ? '取消' : '关闭' }}</a-button>
+          <a-button v-if="canEdit" type="primary" @click="handleSaveSettings" :loading="settingsSaving">保存设置</a-button>
         </a-space>
       </template>
     </a-drawer>
@@ -1909,7 +2104,7 @@ const methodColors: Record<string, string> = {
       </div>
       <a-space style="margin-bottom: 12px">
         <a-select v-model:value="assetFilterProjectId" placeholder="按项目筛选" allow-clear style="width: 180px" size="small">
-          <a-select-option v-for="p in filterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+          <a-select-option v-for="p in visibleFilterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
         </a-select>
         <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 180px" size="small">
           <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
@@ -1924,6 +2119,9 @@ const methodColors: Record<string, string> = {
           style="width: 180px"
           size="small"
         />
+        <a-select v-model:value="assetFilterCaseType" placeholder="按用例类型筛选" allow-clear style="width: 140px" size="small">
+          <a-select-option v-for="opt in caseTypeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+        </a-select>
       </a-space>
       <a-table
         :columns="assetColumns"
@@ -1955,6 +2153,10 @@ const methodColors: Record<string, string> = {
             <span v-else style="font-family: monospace; font-size: 12px;">
               {{ record.config?.url || '' }}
             </span>
+          </template>
+          <template v-else-if="column.key === 'case_type'">
+            <a-tag v-if="record.case_type" :color="caseTypeColor[record.case_type]">{{ caseTypeLabel[record.case_type] || record.case_type }}</a-tag>
+            <span v-else style="color: #8c8c8c">-</span>
           </template>
         </template>
       </a-table>
@@ -2023,6 +2225,14 @@ const methodColors: Record<string, string> = {
 
     &:hover { border-color: #1890ff; background: rgba(24,144,255,0.04); }
 
+    .step-checkbox { flex-shrink: 0; width: 16px; }
+
+    // 列头占位：与 checkbox / drag-handle / step-index / step-actions 等宽，保证列头对齐
+    .hdr-checkbox { flex-shrink: 0; width: 16px; }
+    .hdr-drag { flex-shrink: 0; width: 16px; }
+    .hdr-index { flex-shrink: 0; width: 28px; }
+    .hdr-actions { flex-shrink: 0; width: 60px; }
+
     .drag-handle {
       display: flex;
       align-items: center;
@@ -2058,32 +2268,115 @@ const methodColors: Record<string, string> = {
     .step-info {
       flex: 1;
       min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 16px;
 
-      .step-name { font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.85); }
-      .step-meta {
+      .col-interface {
+        flex: 2.2;
+        min-width: 0;
         display: flex;
-        align-items: center;
-        gap: 6px;
-        margin-top: 3px;
+        flex-direction: column;
+        justify-content: center;
+        gap: 3px;
+        padding-right: 12px;
+
+        .step-interface-head {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+
+          .step-interface-title {
+            font-size: 14px;
+            font-weight: 500;
+            color: rgba(255, 255, 255, 0.85);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+          }
+        }
+
+        .step-meta {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+
+          .step-url {
+            font-size: 11px;
+            color: rgba(255, 255, 255, 0.45);
+            font-family: monospace;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+            flex: 1;
+          }
+        }
       }
-      .step-url {
-        font-size: 11px;
-        color: rgba(255,255,255,0.4);
-        font-family: monospace;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+
+      .col-case {
+        flex: 1.2;
+        min-width: 0;
+
+        .step-case-name {
+          font-size: 13px;
+          color: rgba(255, 255, 255, 0.65);
+          font-weight: 400;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          display: block;
+        }
+      }
+
+      .col-remark {
+        flex: 0.8;
+        min-width: 0;
+
+        .step-remark {
+          font-size: 13px;
+          color: rgba(255, 255, 255, 0.45);
+          font-weight: 400;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          display: block;
+        }
       }
     }
 
     .step-actions {
       display: flex;
       gap: 2px;
+      width: 60px;
+      flex-shrink: 0;
       opacity: 0;
       transition: opacity 0.2s;
     }
 
     &:hover .step-actions { opacity: 1; }
+
+    &.step-column-header {
+      cursor: default;
+      margin-bottom: 2px;
+      padding-top: 2px;
+      padding-bottom: 2px;
+      border: none;
+      background: transparent;
+      &:hover { border-color: transparent; background: transparent; }
+
+      .header-col {
+        font-size: 12px;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.4);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+    }
   }
 }
 

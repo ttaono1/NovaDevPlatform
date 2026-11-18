@@ -12,6 +12,7 @@ class VariableBase(BaseModel):
     key: str = Field(..., min_length=1, max_length=255, description="变量键")
     value: str = Field(..., description="变量值")
     description: Optional[str] = Field(None, description="变量描述")
+    is_encrypted: bool = Field(default=False, description="是否加密(接口层打码,对非本空间授权者返回 ****)")
 
 
 class VariableCreate(VariableBase):
@@ -66,12 +67,13 @@ class EnvironmentBase(BaseModel):
 class EnvironmentCreate(EnvironmentBase):
     """创建环境 Schema"""
     project_id: Optional[UUID] = Field(None, description="所属项目 ID")
+    space: str = Field(default="dev", description="空间: baseline/dev/test(dev=个人环境,归属人=当前用户)")
     variables: List[VariableCreate] = Field(default_factory=list, description="初始变量列表")
     auth_config: Optional[EnvironmentAuthConfig] = Field(None, description="认证配置")
 
 
 class EnvironmentUpdate(BaseModel):
-    """更新环境 Schema"""
+    """更新环境 Schema(space/owner_id 不可通过更新修改)"""
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = None
     is_active: Optional[bool] = None
@@ -80,16 +82,43 @@ class EnvironmentUpdate(BaseModel):
 
 
 class EnvironmentResponse(EnvironmentBase):
-    """环境响应 Schema"""
+    """环境响应 Schema(加密变量对无值可见权限者为 ****,auth_config 对其为 None)"""
     id: UUID
     project_id: Optional[UUID] = None
+    space: str = "baseline"
+    owner_id: Optional[UUID] = None
+    owner_name: Optional[str] = None
     variables: List[VariableResponse] = Field(default_factory=list)
     auth_config: Optional[EnvironmentAuthConfig] = None
+    has_auth_config: bool = False
+    can_edit: bool = False
+    can_view_secrets: bool = False
     created_at: datetime
     updated_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class EnvironmentCopyRequest(BaseModel):
+    """整套环境复制: → 基线(test/dev → baseline) 或 基线/测试 → 我的 dev(模板拷贝)"""
+    target_space: str = Field(..., description="目标空间: baseline / dev")
+    name: Optional[str] = Field(None, max_length=100, description="目标环境名,默认同源名")
+    merge_into_env_id: Optional[UUID] = Field(
+        None, description="合并更新到目标空间已有环境(同名时使用):变量同 key 覆盖、新 key 追加"
+    )
+
+
+class EnvironmentVariableCopyRequest(BaseModel):
+    """单变量(可多选)复制到目标环境:同 key 覆盖(前端二次确认)"""
+    keys: List[str] = Field(..., min_length=1, description="要复制的变量 key")
+    target_env_id: UUID = Field(..., description="目标环境")
+    with_value: bool = Field(default=True, description="是否带值;加密变量无值可见权限时强制不带值")
+
+
+class EnvironmentCopyResult(BaseModel):
+    environment: EnvironmentResponse
+    skipped_value_keys: List[str] = Field(default_factory=list, description="因无值可见权限只带键未带值的加密变量")
 
 
 class ResolvedVariablesResponse(BaseModel):

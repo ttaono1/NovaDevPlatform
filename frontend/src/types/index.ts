@@ -54,6 +54,7 @@ export interface User extends BaseEntity {
     groups?: Group[]
     direct_permissions?: Permission[]
     all_permissions?: string[]
+    role?: 'admin' | 'dev' | 'test' | null
     avatar?: string
 }
 

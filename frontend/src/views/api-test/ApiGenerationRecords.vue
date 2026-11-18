@@ -6,11 +6,12 @@ AI生成记录审查页
 -->
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { HistoryOutlined, LoadingOutlined, InfoCircleOutlined } from '@ant-design/icons-vue'
 import { aiApiGenerateApi, projectApi } from '@/api'
-import { environmentApi } from '@/api/apiTestApi'
+import { apiAssetApi, environmentApi } from '@/api/apiTestApi'
+import { useUserStore } from '@/stores/user'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
 
 const loading = ref(false)
@@ -358,6 +359,14 @@ const adoptConfirming = ref(false)
 const adoptProjects = ref<any[]>([])
 const adoptProjectId = ref<string | undefined>(undefined)
 
+// 采纳落点空间:dev 角色→开发空间(选文件夹)、test 角色→测试空间(选项目)、admin 可自选。
+// 由 userStore.role 初始化,只有 admin 才能在弹窗里切换两者。
+const userStore = useUserStore()
+const adoptSpace = ref<'test' | 'dev'>('dev')
+const adoptFolderId = ref<string | undefined>(undefined)
+const adoptFolderTree = ref<any[]>([])
+const canChooseSpace = computed(() => userStore.role === 'admin')
+
 async function loadAdoptProjects() {
   if (adoptProjects.value.length) return
   try {
@@ -367,6 +376,27 @@ async function loadAdoptProjects() {
     /* 项目列表加载失败不影响采纳,只是弹窗里选不了项目而已 */
   }
 }
+
+function defaultAdoptSpace(): 'test' | 'dev' {
+  // 与后端 pick_adopt_space 一致:测试/管理员 → test,开发/未定角色 → dev(dev 恒可写兜底)
+  return userStore.role === 'test' || userStore.role === 'admin' ? 'test' : 'dev'
+}
+
+async function loadAdoptFolders() {
+  try {
+    const res: any = await apiAssetApi.getPersonalFolderTree('my')
+    adoptFolderTree.value = res || []
+    adoptFolderId.value = (res || []).find((f: any) => f.is_default)?.id
+  } catch {
+    /* 文件夹树加载失败不影响采纳,后端会兜底到默认文件夹 */
+  }
+}
+
+// 管理员在弹窗内切换 测试/开发 空间时,按需补加载另一侧的选择器数据(项目/文件夹)
+watch(adoptSpace, (sp) => {
+  if (sp === 'test') loadAdoptProjects()
+  else loadAdoptFolders()
+})
 
 // 采纳过的用例(status=accepted)也允许重新采纳——比如上次填错了URL前缀或项目,
 // 重新采纳同一条用例会用新的前缀/项目覆盖它已经对应的那个接口资产,不会变成重复资产。
@@ -381,23 +411,33 @@ function openAdoptModal(c: any | null) {
     return
   }
   adoptModalTarget.value = c
+  adoptSpace.value = defaultAdoptSpace()
   adoptProjectId.value = currentTask.value?.project_id || undefined
-  loadAdoptProjects()
+  adoptFolderId.value = undefined
+  if (adoptSpace.value === 'dev') {
+    loadAdoptFolders()
+  } else {
+    loadAdoptProjects()
+  }
   adoptUrlModalVisible.value = true
 }
 
 async function confirmAdoptWithPrefix() {
   adoptConfirming.value = true
-  const projectParam = adoptProjectId.value || 'none'
+  const space = adoptSpace.value
+  const projectParam = space === 'test' ? (adoptProjectId.value || 'none') : undefined
+  const folderParam = space === 'dev' ? adoptFolderId.value : undefined
   try {
     if (adoptModalTarget.value) {
-      const res: any = await aiApiGenerateApi.adoptCase(adoptModalTarget.value.id, adoptUrlPrefix.value, projectParam)
+      const res: any = await aiApiGenerateApi.adoptCase(
+        adoptModalTarget.value.id, adoptUrlPrefix.value, projectParam, space, folderParam,
+      )
       message.success(res.is_new ? '已采纳为新资产' : '已更新已有资产')
     } else {
       let success = 0, failed = 0
       for (const c of adoptableCases()) {
         try {
-          await aiApiGenerateApi.adoptCase(c.id, adoptUrlPrefix.value, projectParam)
+          await aiApiGenerateApi.adoptCase(c.id, adoptUrlPrefix.value, projectParam, space, folderParam)
           success++
         } catch {
           failed++
@@ -675,7 +715,14 @@ async function confirmBatchInject() {
       :confirm-loading="adoptConfirming"
       @ok="confirmAdoptWithPrefix"
     >
-      <a-form-item label="所属项目">
+      <a-form-item label="导入空间">
+        <a-radio-group v-if="canChooseSpace" v-model:value="adoptSpace" button-style="solid">
+          <a-radio-button value="test">测试空间</a-radio-button>
+          <a-radio-button value="dev">开发空间</a-radio-button>
+        </a-radio-group>
+        <span v-else style="color: #8c8c8c">{{ adoptSpace === 'test' ? '测试空间' : '开发空间' }}</span>
+      </a-form-item>
+      <a-form-item v-if="adoptSpace === 'test'" label="所属项目">
         <a-select
           v-model:value="adoptProjectId"
           placeholder="不关联任何项目"
@@ -684,8 +731,22 @@ async function confirmBatchInject() {
           option-filter-prop="label"
           style="width: 100%"
         >
-          <a-select-option v-for="p in adoptProjects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
+          <a-select-option v-for="p in adoptProjects" :key="p.id" :value="p.id" :label="p.name">
+            <span>{{ p.name }}</span>
+            <a-tag v-if="!p.webtmux_project_id" color="green" style="margin-left: 6px; font-size: 11px; line-height: 18px">自建</a-tag>
+            <a-tag v-else color="default" style="margin-left: 6px; font-size: 11px; line-height: 18px">同步</a-tag>
+          </a-select-option>
         </a-select>
+      </a-form-item>
+      <a-form-item v-else label="文件夹">
+        <a-tree-select
+          v-model:value="adoptFolderId"
+          :tree-data="adoptFolderTree"
+          :field-names="{ label: 'name', value: 'id', children: 'children' }"
+          placeholder="默认文件夹"
+          allow-clear
+          tree-default-expand-all
+        />
       </a-form-item>
       <a-form-item label="URL前缀">
         <a-input v-model:value="adoptUrlPrefix" placeholder="{{base_url}}" style="font-family: monospace" />

@@ -5,7 +5,7 @@
 import uuid
 from typing import TYPE_CHECKING, List
 
-from sqlalchemy import ForeignKey, String, Text, Boolean, UniqueConstraint
+from sqlalchemy import ForeignKey, String, Text, Boolean, Integer, UniqueConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -20,11 +20,41 @@ class Environment(BaseModel, SoftDeleteMixin):
     环境配置模型 (如 DEV, TEST, STAGING)
     """
     __tablename__ = "environments"
+    __table_args__ = (
+        # 三空间全局环境唯一性:baseline/test 每个空间 1 个(owner_id 为空),
+        # dev 空间每人 1 个(按 owner_id)。并发惰性创建时靠它兜底去重。
+        Index(
+            "uq_environments_global_shared_space",
+            "space",
+            unique=True,
+            postgresql_where=text("is_global AND owner_id IS NULL AND NOT is_deleted"),
+        ),
+        Index(
+            "uq_environments_global_dev_owner",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("is_global AND space = 'dev' AND NOT is_deleted"),
+        ),
+    )
 
     name: Mapped[str] = mapped_column(String(100), nullable=False, comment="环境名称")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="环境描述")
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为当前激活环境")
-    is_global: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为全局环境")
+    is_global: Mapped[bool] = mapped_column(
+        Boolean, default=False,
+        comment="是否为全局环境(按 (space, owner_id) 各一个: baseline/test 各 1 个, dev 每人 1 个)",
+    )
+    space: Mapped[str] = mapped_column(
+        String(20), default="baseline", server_default="baseline", nullable=False,
+        comment="空间: baseline/dev/test",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="归属人ID(dev 空间=个人环境归属人;baseline/test 为空)",
+    )
     
     project_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -43,7 +73,8 @@ class Environment(BaseModel, SoftDeleteMixin):
         "EnvironmentVariable",
         back_populates="environment",
         cascade="all, delete-orphan",
-        lazy="selectin"
+        lazy="selectin",
+        order_by="EnvironmentVariable.sort_order"
     )
     certificates: Mapped[List["EnvironmentCertificate"]] = relationship(
         "EnvironmentCertificate",
@@ -74,6 +105,11 @@ class EnvironmentVariable(BaseModel):
     key: Mapped[str] = mapped_column(String(255), nullable=False, index=True, comment="变量键")
     value: Mapped[str] = mapped_column(Text, nullable=False, comment="变量值")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="变量描述")
+    sort_order: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="变量在环境内的展示顺序(0 起,按前端列表下标,空值排最后)")
+    is_encrypted: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False,
+        comment="是否加密(接口层脱敏打码:库内明文,对非本空间授权者读接口返回 ****)",
+    )
 
     # 关联关系
     environment: Mapped["Environment"] = relationship("Environment", back_populates="variables")

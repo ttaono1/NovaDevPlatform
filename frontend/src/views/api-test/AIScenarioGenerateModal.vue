@@ -15,7 +15,7 @@ import { SendOutlined, RobotOutlined } from '@ant-design/icons-vue'
 import { aiScenarioGenerateApi, scenarioApi } from '@/api/apiTestApi'
 import { settingsApi } from '@/api/index'
 
-const props = defineProps<{ projectId?: string }>()
+const props = defineProps<{ projectId?: string; space?: string }>()
 const emit = defineEmits<{ (e: 'created', scenarioId: string): void }>()
 
 const visible = ref(false)
@@ -88,6 +88,7 @@ async function callApi() {
   try {
     const res: any = await aiScenarioGenerateApi.generate({
       project_id: props.projectId,
+      space: props.space || 'baseline',
       description: description.value,
       conversation: conversation.value,
       model_id: modelId.value,
@@ -132,6 +133,7 @@ async function handleConfirmCreate() {
       name: plan.value.scenario_name,
       description: plan.value.scenario_description,
       project_id: props.projectId,
+      space: props.space || 'baseline',
       steps: plan.value.steps,
     })
     message.success('场景已创建，进入编辑器核对细节')

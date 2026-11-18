@@ -3,7 +3,7 @@ API资产及模块 Pydantic Schemas
 """
 
 import uuid
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -75,6 +75,53 @@ class ApiServiceTreeResponse(ApiServiceResponse):
     model_config = ConfigDict(from_attributes=True)
 
 # ==============================================================================
+# 个人文件夹 (ApiPersonalFolder) 相关的 Schemas
+# ==============================================================================
+
+class ApiPersonalFolderBase(BaseModel):
+    name: str = Field(..., max_length=100, description="文件夹名称")
+    parent_id: Optional[uuid.UUID] = Field(None, description="父文件夹ID")
+    sort_order: int = Field(0, description="排序索引")
+
+class ApiPersonalFolderCreate(ApiPersonalFolderBase):
+    pass
+
+class ApiPersonalFolderUpdate(BaseModel):
+    name: Optional[str] = Field(None, max_length=100)
+    parent_id: Optional[uuid.UUID] = Field(None)
+    sort_order: Optional[int] = Field(None)
+
+class ApiPersonalFolderResponse(ApiPersonalFolderBase):
+    id: uuid.UUID
+    owner_id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+    tenant_id: uuid.UUID
+    is_default: bool = False
+
+    model_config = ConfigDict(from_attributes=True)
+
+class ApiAssetBrief(BaseModel):
+    """文件夹树里挂的接口资产摘要(不含 config 等大字段,点击时再按 id 取完整资产)"""
+    id: uuid.UUID
+    name: str
+    case_name: Optional[str] = None
+    protocol_type: Optional[ProtocolType] = None
+    space: str = "dev"
+    folder_id: Optional[uuid.UUID] = None
+    owner_id: Optional[uuid.UUID] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ApiPersonalFolderTreeResponse(ApiPersonalFolderResponse):
+    owner_name: Optional[str] = None
+    children: list["ApiPersonalFolderTreeResponse"] = []
+    assets: list[ApiAssetBrief] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+# ==============================================================================
 # 接口资产 (ApiAsset) 相关的 Schemas
 # ==============================================================================
 
@@ -87,8 +134,11 @@ class ApiAssetBase(BaseModel):
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID")
     module_id: Optional[uuid.UUID] = Field(None, description="所属模块ID")
     service_id: Optional[uuid.UUID] = Field(None, description="所属服务ID")
+    space: str = Field("baseline", max_length=20, description="空间: baseline/dev/test")
+    folder_id: Optional[uuid.UUID] = Field(None, description="所属个人文件夹ID(仅开发空间)")
     config: dict[str, Any] = Field(default_factory=dict, description="接口配置")
     description: Optional[str] = Field(None, description="用例描述")
+    remark: Optional[str] = Field(None, description="备注说明(依赖关系、调试注意事项等)")
     tags: Optional[list[str]] = Field(default_factory=list, description="标签列表")
 
 class ApiAssetCreate(ApiAssetBase):
@@ -103,8 +153,10 @@ class ApiAssetUpdate(BaseModel):
     project_id: Optional[uuid.UUID] = Field(None, description="所属项目ID,传 null 可改回全局接口")
     module_id: Optional[uuid.UUID] = Field(None)
     service_id: Optional[uuid.UUID] = Field(None)
+    folder_id: Optional[uuid.UUID] = Field(None, description="所属个人文件夹ID,传 null 可移出文件夹")
     config: Optional[dict[str, Any]] = Field(None)
     description: Optional[str] = Field(None)
+    remark: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(None)
 
 class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
@@ -112,6 +164,8 @@ class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
     created_at: datetime
     updated_at: datetime
     tenant_id: uuid.UUID
+    owner_id: Optional[uuid.UUID] = Field(None, description="归属人ID(仅开发空间,只读)")
+    source_asset_id: Optional[uuid.UUID] = Field(None, description="来源资产ID(合入溯源,只读)")
     source_generation_id: Optional[uuid.UUID] = Field(
         None, description="AI生成采纳溯源:回指生成记录(api_generated_cases),只读,不接受用户创建/更新时传入"
     )
@@ -162,9 +216,21 @@ class ApiAssetBatchDeleteRequest(BaseModel):
     asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量删除的接口资产 ID 列表")
 
 
+class ApiAssetBatchInjectScriptRequest(BaseModel):
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要批量注入的接口资产 ID 列表")
+    script_type: Literal["pre", "post"] = Field(..., description="注入前置(pre)或后置(post)脚本")
+    script: str = Field(..., min_length=1, description="脚本内容(Python)")
+    mode: Literal["overwrite", "append"] = Field("overwrite", description="覆盖或追加,默认覆盖")
+
+
 class ApiAssetMoveRequest(BaseModel):
     before_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之前(与 after_id 二选一)")
     after_id: Optional[uuid.UUID] = Field(None, description="移动到该资产之后(与 before_id 二选一)")
+
+
+class ApiPersonalFolderMoveRequest(BaseModel):
+    before_id: Optional[uuid.UUID] = Field(None, description="移动到该文件夹之前(与 after_id 二选一)")
+    after_id: Optional[uuid.UUID] = Field(None, description="移动到该文件夹之后(与 before_id 二选一)")
 
 
 class ApiAssetExportRequest(BaseModel):
@@ -180,9 +246,40 @@ class ApiAssetImportItem(BaseModel):
     protocol_type: ProtocolType = Field(..., description="协议类型 (http/mqtt/websocket)")
     config: dict[str, Any] = Field(default_factory=dict)
     description: Optional[str] = Field(None)
+    remark: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(default_factory=list)
+
+
+class ApiAssetCopySpaceRequest(BaseModel):
+    """跨空间复制请求:统一承载 基线/他人开发/测试 → 我的开发文件夹、基线/开发 → 测试 等场景。"""
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要复制的源资产 ID 列表")
+    target_space: str = Field(..., description="目标空间: baseline/dev/test")
+    folder_id: Optional[uuid.UUID] = Field(None, description="目标个人文件夹ID(仅开发空间)")
+    project_id: Optional[uuid.UUID] = Field(None, description="目标项目ID(可选,缺省沿用源)")
+    module_id: Optional[uuid.UUID] = Field(None, description="目标模块ID(可选,缺省沿用源)")
+    service_id: Optional[uuid.UUID] = Field(None, description="目标服务ID(可选,缺省沿用源)")
+
+
+class ApiAssetMergeRequest(BaseModel):
+    """测试空间 → 基线空间合入请求。"""
+    asset_ids: list[uuid.UUID] = Field(..., min_length=1, description="要合入基线的测试空间资产 ID 列表")
+
+
+class ApiAssetMergeItem(BaseModel):
+    """单条合入清单项:action=create 表示基线新建,update 表示更新对应基线资产。"""
+    asset_id: uuid.UUID
+    name: str
+    action: str = Field(..., description="create / update")
+    target_asset_id: Optional[uuid.UUID] = Field(None, description="要更新的基线资产 ID(create 时为 None)")
+    baseline_name: Optional[str] = Field(None, description="目标基线资产名称(update 时)")
+
+
+class ApiAssetMergeResponse(BaseModel):
+    items: list[ApiAssetMergeItem] = Field(default_factory=list, description="合入清单")
+    merged: int = Field(0, description="实际合入数量(dry_run 预览时为 0)")
 
 
 # 处理递归类型所需
 ApiModuleTreeResponse.model_rebuild()
 ApiServiceTreeResponse.model_rebuild()
+ApiPersonalFolderTreeResponse.model_rebuild()

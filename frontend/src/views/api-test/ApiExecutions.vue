@@ -10,7 +10,6 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import dayjs from 'dayjs'
 import * as echarts from 'echarts'
@@ -32,6 +31,7 @@ import { executionDrillApi, aiReportApi } from '@/api/apiTestApi'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
 import SelfHealingPanel from '@/components/api-test/SelfHealingPanel.vue'
 import AiReportEditor from '@/components/api-test/AiReportEditor.vue'
+import ExecutionStepDebugDrawer from './ExecutionStepDebugDrawer.vue'
 
 interface Execution {
   id: string; plan_name?: string; scenario_name?: string; status: string;
@@ -43,6 +43,9 @@ interface Execution {
   trigger_by?: string; trigger_source?: string;
   environment_name?: string | null; error_message?: string | null;
   scheduled_task_id?: string | null;
+  space?: string;
+  has_manual_override?: boolean;
+  manual_override_count?: number;
   // null=从没生成过 AI 审查报告；pending/generating/completed/failed 见
   // AiReport.status（后端 list_executions 现在批量带出来，不用逐条查）
   ai_report_status?: string | null;
@@ -83,45 +86,100 @@ function openSelfHealing(stepIds?: string[], scenarioId?: string) {
   selfHealingVisible.value = true
 }
 
-// ============ 跳转到接口资产调试:把失败步骤当前配置+执行时真实变量带过去 ============
-const router = useRouter()
+// ============ P1/P2/P3: 当前页内嵌调试抽屉 + 结果写回 + 原始快照对比还原 ============
 const jumpingToDebug = ref<Record<string, boolean>>({})
+const revertingStep = ref<Record<string, boolean>>({})
+const stepSnapshotViewMode = ref<Record<string, 'current' | 'original'>>({})
 
-async function handleJumpToDebug(stepId: string) {
+const stepDebugDrawerOpen = ref(false)
+const stepDebugContext = ref<any>(null)
+const activeDebugStepNode = ref<any>(null)
+
+async function handleJumpToDebug(stepNodeOrRecord: any) {
   if (!drillExecution.value) return
-  jumpingToDebug.value[stepId] = true
+  const stepNode = getStepNode(stepNodeOrRecord)
+  const stepKey = stepNode.step_id || stepNode.id
+  const stepExecId = stepNode.id
+  if (!stepKey) return
+
+  jumpingToDebug.value[stepExecId] = true
   try {
-    const data: any = await executionDrillApi.getStepDebugContext(drillExecution.value.id, stepId)
-    const step = data.step || {}
-    if (!step.asset_id) {
-      message.warning('该步骤未关联接口资产(手动录入的步骤没有对应资产),无法跳转到接口资产调试')
-      return
-    }
-    // 跟自愈同步到资产库时一样,step_config/pre_script/post_script/assertions/extractors
-    // 拼成资产 config 的扁平形状(接口资产调试面板认这个形状,不是嵌套的)
-    const debugHandoff = {
-      assetId: step.asset_id,
-      // 用例名称(TestStep.name)——接口资产调试抽屉之前标题只显示资产名(接口名称)，
-      // 同一个接口资产被多个用例复用时分不清当前调试的是哪一个，这里带过去给
-      // ApiProjectManager.vue 的调试抽屉标题用
-      stepName: step.name,
-      config: {
-        ...(step.step_config || {}),
-        pre_script: step.pre_script,
-        post_script: step.post_script,
-        assertions: step.assertions || [],
-        extractors: step.extractors || [],
-      },
-      variables: data.variables || {},
-      environmentId: data.environment_id || undefined,
-    }
-    sessionStorage.setItem('api_debug_handoff', JSON.stringify(debugHandoff))
-    router.push({ name: 'ApiProjects', query: { debugFromExecution: '1' } })
+    const res: any = await executionDrillApi.getStepDebugContext(
+      drillExecution.value.id,
+      stepKey,
+      stepExecId,
+    )
+    const data = res?.data ?? res
+    activeDebugStepNode.value = stepNode
+    stepDebugContext.value = data
+    stepDebugDrawerOpen.value = true
   } catch (e: any) {
-    message.error('获取调试参数失败: ' + (e.response?.data?.detail || e.message))
+    message.error('加载步骤调试上下文失败: ' + (e.response?.data?.detail || e.message))
   } finally {
-    jumpingToDebug.value[stepId] = false
+    jumpingToDebug.value[stepExecId] = false
   }
+}
+
+async function handleStepManualFixed(payload: any) {
+  if (!drillExecution.value) return
+  // 重新加载当前详情树以同步四级状态和人工改过标记
+  await handleViewDetail(drillExecution.value)
+  await fetchMainData(true)
+  if (reportVisible.value && currentExecutionId.value === drillExecution.value.id && payload?.report) {
+    reportData.value = payload.report
+  }
+}
+
+async function handleStepConfigSynced(_payload: any) {
+  // 配置已同步到场景/资产，静默刷新当前树节点
+  if (drillExecution.value) {
+    await handleViewDetail(drillExecution.value)
+  }
+}
+
+async function handleRevertStepFix(record: any) {
+  if (!drillExecution.value) return
+  const stepNode = getStepNode(record)
+  const stepKey = stepNode.step_id || stepNode.id
+  const stepExecId = stepNode.id
+  revertingStep.value[stepExecId] = true
+  try {
+    const res: any = await executionDrillApi.revertStepFix(drillExecution.value.id, stepKey, stepExecId)
+    const data = res?.data ?? res
+    message.success('已还原为原始失败结果并重算报告')
+    stepSnapshotViewMode.value[stepExecId] = 'current'
+    await handleViewDetail(drillExecution.value)
+    await fetchMainData(true)
+    if (reportVisible.value && currentExecutionId.value === drillExecution.value.id && data?.report) {
+      reportData.value = data.report
+    }
+  } catch (e: any) {
+    message.error('还原失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    revertingStep.value[stepExecId] = false
+  }
+}
+
+function isViewingOriginal(stepNode: any): boolean {
+  return Boolean(stepNode?.manually_debugged && stepSnapshotViewMode.value[stepNode.id] === 'original')
+}
+
+function getEffectiveStepView(record: any) {
+  const s = getStepNode(record)
+  if (!s) return {}
+  if (isViewingOriginal(s)) {
+    return {
+      ...s,
+      status: s.original_status || s.status,
+      duration_ms: s.original_duration_ms ?? s.duration_ms,
+      request_data: s.original_request_data ?? s.request_data,
+      response_data: s.original_response_data ?? s.response_data,
+      extracted_vars: s.original_extracted_vars ?? s.extracted_vars,
+      assertions_result: s.original_assertions_result ?? s.assertions_result,
+      error_message: s.original_error_message ?? s.error_message,
+    }
+  }
+  return s
 }
 
 function handleSelfHealingMerged() {
@@ -132,7 +190,7 @@ const pollingTimer = ref<any>(null)
 
 const drillTableColumns = [
   { title: '执行过程透视 (场景独立脉络)', key: 'name' },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 90 },
+  { title: '状态', dataIndex: 'status', key: 'status', width: 150 },
   { title: '耗时', key: 'duration', width: 100 },
 ]
 
@@ -189,8 +247,18 @@ const streamStatsColumns = [
   { title: 'Avg 接收总耗时(TTC)', dataIndex: 'avg_ttc_ms', key: 'avg_ttc_ms', width: 130 },
 ]
 
-const normalStepStats = computed(() => (reportData.value?.step_stats || []).filter((s: any) => !s.is_stream))
+const onlyFailed = ref(false)
+const stepStatsPageSize = ref(20)
+
+const normalStepStats = computed(() => {
+  const list = (reportData.value?.step_stats || []).filter((s: any) => !s.is_stream)
+  return onlyFailed.value ? list.filter((s: any) => (s.failed ?? 0) > 0) : list
+})
 const streamStepStats = computed(() => (reportData.value?.step_stats || []).filter((s: any) => s.is_stream))
+
+function handleStepStatsPageChange(pag: { current?: number; pageSize?: number }) {
+  if (pag.pageSize) stepStatsPageSize.value = pag.pageSize
+}
 
 const dataRowColumns = computed(() => {
   const rows = reportData.value?.data_rows || []
@@ -483,7 +551,8 @@ const mainCols = ref([
   { title: '名称', key: 'name', width: 200 },
   { title: '类型', key: 'type', width: 80 },
   { title: '运行环境', key: 'environment', width: 120 },
-  { title: '总状态', dataIndex: 'status', key: 'status', width: 100 },
+  { title: '空间', dataIndex: 'space', key: 'space', width: 90 },
+  { title: '总状态', dataIndex: 'status', key: 'status', width: 140 },
   { title: '模式', key: 'test_mode', width: 90 },
   { title: '通过/失败', key: 'scenarios', width: 120 },
   { title: '用例/压测指标', key: 'case_stats', width: 200 },
@@ -642,7 +711,19 @@ const getStepTypeInfo = (stepType?: string) => {
             <a-tag v-if="record.environment_name" color="cyan">{{ record.environment_name }}</a-tag>
             <span v-else>-</span>
           </template>
-          <template v-if="column.key === 'status'"><a-tag :color="statusConfig[record.status]?.color">{{ statusConfig[record.status]?.text }}</a-tag></template>
+          <template v-if="column.key === 'space'">
+            <a-tag :color="record.space === 'dev' ? 'orange' : record.space === 'test' ? 'green' : 'blue'">
+              {{ record.space === 'dev' ? '开发' : record.space === 'test' ? '测试' : '基线' }}
+            </a-tag>
+          </template>
+          <template v-if="column.key === 'status'">
+            <div class="status-cell-wrap">
+              <a-tag :color="statusConfig[record.status]?.color" style="margin: 0">{{ statusConfig[record.status]?.text }}</a-tag>
+              <a-tooltip v-if="record.has_manual_override" :title="`包含 ${record.manual_override_count || 1} 个人工改过的步骤`">
+                <a-tag color="warning" size="small" style="margin: 0; cursor: pointer">人工改过</a-tag>
+              </a-tooltip>
+            </div>
+          </template>
           <template v-if="column.key === 'test_mode'">
             <a-tag :color="testModeConfig[record.test_mode || 'normal']?.color">{{ testModeConfig[record.test_mode || 'normal']?.text }}</a-tag>
           </template>
@@ -735,7 +816,12 @@ const getStepTypeInfo = (stepType?: string) => {
                 </div>
               </div>
             </template>
-            <template v-if="column.key === 'status'"><a-tag size="small" :color="statusConfig[record.status]?.color">{{ statusConfig[record.status]?.text }}</a-tag></template>
+            <template v-if="column.key === 'status'">
+              <div class="status-cell-wrap">
+                <a-tag size="small" :color="statusConfig[record.status]?.color" style="margin: 0">{{ statusConfig[record.status]?.text }}</a-tag>
+                <a-tag v-if="getStepNode(record).manually_debugged" size="small" color="warning" style="margin: 0">人工改过</a-tag>
+              </div>
+            </template>
             <template v-if="column.key === 'duration'">{{ formatDuration(record.duration_ms) }}</template>
           </template>
           
@@ -750,71 +836,114 @@ const getStepTypeInfo = (stepType?: string) => {
 
               <div class="diag-detail-full" :style="{ paddingLeft: (record.level * 24 + 48) + 'px' }">
                 <div class="main-tabs-content">
-                  <!-- 压缩占位：HEADER 仅显示下划线与小文字 -->
-                  <div class="condensed-header">
-                    结果详情
-                    <template v-if="getStepNode(record).status">
-                      <a-tag :color="statusConfig[getStepNode(record).status]?.color" size="small" style="margin-left: 12px">
-                        {{ statusConfig[getStepNode(record).status]?.text }}
+                  <!-- 步骤详情顶栏：状态、耗时、人工改过标记与原始结果切换、内嵌调试入口 -->
+                  <div class="condensed-header" style="height: auto; min-height: 28px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px; font-style: normal">
+                    <span style="color: #888; font-size: 12px">结果详情</span>
+                    <template v-if="getEffectiveStepView(record).status">
+                      <a-tag :color="statusConfig[getEffectiveStepView(record).status]?.color" size="small" style="margin: 0">
+                        {{ statusConfig[getEffectiveStepView(record).status]?.text }}
                       </a-tag>
-                      <span v-if="getStepNode(record).duration_ms !== undefined" style="font-size: 12px; color: #888; margin-left: 8px">
-                        耗时: {{ formatDuration(getStepNode(record).duration_ms) }}
+                      <a-tooltip
+                        v-if="getStepNode(record).manually_debugged"
+                        :title="`由 ${getStepNode(record).debugged_by_name || '当前用户'} 于 ${getStepNode(record).debugged_at ? dayjs(getStepNode(record).debugged_at).format('YYYY-MM-DD HH:mm:ss') : ''} 人工调试修正`"
+                      >
+                        <a-tag color="warning" size="small" style="margin: 0">人工改过</a-tag>
+                      </a-tooltip>
+                      <span v-if="getEffectiveStepView(record).duration_ms !== undefined" style="font-size: 12px; color: #888">
+                        耗时: {{ formatDuration(getEffectiveStepView(record).duration_ms) }}
                       </span>
-                      <a-button
-                        v-if="getStepNode(record).status !== 'passed' && getStepNode(record).step_id"
-                        size="small"
-                        style="margin-left: 8px"
-                        @click="openSelfHealing([getStepNode(record).step_id], record._parent_scenario_id)"
-                      >单独诊断</a-button>
-                      <a-button
-                        v-if="getStepNode(record).status !== 'passed' && getStepNode(record).step_id"
-                        size="small"
-                        style="margin-left: 8px"
-                        :loading="jumpingToDebug[getStepNode(record).step_id]"
-                        @click="handleJumpToDebug(getStepNode(record).step_id)"
-                      >调试</a-button>
+
+                      <!-- 修正后结果 vs 原始失败结果切换 & 还原 -->
+                      <template v-if="getStepNode(record).manually_debugged && getStepNode(record).original_status">
+                        <a-segmented
+                          :value="stepSnapshotViewMode[getStepNode(record).id] || 'current'"
+                          size="small"
+                          :options="[
+                            { label: '修正后结果', value: 'current' },
+                            { label: '原始失败快照', value: 'original' },
+                          ]"
+                          @change="(val: any) => (stepSnapshotViewMode[getStepNode(record).id] = val)"
+                        />
+                        <a-popconfirm
+                          title="确认将该步骤还原为原始失败结果并重算报告吗？"
+                          ok-text="还原"
+                          cancel-text="取消"
+                          @confirm="handleRevertStepFix(record)"
+                        >
+                          <a-button
+                            size="small"
+                            danger
+                            ghost
+                            :loading="revertingStep[getStepNode(record).id]"
+                          >
+                            还原原始结果
+                          </a-button>
+                        </a-popconfirm>
+                      </template>
+
+                      <div style="margin-left: auto; display: flex; align-items: center; gap: 6px">
+                        <a-button
+                          v-if="getStepNode(record).status !== 'passed' && getStepNode(record).step_id"
+                          size="small"
+                          @click="openSelfHealing([getStepNode(record).step_id], record._parent_scenario_id)"
+                        >单独诊断</a-button>
+                        <a-button
+                          v-if="getStepNode(record).step_type !== 'ui_action'"
+                          size="small"
+                          type="primary"
+                          ghost
+                          :loading="jumpingToDebug[getStepNode(record).id]"
+                          @click="handleJumpToDebug(record)"
+                        >调试</a-button>
+                      </div>
                     </template>
                   </div>
 
                   <!-- 显式错误提示：当接口无法执行或报错时 -->
-                  <div v-if="getStepNode(record).error_message" style="margin-bottom: 8px;">
-                    <a-alert type="error" :message="getStepNode(record).error_message" banner size="small" />
+                  <div v-if="getEffectiveStepView(record).error_message" style="margin-bottom: 8px;">
+                    <a-alert type="error" :message="getEffectiveStepView(record).error_message" banner size="small" />
                   </div>
 
                   <!-- multipart文件上传型步骤:回显这次实际上传的文件名(不含二进制内容) -->
-                  <div v-if="getStepNode(record).request_data?.body_files?.length" style="margin-bottom: 8px; font-size: 12px; color: #8c8c8c">
+                  <div v-if="getEffectiveStepView(record).request_data?.body_files?.length" style="margin-bottom: 8px; font-size: 12px; color: #8c8c8c">
                     上传文件:
-                    <a-tag v-for="f in getStepNode(record).request_data?.body_files || []" :key="f.field_name" size="small">
+                    <a-tag v-for="f in getEffectiveStepView(record).request_data?.body_files || []" :key="f.field_name" size="small">
                       {{ f.field_name }}={{ f.filename }}
                     </a-tag>
                   </div>
 
-                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getStepNode(record).error_message ? 'err' : (getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path ? 'shot' : (getStepNode(record).response_data ? 'res' : 'asrt'))">
-                    <a-tab-pane key="err" tab="控制台异常" v-if="getStepNode(record).error_message">
-                      <div class="error-detail-box">{{ getStepNode(record).error_message }}</div>
+                  <a-tabs size="small" type="card" class="compact-tabs" :defaultActiveKey="getEffectiveStepView(record).error_message ? 'err' : (getEffectiveStepView(record).step_type === 'ui_action' && getEffectiveStepView(record).response_data?.screenshot_path ? 'shot' : (getEffectiveStepView(record).response_data ? 'res' : 'asrt'))">
+                    <a-tab-pane key="err" tab="控制台异常" v-if="getEffectiveStepView(record).error_message">
+                      <div class="error-detail-box">{{ getEffectiveStepView(record).error_message }}</div>
                     </a-tab-pane>
                     <a-tab-pane
                       key="shot"
                       tab="步骤截图"
-                      v-if="getStepNode(record).step_type === 'ui_action' && getStepNode(record).response_data?.screenshot_path"
+                      v-if="getEffectiveStepView(record).step_type === 'ui_action' && getEffectiveStepView(record).response_data?.screenshot_path"
                     >
                       <img
-                        :src="uiArtifactUrl(getStepNode(record).response_data?.screenshot_path || '')"
+                        :src="uiArtifactUrl(getEffectiveStepView(record).response_data?.screenshot_path || '')"
                         alt="UI 自动化步骤截图"
                         style="max-width: 100%; border-radius: 4px; border: 1px solid #333"
                       />
                       <div
-                        v-if="getStepNode(record).response_data?.design_comparison"
+                        v-if="getEffectiveStepView(record).response_data?.design_comparison"
                         style="margin-top: 8px; font-size: 12px; color: #8c8c8c"
                       >
-                        设计稿比对结果：{{ getStepNode(record).response_data?.design_comparison?.overall_verdict || '-' }}
+                        设计稿比对结果：{{ getEffectiveStepView(record).response_data?.design_comparison?.overall_verdict || '-' }}
                       </div>
                     </a-tab-pane>
-                    <a-tab-pane key="res" tab="接口快照" v-if="getStepNode(record).response_data">
-                      <pre class="json-code-box">{{ JSON.stringify(getStepNode(record).response_data, null, 2) }}</pre>
+                    <a-tab-pane key="res" tab="接口快照" v-if="getEffectiveStepView(record).response_data">
+                      <pre class="json-code-box">{{ JSON.stringify(getEffectiveStepView(record).response_data, null, 2) }}</pre>
                     </a-tab-pane>
-                    <a-tab-pane key="asrt" tab="断言" v-if="getStepNode(record).assertions_result">
-                      <pre class="json-code-box">{{ JSON.stringify(getStepNode(record).assertions_result, null, 2) }}</pre>
+                    <a-tab-pane key="req" tab="请求参数" v-if="getEffectiveStepView(record).request_data">
+                      <pre class="json-code-box">{{ JSON.stringify(getEffectiveStepView(record).request_data, null, 2) }}</pre>
+                    </a-tab-pane>
+                    <a-tab-pane key="asrt" tab="断言" v-if="getEffectiveStepView(record).assertions_result">
+                      <pre class="json-code-box">{{ JSON.stringify(getEffectiveStepView(record).assertions_result, null, 2) }}</pre>
+                    </a-tab-pane>
+                    <a-tab-pane key="ext" tab="提取变量" v-if="getEffectiveStepView(record).extracted_vars && Object.keys(getEffectiveStepView(record).extracted_vars).length">
+                      <pre class="json-code-box">{{ JSON.stringify(getEffectiveStepView(record).extracted_vars, null, 2) }}</pre>
                     </a-tab-pane>
                   </a-tabs>
                 </div>
@@ -832,6 +961,22 @@ const getStepTypeInfo = (stepType?: string) => {
       :step-ids="selfHealingStepIds"
       :scenario-id="selfHealingScenarioId"
       @merged="handleSelfHealingMerged"
+    />
+
+    <!-- P1/P2/P3: 当前页轻量内嵌调试抽屉 -->
+    <ExecutionStepDebugDrawer
+      v-if="drillExecution"
+      v-model:open="stepDebugDrawerOpen"
+      :execution-id="drillExecution.id"
+      :step-id="activeDebugStepNode?.step_id || activeDebugStepNode?.id || ''"
+      :step-execution-id="activeDebugStepNode?.id"
+      :step-name="activeDebugStepNode ? stepDisplayName(activeDebugStepNode) : ''"
+      :asset-id="activeDebugStepNode?.asset_id || stepDebugContext?.asset_id"
+      :asset-name="activeDebugStepNode?.asset_name || stepDebugContext?.asset_name"
+      :space="stepDebugContext?.space || drillExecution.space"
+      :debug-context="stepDebugContext"
+      @fixed="handleStepManualFixed"
+      @synced="handleStepConfigSynced"
     />
 
     <!-- 测试报告:普通/数据驱动/压测通用,按 test_mode 调整口径展示 -->
@@ -906,6 +1051,9 @@ const getStepTypeInfo = (stepType?: string) => {
             </a-descriptions-item>
             <a-descriptions-item label="状态">
               <a-tag :color="statusConfig[reportData.status]?.color">{{ statusConfig[reportData.status]?.text }}</a-tag>
+              <a-tag v-if="reportData.has_manual_override" color="warning" style="margin-left: 6px">
+                人工改过 ({{ reportData.manual_override_count || 1 }}步)
+              </a-tag>
             </a-descriptions-item>
             <a-descriptions-item label="总用例数">{{ reportData.case_count ?? reportData.total_steps ?? 0 }}</a-descriptions-item>
             <a-descriptions-item label="涉及接口数">{{ reportData.interface_count ?? '-' }}</a-descriptions-item>
@@ -943,15 +1091,23 @@ const getStepTypeInfo = (stepType?: string) => {
           <a-divider orientation="left" style="font-size: 13px">
             {{ reportData.test_mode === 'perf_test' ? '普通接口性能指标' : '接口执行明细' }}
           </a-divider>
+          <div style="display: flex; justify-content: flex-end; align-items: center; margin-bottom: 8px">
+            <a-checkbox v-model:checked="onlyFailed">只看失败</a-checkbox>
+          </div>
           <a-table
             :columns="reportData.test_mode === 'perf_test' ? stepStatsColumns : simpleStepStatsColumns"
             :data-source="normalStepStats"
             row-key="step_id"
             size="small"
             :scroll="{ x: 'max-content' }"
-            :pagination="{ pageSize: 20 }"
+            :pagination="{ pageSize: stepStatsPageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], showTotal: (t: number) => `共 ${t} 条` }"
+            @change="handleStepStatsPageChange"
           >
             <template #bodyCell="{ column, record }">
+              <template v-if="column.key === 'step_name'">
+                <span>{{ record.step_name }}</span>
+                <a-tag v-if="record.manually_debugged" color="warning" size="small" style="margin-left: 6px">人工改过</a-tag>
+              </template>
               <template v-if="column.key === 'failed'">
                 <span :style="{ color: record.failed > 0 ? '#ff4d4f' : undefined }">{{ record.failed }}</span>
               </template>
@@ -997,6 +1153,12 @@ const getStepTypeInfo = (stepType?: string) => {
 </template>
 
 <style scoped>
+.status-cell-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .api-executions { padding: 24px; background: #000; min-height: 100vh; color: #eee; }
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; color: #fff; }
 .header-title h2 { margin: 0; color: #fff; letter-spacing: 1px; }

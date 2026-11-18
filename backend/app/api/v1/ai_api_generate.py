@@ -17,6 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import get_current_active_user
+from app.services.api_test.space import (
+    get_or_create_default_folder,
+    pick_adopt_space,
+    require_space_write,
+)
 from app.core.database import get_async_session, async_session_factory
 from app.models.ai_api_generation import (
     ApiGeneratedCase,
@@ -24,7 +29,7 @@ from app.models.ai_api_generation import (
     ApiGenerationTask,
     ApiGenerationTaskStatus,
 )
-from app.models.api_asset import ApiAsset, ApiModule, ProtocolType
+from app.models.api_asset import ApiAsset, ApiModule, ApiPersonalFolder, ProtocolType
 from app.models.api_document import ApiDocument
 from app.models.config import AIModelConfig
 from app.models.prompt import PromptTemplate
@@ -601,6 +606,12 @@ async def adopt_generated_case(
     project_id: str | None = Query(
         None, description="采纳到哪个项目;传 'none' 强制设为无项目;不传则沿用生成任务自身的所属项目"
     ),
+    space: str | None = Query(
+        None, description="采纳到哪个空间(dev/test);不传则按角色自动匹配(测试/管理员→test,其余→dev,永不落 baseline)"
+    ),
+    folder_id: uuid.UUID | None = Query(
+        None, description="开发空间采纳到的个人文件夹ID;不传则落到默认文件夹"
+    ),
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ):
@@ -617,7 +628,9 @@ async def adopt_generated_case(
     无法调试,这里允许调用方传入前缀统一拼接到 url 前面。
 
     project_id: 采纳弹窗里可以选目标项目,覆盖生成任务本身的项目归属(任务可能没关联项目,
-    或者想采纳到跟任务不同的项目)。
+    或者想采纳到跟任务不同的项目)。仅测试空间生效,开发空间强制无项目。
+    space: 采纳落点空间,只允许 dev/test;baseline 直接拒绝;不传按角色自动匹配。
+    folder_id: 开发空间的落点文件夹,不传落到默认文件夹;仅开发空间生效。
     """
     case = await db.get(ApiGeneratedCase, case_id)
     if not case:
@@ -625,11 +638,17 @@ async def adopt_generated_case(
 
     task = await db.get(ApiGenerationTask, case.task_id)
     if project_id == "none":
-        target_project_id = None
+        requested_project_id = None
     elif project_id:
-        target_project_id = uuid.UUID(project_id)
+        requested_project_id = uuid.UUID(project_id)
     else:
-        target_project_id = task.project_id if task else None
+        requested_project_id = task.project_id if task else None
+
+    # 采纳落点空间:显式传 dev/test 用传入值;传 baseline 直接拒绝;不传按角色自动匹配。
+    # 基线空间只能通过「合入基线」进入,采纳永不落 baseline。
+    if space == "baseline":
+        raise HTTPException(403, detail="RBAC_ERROR: 采纳不能直接导入基线空间")
+    target_space = space if space in ("dev", "test") else pick_adopt_space(user)
 
     full_url = case.url or ""
     if url_prefix and not full_url.startswith("{{"):
@@ -658,29 +677,48 @@ async def adopt_generated_case(
     case_type_value = case.case_type.value if case.case_type else None
 
     if existing:
+        # 重新采纳:资产已存在,保持在原空间不动,只更新配置;项目归属仅测试空间资产随弹窗更新
+        require_space_write(user, existing.space, existing.owner_id)
         existing.config = config
         existing.case_name = case.title
         existing.case_type = case_type_value
         existing.description = case.description
         existing.source_generation_id = case.id
         existing.updated_by_id = user.id
-        # 项目归属每次采纳都按弹窗里选的来(用户在弹窗里明确选过,不是自动带的),
-        # 但 module_id 只在资产还没归类时才回填,不覆盖用户后来手动调整过的目录
-        existing.project_id = target_project_id
-        if case.module and not existing.module_id:
-            existing.module_id = await _resolve_module_id(db, case.module, target_project_id)
+        if existing.space == "test":
+            existing.project_id = requested_project_id
+            if case.module and not existing.module_id:
+                existing.module_id = await _resolve_module_id(db, case.module, requested_project_id)
+        elif case.module and not existing.module_id:
+            # module_id 只在资产还没归类时才回填,不覆盖用户后来手动调整过的目录
+            existing.module_id = await _resolve_module_id(db, case.module, existing.project_id)
         asset = existing
         is_new = False
     else:
-        module_id = await _resolve_module_id(db, case.module, target_project_id)
+        require_space_write(user, target_space, owner_id=user.id)
+        folder = None
+        if target_space == "dev":
+            if folder_id:
+                folder = await db.get(ApiPersonalFolder, folder_id)
+                if not folder or folder.owner_id != user.id:
+                    raise HTTPException(403, detail="RBAC_ERROR: 只能选择本人文件夹")
+            else:
+                folder = await get_or_create_default_folder(db, user.id)
+
+        # 开发空间无项目归属,强制置空;测试空间才带项目
+        asset_project_id = None if target_space == "dev" else requested_project_id
+        module_id = await _resolve_module_id(db, case.module, asset_project_id)
         asset = ApiAsset(
             name=case.interface_name,
             case_name=case.title,
             case_type=case_type_value,
             description=case.description,
             protocol_type=ProtocolType.HTTP,
-            project_id=target_project_id,
+            project_id=asset_project_id,
             module_id=module_id,
+            space=target_space,
+            folder_id=folder.id if folder else None,
+            owner_id=user.id if target_space == "dev" else None,
             config=config,
             source_generation_id=case.id,
             created_by_id=user.id,

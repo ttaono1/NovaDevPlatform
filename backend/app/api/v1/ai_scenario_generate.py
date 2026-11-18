@@ -52,6 +52,7 @@ class ConversationTurn(BaseModel):
 
 class GenerateScenarioRequest(BaseModel):
     project_id: Optional[UUID] = Field(None, description="限定在该项目的接口资产目录内挑选；为空则用全局资产")
+    space: str = Field("baseline", description="场景所属空间: baseline/dev/test")
     description: str = Field(..., min_length=1, description="用户的自然语言意图描述")
     conversation: list[ConversationTurn] = Field(default_factory=list, description="历史追问-回答记录")
     model_id: Optional[str] = Field(None, description="指定使用的 AI 模型，不传则用全局默认")
@@ -106,9 +107,20 @@ async def _resolve_default_model_id(db: AsyncSession) -> Optional[str]:
     return str(cfg.id) if cfg else None
 
 
-async def _build_asset_catalog(db: AsyncSession, project_id: Optional[UUID]) -> list[ApiAsset]:
-    """v1 范围只覆盖 HTTP 协议的接口资产（MQTT/WebSocket 场景编排规则差异大，暂不支持）"""
-    query = select(ApiAsset).where(ApiAsset.protocol_type == ProtocolType.HTTP)
+async def _build_asset_catalog(
+    db: AsyncSession,
+    project_id: Optional[UUID],
+    space: str = "baseline",
+    owner_id: Optional[UUID] = None,
+) -> list[ApiAsset]:
+    """v1 范围只覆盖 HTTP 协议的接口资产（MQTT/WebSocket 场景编排规则差异大，暂不支持），按当前空间过滤"""
+    query = select(ApiAsset).where(
+        ApiAsset.protocol_type == ProtocolType.HTTP,
+        ApiAsset.space == (space or "baseline"),
+        ApiAsset.is_deleted == False,  # noqa: E712
+    )
+    if space == "dev" and owner_id:
+        query = query.where(ApiAsset.owner_id == owner_id)
     if project_id:
         query = query.where(ApiAsset.project_id == project_id)
     result = await db.execute(query.order_by(ApiAsset.name))
@@ -361,7 +373,13 @@ async def generate_scenario(
     current_user: User = Depends(get_current_active_user),
 ):
     """自然语言意图 -> 接口编排方案（可能需要多轮追问）"""
-    assets = await _build_asset_catalog(db, data.project_id)
+    space = data.space if data.space in ("baseline", "dev", "test") else "baseline"
+    assets = await _build_asset_catalog(
+        db,
+        data.project_id,
+        space=space,
+        owner_id=current_user.id if space == "dev" else None,
+    )
     module_names = await _build_module_names(db, assets)
     assets = _filter_assets_by_mentioned_keywords(assets, module_names, data.description)
     asset_by_id = {str(a.id): a for a in assets}

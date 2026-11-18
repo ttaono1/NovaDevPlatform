@@ -25,6 +25,8 @@ from app.schemas.scheduled_task import (
     ScheduledTaskRead,
     ScheduledTaskUpdate,
 )
+from app.services.api_test.space import require_space_write
+from app.services.api_test.env_space import load_env, check_env_binding
 
 router = APIRouter()
 
@@ -67,6 +69,7 @@ async def list_scheduled_tasks(
         data = ScheduledTaskRead.model_validate(task)
         if task.plan:
             data.plan_name = task.plan.name
+            data.plan_space = task.plan.space
         if task.environment_id and task.environment_id in env_map:
             data.environment_name = env_map[task.environment_id]
         read_list.append(data)
@@ -88,6 +91,7 @@ async def get_scheduled_task(
     data = ScheduledTaskRead.model_validate(task)
     if task.plan:
         data.plan_name = task.plan.name
+        data.plan_space = task.plan.space
     
     if task.environment_id:
         from app.models.environment import Environment
@@ -105,10 +109,18 @@ async def create_scheduled_task(
     user: User = Depends(get_current_active_user),
 ) -> Any:
     """创建定时任务"""
-    # 验证计划存在
+    # 验证计划存在及写权限(UI 自动化计划豁免空间写校验)
     plan = await db.get(TestPlan, task_in.plan_id)
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    if plan.plan_type != "ui":
+        require_space_write(user, plan.space, plan.owner_id)
+
+    if task_in.environment_id:
+        env = await load_env(db, task_in.environment_id)
+        if not env:
+            raise HTTPException(status_code=404, detail="执行环境不存在")
+        check_env_binding(env, plan.space, plan.owner_id)
 
     task = ScheduledTask(
         **task_in.model_dump(),
@@ -120,6 +132,7 @@ async def create_scheduled_task(
 
     data = ScheduledTaskRead.model_validate(task)
     data.plan_name = plan.name
+    data.plan_space = plan.space
 
     # 同步到调度器
     from app.services.scheduler import scheduler_service
@@ -141,7 +154,27 @@ async def update_scheduled_task(
     if not task or task.is_deleted:
         raise HTTPException(status_code=404, detail="定时任务不存在")
 
+    plan = await db.get(TestPlan, task.plan_id)
+    if plan and plan.plan_type != "ui":
+        require_space_write(user, plan.space, plan.owner_id)
+
     update_data = task_in.model_dump(exclude_unset=True)
+    effective_plan = plan
+    if "plan_id" in update_data and update_data["plan_id"] and update_data["plan_id"] != task.plan_id:
+        new_plan = await db.get(TestPlan, update_data["plan_id"])
+        if not new_plan:
+            raise HTTPException(status_code=404, detail="测试计划不存在")
+        if new_plan.plan_type != "ui":
+            require_space_write(user, new_plan.space, new_plan.owner_id)
+        effective_plan = new_plan
+
+    effective_env_id = update_data.get("environment_id", task.environment_id)
+    if effective_env_id and effective_plan:
+        env = await load_env(db, effective_env_id)
+        if not env:
+            raise HTTPException(status_code=404, detail="执行环境不存在")
+        check_env_binding(env, effective_plan.space, effective_plan.owner_id)
+
     for field, value in update_data.items():
         setattr(task, field, value)
     task.updated_by_id = user.id
@@ -153,6 +186,7 @@ async def update_scheduled_task(
     data = ScheduledTaskRead.model_validate(task)
     if task.plan:
         data.plan_name = task.plan.name
+        data.plan_space = task.plan.space
 
     # 同步到调度器
     from app.services.scheduler import scheduler_service
@@ -174,6 +208,10 @@ async def delete_scheduled_task(
     task = await db.get(ScheduledTask, task_id)
     if not task or task.is_deleted:
         raise HTTPException(status_code=404, detail="定时任务不存在")
+
+    plan = await db.get(TestPlan, task.plan_id)
+    if plan and plan.plan_type != "ui":
+        require_space_write(user, plan.space, plan.owner_id)
 
     task.is_deleted = True
     db.add(task)
@@ -198,6 +236,10 @@ async def toggle_scheduled_task(
     task = await db.get(ScheduledTask, task_id)
     if not task or task.is_deleted:
         raise HTTPException(status_code=404, detail="定时任务不存在")
+
+    plan = await db.get(TestPlan, task.plan_id)
+    if plan and plan.plan_type != "ui":
+        require_space_write(user, plan.space, plan.owner_id)
 
     task.is_active = not task.is_active
     db.add(task)
@@ -228,8 +270,12 @@ async def trigger_scheduled_task(
     if not task or task.is_deleted:
         raise HTTPException(status_code=404, detail="定时任务不存在")
 
+    plan = await db.get(TestPlan, task.plan_id)
+    if plan and plan.plan_type != "ui":
+        require_space_write(user, plan.space, plan.owner_id)
+
     # 导入执行函数
-    from app.api.v1.execution import run_plan_async
+    from app.api.v1.execution import run_plan_async, _resolve_execution_space
     from app.models.test_execution import TestExecution, ExecutionStatus
     from datetime import datetime, timezone
 
@@ -245,6 +291,7 @@ async def trigger_scheduled_task(
         status=ExecutionStatus.PENDING,
         started_at=datetime.now(timezone.utc),
         environment_snapshot={},
+        space=await _resolve_execution_space(db, None, task.plan_id),
     )
     db.add(execution)
     

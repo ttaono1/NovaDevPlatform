@@ -116,7 +116,14 @@ class User(BaseModel, SoftDeleteMixin):
         nullable=True,
         comment="最后登录时间",
     )
-    
+
+    # ============== 空间角色(接口测试模块) ==============
+    role: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="空间角色兜底: dev/test(职能团队判不出时用户自选)",
+    )
+
     # ============== 多租户隔离 ==============
     
     # ============== 关联关系 ==============

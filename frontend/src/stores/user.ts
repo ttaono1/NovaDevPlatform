@@ -6,6 +6,7 @@ interface UserState {
     userInfo: User | null
     token: string | null
     permissions: string[]
+    role: 'admin' | 'dev' | 'test' | null
 }
 
 export const useUserStore = defineStore('user', {
@@ -13,6 +14,7 @@ export const useUserStore = defineStore('user', {
         userInfo: null,
         token: localStorage.getItem('token'),
         permissions: [],
+        role: null,
     }),
 
     getters: {
@@ -35,6 +37,7 @@ export const useUserStore = defineStore('user', {
                 console.log('DEBUG STORE: fetchUserInfo success:', res)
                 this.userInfo = res
                 this.permissions = res.all_permissions || []
+                this.role = res.role ?? null
                 return res
             } catch (error) {
                 console.error('DEBUG STORE: fetchUserInfo error:', error)
@@ -47,7 +50,11 @@ export const useUserStore = defineStore('user', {
             this.userInfo = null
             this.token = null
             this.permissions = []
+            this.role = null
             localStorage.removeItem('token')
+            import('./space').then(({ useSpaceStore }) => {
+                useSpaceStore().reset()
+            }).catch(() => {})
         },
     },
 })
