@@ -3158,17 +3158,21 @@ const apifoxFileInput = ref<HTMLInputElement>()
 const apifoxSaving = ref(false)
 
 // ============ 导出 / 导入接口资产 ============
-function computeImportTarget(): { project_id?: string; module_id?: string; service_id?: string } {
+function computeImportTarget(): { project_id?: string; module_id?: string; service_id?: string; space: string } {
+  const target: { project_id?: string; module_id?: string; service_id?: string; space: string } = { space: space.value }
   if (sidebarMode.value === 'project') {
     const pid = selectedProjectId.value
-    return pid && !['all', 'none'].includes(pid) ? { project_id: pid } : {}
+    if (pid && !['all', 'none'].includes(pid)) target.project_id = pid
+    return target
   }
   if (sidebarMode.value === 'module') {
     const m = selectedModuleKeys.value[0]
-    return m && !['module-all', 'module-none'].includes(m) ? { module_id: m } : {}
+    if (m && !['module-all', 'module-none'].includes(m)) target.module_id = m
+    return target
   }
   const s = selectedServiceKeys.value[0]
-  return s && !['service-all', 'service-none'].includes(s) ? { service_id: s } : {}
+  if (s && !['service-all', 'service-none'].includes(s)) target.service_id = s
+  return target
 }
 
 async function handleExportAssets() {

@@ -247,13 +247,14 @@ export const apiAssetApi = {
     /** 导出勾选的接口资产为 JSON 文件(后端返回附件流 blob) */
     exportAssets: (assetIds: string[]) =>
         http.post('/api-assets/assets/export', { asset_ids: assetIds }, { responseType: 'blob' }),
-    /** 导入接口资产 JSON 文件,按所选维度(project_id/module_id/service_id 三选一)归类 */
-    importAssets: (file: File, target: { project_id?: string; module_id?: string; service_id?: string }) => {
+    /** 导入接口资产 JSON 文件,按所选维度(project_id/module_id/service_id 三选一)归类,space 决定落入哪个空间 */
+    importAssets: (file: File, target: { project_id?: string; module_id?: string; service_id?: string; space?: string }) => {
         const fd = new FormData()
         fd.append('file', file)
         if (target.project_id) fd.append('project_id', target.project_id)
         if (target.module_id) fd.append('module_id', target.module_id)
         if (target.service_id) fd.append('service_id', target.service_id)
+        if (target.space) fd.append('space', target.space)
         // 全局 http 默认 Content-Type: application/json,FormData 必须显式覆盖(见 environmentApi.uploadCert)
         return http.post('/api-assets/assets/import', fd, {
             headers: { 'Content-Type': 'multipart/form-data' },
