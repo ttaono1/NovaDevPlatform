@@ -219,8 +219,31 @@ const assetFilterCaseType = ref<string | undefined>(undefined)
 const caseTypeLabel: Record<string, string> = { positive: '正向', negative: '反向', boundary: '边界', exception: '异常' }
 const caseTypeColor: Record<string, string> = { positive: 'green', negative: 'red', boundary: 'gold', exception: 'orange' }
 const caseTypeOptions = Object.entries(caseTypeLabel).map(([value, label]) => ({ value, label }))
-const filterProjects = ref<{ id: string; name: string }[]>([])
+const filterProjects = ref<{ id: string; name: string; webtmux_project_id?: string | null }[]>([])
 const filterModules = ref<any[]>([])
+
+// 资产统计数据，用于按接口资产规则过滤项目
+const assetCounts = ref<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>({ total: 0, by_project: {}, by_module: {}, by_service: {} })
+async function loadAssetCounts() {
+  try {
+    const data: any = await apiAssetApi.getCounts(settingsForm.value.space)
+    assetCounts.value = {
+      total: data.total || 0,
+      by_project: data.by_project || {},
+      by_module: data.by_module || {},
+      by_service: data.by_service || {},
+    }
+  } catch { /* ignore */ }
+}
+
+// 按照接口资产规则过滤项目：
+// 影子同步项目(webtmux_project_id 非空)若接口数为 0 则默认隐藏;
+// 本地自建项目(webtmux_project_id 为空)即使接口数为 0 也显示。
+const visibleFilterProjects = computed(() => filterProjects.value.filter(p => {
+  if (!p.webtmux_project_id) return true
+  const count = assetCounts.value.by_project[p.id] ?? assets.value.filter(a => a.project_id === p.id).length
+  return (count || 0) > 0
+}))
 
 // 预设标签候选,与 ApiProjectManager.vue 同一套聚合接口(现有接口资产已用过的标签,
 // 按使用频率降序),两个导入入口共用同一份
@@ -256,16 +279,26 @@ async function loadFilterModules() {
   } catch { /* ignore */ }
 }
 
-// 选了具体项目时，模块下拉也只列该项目下的模块，避免列出其他项目的模块造成误选
+// 选了具体项目时，模块下拉也只列该项目下的模块；未选具体项目时，只列可见项目下的模块或全局模块
 const filterModuleOptions = computed(() => {
-  if (!assetFilterProjectId.value) return filterModules.value
-  return filterModules.value.filter(m => m.project_id === assetFilterProjectId.value)
+  if (assetFilterProjectId.value) {
+    return filterModules.value.filter(m => m.project_id === assetFilterProjectId.value)
+  }
+  const visibleProjectIds = new Set(visibleFilterProjects.value.map(p => p.id))
+  return filterModules.value.filter(m => !m.project_id || visibleProjectIds.has(m.project_id))
 })
 
 // 切换项目筛选后，如果当前选中的模块不属于新项目，清空模块筛选
 watch(assetFilterProjectId, () => {
   if (assetFilterModuleId.value && !filterModuleOptions.value.some(m => m.id === assetFilterModuleId.value)) {
     assetFilterModuleId.value = undefined
+  }
+})
+
+// 若可见项目列表变化导致当前选中的项目不再可见，清空项目筛选
+watch(visibleFilterProjects, (newVisible) => {
+  if (assetFilterProjectId.value && !newVisible.some(p => p.id === assetFilterProjectId.value)) {
+    assetFilterProjectId.value = undefined
   }
 })
 
@@ -414,6 +447,7 @@ async function loadScenario() {
     loadCachedEnvForSpace(settingsForm.value.space)
     await fetchEnvironments()
     await loadAssets()
+    await loadAssetCounts()
   } catch {
     message.error('加载场景失败')
   }
@@ -485,6 +519,7 @@ onMounted(async () => {
   loadFilterProjects()
   loadFilterModules()
   loadPresetTags()
+  loadAssetCounts()
 })
 
 onUnmounted(() => {
@@ -596,6 +631,8 @@ function handleAssetImportTableChange(pag: { current?: number; pageSize?: number
 function handleOpenAssetImport() {
   assetImportVisible.value = true
   assetImportSelectedRowKeys.value = []
+  loadAssetCounts()
+  loadFilterProjects()
 }
 
 async function importCreateStep(payload: any): Promise<{ ok: boolean; reason?: string }> {
@@ -1455,7 +1492,7 @@ const methodColors: Record<string, string> = {
         <a-form-item v-if="stepFormMode === 'asset'" label="选择接口资产">
           <a-space style="margin-bottom: 8px">
             <a-select v-model:value="assetFilterProjectId" placeholder="按项目筛选" allow-clear style="width: 160px" size="small">
-              <a-select-option v-for="p in filterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+              <a-select-option v-for="p in visibleFilterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
             </a-select>
             <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 160px" size="small">
               <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
@@ -2067,7 +2104,7 @@ const methodColors: Record<string, string> = {
       </div>
       <a-space style="margin-bottom: 12px">
         <a-select v-model:value="assetFilterProjectId" placeholder="按项目筛选" allow-clear style="width: 180px" size="small">
-          <a-select-option v-for="p in filterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
+          <a-select-option v-for="p in visibleFilterProjects" :key="p.id" :value="p.id">{{ p.name }}</a-select-option>
         </a-select>
         <a-select v-model:value="assetFilterModuleId" placeholder="按模块筛选" allow-clear style="width: 180px" size="small">
           <a-select-option v-for="m in filterModuleOptions" :key="m.id" :value="m.id">{{ m.name }}</a-select-option>
