@@ -18,7 +18,7 @@ STATIC_DIR = "/var/www/html/ai-testops"        # nginx 实际托管的前端静�
 NGINX_PORT = 9096                              # 前端访问端口
 BACKEND_PORT = 8986                            # 后端服务端口 (Gunicorn 监听端口，只监听 127.0.0.1，
                                                 # 用非常见端口是为了跟这台服务器上其他应用避免冲突)
-GIT_REPO_URL = "http://tongtao:tongtao%40ugee.com.cn@172.16.1.33:8081/software-develop-department/testing/ai-testops.git"
+GIT_REPO_URL = "https://tongtao:tltt0509@git.ugeecloud.com/default/testing/ai-testops.git"
 GIT_BRANCH = "tongtao"                         # 当前线上实际部署的分支；如果要部署 master/main 改这里
 # ====================================================
 
