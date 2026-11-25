@@ -269,18 +269,23 @@
                   size="small"
                   style="width: 34%"
                 />
-                <a-select v-model:value="a.operator" size="small" style="width: 24%">
-                  <a-select-option value="==">等于 (==)</a-select-option>
-                  <a-select-option value="!=">不等于 (!=)</a-select-option>
+                <a-select v-model:value="a.operator" size="small" style="width: 26%">
+                  <a-select-option value="eq">等于 (==)</a-select-option>
+                  <a-select-option value="ne">不等于 (!=)</a-select-option>
+                  <a-select-option value="is_null">为 null (is_null)</a-select-option>
+                  <a-select-option value="not_null">非 null (not_null)</a-select-option>
+                  <a-select-option value="is_empty">为空 (is_empty)</a-select-option>
                   <a-select-option value="contains">包含 (contains)</a-select-option>
                   <a-select-option value="not_contains">不包含</a-select-option>
-                  <a-select-option value="is_not_null">非空 (is_not_null)</a-select-option>
-                  <a-select-option value="is_empty">为空 (is_empty)</a-select-option>
-                  <a-select-option value=">">大于 (&gt;)</a-select-option>
-                  <a-select-option value="<">小于 (&lt;)</a-select-option>
+                  <a-select-option value="exists">存在 (exists)</a-select-option>
+                  <a-select-option value="not_exists">不存在 (not_exists)</a-select-option>
+                  <a-select-option value="gt">大于 (&gt;)</a-select-option>
+                  <a-select-option value="lt">小于 (&lt;)</a-select-option>
+                  <a-select-option value="gte">大于等于 (&gt;=)</a-select-option>
+                  <a-select-option value="lte">小于等于 (&lt;=)</a-select-option>
                 </a-select>
                 <a-input
-                  v-if="a.operator !== 'is_not_null' && a.operator !== 'is_empty'"
+                  v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(a.operator)"
                   v-model:value="a.expected"
                   placeholder="期望值"
                   size="small"
@@ -293,7 +298,7 @@
                 type="dashed"
                 size="small"
                 block
-                @click="debugConfig.assertions.push({ field: 'status_code', operator: '==', expected: '200', enabled: true })"
+                @click="debugConfig.assertions.push({ field: 'status_code', operator: 'eq', expected: '200', enabled: true })"
               >
                 + 添加断言
               </a-button>
@@ -439,7 +444,11 @@
                   :class="ar.passed ? 'is-pass' : 'is-fail'"
                 >
                   <a-tag :color="ar.passed ? 'success' : 'error'">{{ ar.passed ? 'PASS' : 'FAIL' }}</a-tag>
-                  <span class="ar-expr">{{ ar.field || ar.type }} {{ ar.operator }} {{ ar.expected }}</span>
+                  <span class="ar-expr">
+                    <span style="color: #1890ff">{{ ar.field || ar.path || ar.type }}</span>
+                    <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
+                    <span v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(ar.operator)" style="color: #faad14">{{ ar.expected }}</span>
+                  </span>
                   <span class="ar-actual">实际值: {{ JSON.stringify(ar.actual) }}</span>
                 </div>
               </div>
@@ -596,6 +605,32 @@ const assertionFieldOptions = [
   { value: '$.data', label: '$.data (数据节点)' },
 ]
 
+const ASSERTION_OPERATOR_LABELS: Record<string, string> = {
+  eq: '等于',
+  ne: '不等于',
+  is_null: '为 null',
+  not_null: '非 null',
+  is_empty: '为空',
+  contains: '包含',
+  not_contains: '不包含',
+  exists: '存在',
+  not_exists: '不存在',
+  gt: '大于',
+  lt: '小于',
+  gte: '大于等于',
+  lte: '小于等于',
+  '==': '等于',
+  '!=': '不等于',
+  '>': '大于',
+  '<': '小于',
+  '>=': '大于等于',
+  '<=': '小于等于',
+}
+
+function operatorLabel(op: string) {
+  return ASSERTION_OPERATOR_LABELS[op] || op || ''
+}
+
 function normalizeAssertionToForm(a: any) {
   const t = a.assertion_type || a.type
   let field = a.field || ''
@@ -605,14 +640,32 @@ function normalizeAssertionToForm(a: any) {
     else field = a.path || a.expression || ''
   }
   const opMap: Record<string, string> = {
-    equals: '==',
-    not_equals: '!=',
-    gt: '>',
-    lt: '<',
+    '==': 'eq',
+    '!=': 'ne',
+    equals: 'eq',
+    not_equals: 'ne',
+    eq: 'eq',
+    ne: 'ne',
+    '>': 'gt',
+    '<': 'lt',
+    '>=': 'gte',
+    '<=': 'lte',
+    gt: 'gt',
+    lt: 'lt',
+    gte: 'gte',
+    lte: 'lte',
+    is_not_null: 'not_null',
+    not_null: 'not_null',
+    is_null: 'is_null',
+    is_empty: 'is_empty',
+    exists: 'exists',
+    not_exists: 'not_exists',
+    contains: 'contains',
+    not_contains: 'not_contains',
   }
   return {
     field,
-    operator: opMap[a.operator] || a.operator || '==',
+    operator: opMap[a.operator] || a.operator || 'eq',
     expected: a.expected !== undefined && a.expected !== null ? String(a.expected) : '',
     enabled: a.enabled !== false,
   }

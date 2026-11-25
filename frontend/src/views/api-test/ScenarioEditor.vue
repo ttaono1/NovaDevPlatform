@@ -1830,8 +1830,9 @@ const methodColors: Record<string, string> = {
                 <a-select-option value="not_exists">不存在</a-select-option>
                 <a-select-option value="is_null">为null</a-select-option>
                 <a-select-option value="not_null">非null</a-select-option>
+                <a-select-option value="is_empty">为空</a-select-option>
               </a-select>
-              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
+              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null', 'is_empty'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" style="flex:1" size="small" />
               <a-button type="text" danger size="small" @click="stepForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
             </div>
             <a-button size="small" @click="stepForm.assertions.push({ field: stepForm.step_type === 'http' ? 'status_code' : '$.payload', operator: 'eq', expected: '', enabled: true })">
