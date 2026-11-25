@@ -1,32 +1,72 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AI-TestOps 自动化部署脚本
+支持两种部署场景：
+  1. [默认推荐] 服务器本机一键完整部署 (代码已 git clone 到服务器上，直接在服务器终端运行)
+  2. 远程 SSH 自动化部署 (从开发机通过 SSH 远程部署到目标虚拟机)
+"""
+
+import argparse
 import getpass
 import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
-import paramiko
 
-# Ensure system stdout/stderr doesn't crash on Windows GBK console when printing Unicode spinner/emojis
+# 保证 Windows GBK / 各种 Linux 终端不因 Unicode/表情符号崩溃
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(errors='replace')
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(errors='replace')
 
-# ==================== 部署配置区域 ====================
-DEFAULT_IP = os.environ.get("DEPLOY_IP", "172.16.14.123")      # 默认目标服务器 IP
-DEFAULT_USER = os.environ.get("DEPLOY_USER", "tong")           # 默认登录用户名
-REMOTE_DIR = os.environ.get("DEPLOY_REMOTE_DIR", "/home/tong/project/AI-TestOps")   # 虚拟机部署的目标路径
+# ==================== 默认部署配置 ====================
+CURRENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = "/var/www/html/ai-testops"                        # nginx 实际托管的前端静态目录
 NGINX_PORT = 9096                                              # 前端访问端口
 BACKEND_PORT = 8986                                            # 后端服务端口 (Gunicorn 监听端口)
+DEFAULT_REMOTE_IP = os.environ.get("DEPLOY_IP", "172.16.14.123")
+DEFAULT_REMOTE_USER = os.environ.get("DEPLOY_USER", "tong")
+DEFAULT_REMOTE_DIR = os.environ.get("DEPLOY_REMOTE_DIR", "/home/tong/project/AI-TestOps")
 GIT_REPO_URL = os.environ.get("GIT_REPO_URL", "https://git.ugeecloud.com/default/testing/ai-testops.git")
-GIT_BRANCH = os.environ.get("GIT_BRANCH", "tongtao")           # 部署分支
+GIT_BRANCH = os.environ.get("GIT_BRANCH", "tongtao")
 # ====================================================
 
-# 脚本放在 scripts/ 下，install_env.sh 在仓库根目录，要往上一级找
-CURRENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# ----------------------------------------------------
+# 1. 本机执行辅助函数 (零外部依赖，标准库支持)
+# ----------------------------------------------------
+def run_cmd_local(command, cwd=None):
+    print(f"\n[RUN-LOCAL] {command}")
+    # 显式使用 /bin/bash 执行，兼容 source 等内置命令
+    result = subprocess.run(command, shell=True, cwd=cwd, executable="/bin/bash")
+    return result.returncode
 
 
+def must_run_local(step, command, cwd=None, retries=1):
+    for attempt in range(1, retries + 1):
+        status = run_cmd_local(command, cwd=cwd)
+        if status == 0:
+            return
+        if attempt < retries:
+            print(f"[{step}] 第 {attempt} 次失败，5 秒后重试...")
+            time.sleep(5)
+    print(f"\n[ERROR] {step} 失败，部署中止。")
+    sys.exit(1)
+
+
+# ----------------------------------------------------
+# 2. 远程 SSH 执行辅助函数 (按需延迟加载 paramiko)
+# ----------------------------------------------------
 def create_ssh_client(ip, user, password):
+    try:
+        import paramiko
+    except ImportError:
+        print("\n[ERROR] 远程部署模式需要 paramiko 库支持。请先在当前环境安装: pip install paramiko")
+        sys.exit(1)
+
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     print(f"Connecting to {user}@{ip}...")
@@ -35,8 +75,8 @@ def create_ssh_client(ip, user, password):
     return client
 
 
-def run_cmd(client, command, password=None):
-    print(f"\n[RUN] {command}")
+def run_cmd_remote(client, command, password=None):
+    print(f"\n[RUN-REMOTE] {command}")
     stdin, stdout, stderr = client.exec_command(command, get_pty=True)
 
     if password:
@@ -55,24 +95,24 @@ def run_cmd(client, command, password=None):
         sys.stdout.flush()
 
     exit_status = channel.recv_exit_status()
-    print(f"\nExit code: {exit_status}")
+    print(f"Exit code: {exit_status}")
     return exit_status
 
 
-def must_run(client, step, command, password=None, retries=1):
+def must_run_remote(client, step, command, password=None, retries=1):
     for attempt in range(1, retries + 1):
-        status = run_cmd(client, command, password=password)
+        status = run_cmd_remote(client, command, password=password)
         if status == 0:
             return
         if attempt < retries:
-            print(f"{step} 第 {attempt} 次失败，5 秒后重试...")
+            print(f"[{step}] 第 {attempt} 次失败，5 秒后重试...")
             time.sleep(5)
-    print(f"\nError: {step} 失败，中止部署。")
+    print(f"\n[ERROR] {step} 失败，部署中止。")
     client.close()
     sys.exit(1)
 
 
-def upload_file(client, local_path, remote_dir, remote_name=None):
+def upload_file_remote(client, local_path, remote_dir, remote_name=None):
     sftp = client.open_sftp()
     try:
         sftp.stat(remote_dir)
@@ -95,166 +135,8 @@ def upload_file(client, local_path, remote_dir, remote_name=None):
     sftp.close()
 
 
-def main():
-    print("=" * 60)
-    print("           AI-TestOps 远程自动化部署")
-    print("=" * 60)
-
-    # 1. 目标服务器连接凭据（支持环境变量或交互式输入，代码中不保留明文密码）
-    ip = os.environ.get("DEPLOY_IP")
-    if not ip:
-        input_ip = input(f"请输入目标服务器 IP [默认: {DEFAULT_IP}]: ").strip()
-        ip = input_ip if input_ip else DEFAULT_IP
-
-    user = os.environ.get("DEPLOY_USER")
-    if not user:
-        input_user = input(f"请输入服务器登录用户名 [默认: {DEFAULT_USER}]: ").strip()
-        user = input_user if input_user else DEFAULT_USER
-
-    password = os.environ.get("DEPLOY_PASSWORD")
-    if not password:
-        password = getpass.getpass(f"请输入用户 '{user}' 的登录/Sudo密码 (输入不回显): ")
-    if not password:
-        print("错误: 密码不能为空，部署中止。")
-        sys.exit(1)
-
-    # 2. Git 仓库拉取鉴权配置（若远程机器需要 Git 账号密码）
-    repo_url_with_auth = GIT_REPO_URL
-    git_user = os.environ.get("GIT_USER")
-    git_password = os.environ.get("GIT_PASSWORD")
-    if not git_user and "http" in GIT_REPO_URL and "@" not in GIT_REPO_URL:
-        need_git_auth = input("\n远程拉取 Git 仓库是否需要输入 Git 账号密码? (y/N) [默认: N]: ").strip().lower()
-        if need_git_auth in ("y", "yes"):
-            git_user = input("请输入 Git 用户名/账号: ").strip()
-            git_password = getpass.getpass("请输入 Git 密码/访问令牌 (输入不回显): ").strip()
-
-    if git_user and git_password:
-        enc_user = urllib.parse.quote(git_user, safe='')
-        enc_pass = urllib.parse.quote(git_password, safe='')
-        if "://" in GIT_REPO_URL:
-            protocol, rest = GIT_REPO_URL.split("://", 1)
-            repo_url_with_auth = f"{protocol}://{enc_user}:{enc_pass}@{rest}"
-
-    client = create_ssh_client(ip, user, password)
-
-    # 1. 上传 install_env.sh（此时机器上还没有代码，git 也可能没装，所以这一步只能靠 sftp 直传单个脚本）
-    print("\n=== STEP 1: 上传 install_env.sh ===")
-    upload_file(client, os.path.join(CURRENT_DIR, "install_env.sh"), REMOTE_DIR)
-
-    # 2. 运行 install_env.sh，装好 Docker / Node / Python 3.12 / Nginx / git
-    print("\n=== STEP 2: 运行 install_env.sh（初始化系统环境）===")
-    must_run(client, "转换换行符", f"sed -i 's/\\r$//' {REMOTE_DIR}/install_env.sh")
-    must_run(client, "赋予执行权限", f"chmod +x {REMOTE_DIR}/install_env.sh")
-    must_run(
-        client,
-        "install_env.sh",
-        f"sudo -S -p '' bash -c 'cd {REMOTE_DIR} && ./install_env.sh'",
-        password=password,
-    )
-
-    # 3. 拉取代码：目录不存在/不是 git 仓库就 clone，已经是 git 仓库就 pull（脚本可重复执行）
-    print("\n=== STEP 3: 拉取源代码 ===")
-    pull_code_cmd = (
-        f"if [ -d {REMOTE_DIR}/.git ]; then "
-        f"cd {REMOTE_DIR} && git checkout {GIT_BRANCH} && git pull; "
-        f"else "
-        f"rm -rf {REMOTE_DIR} && git clone -b {GIT_BRANCH} {repo_url_with_auth} {REMOTE_DIR}; "
-        f"fi"
-    )
-    must_run(client, "拉取代码", pull_code_cmd)
-
-    # 4. 启动 Docker Compose 中间件（PostgreSQL / Redis / MinIO / EMQX，代码里带的 docker-compose.yml）
-    print("\n=== STEP 4: 启动 Docker Compose 中间件 ===")
-    must_run(
-        client,
-        "docker compose up -d",
-        f"sudo -S -p '' bash -c 'cd {REMOTE_DIR} && docker compose up -d'",
-        password=password,
-        retries=3,
-    )
-    print("Waiting 8 seconds for database service to initialize...")
-    time.sleep(8)
-
-    # 5. 后端虚拟环境 + 依赖
-    print("\n=== STEP 5: 设置后端虚拟环境 ===")
-    setup_backend_cmd = (
-        f"cd {REMOTE_DIR}/backend && "
-        "python3.12 -m venv venv && "
-        "source venv/bin/activate && "
-        "pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple && "
-        "pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple && "
-        "PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright/ playwright install chromium"
-    )
-    must_run(client, "后端依赖安装", setup_backend_cmd)
-
-    # 6. 初始化配置和数据库（全新库，见 DEPLOY.md 第 5.3/9 节：repair_schema.py 在全新库上是安全的）
-    print("\n=== STEP 6: 初始化数据库 ===")
-    must_run(client, "生成 .env", f"cd {REMOTE_DIR}/backend && cp -n .env.example .env")
-    init_db_cmd = (
-        f"cd {REMOTE_DIR}/backend && "
-        "source venv/bin/activate && "
-        "alembic upgrade head && "
-        "python safe_init_db.py && "
-        "python repair_schema.py && "
-        "python seed_permissions.py && "
-        "python seed_defaults.py && "
-        # 唯一权威来源的提示词种子（25 个系统提示词），漏了这一步等于大半 AI 功能没有默认提示词可用
-        "python seed_all_prompts.py && "
-        "python setup_admin.py"
-    )
-    must_run(client, "数据库初始化", init_db_cmd)
-
-    # 7. 用 systemd 托管后端（新机器上从零建立，跟当前线上那台"裸 nohup"跑法不是一回事，
-    #    systemd 有自动重启、开机自启、journalctl 查日志，是更稳的做法）
-    print("\n=== STEP 7: 用 systemd 启动后端 ===")
-    service_content = f"""[Unit]
-Description=AI-TestOps Backend Service
-After=network.target
-
-[Service]
-User={user}
-WorkingDirectory={REMOTE_DIR}/backend
-ExecStart={REMOTE_DIR}/backend/venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-"""
-    sftp = client.open_sftp()
-    service_path = f"{REMOTE_DIR}/ai-testops-backend.service"
-    print(f"Uploading systemd service file to {service_path}")
-    with sftp.file(service_path, "w") as f:
-        f.write(service_content)
-    sftp.close()
-
-    systemd_cmd = (
-        'pkill -f "[g]unicorn" || true; '
-        f"sudo -S -p '' cp {REMOTE_DIR}/ai-testops-backend.service /etc/systemd/system/ai-testops-backend.service && "
-        "sudo -S -p '' systemctl daemon-reload && "
-        "sudo -S -p '' systemctl enable ai-testops-backend.service && "
-        "sudo -S -p '' systemctl restart ai-testops-backend.service"
-    )
-    must_run(client, "启动后端 systemd 服务", systemd_cmd, password=password)
-
-    # 8. 构建前端，并同步到 nginx 实际托管的静态目录（不是让 nginx 直接指向 frontend/dist）
-    print("\n=== STEP 8: 构建并部署前端 ===")
-    build_frontend_cmd = (
-        f"cd {REMOTE_DIR}/frontend && "
-        "npm install --registry=https://registry.npmmirror.com && "
-        "npm run build"
-    )
-    must_run(client, "前端构建", build_frontend_cmd)
-    must_run(
-        client,
-        "同步静态文件",
-        f"sudo -S -p '' mkdir -p {STATIC_DIR} && "
-        f"sudo -S -p '' rsync -a --delete {REMOTE_DIR}/frontend/dist/ {STATIC_DIR}/",
-        password=password,
-    )
-
-    # 9. 配置并重启 Nginx
-    print("\n=== STEP 9: 配置 Nginx ===")
-    nginx_config_content = """server {
+def generate_nginx_config_content():
+    return """server {
     listen %d;
     server_name _;
 
@@ -277,11 +159,9 @@ WantedBy=multi-user.target
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        # AI 解析等慢接口耗时可能超过 Nginx 默认 60s，放宽到 180s
+        # AI 解析等慢接口放宽超时时间
         proxy_read_timeout 180s;
         proxy_send_timeout 180s;
-        # 专项测试的 ASR 压测要上传真实录音文件，Nginx 默认 client_max_body_size 只有 1m，
-        # 不配这行会 413（之前踩过这个坑，见 DEPLOY.md 第 7 节）
         client_max_body_size 200m;
     }
 
@@ -312,34 +192,409 @@ WantedBy=multi-user.target
         proxy_set_header Connection "Upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
     }
 }
 """ % (NGINX_PORT, STATIC_DIR, BACKEND_PORT, BACKEND_PORT, BACKEND_PORT, BACKEND_PORT)
 
+
+# ----------------------------------------------------
+# 3. 本地部署流程 (Local Deploy)
+# ----------------------------------------------------
+def deploy_local(skip_env=False):
+    print("\n" + "=" * 65)
+    print("         AI-TestOps 服务器本机完整自动化部署 (Local Mode)")
+    print("=" * 65)
+    project_dir = CURRENT_DIR
+    current_user = getpass.getuser()
+    backend_dir = os.path.join(project_dir, "backend")
+    frontend_dir = os.path.join(project_dir, "frontend")
+
+    print(f"  当前部署项目目录: {project_dir}")
+    print(f"  当前执行用户:     {current_user}")
+    print(f"  前端托管端口:     {NGINX_PORT}")
+    print(f"  后端核心端口:     {BACKEND_PORT}")
+    print("=" * 65)
+
+    # STEP 1: 检查基础环境
+    print("\n=== STEP 1: 检查系统环境依赖 ===")
+    missing_tools = []
+    for tool in ["docker", "node", "npm", "python3", "nginx"]:
+        if shutil.which(tool) is None:
+            missing_tools.append(tool)
+
+    if missing_tools:
+        print(f"检测到系统缺少以下工具: {', '.join(missing_tools)}")
+        if not skip_env:
+            install_script = os.path.join(project_dir, "install_env.sh")
+            if os.path.exists(install_script):
+                confirm = input("是否立即运行 install_env.sh 自动安装系统环境? (Y/n) [默认: Y]: ").strip().lower()
+                if confirm in ("", "y", "yes"):
+                    must_run_local("运行 install_env.sh", f"sudo bash {install_script}", cwd=project_dir)
+            else:
+                print("警告: 未找到 install_env.sh，请确保手动安装好缺少的基础软件。")
+    else:
+        print("✔ 系统基础依赖环境正常 (Docker, Node, Python, Nginx 均已就绪)")
+
+    # STEP 2: 启动中间件容器
+    print("\n=== STEP 2: 启动 Docker Compose 中间件 (PostgreSQL/Redis/MinIO/EMQX) ===")
+    compose_file = os.path.join(project_dir, "docker-compose.yml")
+    if os.path.exists(compose_file):
+        must_run_local("启动中间件容器", "sudo docker compose up -d", cwd=project_dir, retries=2)
+        print("等待中间件与数据库就绪 (8秒)...")
+        time.sleep(8)
+    else:
+        print("未检测到 docker-compose.yml，跳过容器启动。请确保外部数据库已配置完毕。")
+
+    # STEP 3: 设置后端 Python 虚拟环境与依赖
+    print("\n=== STEP 3: 设置后端虚拟环境并安装依赖 ===")
+    venv_dir = os.path.join(backend_dir, "venv")
+    if not os.path.exists(venv_dir):
+        py_bin = "python3.12" if shutil.which("python3.12") else "python3"
+        must_run_local("创建 Python 虚拟环境", f"{py_bin} -m venv venv", cwd=backend_dir)
+        print("✔ 已创建 venv 虚拟环境")
+
+    setup_backend_cmd = (
+        "source venv/bin/activate && "
+        "pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple && "
+        "pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple"
+    )
+    must_run_local("安装后端依赖包", setup_backend_cmd, cwd=backend_dir)
+
+    # 尝试安装 playwright 驱动 (若存在 playwright 命令)
+    playwright_cmd = (
+        "source venv/bin/activate && "
+        "if command -v playwright >/dev/null 2>&1; then "
+        "PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright/ playwright install chromium || true; "
+        "fi"
+    )
+    run_cmd_local(playwright_cmd, cwd=backend_dir)
+
+    # STEP 4: 初始化配置与数据库
+    print("\n=== STEP 4: 初始化配置文件与数据库 ===")
+    env_file = os.path.join(backend_dir, ".env")
+    if not os.path.exists(env_file):
+        env_example = os.path.join(backend_dir, ".env.example")
+        if os.path.exists(env_example):
+            shutil.copyfile(env_example, env_file)
+            print("✔ 已根据 .env.example 自动生成 backend/.env")
+
+    init_db_cmd = (
+        "source venv/bin/activate && "
+        "alembic upgrade head && "
+        "python safe_init_db.py && "
+        "python repair_schema.py && "
+        "python seed_permissions.py && "
+        "python seed_defaults.py && "
+        "python seed_all_prompts.py && "
+        "python setup_admin.py"
+    )
+    must_run_local("数据库结构迁移与种子数据填充", init_db_cmd, cwd=backend_dir)
+
+    # STEP 5: 托管并启动后端服务
+    print("\n=== STEP 5: 托管并启动后端服务 ===")
+    has_systemd = shutil.which("systemctl") is not None
+    if has_systemd:
+        service_content = f"""[Unit]
+Description=AI-TestOps Backend Service
+After=network.target
+
+[Service]
+User={current_user}
+WorkingDirectory={backend_dir}
+ExecStart={venv_dir}/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+"""
+        service_temp = os.path.join(project_dir, "ai-testops-backend.service")
+        with open(service_temp, "w", encoding="utf-8") as f:
+            f.write(service_content)
+
+        systemd_cmd = (
+            "sudo pkill -f '[g]unicorn app.main:app' || true; "
+            f"sudo cp {service_temp} /etc/systemd/system/ai-testops-backend.service && "
+            "sudo systemctl daemon-reload && "
+            "sudo systemctl enable ai-testops-backend.service && "
+            "sudo systemctl restart ai-testops-backend.service"
+        )
+        must_run_local("配置并启动 systemd 后端服务", systemd_cmd, cwd=project_dir)
+    else:
+        # 非 systemd 系统（如 macOS 开发环境），使用 nohup 运行
+        run_cmd_local("pkill -f '[g]unicorn app.main:app' || true")
+        time.sleep(1)
+        nohup_cmd = (
+            f"source {venv_dir}/bin/activate && "
+            f"nohup gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:{BACKEND_PORT} --timeout 120 > backend_output.log 2>&1 &"
+        )
+        must_run_local("以 nohup 方式启动后端服务", nohup_cmd, cwd=backend_dir)
+
+    # STEP 6: 构建前端
+    print("\n=== STEP 6: 构建前端静态工程 ===")
+    frontend_cmd = "npm install --registry=https://registry.npmmirror.com && npm run build"
+    must_run_local("前端依赖安装与打包构建", frontend_cmd, cwd=frontend_dir)
+
+    # STEP 7: 配置 Nginx
+    print("\n=== STEP 7: 配置并重启 Nginx ===")
+    must_run_local("创建静态发布目录", f"sudo mkdir -p {STATIC_DIR}")
+    must_run_local("同步前端静态文件", f"sudo rsync -a --delete {frontend_dir}/dist/ {STATIC_DIR}/")
+    must_run_local("配置文件目录读权限", f"sudo chmod -R 755 {STATIC_DIR}")
+
+    nginx_content = generate_nginx_config_content()
+    nginx_temp = os.path.join(project_dir, "nginx_ai_testops.conf")
+    with open(nginx_temp, "w", encoding="utf-8") as f:
+        f.write(nginx_content)
+
+    # 兼容 Ubuntu/Debian (sites-available) 与 CentOS/RHEL/其他发行版 (conf.d)
+    if os.path.exists("/etc/nginx/sites-available"):
+        nginx_cmd = (
+            f"sudo cp {nginx_temp} /etc/nginx/sites-available/ai-testops && "
+            "sudo rm -f /etc/nginx/sites-enabled/default && "
+            "sudo ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
+            "sudo nginx -t && "
+            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+        )
+    else:
+        nginx_cmd = (
+            f"sudo mkdir -p /etc/nginx/conf.d && "
+            f"sudo cp {nginx_temp} /etc/nginx/conf.d/ai-testops.conf && "
+            "sudo rm -f /etc/nginx/conf.d/default.conf && "
+            "sudo nginx -t && "
+            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+        )
+    must_run_local("配置与重启 Nginx", nginx_cmd, cwd=project_dir)
+
+    # STEP 8: 验证
+    print("\n=== STEP 8: 验证服务健康检查 ===")
+    time.sleep(2)
+    run_cmd_local(f"curl -s http://127.0.0.1:{BACKEND_PORT}/api/v1/health")
+
+    print("\n" + "=" * 65)
+    print("🎉 AI-TestOps 服务器本机完整自动化部署已全部成功完成！")
+    print(f"👉 前端访问地址:    http://<服务器IP>:{NGINX_PORT}")
+    print(f"👉 后端 API 接口:  http://<服务器IP>:{NGINX_PORT}/api/v1/health")
+    print("👉 默认管理员账号:  admin")
+    print("👉 默认管理员密码:  admin123")
+    print("=" * 65 + "\n")
+
+
+# ----------------------------------------------------
+# 4. 远程部署流程 (Remote SSH Deploy)
+# ----------------------------------------------------
+def deploy_remote(skip_env=False):
+    print("\n" + "=" * 65)
+    print("         AI-TestOps 远程 SSH 自动化部署 (Remote Mode)")
+    print("=" * 65)
+
+    ip = os.environ.get("DEPLOY_IP") or input(f"请输入目标服务器 IP [默认: {DEFAULT_REMOTE_IP}]: ").strip() or DEFAULT_REMOTE_IP
+    user = os.environ.get("DEPLOY_USER") or input(f"请输入服务器登录用户名 [默认: {DEFAULT_REMOTE_USER}]: ").strip() or DEFAULT_REMOTE_USER
+    remote_dir = os.environ.get("DEPLOY_REMOTE_DIR") or input(f"请输入目标部署路径 [默认: {DEFAULT_REMOTE_DIR}]: ").strip() or DEFAULT_REMOTE_DIR
+
+    password = os.environ.get("DEPLOY_PASSWORD")
+    if not password:
+        password = getpass.getpass(f"请输入用户 '{user}' 的登录/Sudo密码 (输入不回显): ")
+    if not password:
+        print("错误: 密码不能为空，部署中止。")
+        sys.exit(1)
+
+    repo_url_with_auth = GIT_REPO_URL
+    git_user = os.environ.get("GIT_USER")
+    git_password = os.environ.get("GIT_PASSWORD")
+    if not git_user and "http" in GIT_REPO_URL and "@" not in GIT_REPO_URL:
+        need_git = input("\n远程拉取 Git 仓库是否需要输入 Git 账号密码? (y/N) [默认: N]: ").strip().lower()
+        if need_git in ("y", "yes"):
+            git_user = input("请输入 Git 用户名/账号: ").strip()
+            git_password = getpass.getpass("请输入 Git 密码/访问令牌 (输入不回显): ").strip()
+
+    if git_user and git_password:
+        enc_u = urllib.parse.quote(git_user, safe='')
+        enc_p = urllib.parse.quote(git_password, safe='')
+        if "://" in GIT_REPO_URL:
+            proto, rest = GIT_REPO_URL.split("://", 1)
+            repo_url_with_auth = f"{proto}://{enc_u}:{enc_p}@{rest}"
+
+    client = create_ssh_client(ip, user, password)
+
+    # 1. 上传并运行环境脚本
+    if not skip_env:
+        print("\n=== STEP 1: 上传并运行 install_env.sh ===")
+        upload_file_remote(client, os.path.join(CURRENT_DIR, "install_env.sh"), remote_dir)
+        must_run_remote(client, "转换换行符", f"sed -i 's/\\r$//' {remote_dir}/install_env.sh")
+        must_run_remote(client, "赋予执行权限", f"chmod +x {remote_dir}/install_env.sh")
+        must_run_remote(
+            client,
+            "运行 install_env.sh",
+            f"sudo -S -p '' bash -c 'cd {remote_dir} && ./install_env.sh'",
+            password=password,
+        )
+
+    # 2. 拉取源代码
+    print("\n=== STEP 2: 拉取源代码 ===")
+    pull_code_cmd = (
+        f"if [ -d {remote_dir}/.git ]; then "
+        f"cd {remote_dir} && git checkout {GIT_BRANCH} && git pull; "
+        f"else "
+        f"rm -rf {remote_dir} && git clone -b {GIT_BRANCH} {repo_url_with_auth} {remote_dir}; "
+        f"fi"
+    )
+    must_run_remote(client, "拉取代码", pull_code_cmd)
+
+    # 3. 启动中间件容器
+    print("\n=== STEP 3: 启动 Docker Compose 中间件 ===")
+    must_run_remote(
+        client,
+        "启动中间件容器",
+        f"sudo -S -p '' bash -c 'cd {remote_dir} && docker compose up -d'",
+        password=password,
+        retries=3,
+    )
+    print("等待中间件就绪 (8秒)...")
+    time.sleep(8)
+
+    # 4. 后端环境与依赖
+    print("\n=== STEP 4: 后端虚拟环境与依赖 ===")
+    setup_backend_cmd = (
+        f"cd {remote_dir}/backend && "
+        "python3.12 -m venv venv && "
+        "source venv/bin/activate && "
+        "pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple && "
+        "pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple && "
+        "PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright/ playwright install chromium || true"
+    )
+    must_run_remote(client, "后端依赖安装", setup_backend_cmd)
+
+    # 5. 初始化数据库
+    print("\n=== STEP 5: 初始化数据库与种子数据 ===")
+    must_run_remote(client, "生成 .env", f"cd {remote_dir}/backend && cp -n .env.example .env")
+    init_db_cmd = (
+        f"cd {remote_dir}/backend && "
+        "source venv/bin/activate && "
+        "alembic upgrade head && "
+        "python safe_init_db.py && "
+        "python repair_schema.py && "
+        "python seed_permissions.py && "
+        "python seed_defaults.py && "
+        "python seed_all_prompts.py && "
+        "python setup_admin.py"
+    )
+    must_run_remote(client, "数据库初始化", init_db_cmd)
+
+    # 6. 配置 systemd 服务
+    print("\n=== STEP 6: 配置后端 systemd 服务 ===")
+    service_content = f"""[Unit]
+Description=AI-TestOps Backend Service
+After=network.target
+
+[Service]
+User={user}
+WorkingDirectory={remote_dir}/backend
+ExecStart={remote_dir}/backend/venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+"""
     sftp = client.open_sftp()
-    nginx_config_path = f"{REMOTE_DIR}/nginx_config"
-    print(f"Uploading Nginx config to {nginx_config_path}")
-    with sftp.file(nginx_config_path, "w") as f:
-        f.write(nginx_config_content)
+    service_path = f"{remote_dir}/ai-testops-backend.service"
+    with sftp.file(service_path, "w") as f:
+        f.write(service_content)
     sftp.close()
 
-    nginx_setup_cmd = (
+    systemd_cmd = (
+        'pkill -f "[g]unicorn" || true; '
+        f"sudo -S -p '' cp {remote_dir}/ai-testops-backend.service /etc/systemd/system/ai-testops-backend.service && "
+        "sudo -S -p '' systemctl daemon-reload && "
+        "sudo -S -p '' systemctl enable ai-testops-backend.service && "
+        "sudo -S -p '' systemctl restart ai-testops-backend.service"
+    )
+    must_run_remote(client, "启动后端服务", systemd_cmd, password=password)
+
+    # 7. 构建前端并同步
+    print("\n=== STEP 7: 构建前端并同步到静态目录 ===")
+    build_frontend_cmd = (
+        f"cd {remote_dir}/frontend && "
+        "npm install --registry=https://registry.npmmirror.com && "
+        "npm run build"
+    )
+    must_run_remote(client, "前端构建", build_frontend_cmd)
+    must_run_remote(
+        client,
+        "同步前端静态文件",
+        f"sudo -S -p '' mkdir -p {STATIC_DIR} && "
+        f"sudo -S -p '' rsync -a --delete {remote_dir}/frontend/dist/ {STATIC_DIR}/ && "
+        f"sudo -S -p '' chmod -R 755 {STATIC_DIR}",
+        password=password,
+    )
+
+    # 8. Nginx 配置
+    print("\n=== STEP 8: 配置并重启 Nginx ===")
+    nginx_content = generate_nginx_config_content()
+    sftp = client.open_sftp()
+    nginx_path = f"{remote_dir}/nginx_config"
+    with sftp.file(nginx_path, "w") as f:
+        f.write(nginx_content)
+    sftp.close()
+
+    nginx_cmd = (
         f"sudo -S -p '' bash -c '"
-        f"cp {REMOTE_DIR}/nginx_config /etc/nginx/sites-available/ai-testops && "
+        f"cp {remote_dir}/nginx_config /etc/nginx/sites-available/ai-testops && "
         "rm -f /etc/nginx/sites-enabled/default && "
         "ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
         "nginx -t && "
         "systemctl restart nginx'"
     )
-    must_run(client, "Nginx 配置", nginx_setup_cmd, password=password)
+    must_run_remote(client, "Nginx 配置重启", nginx_cmd, password=password)
 
-    # 10. 验证部署
-    print("\n=== STEP 10: 验证部署 ===")
+    # 9. 验证部署
+    print("\n=== STEP 9: 验证部署状态 ===")
     time.sleep(2)
-    run_cmd(client, f"curl -s http://127.0.0.1:{BACKEND_PORT}/api/v1/health")
+    run_cmd_remote(client, f"curl -s http://127.0.0.1:{BACKEND_PORT}/api/v1/health")
 
     client.close()
-    print("\n=== DEPLOYMENT COMPLETED SUCCESSFULLY ===")
+    print("\n" + "=" * 65)
+    print("🎉 AI-TestOps 远程自动化部署已全部成功完成！")
+    print(f"👉 前端访问地址:   http://{ip}:{NGINX_PORT}")
+    print(f"👉 默认管理员账号: admin")
+    print(f"👉 默认管理员密码: admin123")
+    print("=" * 65 + "\n")
+
+
+# ----------------------------------------------------
+# 5. 主程序入口与模式选择
+# ----------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="AI-TestOps 一键全自动部署脚本")
+    parser.add_argument("--local", action="store_true", help="指定为服务器本机部署模式（默认推荐）")
+    parser.add_argument("--remote", action="store_true", help="指定为远程 SSH 部署模式")
+    parser.add_argument("--skip-env", action="store_true", help="跳过系统底层依赖安装(install_env.sh)")
+    args = parser.parse_args()
+
+    if args.local:
+        deploy_local(skip_env=args.skip_env)
+        return
+    elif args.remote:
+        deploy_remote(skip_env=args.skip_env)
+        return
+
+    # 未带参数时，在终端展示友好交互选择（默认回车即选本机部署）
+    print("\n" + "=" * 55)
+    print("         AI-TestOps 部署向导")
+    print("=" * 55)
+    print("请选择部署模式:")
+    print("  [1] 服务器本机一键完整部署 (代码已在当前服务器上) [默认]")
+    print("  [2] 远程 SSH 部署 (从当前电脑部署到远端目标服务器)")
+    print("=" * 55)
+    choice = input("请输入选项 [1/2, 默认: 1]: ").strip()
+
+    if choice in ("", "1", "local"):
+        deploy_local(skip_env=args.skip_env)
+    elif choice in ("2", "remote"):
+        deploy_remote(skip_env=args.skip_env)
+    else:
+        print("无效选项，退出部署。")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
