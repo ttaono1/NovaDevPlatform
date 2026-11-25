@@ -31,6 +31,7 @@ from app.models.ai_api_generation import (
 )
 from app.models.api_asset import ApiAsset, ApiModule, ApiPersonalFolder, ProtocolType
 from app.models.api_document import ApiDocument
+from app.api.v1.api_documents import resolve_api_doc_path
 from app.models.config import AIModelConfig
 from app.models.prompt import PromptTemplate
 from app.models.project_generation_config import ProjectGenerationConfig
@@ -244,9 +245,10 @@ async def process_api_generation_task(
                 }
 
             # 读取原始文档内容以支持段落字段按需抽取（主要用于Markdown/Word等非OpenAPI结构化格式）
-            if document and document.file_path and os.path.exists(document.file_path):
+            doc_real_path = resolve_api_doc_path(document)
+            if doc_real_path and os.path.exists(doc_real_path):
                 try:
-                    with open(document.file_path, "r", encoding="utf-8", errors="replace") as f:
+                    with open(doc_real_path, "r", encoding="utf-8", errors="replace") as f:
                         document_text = f.read()
                 except Exception as e:
                     logger.warning("读取原始接口文档失败: %s", e)
