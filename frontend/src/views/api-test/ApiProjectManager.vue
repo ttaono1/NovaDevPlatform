@@ -81,9 +81,14 @@ function normalizeAssertionToForm(a: any) {
   } else {
     field = a.field || a.path || a.type || a.assertion_type || ''
   }
+  const opMap: Record<string, string> = {
+    '==': 'eq', '!=': 'ne', equals: 'eq', not_equals: 'ne',
+    '>': 'gt', '<': 'lt', '>=': 'gte', '<=': 'lte',
+    is_not_null: 'not_null',
+  }
   return {
     field,
-    operator: a.operator || 'eq',
+    operator: opMap[a.operator] || a.operator || 'eq',
     expected: a.expected === null ? null : (a.expected !== undefined ? String(a.expected) : ''),
     enabled: a.enabled !== false,
   }
@@ -155,7 +160,8 @@ const regenerateTokenBeforeRun = ref(false)
 const ASSERTION_OPERATOR_LABELS: Record<string, string> = {
   eq: '等于', ne: '不等于', gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于',
   contains: '包含', not_contains: '不包含', regex: '正则匹配',
-  exists: '存在', not_exists: '不存在', is_null: '为null', not_null: '非null',
+  exists: '存在', not_exists: '不存在', is_null: '为null', not_null: '非null', is_empty: '为空',
+  '==': '等于', '!=': '不等于', '>': '大于', '<': '小于', '>=': '大于等于', '<=': '小于等于',
 }
 function operatorLabel(op: string) {
   return ASSERTION_OPERATOR_LABELS[op] || op
@@ -5233,8 +5239,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <a-select-option value="not_exists">不存在</a-select-option>
                   <a-select-option value="is_null">为null</a-select-option>
                   <a-select-option value="not_null">非null</a-select-option>
+                  <a-select-option value="is_empty">为空</a-select-option>
                 </a-select>
-                <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+                <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null', 'is_empty'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
                 <a-button type="text" danger size="small" @click="assetForm.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
               </div>
               <a-button size="small" @click="assetForm.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
@@ -5559,7 +5566,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                     <div style="font-size: 12px; font-family: monospace">
                       <span style="color: #1890ff">{{ ar.field }}</span>
                       <span style="margin: 0 6px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
-                      <span style="color: #faad14">{{ ar.expected }}</span>
+                      <span v-if="!['exists', 'not_exists', 'is_null', 'not_null', 'is_empty'].includes(ar.operator)" style="color: #faad14">{{ ar.expected }}</span>
                       <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 2px">实际值: {{ ar.actual }}</div>
                     </div>
                   </div>
@@ -5890,8 +5897,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <a-select-option value="not_exists">不存在</a-select-option>
                 <a-select-option value="is_null">为null</a-select-option>
                 <a-select-option value="not_null">非null</a-select-option>
+                <a-select-option value="is_empty">为空</a-select-option>
               </a-select>
-              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
+              <a-input v-if="!['exists', 'not_exists', 'is_null', 'not_null', 'is_empty'].includes(a.operator)" v-model:value="a.expected" placeholder="期望值" size="small" style="flex:1" />
               <a-button type="text" danger size="small" @click="debugConfig.assertions.splice(i, 1)"><DeleteOutlined /></a-button>
             </div>
             <a-button size="small" @click="debugConfig.assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
@@ -5957,7 +5965,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <div style="font-size: 13px; font-family: monospace">
                   <span style="color: #1890ff">{{ ar.field }}</span>
                   <span style="margin: 0 8px; color: #8c8c8c">{{ operatorLabel(ar.operator) }}</span>
-                  <span style="color: #faad14">{{ ar.expected }}</span>
+                  <span v-if="!['exists', 'not_exists', 'is_null', 'not_null', 'is_empty'].includes(ar.operator)" style="color: #faad14">{{ ar.expected }}</span>
                   <div v-if="!ar.passed" style="color: #ff4d4f; margin-top: 4px">实际值: {{ ar.actual }}</div>
                 </div>
               </div>

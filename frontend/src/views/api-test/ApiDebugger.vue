@@ -42,8 +42,15 @@ const currentSpace = computed<SpaceType>(() => spaceStore.currentSpace)
 // 断言执行结果里的 operator 是后端存的原始值(eq/ne/...),只读展示时映射成中文,
 // 避免用户在调试结果面板里看到 "ne" 这种看不懂的英文缩写
 const ASSERTION_OPERATOR_LABELS: Record<string, string> = {
-  eq: '等于', ne: '不等于', gt: '大于', lt: '小于', gte: '大于等于', lte: '小于等于',
+  eq: '等于', '==': '等于', equals: '等于',
+  ne: '不等于', '!=': '不等于', not_equals: '不等于',
+  gt: '大于', '>': '大于',
+  lt: '小于', '<': '小于',
+  gte: '大于等于', '>=': '大于等于',
+  lte: '小于等于', '<=': '小于等于',
   contains: '包含', not_contains: '不包含', regex: '正则匹配',
+  exists: '存在', not_exists: '不存在',
+  is_null: '为null', not_null: '不为null', is_empty: '为空',
 }
 function operatorLabel(op: string) {
   return ASSERTION_OPERATOR_LABELS[op] || op
@@ -278,7 +285,10 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     assertions.forEach((ar: any) => {
       const icon = ar.passed ? '✅ [PASS]' : '❌ [FAIL]'
       const op = operatorLabel(ar.operator)
-      logs.push(`   ${icon} ${ar.field} ${op} "${ar.expected}"${!ar.passed ? ` (实际提取值: "${ar.actual}")` : ''}`)
+      const hideExp = ['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(ar.operator)
+      const expStr = hideExp ? '' : ` "${ar.expected}"`
+      const actualStr = ar.actual === null ? 'null' : (typeof ar.actual === 'object' ? JSON.stringify(ar.actual) : ar.actual)
+      logs.push(`   ${icon} ${ar.field} ${op}${expStr}${!ar.passed ? ` (实际提取值: ${actualStr})` : ''}`)
     })
   } else {
     logs.push(`   (无生效断言)`)
@@ -1220,7 +1230,20 @@ try {
       if (parsed.httpBodyType !== undefined) httpBodyType.value = parsed.httpBodyType
       if (parsed.preScript !== undefined) preScript.value = parsed.preScript
       if (parsed.postScript !== undefined) postScript.value = parsed.postScript
-      if (parsed.assertions !== undefined) assertions.value = parsed.assertions
+      if (parsed.assertions !== undefined) {
+        assertions.value = (parsed.assertions || []).map((a: any) => {
+          let op = a.operator || 'eq'
+          if (op === '==' || op === 'equals') op = 'eq'
+          else if (op === '!=' || op === 'not_equals') op = 'ne'
+          return {
+            field: a.field || a.expression || a.name || '',
+            operator: op,
+            expected: a.expected !== undefined && a.expected !== null ? String(a.expected) : '',
+            enabled: a.enabled !== false,
+            type: a.type || 'jsonpath',
+          }
+        })
+      }
       if (parsed.extractors !== undefined) extractors.value = parsed.extractors
       
       // WebSocket
@@ -1700,12 +1723,26 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
                     <a-select v-model:value="a.operator" size="small" style="width: 100px">
                       <a-select-option value="eq">等于</a-select-option>
                       <a-select-option value="ne">不等于</a-select-option>
+                      <a-select-option value="is_null">为null</a-select-option>
+                      <a-select-option value="not_null">不为null</a-select-option>
+                      <a-select-option value="is_empty">为空</a-select-option>
                       <a-select-option value="contains">包含</a-select-option>
                       <a-select-option value="not_contains">不包含</a-select-option>
+                      <a-select-option value="exists">存在</a-select-option>
+                      <a-select-option value="not_exists">不存在</a-select-option>
                       <a-select-option value="gt">大于</a-select-option>
                       <a-select-option value="lt">小于</a-select-option>
+                      <a-select-option value="gte">大于等于</a-select-option>
+                      <a-select-option value="lte">小于等于</a-select-option>
+                      <a-select-option value="regex">正则匹配</a-select-option>
                     </a-select>
-                    <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex: 1" />
+                    <a-input
+                      v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(a.operator)"
+                      v-model:value="a.expected"
+                      placeholder="期望值"
+                      size="small"
+                      style="flex: 1"
+                    />
                     <a-button type="text" size="small" danger @click="assertions.splice(i, 1)"><DeleteOutlined /></a-button>
                   </div>
                   <a-button type="dashed" size="small" block @click="assertions.push({ field: '', operator: 'eq', expected: '', enabled: true })">
@@ -1775,8 +1812,8 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
                       {{ ar.passed ? '✅ PASS' : '❌ FAIL' }}
                     </a-tag>
                     <span style="font-size: 13px; word-break: break-all; white-space: pre-wrap;">
-                      <code>{{ ar.field }}</code> {{ operatorLabel(ar.operator) }} <code>{{ ar.expected }}</code>
-                      <span v-if="!ar.passed" style="color: #ff4d4f; margin-left: 8px">实际: {{ ar.actual }}</span>
+                      <code>{{ ar.field }}</code> {{ operatorLabel(ar.operator) }} <code v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(ar.operator)">{{ ar.expected }}</code>
+                      <span v-if="!ar.passed" style="color: #ff4d4f; margin-left: 8px">实际: {{ ar.actual === null ? 'null' : ar.actual }}</span>
                     </span>
                   </div>
                 </div>
@@ -1981,13 +2018,24 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
                       <a-select-option value="regex">Regex</a-select-option>
                     </a-select>
                     <a-input v-model:value="a.field" placeholder="字段/路径 (e.g. $.status)" size="small" style="flex: 1" />
-                    <a-select v-model:value="a.operator" style="width: 80px" size="small">
-                      <a-select-option value="eq">=</a-select-option>
-                      <a-select-option value="ne">!=</a-select-option>
-                      <a-select-option value="contains">contains</a-select-option>
-                      <a-select-option value="not_contains">not contains</a-select-option>
+                    <a-select v-model:value="a.operator" style="width: 100px" size="small">
+                      <a-select-option value="eq">等于</a-select-option>
+                      <a-select-option value="ne">不等于</a-select-option>
+                      <a-select-option value="is_null">为null</a-select-option>
+                      <a-select-option value="not_null">不为null</a-select-option>
+                      <a-select-option value="is_empty">为空</a-select-option>
+                      <a-select-option value="contains">包含</a-select-option>
+                      <a-select-option value="not_contains">不包含</a-select-option>
+                      <a-select-option value="exists">存在</a-select-option>
+                      <a-select-option value="not_exists">不存在</a-select-option>
                     </a-select>
-                    <a-input v-model:value="a.expected" placeholder="期望值" size="small" style="flex: 1" />
+                    <a-input
+                      v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(a.operator)"
+                      v-model:value="a.expected"
+                      placeholder="期望值"
+                      size="small"
+                      style="flex: 1"
+                    />
                     <a-button type="text" size="small" danger @click="removeParam(assertions, i)"><DeleteOutlined /></a-button>
                   </div>
                   <a-button type="dashed" size="small" block @click="assertions.push({ type: 'jsonpath', field: '', operator: 'eq', expected: '', enabled: true })"><PlusOutlined /> 添加断言</a-button>
@@ -2134,8 +2182,8 @@ print(f"[pre-script] 变量存入及密码加密成功。签名: {signature[:10]
                           {{ ar.passed ? '✅ PASS' : '❌ FAIL' }}
                         </a-tag>
                         <span style="font-size: 13px; word-break: break-all; white-space: pre-wrap;">
-                          <code>{{ ar.field }}</code> {{ operatorLabel(ar.operator) }} <code>{{ ar.expected }}</code>
-                          <span v-if="!ar.passed" style="color: #ff4d4f; margin-left: 8px">实际: {{ ar.actual }}</span>
+                          <code>{{ ar.field }}</code> {{ operatorLabel(ar.operator) }} <code v-if="!['is_null', 'not_null', 'is_empty', 'exists', 'not_exists'].includes(ar.operator)">{{ ar.expected }}</code>
+                          <span v-if="!ar.passed" style="color: #ff4d4f; margin-left: 8px">实际: {{ ar.actual === null ? 'null' : ar.actual }}</span>
                         </span>
                       </div>
                     </div>

@@ -138,10 +138,26 @@ class BaseRunner(ABC):
         results = []
         all_passed = True
         
+        OP_NORMALIZE = {
+            "==": "eq", "equals": "eq", "eq": "eq",
+            "!=": "ne", "not_equals": "ne", "ne": "ne",
+            ">": "gt", "gt": "gt",
+            "<": "lt", "lt": "lt",
+            ">=": "gte", "gte": "gte",
+            "<=": "lte", "lte": "lte",
+            "is_null": "is_null",
+            "not_null": "not_null", "is_not_null": "not_null",
+            "is_empty": "is_empty",
+            "exists": "exists", "not_exists": "not_exists",
+            "contains": "contains", "not_contains": "not_contains",
+            "regex": "regex",
+        }
+
         for assertion in assertions:
             assertion_type = assertion.get("assertion_type", assertion.get("type", assertion.get("field")))
             expected = assertion.get("expected")
-            operator = assertion.get("operator", "eq")
+            raw_operator = assertion.get("operator", "eq")
+            operator = OP_NORMALIZE.get(str(raw_operator).strip().lower() if raw_operator is not None else "eq", raw_operator or "eq")
             path = assertion.get("path") or assertion.get("field")
             
             actual = None
@@ -155,13 +171,14 @@ class BaseRunner(ABC):
                 elif assertion_type == "jsonpath" or (isinstance(assertion_type, str) and assertion_type.startswith("$.")):
                     body = response_data.get("body", {})
                     matched, actual = extractor.extract_jsonpath_with_match(body, path)
-                    # 字段存在性/为null 断言:expected 不参与,按"路径是否命中 + 值是否为 null"判断
-                    if operator in ("exists", "not_exists", "is_null", "not_null"):
+                    # 字段存在性/为null/为空 断言:expected 不参与,按"路径是否命中 + 值是否为 null/空"判断
+                    if operator in ("exists", "not_exists", "is_null", "not_null", "is_empty"):
                         passed = {
                             "exists": matched,
                             "not_exists": not matched,
                             "is_null": matched and actual is None,
                             "not_null": matched and actual is not None,
+                            "is_empty": (actual == "" or actual is None or actual == [] or actual == {}),
                         }[operator]
                     else:
                         passed = self._compare(actual, expected, operator)
@@ -188,7 +205,9 @@ class BaseRunner(ABC):
             
             results.append({
                 "type": assertion_type,
+                "field": path,
                 "path": path,
+                "operator": operator,
                 "expected": expected,
                 "actual": actual,
                 "passed": passed,
@@ -198,10 +217,18 @@ class BaseRunner(ABC):
     
     def _compare(self, actual: Any, expected: Any, operator: str) -> bool:
         """比较操作"""
-        # 兼容老数据:历史版本前端把 expected:null 用 String(null) 写成了字符串 "null",
-        # 这里在 eq/ne 下兜底归一成 None,保证 ne null / eq null 语义不变
-        if operator in ("eq", "ne") and isinstance(expected, str) and expected.strip().lower() == "null":
-            expected = None
+        # 兼容老数据与用户手输: 无论操作符是 eq/ne/==/!=，只要期望值是 "null" / "None"，统一归一成 None
+        if operator in ("eq", "ne", "==", "!=", "equals", "not_equals") and isinstance(expected, str):
+            s = expected.strip().lower()
+            if s in ("null", "none"):
+                expected = None
+            elif expected in ('""', "''"):
+                # 兼容用户在输入框手敲了双引号或单引号来表示空串
+                expected = ""
+
+        # 为空判断
+        if operator == "is_empty":
+            return actual == "" or actual is None or actual == [] or actual == {}
 
         # 类型转换尝试
         if isinstance(actual, (int, float)) and isinstance(expected, str):
@@ -216,17 +243,17 @@ class BaseRunner(ABC):
             elif expected.lower() == "false": expected = False
 
         try:
-            if operator == "eq":
+            if operator in ("eq", "==", "equals"):
                 return actual == expected
-            elif operator == "ne":
+            elif operator in ("ne", "!=", "not_equals"):
                 return actual != expected
-            elif operator == "gt":
+            elif operator in ("gt", ">"):
                 return actual > expected
-            elif operator == "lt":
+            elif operator in ("lt", "<"):
                 return actual < expected
-            elif operator == "gte":
+            elif operator in ("gte", ">="):
                 return actual >= expected
-            elif operator == "lte":
+            elif operator in ("lte", "<="):
                 return actual <= expected
             elif operator == "contains":
                 return expected in str(actual)
