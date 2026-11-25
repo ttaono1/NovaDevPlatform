@@ -10,6 +10,7 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
@@ -70,9 +71,33 @@ def _doc_file_path(doc: ApiDocument) -> str:
     return os.path.join(UPLOAD_DIR, f"{doc.id}{ext}")
 
 
+def resolve_api_doc_path(doc: Optional[ApiDocument]) -> Optional[str]:
+    """
+    跨平台自适应定位文档真实物理路径：
+    1. 若 doc.file_path 在当前主机存在，直接返回；
+    2. 若 doc.file_path 为相对路径或跨机器绝对路径，自动提取文件名到当前 UPLOAD_DIR 匹配；
+    3. 兜底按 doc.id 和原始文件名后缀在当前 UPLOAD_DIR 寻找。
+    """
+    if not doc:
+        return None
+    if doc.file_path and os.path.exists(doc.file_path):
+        return doc.file_path
+    if doc.file_path:
+        candidate = os.path.join(UPLOAD_DIR, os.path.basename(doc.file_path))
+        if os.path.exists(candidate):
+            return candidate
+    default_candidate = _doc_file_path(doc)
+    if os.path.exists(default_candidate):
+        return default_candidate
+    return None
+
+
 def _read_doc_text(doc: ApiDocument) -> str:
     """统一读取接口文档文本:文本类型直读,PDF/Word 走抽取(复用需求文档的 DocumentLoader)。"""
-    return DocumentLoader.load_file(doc.file_path)
+    real_path = resolve_api_doc_path(doc)
+    if not real_path:
+        raise HTTPException(404, detail="文件物理路径不存在")
+    return DocumentLoader.load_file(real_path)
 
 
 @router.get("", response_model=ApiDocumentListResponse)
@@ -173,7 +198,8 @@ async def upload_api_document(
     file_path = _doc_file_path(doc)
     with open(file_path, "wb") as f:
         f.write(content)
-    doc.file_path = file_path
+    # 保存相对路径, 确保跨服务器/容器迁移时永不失效
+    doc.file_path = os.path.join("storage", "api_documents", os.path.basename(file_path))
 
     await db.commit()
     await db.refresh(doc)
@@ -246,7 +272,8 @@ async def import_api_document_online(
     file_path = _doc_file_path(doc)
     with open(file_path, "wb") as f:
         f.write(content)
-    doc.file_path = file_path
+    # 保存相对路径, 确保跨服务器/容器迁移时永不失效
+    doc.file_path = os.path.join("storage", "api_documents", os.path.basename(file_path))
 
     await db.commit()
     await db.refresh(doc)
@@ -285,7 +312,8 @@ async def preview_api_document(
     doc = await db.get(ApiDocument, doc_id)
     if not doc or doc.is_deleted:
         raise HTTPException(404, detail="接口文档不存在")
-    if not doc.file_path or not os.path.exists(doc.file_path):
+    real_path = resolve_api_doc_path(doc)
+    if not real_path:
         raise HTTPException(404, detail="文件物理路径不存在")
     return {"content": _read_doc_text(doc)}
 
@@ -299,9 +327,10 @@ async def download_api_document(
     doc = await db.get(ApiDocument, doc_id)
     if not doc or doc.is_deleted:
         raise HTTPException(404, detail="接口文档不存在")
-    if not doc.file_path or not os.path.exists(doc.file_path):
+    real_path = resolve_api_doc_path(doc)
+    if not real_path:
         raise HTTPException(404, detail="文件物理路径不存在")
-    return FileResponse(path=doc.file_path, filename=doc.filename, media_type="application/octet-stream")
+    return FileResponse(path=real_path, filename=doc.filename, media_type="application/octet-stream")
 
 
 @router.delete("/{doc_id}")
@@ -313,8 +342,9 @@ async def delete_api_document(
     doc = await db.get(ApiDocument, doc_id)
     if not doc:
         raise HTTPException(404, detail="接口文档不存在")
-    if doc.file_path and os.path.exists(doc.file_path):
-        os.remove(doc.file_path)
+    real_path = resolve_api_doc_path(doc)
+    if real_path and os.path.exists(real_path):
+        os.remove(real_path)
     doc.is_deleted = True
     doc.deleted_at = datetime.now(timezone.utc)
     await db.commit()
@@ -414,7 +444,8 @@ async def parse_api_document(
         raise HTTPException(404, detail="接口文档不存在")
     if doc.doc_category == ApiDocumentCategory.COMMON_RULE:
         raise HTTPException(400, detail="规则文档不支持在此解析接口列表,请前往「接口测试配置」页面进行AI提取")
-    if not doc.file_path or not os.path.exists(doc.file_path):
+    real_path = resolve_api_doc_path(doc)
+    if not real_path:
         raise HTTPException(404, detail="文件物理路径不存在,无法解析")
 
     doc.status = ApiDocumentStatus.PARSING
@@ -445,7 +476,8 @@ async def parse_api_document_with_ai(
         raise HTTPException(404, detail="接口文档不存在")
     if doc.doc_category == ApiDocumentCategory.COMMON_RULE:
         raise HTTPException(400, detail="规则文档不支持在此解析接口列表,请前往「接口测试配置」页面进行AI提取")
-    if not doc.file_path or not os.path.exists(doc.file_path):
+    real_path = resolve_api_doc_path(doc)
+    if not real_path:
         raise HTTPException(404, detail="文件物理路径不存在,无法解析")
 
     doc.status = ApiDocumentStatus.PARSING

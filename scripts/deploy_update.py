@@ -37,10 +37,30 @@ def main():
     # 行尾归一化检查，磁盘上只要不是纯 LF 就会打印一堆 "CRLF will be replaced" 警告刷屏
     # （哪怕实际没有内容变化），git status 不会触发这个检查路径，效果一样但没有噪音。
     print("\n=== STEP 1: 拉取最新代码 ===")
+    env_file = f"{PROJECT_DIR}/backend/.env"
+    env_bak = f"{PROJECT_DIR}/backend/.env.deploy_bak"
+
+    # 拉取前保护：若存在真实 .env，先自动备份
+    if os.path.exists(env_file):
+        try:
+            import shutil
+            shutil.copyfile(env_file, env_bak)
+        except Exception as e:
+            print(f"Warning: 备份 .env 失败: {e}")
+
     dirty_check = "if [ -n \"$(git status --porcelain --untracked-files=no -- . ':!backend/.env')\" ]; then " \
                   "echo 'ERROR: tracked files have uncommitted changes (除 backend/.env 外), abort'; exit 1; fi"
     must_run("工作区检查", dirty_check, cwd=PROJECT_DIR)
     must_run("git pull", "git pull", cwd=PROJECT_DIR)
+
+    # 拉取后防护：若 .env 遭 git pull 误删，立刻自动恢复
+    if not os.path.exists(env_file) and os.path.exists(env_bak):
+        try:
+            import shutil
+            shutil.copyfile(env_bak, env_file)
+            print("✔ 检测到 .env 脱管被移除，已自动恢复服务器真实配置文件！")
+        except Exception as e:
+            print(f"Error: 恢复 .env 失败: {e}")
 
     # 2. 更新后端：装依赖 + 数据库迁移
     print("\n=== STEP 2: 更新后端依赖与数据库 ===")

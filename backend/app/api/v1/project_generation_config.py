@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user
+from app.api.v1.api_documents import resolve_api_doc_path
 from app.core.database import async_session_factory, get_async_session
 from app.models.api_document import ApiDocument
 from app.models.project_generation_config import ProjectGenerationConfig
@@ -76,9 +77,10 @@ async def _run_extract_attempt(attempt_id: uuid.UUID, payload: ProjectGeneration
                 doc = await db.get(ApiDocument, payload.document_id)
                 if not doc:
                     raise ValueError("接口文档不存在")
-                if not doc.file_path or not os.path.exists(doc.file_path):
+                real_path = resolve_api_doc_path(doc)
+                if not real_path:
                     raise ValueError("文件物理路径不存在")
-                with open(doc.file_path, "r", encoding="utf-8", errors="replace") as f:
+                with open(real_path, "r", encoding="utf-8", errors="replace") as f:
                     doc_text = f.read()
             if not doc_text:
                 raise ValueError("请提供 document_id 或 raw_text 二者之一")

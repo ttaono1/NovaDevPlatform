@@ -1,7 +1,9 @@
-import paramiko
+import getpass
 import os
 import sys
 import time
+import urllib.parse
+import paramiko
 
 # Ensure system stdout/stderr doesn't crash on Windows GBK console when printing Unicode spinner/emojis
 if hasattr(sys.stdout, 'reconfigure'):
@@ -10,16 +12,14 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(errors='replace')
 
 # ==================== 部署配置区域 ====================
-IP = "172.16.14.123"                           # 全新虚拟机 IP 地址（只用于首次部署，不是当前线上那台）
-USER = "tong"                                  # 登录用户名
-PASSWORD = "0909"                              # 登录密码/Sudo密码
-REMOTE_DIR = "/home/tong/project/AI-TestOps"   # 虚拟机部署的目标路径
-STATIC_DIR = "/var/www/html/ai-testops"        # nginx 实际托管的前端静态目录（不是 frontend/dist 本身）
-NGINX_PORT = 9096                              # 前端访问端口
-BACKEND_PORT = 8986                            # 后端服务端口 (Gunicorn 监听端口，只监听 127.0.0.1，
-                                                # 用非常见端口是为了跟这台服务器上其他应用避免冲突)
-GIT_REPO_URL = "http://tongtao:tongtao%40ugee.com.cn@172.16.1.33:8081/software-develop-department/testing/ai-testops.git"
-GIT_BRANCH = "tongtao"                         # 当前线上实际部署的分支；如果要部署 master/main 改这里
+DEFAULT_IP = os.environ.get("DEPLOY_IP", "172.16.14.123")      # 默认目标服务器 IP
+DEFAULT_USER = os.environ.get("DEPLOY_USER", "tong")           # 默认登录用户名
+REMOTE_DIR = os.environ.get("DEPLOY_REMOTE_DIR", "/home/tong/project/AI-TestOps")   # 虚拟机部署的目标路径
+STATIC_DIR = "/var/www/html/ai-testops"                        # nginx 实际托管的前端静态目录
+NGINX_PORT = 9096                                              # 前端访问端口
+BACKEND_PORT = 8986                                            # 后端服务端口 (Gunicorn 监听端口)
+GIT_REPO_URL = os.environ.get("GIT_REPO_URL", "https://git.ugeecloud.com/default/testing/ai-testops.git")
+GIT_BRANCH = os.environ.get("GIT_BRANCH", "tongtao")           # 部署分支
 # ====================================================
 
 # 脚本放在 scripts/ 下，install_env.sh 在仓库根目录，要往上一级找
@@ -96,7 +96,46 @@ def upload_file(client, local_path, remote_dir, remote_name=None):
 
 
 def main():
-    client = create_ssh_client(IP, USER, PASSWORD)
+    print("=" * 60)
+    print("           AI-TestOps 远程自动化部署")
+    print("=" * 60)
+
+    # 1. 目标服务器连接凭据（支持环境变量或交互式输入，代码中不保留明文密码）
+    ip = os.environ.get("DEPLOY_IP")
+    if not ip:
+        input_ip = input(f"请输入目标服务器 IP [默认: {DEFAULT_IP}]: ").strip()
+        ip = input_ip if input_ip else DEFAULT_IP
+
+    user = os.environ.get("DEPLOY_USER")
+    if not user:
+        input_user = input(f"请输入服务器登录用户名 [默认: {DEFAULT_USER}]: ").strip()
+        user = input_user if input_user else DEFAULT_USER
+
+    password = os.environ.get("DEPLOY_PASSWORD")
+    if not password:
+        password = getpass.getpass(f"请输入用户 '{user}' 的登录/Sudo密码 (输入不回显): ")
+    if not password:
+        print("错误: 密码不能为空，部署中止。")
+        sys.exit(1)
+
+    # 2. Git 仓库拉取鉴权配置（若远程机器需要 Git 账号密码）
+    repo_url_with_auth = GIT_REPO_URL
+    git_user = os.environ.get("GIT_USER")
+    git_password = os.environ.get("GIT_PASSWORD")
+    if not git_user and "http" in GIT_REPO_URL and "@" not in GIT_REPO_URL:
+        need_git_auth = input("\n远程拉取 Git 仓库是否需要输入 Git 账号密码? (y/N) [默认: N]: ").strip().lower()
+        if need_git_auth in ("y", "yes"):
+            git_user = input("请输入 Git 用户名/账号: ").strip()
+            git_password = getpass.getpass("请输入 Git 密码/访问令牌 (输入不回显): ").strip()
+
+    if git_user and git_password:
+        enc_user = urllib.parse.quote(git_user, safe='')
+        enc_pass = urllib.parse.quote(git_password, safe='')
+        if "://" in GIT_REPO_URL:
+            protocol, rest = GIT_REPO_URL.split("://", 1)
+            repo_url_with_auth = f"{protocol}://{enc_user}:{enc_pass}@{rest}"
+
+    client = create_ssh_client(ip, user, password)
 
     # 1. 上传 install_env.sh（此时机器上还没有代码，git 也可能没装，所以这一步只能靠 sftp 直传单个脚本）
     print("\n=== STEP 1: 上传 install_env.sh ===")
@@ -110,7 +149,7 @@ def main():
         client,
         "install_env.sh",
         f"sudo -S -p '' bash -c 'cd {REMOTE_DIR} && ./install_env.sh'",
-        password=PASSWORD,
+        password=password,
     )
 
     # 3. 拉取代码：目录不存在/不是 git 仓库就 clone，已经是 git 仓库就 pull（脚本可重复执行）
@@ -119,7 +158,7 @@ def main():
         f"if [ -d {REMOTE_DIR}/.git ]; then "
         f"cd {REMOTE_DIR} && git checkout {GIT_BRANCH} && git pull; "
         f"else "
-        f"rm -rf {REMOTE_DIR} && git clone -b {GIT_BRANCH} {GIT_REPO_URL} {REMOTE_DIR}; "
+        f"rm -rf {REMOTE_DIR} && git clone -b {GIT_BRANCH} {repo_url_with_auth} {REMOTE_DIR}; "
         f"fi"
     )
     must_run(client, "拉取代码", pull_code_cmd)
@@ -130,7 +169,7 @@ def main():
         client,
         "docker compose up -d",
         f"sudo -S -p '' bash -c 'cd {REMOTE_DIR} && docker compose up -d'",
-        password=PASSWORD,
+        password=password,
         retries=3,
     )
     print("Waiting 8 seconds for database service to initialize...")
@@ -173,7 +212,7 @@ Description=AI-TestOps Backend Service
 After=network.target
 
 [Service]
-User={USER}
+User={user}
 WorkingDirectory={REMOTE_DIR}/backend
 ExecStart={REMOTE_DIR}/backend/venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
 Restart=always
@@ -195,7 +234,7 @@ WantedBy=multi-user.target
         "sudo -S -p '' systemctl enable ai-testops-backend.service && "
         "sudo -S -p '' systemctl restart ai-testops-backend.service"
     )
-    must_run(client, "启动后端 systemd 服务", systemd_cmd, password=PASSWORD)
+    must_run(client, "启动后端 systemd 服务", systemd_cmd, password=password)
 
     # 8. 构建前端，并同步到 nginx 实际托管的静态目录（不是让 nginx 直接指向 frontend/dist）
     print("\n=== STEP 8: 构建并部署前端 ===")
@@ -210,7 +249,7 @@ WantedBy=multi-user.target
         "同步静态文件",
         f"sudo -S -p '' mkdir -p {STATIC_DIR} && "
         f"sudo -S -p '' rsync -a --delete {REMOTE_DIR}/frontend/dist/ {STATIC_DIR}/",
-        password=PASSWORD,
+        password=password,
     )
 
     # 9. 配置并重启 Nginx
@@ -292,7 +331,7 @@ WantedBy=multi-user.target
         "nginx -t && "
         "systemctl restart nginx'"
     )
-    must_run(client, "Nginx 配置", nginx_setup_cmd, password=PASSWORD)
+    must_run(client, "Nginx 配置", nginx_setup_cmd, password=password)
 
     # 10. 验证部署
     print("\n=== STEP 10: 验证部署 ===")

@@ -73,6 +73,8 @@ def main():
     # 行尾归一化检查，磁盘上只要不是纯 LF 就会打印一堆 "CRLF will be replaced" 警告刷屏
     # （哪怕实际没有内容变化），git status 不会触发这个检查路径，效果一样但没有噪音。
     print("\n=== STEP 1: 拉取最新代码 ===")
+    # 拉取前备份 .env，拉取后若被 git 误删则自动恢复
+    run_cmd(client, f"test -f {REMOTE_DIR}/backend/.env && cp -p {REMOTE_DIR}/backend/.env {REMOTE_DIR}/backend/.env.deploy_bak || true")
     dirty_check = (
         f"cd {REMOTE_DIR} && "
         "if [ -n \"$(git status --porcelain --untracked-files=no -- . ':!backend/.env')\" ]; then "
@@ -81,6 +83,7 @@ def main():
     )
     must_run(client, "工作区检查", dirty_check)
     must_run(client, "git pull", f"cd {REMOTE_DIR} && git pull")
+    run_cmd(client, f"test ! -f {REMOTE_DIR}/backend/.env && test -f {REMOTE_DIR}/backend/.env.deploy_bak && cp -p {REMOTE_DIR}/backend/.env.deploy_bak {REMOTE_DIR}/backend/.env && echo '✔ 已自动恢复 .env 文件' || true")
 
     # 2. 更新后端：装依赖 + 数据库迁移
     print("\n=== STEP 2: 更新后端依赖与数据库 ===")
