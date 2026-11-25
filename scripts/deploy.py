@@ -192,6 +192,8 @@ def generate_nginx_config_content():
         proxy_set_header Connection "Upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
     }
 }
 """ % (NGINX_PORT, STATIC_DIR, BACKEND_PORT, BACKEND_PORT, BACKEND_PORT, BACKEND_PORT)
@@ -338,19 +340,30 @@ WantedBy=multi-user.target
     print("\n=== STEP 7: 配置并重启 Nginx ===")
     must_run_local("创建静态发布目录", f"sudo mkdir -p {STATIC_DIR}")
     must_run_local("同步前端静态文件", f"sudo rsync -a --delete {frontend_dir}/dist/ {STATIC_DIR}/")
+    must_run_local("配置文件目录读权限", f"sudo chmod -R 755 {STATIC_DIR}")
 
     nginx_content = generate_nginx_config_content()
     nginx_temp = os.path.join(project_dir, "nginx_ai_testops.conf")
     with open(nginx_temp, "w", encoding="utf-8") as f:
         f.write(nginx_content)
 
-    nginx_cmd = (
-        f"sudo cp {nginx_temp} /etc/nginx/sites-available/ai-testops && "
-        "sudo rm -f /etc/nginx/sites-enabled/default && "
-        "sudo ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
-        "sudo nginx -t && "
-        "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
-    )
+    # 兼容 Ubuntu/Debian (sites-available) 与 CentOS/RHEL/其他发行版 (conf.d)
+    if os.path.exists("/etc/nginx/sites-available"):
+        nginx_cmd = (
+            f"sudo cp {nginx_temp} /etc/nginx/sites-available/ai-testops && "
+            "sudo rm -f /etc/nginx/sites-enabled/default && "
+            "sudo ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
+            "sudo nginx -t && "
+            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+        )
+    else:
+        nginx_cmd = (
+            f"sudo mkdir -p /etc/nginx/conf.d && "
+            f"sudo cp {nginx_temp} /etc/nginx/conf.d/ai-testops.conf && "
+            "sudo rm -f /etc/nginx/conf.d/default.conf && "
+            "sudo nginx -t && "
+            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+        )
     must_run_local("配置与重启 Nginx", nginx_cmd, cwd=project_dir)
 
     # STEP 8: 验证
@@ -510,7 +523,8 @@ WantedBy=multi-user.target
         client,
         "同步前端静态文件",
         f"sudo -S -p '' mkdir -p {STATIC_DIR} && "
-        f"sudo -S -p '' rsync -a --delete {remote_dir}/frontend/dist/ {STATIC_DIR}/",
+        f"sudo -S -p '' rsync -a --delete {remote_dir}/frontend/dist/ {STATIC_DIR}/ && "
+        f"sudo -S -p '' chmod -R 755 {STATIC_DIR}",
         password=password,
     )
 
