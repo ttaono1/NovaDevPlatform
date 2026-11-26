@@ -202,7 +202,7 @@ def generate_nginx_config_content():
 # ----------------------------------------------------
 # 3. 本地部署流程 (Local Deploy)
 # ----------------------------------------------------
-def deploy_local(skip_env=False):
+def deploy_local(skip_env=True):
     print("\n" + "=" * 65)
     print("         AI-TestOps 服务器本机完整自动化部署 (Local Mode)")
     print("=" * 65)
@@ -215,6 +215,7 @@ def deploy_local(skip_env=False):
     print(f"  当前执行用户:     {current_user}")
     print(f"  前端托管端口:     {NGINX_PORT}")
     print(f"  后端核心端口:     {BACKEND_PORT}")
+    print(f"  环境依赖安装策略: {'跳过安装 (安全保护，禁止 apt update)' if skip_env else '强制安装系统环境'}")
     print("=" * 65)
 
     # STEP 1: 检查基础环境
@@ -225,17 +226,24 @@ def deploy_local(skip_env=False):
             missing_tools.append(tool)
 
     if missing_tools:
-        print(f"检测到系统缺少以下工具: {', '.join(missing_tools)}")
-        if not skip_env:
+        print(f"⚠ 检测到当前系统 PATH 缺少以下工具: {', '.join(missing_tools)}")
+        if skip_env:
+            print("✔ 安全策略已生效: 已跳过系统底层依赖自动安装，禁止执行 apt update，避免影响现有服务与容器。")
+            print("提示: 若确实缺少工具，请联系管理员手动单独安装或检查 PATH 变量，不要全局覆盖系统环境。")
+        else:
             install_script = os.path.join(project_dir, "install_env.sh")
             if os.path.exists(install_script):
-                confirm = input("是否立即运行 install_env.sh 自动安装系统环境? (Y/n) [默认: Y]: ").strip().lower()
-                if confirm in ("", "y", "yes"):
+                print("⚠ 警告: 准备运行底层安装脚本 (install_env.sh)，该操作可能会执行 apt update 并影响现有服务！")
+                confirm = input("确认仍要在此机器上运行系统环境安装吗? (yes/NO) [默认: NO]: ").strip().lower()
+                if confirm == "yes":
                     must_run_local("运行 install_env.sh", f"sudo bash {install_script}", cwd=project_dir)
+                else:
+                    print("已取消安装，继续后续步骤。")
             else:
                 print("警告: 未找到 install_env.sh，请确保手动安装好缺少的基础软件。")
     else:
         print("✔ 系统基础依赖环境正常 (Docker, Node, Python, Nginx 均已就绪)")
+        print("✔ 安全策略生效: 已自动跳过环境工具重复安装，不执行 apt update，确保已有服务安全稳定。")
 
     # STEP 2: 启动中间件容器
     print("\n=== STEP 2: 启动 Docker Compose 中间件 (PostgreSQL/Redis/MinIO/EMQX) ===")
@@ -383,7 +391,7 @@ WantedBy=multi-user.target
 # ----------------------------------------------------
 # 4. 远程部署流程 (Remote SSH Deploy)
 # ----------------------------------------------------
-def deploy_remote(skip_env=False):
+def deploy_remote(skip_env=True):
     print("\n" + "=" * 65)
     print("         AI-TestOps 远程 SSH 自动化部署 (Remote Mode)")
     print("=" * 65)
@@ -417,9 +425,14 @@ def deploy_remote(skip_env=False):
 
     client = create_ssh_client(ip, user, password)
 
-    # 1. 上传并运行环境脚本
-    if not skip_env:
-        print("\n=== STEP 1: 上传并运行 install_env.sh ===")
+    # 1. 远端环境依赖检查与策略
+    if skip_env:
+        print("\n=== STEP 1: 检查远端环境 (跳过环境工具安装，禁止 apt update) ===")
+        print("✔ 安全策略已生效: 已跳过远端底层环境自动安装，禁止执行 apt update 与 Docker 重启，确保已有服务与容器安全稳定。")
+        run_cmd_remote(client, "echo '远端基础工具检查:' && which docker node npm python3 nginx || true")
+    else:
+        print("\n=== STEP 1: 上传并运行 install_env.sh (强制系统环境安装模式) ===")
+        print("⚠ 警告: 正在远端执行系统底层软件安装，可能涉及 apt update 与服务重启...")
         upload_file_remote(client, os.path.join(CURRENT_DIR, "install_env.sh"), remote_dir)
         must_run_remote(client, "转换换行符", f"sed -i 's/\\r$//' {remote_dir}/install_env.sh")
         must_run_remote(client, "赋予执行权限", f"chmod +x {remote_dir}/install_env.sh")
@@ -568,30 +581,57 @@ def main():
     parser = argparse.ArgumentParser(description="AI-TestOps 一键全自动部署脚本")
     parser.add_argument("--local", action="store_true", help="指定为服务器本机部署模式（默认推荐）")
     parser.add_argument("--remote", action="store_true", help="指定为远程 SSH 部署模式")
-    parser.add_argument("--skip-env", action="store_true", help="跳过系统底层依赖安装(install_env.sh)")
+    parser.add_argument("--skip-env", action="store_true", default=None, help="跳过系统底层依赖安装(默认推荐，防破坏现有服务)")
+    parser.add_argument("--install-env", action="store_true", help="强制执行系统底层环境工具安装(高危：会执行 apt update 并可能重启 Docker)")
     args = parser.parse_args()
 
+    # 确定是否跳过环境安装：命令行优先判断
+    if args.install_env:
+        skip_env = False
+    elif args.skip_env is True:
+        skip_env = True
+    else:
+        skip_env = None  # 交互式向导决定
+
     if args.local:
-        deploy_local(skip_env=args.skip_env)
+        deploy_local(skip_env=True if skip_env is None else skip_env)
         return
     elif args.remote:
-        deploy_remote(skip_env=args.skip_env)
+        deploy_remote(skip_env=True if skip_env is None else skip_env)
         return
 
-    # 未带参数时，在终端展示友好交互选择（默认回车即选本机部署）
+    # 未带模式参数时，展示友好交互向导
     print("\n" + "=" * 55)
     print("         AI-TestOps 部署向导")
     print("=" * 55)
-    print("请选择部署模式:")
+    print("步骤 1: 请选择部署模式")
     print("  [1] 服务器本机一键完整部署 (代码已在当前服务器上) [默认]")
     print("  [2] 远程 SSH 部署 (从当前电脑部署到远端目标服务器)")
     print("=" * 55)
     choice = input("请输入选项 [1/2, 默认: 1]: ").strip()
 
+    # 步骤 2: 环境依赖安装策略选择（默认强制推荐跳过）
+    if skip_env is None:
+        print("\n" + "-" * 55)
+        print("步骤 2: 请选择环境依赖安装策略 (Docker / Node / Python / Nginx)")
+        print("  [1] 跳过底层环境工具安装 [默认推荐]")
+        print("      (服务器已有环境，严禁执行 apt update，避免影响现有服务与容器)")
+        print("  [2] 运行系统环境工具安装 (install_env.sh)")
+        print("      (高危: 仅全新纯净机可用，会执行 apt update 并可能重启 Docker)")
+        print("-" * 55)
+        env_choice = input("是否跳过环境工具安装? [1/2, 默认: 1]: ").strip()
+        if env_choice == "2":
+            confirm_danger = input("⚠ 警告: 该操作可能会更新系统包或重启 Docker daemon，确认继续? (yes/NO) [默认: NO]: ").strip()
+            skip_env = False if confirm_danger.lower() == "yes" else True
+            if skip_env:
+                print("已取消系统安装，自动切换为：跳过底层环境工具安装。")
+        else:
+            skip_env = True
+
     if choice in ("", "1", "local"):
-        deploy_local(skip_env=args.skip_env)
+        deploy_local(skip_env=skip_env)
     elif choice in ("2", "remote"):
-        deploy_remote(skip_env=args.skip_env)
+        deploy_remote(skip_env=skip_env)
     else:
         print("无效选项，退出部署。")
         sys.exit(1)
