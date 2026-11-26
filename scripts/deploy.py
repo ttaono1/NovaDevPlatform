@@ -356,21 +356,20 @@ WantedBy=multi-user.target
         f.write(nginx_content)
 
     # 兼容 Ubuntu/Debian (sites-available) 与 CentOS/RHEL/其他发行版 (conf.d)
+    # 注意：严禁删除 default 站点，严禁暴力 restart 导致其他正在运行的网站断连，优先平滑 reload
     if os.path.exists("/etc/nginx/sites-available"):
         nginx_cmd = (
             f"sudo cp {nginx_temp} /etc/nginx/sites-available/ai-testops && "
-            "sudo rm -f /etc/nginx/sites-enabled/default && "
-            "sudo ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
+            "sudo ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ai-testops && "
             "sudo nginx -t && "
-            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+            "(sudo systemctl reload nginx 2>/dev/null || sudo nginx -s reload 2>/dev/null || sudo systemctl restart nginx)"
         )
     else:
         nginx_cmd = (
             f"sudo mkdir -p /etc/nginx/conf.d && "
             f"sudo cp {nginx_temp} /etc/nginx/conf.d/ai-testops.conf && "
-            "sudo rm -f /etc/nginx/conf.d/default.conf && "
             "sudo nginx -t && "
-            "(sudo systemctl restart nginx 2>/dev/null || sudo nginx -s reload)"
+            "(sudo systemctl reload nginx 2>/dev/null || sudo nginx -s reload 2>/dev/null || sudo systemctl restart nginx)"
         )
     must_run_local("配置与重启 Nginx", nginx_cmd, cwd=project_dir)
 
@@ -550,15 +549,20 @@ WantedBy=multi-user.target
         f.write(nginx_content)
     sftp.close()
 
+    # 兼容 sites-available 与 conf.d，绝不删除原有 default 站点，优先平滑 reload
     nginx_cmd = (
         f"sudo -S -p '' bash -c '"
-        f"cp {remote_dir}/nginx_config /etc/nginx/sites-available/ai-testops && "
-        "rm -f /etc/nginx/sites-enabled/default && "
-        "ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ && "
+        f"if [ -d /etc/nginx/sites-available ]; then "
+        f"  cp {remote_dir}/nginx_config /etc/nginx/sites-available/ai-testops && "
+        f"  ln -sf /etc/nginx/sites-available/ai-testops /etc/nginx/sites-enabled/ai-testops; "
+        f"else "
+        f"  mkdir -p /etc/nginx/conf.d && "
+        f"  cp {remote_dir}/nginx_config /etc/nginx/conf.d/ai-testops.conf; "
+        f"fi && "
         "nginx -t && "
-        "systemctl restart nginx'"
+        "(systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || systemctl restart nginx)'"
     )
-    must_run_remote(client, "Nginx 配置重启", nginx_cmd, password=password)
+    must_run_remote(client, "Nginx 配置生效与重载", nginx_cmd, password=password)
 
     # 9. 验证部署
     print("\n=== STEP 9: 验证部署状态 ===")
