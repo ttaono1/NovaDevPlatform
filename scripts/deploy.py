@@ -216,6 +216,15 @@ def deploy_local(skip_env=True):
     print(f"  前端托管端口:     {NGINX_PORT}")
     print(f"  后端核心端口:     {BACKEND_PORT}")
     print(f"  环境依赖安装策略: {'跳过安装 (安全保护，禁止 apt update)' if skip_env else '强制安装系统环境'}")
+
+    # 提前预检 sudo 权限，确保后续启动中间件、注册服务与配置 Nginx 顺畅执行
+    if shutil.which("sudo"):
+        if subprocess.run("sudo -n true", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            print("  Sudo 管理权限:    ✔ 已就绪 (免密执行)")
+        else:
+            print("  正在预检 Sudo 权限 (若有密码提示请输入一次即可)...")
+            must_run_local("验证 Sudo 权限", "sudo -v")
+            print("  Sudo 管理权限:    ✔ 授权通过")
     print("=" * 65)
 
     # STEP 1: 检查基础环境
