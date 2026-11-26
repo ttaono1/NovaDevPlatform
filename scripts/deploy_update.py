@@ -71,22 +71,29 @@ def main():
     )
     must_run("后端依赖/迁移", backend_update_cmd, cwd=f"{PROJECT_DIR}/backend")
 
-    # 3. 重启后端（没有 systemd 服务，实际就是 nohup 起一个 gunicorn 丢后台）
+    # 3. 重启后端（优先走 systemd，未配置时走 nohup）
     print("\n=== STEP 3: 重启后端服务 ===")
-    run_cmd("pkill -f 'gunicorn app.main:app' || true")
-    time.sleep(2)
-    restart_cmd = (
-        "source venv/bin/activate && "
-        "nohup gunicorn app.main:app "
-        "-w 4 -k uvicorn.workers.UvicornWorker "
-        f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
-        "> backend_output.log 2>&1 &"
+    has_systemd_service = (
+        subprocess.run("sudo systemctl is-active ai-testops-backend.service", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     )
-    must_run("启动后端", restart_cmd, cwd=f"{PROJECT_DIR}/backend")
-    time.sleep(3)
+    if has_systemd_service:
+        print("检测到 systemd 托管服务 (ai-testops-backend.service)，使用 systemctl 重启...")
+        must_run("重启后端服务", "sudo systemctl restart ai-testops-backend.service")
+    else:
+        run_cmd("pkill -f 'gunicorn app.main:app' || true")
+        time.sleep(2)
+        restart_cmd = (
+            "source venv/bin/activate && "
+            "nohup gunicorn app.main:app "
+            "-w 4 -k uvicorn.workers.UvicornWorker "
+            f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
+            "> backend_output.log 2>&1 &"
+        )
+        must_run("启动后端", restart_cmd, cwd=f"{PROJECT_DIR}/backend")
+    time.sleep(2)
 
     # 4. 更新前端：装依赖 + 构建 + 同步到 nginx 实际指向的静态目录
-    # nginx root 是 /var/www/html/ai-testops，不是 frontend/dist 本身，build 完必须 rsync 过去才生效
+    # 注意：仅同步静态文件并设置 755 权限，不碰 Nginx 配置文件，不重启 Nginx，100% 不影响其他服务
     print("\n=== STEP 4: 更新前端 ===")
     frontend_update_cmd = "npm install --registry=https://registry.npmmirror.com && npm run build"
     must_run("前端构建", frontend_update_cmd, cwd=f"{PROJECT_DIR}/frontend")
@@ -94,6 +101,7 @@ def main():
         "同步静态文件",
         f"sudo rsync -a --delete {PROJECT_DIR}/frontend/dist/ {STATIC_DIR}/",
     )
+    run_cmd(f"sudo chmod -R 755 {STATIC_DIR}")
 
     # 5. 验证
     print("\n=== STEP 5: 验证后端健康状态 ===")

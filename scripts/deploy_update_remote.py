@@ -95,23 +95,28 @@ def main():
     )
     must_run(client, "后端依赖/迁移", backend_update_cmd)
 
-    # 3. 重启后端（没有 systemd 服务，实际就是 nohup 起一个 gunicorn 丢后台）
+    # 3. 重启后端服务（优先检测 systemd 服务，未配置时使用 nohup 运行）
     print("\n=== STEP 3: 重启后端服务 ===")
-    run_cmd(client, "pkill -f 'gunicorn app.main:app' || true")
+    has_systemd = run_cmd(client, f"sudo -S -p '' systemctl is-active ai-testops-backend.service >/dev/null 2>&1", password=PASSWORD) == 0
+    if has_systemd:
+        print("检测到远端 systemd 托管服务 (ai-testops-backend.service)，使用 systemctl 重启...")
+        must_run(client, "重启后端服务", f"sudo -S -p '' systemctl restart ai-testops-backend.service", password=PASSWORD)
+    else:
+        run_cmd(client, "pkill -f 'gunicorn app.main:app' || true")
+        time.sleep(2)
+        restart_cmd = (
+            f"cd {REMOTE_DIR}/backend && "
+            "source venv/bin/activate && "
+            "nohup gunicorn app.main:app "
+            "-w 4 -k uvicorn.workers.UvicornWorker "
+            f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
+            "> backend_output.log 2>&1 &"
+        )
+        must_run(client, "启动后端", restart_cmd)
     time.sleep(2)
-    restart_cmd = (
-        f"cd {REMOTE_DIR}/backend && "
-        "source venv/bin/activate && "
-        "nohup gunicorn app.main:app "
-        "-w 4 -k uvicorn.workers.UvicornWorker "
-        f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
-        "> backend_output.log 2>&1 &"
-    )
-    must_run(client, "启动后端", restart_cmd)
-    time.sleep(3)
 
     # 4. 更新前端：装依赖 + 构建 + 同步到 nginx 实际指向的静态目录
-    # nginx root 是 /var/www/html/ai-testops，不是 frontend/dist 本身，build 完必须 rsync 过去才生效
+    # 注意：仅同步静态文件并设置 755 权限，不碰 Nginx 配置文件，不重启 Nginx，100% 不影响其他服务
     print("\n=== STEP 4: 更新前端 ===")
     frontend_update_cmd = (
         f"cd {REMOTE_DIR}/frontend && "
@@ -122,7 +127,8 @@ def main():
     must_run(
         client,
         "同步静态文件",
-        f"sudo -S -p '' rsync -a --delete {REMOTE_DIR}/frontend/dist/ {STATIC_DIR}/",
+        f"sudo -S -p '' rsync -a --delete {REMOTE_DIR}/frontend/dist/ {STATIC_DIR}/ && "
+        f"sudo -S -p '' chmod -R 755 {STATIC_DIR}",
         password=PASSWORD,
     )
 
