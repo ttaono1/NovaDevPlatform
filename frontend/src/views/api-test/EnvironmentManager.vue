@@ -431,122 +431,138 @@ async function handleCopyToDev() {
   }
 }
 
-// ============ 跨空间复制：整套/变量复制到基线 ============
-const copyToBaselineModalVisible = ref(false)
-const copyToBaselineType = ref<'all' | 'variables'>('all')
-const copyToBaselineName = ref('')
-const copyToBaselineTargetEnvId = ref('')
-const copyToBaselineSelectedKeys = ref<string[]>([])
-const copyToBaselineWithValue = ref(true)
-const baselineEnvs = ref<Environment[]>([])
-const loadingBaselineEnvs = ref(false)
+// ============ 跨空间复制：整套/变量复制到基线或测试空间 ============
+type CopyTargetSpace = 'baseline' | 'test'
+const copyToSpaceModalVisible = ref(false)
+const copyToSpaceTarget = ref<CopyTargetSpace>('baseline')
+const copyToSpaceType = ref<'all' | 'variables'>('all')
+const copyToSpaceName = ref('')
+const copyToSpaceTargetEnvId = ref('')
+const copyToSpaceSelectedKeys = ref<string[]>([])
+const copyToSpaceWithValue = ref(true)
+const targetSpaceEnvs = ref<Environment[]>([])
+const loadingTargetSpaceEnvs = ref(false)
 
-async function openCopyToBaselineModal() {
+const targetSpaceLabel = computed(() => (copyToSpaceTarget.value === 'baseline' ? '基线' : '测试'))
+
+async function openCopyToTargetSpaceModal(targetSpace: CopyTargetSpace) {
   if (!selectedEnv.value) return
-  copyToBaselineType.value = isGlobalEnv(selectedEnv.value) ? 'variables' : 'all'
-  copyToBaselineName.value = selectedEnv.value.name
-  copyToBaselineSelectedKeys.value = (selectedEnv.value.variables || []).map(v => v.key)
-  copyToBaselineWithValue.value = true
-  copyToBaselineModalVisible.value = true
+  copyToSpaceTarget.value = targetSpace
+  copyToSpaceType.value = isGlobalEnv(selectedEnv.value) ? 'variables' : 'all'
+  copyToSpaceName.value = selectedEnv.value.name
+  copyToSpaceTargetEnvId.value = ''
+  copyToSpaceSelectedKeys.value = (selectedEnv.value.variables || []).map(v => v.key)
+  copyToSpaceWithValue.value = true
+  copyToSpaceModalVisible.value = true
 
-  loadingBaselineEnvs.value = true
+  loadingTargetSpaceEnvs.value = true
   try {
-    const res: any = await environmentApi.list({ space: 'baseline' })
-    baselineEnvs.value = res.items || res || []
-    if (baselineEnvs.value.length > 0) {
-      copyToBaselineTargetEnvId.value = baselineEnvs.value[0].id
+    const res: any = await environmentApi.list({ space: targetSpace })
+    targetSpaceEnvs.value = res.items || res || []
+    if (targetSpaceEnvs.value.length > 0) {
+      copyToSpaceTargetEnvId.value = targetSpaceEnvs.value[0].id
     }
   } catch {
-    baselineEnvs.value = []
+    targetSpaceEnvs.value = []
   } finally {
-    loadingBaselineEnvs.value = false
+    loadingTargetSpaceEnvs.value = false
   }
 }
 
-async function handleCopyToBaseline() {
+function openCopyToBaselineModal() {
+  return openCopyToTargetSpaceModal('baseline')
+}
+
+function openCopyToTestModal() {
+  return openCopyToTargetSpaceModal('test')
+}
+
+async function handleCopyToTargetSpace() {
   if (!selectedEnv.value) return
+  const targetSpace = copyToSpaceTarget.value
+  const label = targetSpaceLabel.value
   try {
-    if (copyToBaselineType.value === 'all') {
-      const targetName = copyToBaselineName.value.trim()
+    if (copyToSpaceType.value === 'all') {
+      const targetName = copyToSpaceName.value.trim()
       if (!targetName) {
-        message.warning('请输入基线环境名称')
+        message.warning(`请输入${label}环境名称`)
         return
       }
-      const existingSameName = baselineEnvs.value.find(
+      const existingSameName = targetSpaceEnvs.value.find(
         e => !isGlobalEnv(e) && e.name.trim() === targetName
       )
       if (existingSameName) {
         Modal.confirm({
-          title: `基线空间已存在同名环境「${targetName}」`,
-          content: '确认合并更新该基线环境的变量与认证配置吗？（同名变量将被覆盖，新增变量将追加）',
+          title: `${label}空间已存在同名环境「${targetName}」`,
+          content: `确认合并更新该${label}环境的变量与认证配置吗？（同名变量将被覆盖，新增变量将追加）`,
           okText: '确认合并更新',
           cancelText: '取消',
           onOk: async () => {
             try {
               const res: any = await environmentApi.copyEnvironment(selectedEnv.value!.id, {
-                target_space: 'baseline',
+                target_space: targetSpace,
                 merge_into_env_id: existingSameName.id,
               })
               const skipped = res?.skipped_value_keys || []
               message.success(
                 skipped.length
-                  ? `已合并更新到基线环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
-                  : '已合并更新到基线环境'
+                  ? `已合并更新到${label}环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+                  : `已合并更新到${label}环境`
               )
-              copyToBaselineModalVisible.value = false
+              copyToSpaceModalVisible.value = false
             } catch (err: any) {
-              message.error('合并到基线失败: ' + (err.response?.data?.detail || err.message))
+              message.error(`合并到${label}失败: ` + (err.response?.data?.detail || err.message))
             }
           },
         })
         return
       }
       const res: any = await environmentApi.copyEnvironment(selectedEnv.value.id, {
-        target_space: 'baseline',
+        target_space: targetSpace,
         name: targetName,
       })
       const skipped = res?.skipped_value_keys || []
       message.success(
         skipped.length
-          ? `已复制整套环境到基线空间（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
-          : '已复制整套环境到基线空间'
+          ? `已复制整套环境到${label}空间（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+          : `已复制整套环境到${label}空间`
       )
-      copyToBaselineModalVisible.value = false
+      copyToSpaceModalVisible.value = false
     } else {
-      if (!copyToBaselineTargetEnvId.value) {
-        message.warning('请选择目标基线环境')
+      if (!copyToSpaceTargetEnvId.value) {
+        message.warning(`请选择目标${label}环境`)
         return
       }
-      if (copyToBaselineSelectedKeys.value.length === 0) {
+      if (copyToSpaceSelectedKeys.value.length === 0) {
         message.warning('请勾选至少一个变量')
         return
       }
-      const targetEnv = baselineEnvs.value.find(e => e.id === copyToBaselineTargetEnvId.value)
+      const targetEnv = targetSpaceEnvs.value.find(e => e.id === copyToSpaceTargetEnvId.value)
       const targetKeys = new Set((targetEnv?.variables || []).map(v => v.key))
-      const conflictKeys = copyToBaselineSelectedKeys.value.filter(k => targetKeys.has(k))
+      const conflictKeys = copyToSpaceSelectedKeys.value.filter(k => targetKeys.has(k))
 
       const doCopyVars = async () => {
         try {
           const res: any = await environmentApi.copyVariables(selectedEnv.value!.id, {
-            target_env_id: copyToBaselineTargetEnvId.value,
-            keys: copyToBaselineSelectedKeys.value,
-            with_value: copyToBaselineWithValue.value,
+            target_env_id: copyToSpaceTargetEnvId.value,
+            keys: copyToSpaceSelectedKeys.value,
+            with_value: copyToSpaceWithValue.value,
           })
           const skipped = res?.skipped_value_keys || []
           message.success(
             skipped.length
-              ? `变量已复制到基线环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
-              : '变量已复制到基线环境'
+              ? `变量已复制到${label}环境（${skipped.length} 个无权查看的加密变量仅复制了变量名）`
+              : `变量已复制到${label}环境`
           )
-          copyToBaselineModalVisible.value = false
+          copyToSpaceModalVisible.value = false
         } catch (err: any) {
-          message.error('复制到基线失败: ' + (err.response?.data?.detail || err.message))
+          message.error(`复制到${label}失败: ` + (err.response?.data?.detail || err.message))
         }
       }
 
       if (conflictKeys.length > 0) {
         Modal.confirm({
-          title: '目标基线环境已存在同名变量',
+          title: `目标${label}环境已存在同名变量`,
           content: `以下变量在「${targetEnv?.name}」中已存在，确认覆盖吗？(${conflictKeys.join(', ')})`,
           okText: '确认覆盖',
           cancelText: '取消',
@@ -557,7 +573,7 @@ async function handleCopyToBaseline() {
       await doCopyVars()
     }
   } catch (e: any) {
-    message.error('复制到基线失败: ' + (e.response?.data?.detail || e.message))
+    message.error(`复制到${label}失败: ` + (e.response?.data?.detail || e.message))
   }
 }
 
@@ -568,6 +584,10 @@ function handleEnvMenuClick(key: string, env: Environment) {
   else if (key === 'copyToBaseline') {
     handleSelectEnv(env.id)
     openCopyToBaselineModal()
+  }
+  else if (key === 'copyToTest') {
+    handleSelectEnv(env.id)
+    openCopyToTestModal()
   }
   else if (key === 'delete') {
     Modal.confirm({
@@ -717,6 +737,12 @@ async function saveAuthConfig() {
           <SendOutlined /> 复制到基线
         </a-button>
         <a-button
+          v-if="selectedEnv && canWriteTest && currentSpace !== 'test'"
+          @click="openCopyToTestModal"
+        >
+          <SendOutlined /> 复制到测试空间
+        </a-button>
+        <a-button
           v-if="currentSpace === 'dev' || (currentSpace === 'test' && canWriteTest) || (currentSpace === 'baseline' && canWriteBaseline)"
           @click="addEnvModalVisible = true"
         >
@@ -796,6 +822,9 @@ async function saveAuthConfig() {
                           <a-menu-item v-if="canWriteBaseline && currentSpace !== 'baseline'" key="copyToBaseline">
                             <SendOutlined /> 复制到基线
                           </a-menu-item>
+                          <a-menu-item v-if="canWriteTest && currentSpace !== 'test'" key="copyToTest">
+                            <SendOutlined /> 复制到测试空间
+                          </a-menu-item>
                           <a-menu-divider v-if="env.can_edit" />
                           <a-menu-item v-if="env.can_edit" key="delete" danger>
                             <DeleteOutlined /> 删除
@@ -843,6 +872,7 @@ async function saveAuthConfig() {
                             <a-menu-item key="rename">✏️ 重命名</a-menu-item>
                             <a-menu-item key="duplicate"><CopyOutlined /> 复制环境</a-menu-item>
                             <a-menu-item v-if="canWriteBaseline" key="copyToBaseline"><SendOutlined /> 复制到基线</a-menu-item>
+                            <a-menu-item v-if="canWriteTest" key="copyToTest"><SendOutlined /> 复制到测试空间</a-menu-item>
                             <a-menu-divider />
                             <a-menu-item key="delete" danger><DeleteOutlined /> 删除</a-menu-item>
                           </a-menu>
@@ -1140,43 +1170,43 @@ async function saveAuthConfig() {
       </a-form>
     </a-modal>
 
-    <!-- 复制到基线空间 Modal -->
+    <!-- 复制到基线/测试空间 Modal -->
     <a-modal
-      v-model:open="copyToBaselineModalVisible"
-      title="复制到基线空间"
+      v-model:open="copyToSpaceModalVisible"
+      :title="`复制到${targetSpaceLabel}空间`"
       width="600px"
-      @ok="handleCopyToBaseline"
+      @ok="handleCopyToTargetSpace"
     >
       <a-form layout="vertical">
         <a-form-item label="复制粒度">
-          <a-radio-group v-model:value="copyToBaselineType">
+          <a-radio-group v-model:value="copyToSpaceType">
             <a-radio value="all" :disabled="selectedEnv ? isGlobalEnv(selectedEnv) : false">整套环境新建/覆盖</a-radio>
-            <a-radio value="variables">挑选变量合入基线已有环境</a-radio>
+            <a-radio value="variables">挑选变量合入{{ targetSpaceLabel }}已有环境</a-radio>
           </a-radio-group>
         </a-form-item>
 
-        <template v-if="copyToBaselineType === 'all'">
-          <a-form-item label="基线环境名称" required>
-            <a-input v-model:value="copyToBaselineName" placeholder="如：基线标准环境" />
+        <template v-if="copyToSpaceType === 'all'">
+          <a-form-item :label="`${targetSpaceLabel}环境名称`" required>
+            <a-input v-model:value="copyToSpaceName" :placeholder="`如：${targetSpaceLabel}标准环境`" />
           </a-form-item>
           <a-alert
             type="info"
             show-icon
             style="font-size: 12px"
-            message="若基线空间已存在同名环境，将提示确认后合并更新其变量；若不存在则新建。"
+            :message="`若${targetSpaceLabel}空间已存在同名环境，将提示确认后合并更新其变量；若不存在则新建。`"
           />
         </template>
 
         <template v-else>
-          <a-form-item label="目标基线环境" required>
-            <a-select v-model:value="copyToBaselineTargetEnvId" :loading="loadingBaselineEnvs">
-              <a-select-option v-for="b in baselineEnvs" :key="b.id" :value="b.id">
+          <a-form-item :label="`目标${targetSpaceLabel}环境`" required>
+            <a-select v-model:value="copyToSpaceTargetEnvId" :loading="loadingTargetSpaceEnvs">
+              <a-select-option v-for="b in targetSpaceEnvs" :key="b.id" :value="b.id">
                 {{ b.name }}{{ isGlobalEnv(b) ? ' (全局公共)' : '' }}
               </a-select-option>
             </a-select>
           </a-form-item>
           <a-form-item label="勾选要复制的变量">
-            <a-checkbox-group v-model:value="copyToBaselineSelectedKeys" style="width: 100%">
+            <a-checkbox-group v-model:value="copyToSpaceSelectedKeys" style="width: 100%">
               <div v-for="v in (selectedEnv?.variables || [])" :key="v.key" style="margin-bottom: 4px">
                 <a-checkbox :value="v.key">
                   <span style="font-family: monospace">{{ v.key }}</span>
@@ -1186,7 +1216,7 @@ async function saveAuthConfig() {
             </a-checkbox-group>
           </a-form-item>
           <a-form-item>
-            <a-checkbox v-model:checked="copyToBaselineWithValue">
+            <a-checkbox v-model:checked="copyToSpaceWithValue">
               同时复制变量值（取消勾选则仅复制变量名作为空值占位）
             </a-checkbox>
           </a-form-item>

@@ -308,7 +308,7 @@ async def get_resolved_variables(
     return {"variables": resolved}
 
 
-# ============== 环境复制(→ 基线 / 基线·测试 → 我的 dev 模板) ==============
+# ============== 环境复制(→ 基线 / → 测试 / → 我的 dev 模板) ==============
 
 def _check_copy_direction(source: Environment, target_space: str) -> None:
     _check_space(target_space)
@@ -316,12 +316,12 @@ def _check_copy_direction(source: Environment, target_space: str) -> None:
     # 同空间内允许复制(本空间内环境复制副本、或 dev 空间复制他人环境到我的开发空间)
     if target_space == src_space:
         return
-    if target_space == "baseline":
+    if target_space in ("baseline", "test"):
         return
     if target_space == "dev":
         if src_space in ("baseline", "test", "dev"):
             return
-    raise HTTPException(status_code=400, detail="不支持从其他空间复制环境到测试空间,测试空间环境请独立维护")
+    raise HTTPException(status_code=400, detail="不支持该跨空间环境复制方向")
 
 
 def _copy_value(source: Environment, var: EnvironmentVariable, can_view: bool, with_value: bool = True) -> tuple[str, bool]:
