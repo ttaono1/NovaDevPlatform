@@ -53,9 +53,11 @@ ai-testops/
 ### 第 1 步：停掉宿主机旧的非容器化进程（若之前跑过宿主机版）
 如果该服务器之前通过 systemd 或 nohup 在宿主机直接跑过 `8986`（Gunicorn）或 `9096`（宿主机 Nginx 站点），先释放端口（**不要停 `ai-testops-db` 数据库容器**）：
 ```bash
-# 停止宿主机后端进程
+# 停止宿主机后端进程（系统级或用户级 systemd + nohup 进程）
 sudo systemctl stop ai-testops-backend.service 2>/dev/null || true
 sudo systemctl disable ai-testops-backend.service 2>/dev/null || true
+systemctl --user stop ai-testops-backend.service 2>/dev/null || true
+systemctl --user disable ai-testops-backend.service 2>/dev/null || true
 pkill -f 'gunicorn app.main:app' || true
 
 # 若宿主机 Nginx 曾监听 9096，移除对应站点配置并平滑 reload（不影响其他业务站点）

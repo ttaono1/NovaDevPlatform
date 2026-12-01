@@ -4,9 +4,11 @@ FROM node:20-bookworm-slim AS builder
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /app
 
-# 仅拷贝 package.json，避免 macOS 生成的 package-lock.json 锁定 darwin 原生可选包导致 Linux 构建报错
-COPY package.json ./
-RUN npm install --registry=${NPM_REGISTRY}
+# 拷贝 package.json 与 package-lock.json 锁定依赖版本，并补齐当前 Linux 架构对应的 Rollup 原生包
+COPY package.json package-lock.json* ./
+RUN npm install --registry=${NPM_REGISTRY} \
+    && if [ "$(uname -m)" = "x86_64" ]; then npm install --no-save @rollup/rollup-linux-x64-gnu --registry=${NPM_REGISTRY}; fi \
+    && if [ "$(uname -m)" = "aarch64" ]; then npm install --no-save @rollup/rollup-linux-arm64-gnu --registry=${NPM_REGISTRY}; fi
 
 COPY . .
 RUN npm run build
