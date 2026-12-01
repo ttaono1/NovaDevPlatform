@@ -258,7 +258,7 @@ def deploy_local(skip_env=True):
     print("\n=== STEP 2: 启动 Docker Compose 中间件 (PostgreSQL/Redis/MinIO/EMQX) ===")
     compose_file = os.path.join(project_dir, "docker-compose.yml")
     if os.path.exists(compose_file):
-        must_run_local("启动中间件容器", "sudo docker compose up -d", cwd=project_dir, retries=2)
+        must_run_local("启动中间件容器", "sudo docker compose up -d db redis emqx minio", cwd=project_dir, retries=2)
         print("等待中间件与数据库就绪 (8秒)...")
         time.sleep(8)
     else:
@@ -467,7 +467,7 @@ def deploy_remote(skip_env=True):
     must_run_remote(
         client,
         "启动中间件容器",
-        f"sudo -S -p '' bash -c 'cd {remote_dir} && docker compose up -d'",
+        f"sudo -S -p '' bash -c 'cd {remote_dir} && docker compose up -d db redis emqx minio'",
         password=password,
         retries=3,
     )

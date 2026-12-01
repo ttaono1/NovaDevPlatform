@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist_*/
+*.tsbuildinfo
+.DS_Store
+.vscode/
+.idea/
