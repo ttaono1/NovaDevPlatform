@@ -2401,6 +2401,10 @@ async function handleSaveAsset() {
     // 新建时按当前空间落位(编辑时空间不可变,不传)
     payload.space = space.value
   }
+  const targetSpace = editingAsset.value ? editingAsset.value.space : space.value
+  if (targetSpace !== 'dev') {
+    payload.folder_id = null
+  }
 
   try {
     if (editingAsset.value) {
@@ -2432,9 +2436,11 @@ function handleCreateAsset() {
   const defaultProjectId = (sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value))
     ? selectedProjectId.value
     : null
-  const defaultFolderId = (space.value === 'dev' && selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value))
-    ? selectedFolderKey.value
-    : (myFolderTree.value.find(f => f.is_default)?.id || null)
+  const defaultFolderId = space.value === 'dev'
+    ? ((selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value))
+        ? selectedFolderKey.value
+        : (myFolderTree.value.find(f => f.is_default)?.id || null))
+    : null
   assetForm.value = {
     name: '',
     case_name: '',
