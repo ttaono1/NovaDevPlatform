@@ -24,7 +24,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_user_role
 from app.core.database import get_async_session
 from app.models.environment import Environment, EnvironmentVariable, EnvironmentCertificate
 from app.models.user import User
@@ -75,6 +75,20 @@ async def _get_env_or_404(db: AsyncSession, env_id: UUID) -> Environment:
 
 def _require_env_write(user: User, env: Environment) -> None:
     require_space_write(user, env.space or "baseline", env.owner_id)
+
+
+def _require_env_copy_target_write(
+    user: User,
+    target_space: str,
+    owner_id: UUID | None = None,
+    source_space: str | None = None,
+) -> None:
+    """环境变量复制到目标空间的写权限校验:
+    在 require_space_write 基础上, 额外允许 test 角色将测试空间的环境/变量合入基线空间。
+    """
+    if target_space == "baseline" and source_space == "test" and get_user_role(user) == "test":
+        return
+    require_space_write(user, target_space, owner_id=owner_id)
 
 
 async def _serialize_one(db: AsyncSession, env: Environment, user: User) -> dict:
@@ -351,7 +365,7 @@ async def copy_environment(
     target_space = data.target_space
     _check_copy_direction(source, target_space)
     target_owner = user.id if target_space == "dev" else None
-    require_space_write(user, target_space, owner_id=target_owner)
+    _require_env_copy_target_write(user, target_space, owner_id=target_owner, source_space=source.space or "baseline")
 
     can_view = can_view_env_secrets(user, source)
     skipped: list[str] = []
@@ -362,7 +376,7 @@ async def copy_environment(
             raise HTTPException(status_code=400, detail="合并目标环境不在目标空间(或不属于本人)")
         if target.is_global:
             raise HTTPException(status_code=400, detail="不能合并到全局环境")
-        _require_env_write(user, target)
+        _require_env_copy_target_write(user, target_space, owner_id=target.owner_id, source_space=source.space or "baseline")
         existing = {v.key: v for v in target.variables}
         next_order = max([v.sort_order or 0 for v in target.variables] + [-1]) + 1
         for var in source.variables:
@@ -448,7 +462,7 @@ async def copy_environment_variables(
     if target.id == source.id:
         raise HTTPException(status_code=400, detail="目标环境不能是源环境")
     _check_copy_direction(source, target.space)
-    _require_env_write(user, target)
+    _require_env_copy_target_write(user, target.space or "baseline", owner_id=target.owner_id, source_space=source.space or "baseline")
 
     can_view = can_view_env_secrets(user, source)
     src_vars = {v.key: v for v in source.variables}
@@ -466,9 +480,10 @@ async def copy_environment_variables(
             skipped.append(key)
         if key in existing:
             ev = existing[key]
-            if not was_skipped:
+            # 取消勾选「同时复制变量值」(with_value=False) 或无权限查看加密值时, 保留目标环境原有值不覆盖
+            if data.with_value and not was_skipped:
                 ev.value = value
-            ev.is_encrypted = var.is_encrypted
+                ev.is_encrypted = var.is_encrypted
             if var.description is not None:
                 ev.description = var.description
         else:

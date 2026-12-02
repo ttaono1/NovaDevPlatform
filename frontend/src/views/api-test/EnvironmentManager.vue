@@ -69,6 +69,7 @@ const currentUserId = computed(() => userStore.userInfo?.id)
 const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInfo?.is_superuser)
 const isTest = computed(() => userStore.role === 'test')
 const canWriteBaseline = computed(() => isAdmin.value || !!userStore.hasPermission('api:asset:baseline:edit'))
+const canCopyToBaseline = computed(() => canWriteBaseline.value || (isTest.value && currentSpace.value === 'test'))
 const canWriteTest = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:test:edit'))
 
 const spaceStore = useSpaceStore()
@@ -88,17 +89,28 @@ function isGlobalEnv(env: Environment): boolean {
 const selectedEnv = computed(() => environments.value.find(e => e.id === selectedEnvId.value))
 const activeEnv = computed(() => environments.value.find(e => e.is_active && !isGlobalEnv(e)))
 
-// 开发空间分组（严格按 owner_id === currentUserId 区分我的/他人，can_edit 仅控制写按钮）
+// 开发空间分组（优先按 owner_id === currentUserId，兜底按 owner_name === username 兼容集成环境首次加载）
+function isMyDevEnv(env: Environment): boolean {
+  if (currentUserId.value && env.owner_id) {
+    return env.owner_id === currentUserId.value
+  }
+  const uname = userStore.userInfo?.username
+  if (uname && env.owner_name) {
+    return env.owner_name === uname
+  }
+  return false
+}
+
 const myDevEnvs = computed(() => {
   if (currentSpace.value !== 'dev') return environments.value
-  return environments.value.filter(e => e.owner_id === currentUserId.value)
+  return environments.value.filter(isMyDevEnv)
 })
 
 const othersDevEnvsByOwner = computed(() => {
   if (currentSpace.value !== 'dev') return []
   // 过滤掉他人名下自动惰性创建的空「全局公共环境」(0 个变量)，减少无效噪音
   const others = environments.value.filter(
-    e => e.owner_id !== currentUserId.value && !(isGlobalEnv(e) && (e.variables || []).length === 0)
+    e => !isMyDevEnv(e) && !(isGlobalEnv(e) && (e.variables || []).length === 0)
   )
   const map = new Map<string, { owner_id: string; owner_name: string; envs: Environment[] }>()
   for (const env of others) {
@@ -154,11 +166,12 @@ async function fetchEnvironments() {
     const res: any = await environmentApi.list({ space: currentSpace.value })
     environments.value = res.items || res || []
 
-    // 默认选中
+    // 默认选中（dev 空间优先从「我的环境」挑选，避免误选到他人最早创建的只读全局环境）
     if (environments.value.length > 0) {
       if (!selectedEnvId.value || !environments.value.some(e => e.id === selectedEnvId.value)) {
-        const globalEnv = environments.value.find(e => isGlobalEnv(e))
-        selectedEnvId.value = globalEnv?.id || environments.value[0].id
+        const pool = currentSpace.value === 'dev' && myDevEnvs.value.length > 0 ? myDevEnvs.value : environments.value
+        const globalEnv = pool.find(e => isGlobalEnv(e))
+        selectedEnvId.value = globalEnv?.id || pool[0].id
       }
       syncVarsToEdit()
       fetchCertGroups()
@@ -451,13 +464,37 @@ const loadingTargetSpaceEnvs = ref(false)
 
 const targetSpaceLabel = computed(() => (copyToSpaceTarget.value === 'baseline' ? '基线' : '测试'))
 
+const targetEnvExistingKeySet = computed<Set<string>>(() => {
+  const targetEnv = targetSpaceEnvs.value.find(e => e.id === copyToSpaceTargetEnvId.value)
+  return new Set((targetEnv?.variables || []).map(v => v.key))
+})
+
+function selectNewCopyKeys() {
+  const keys = (selectedEnv.value?.variables || []).map(v => v.key)
+  copyToSpaceSelectedKeys.value = keys.filter(k => !targetEnvExistingKeySet.value.has(k))
+}
+
+function selectAllCopyKeys() {
+  copyToSpaceSelectedKeys.value = (selectedEnv.value?.variables || []).map(v => v.key)
+}
+
+function clearCopyKeys() {
+  copyToSpaceSelectedKeys.value = []
+}
+
+watch(copyToSpaceTargetEnvId, () => {
+  if (copyToSpaceModalVisible.value) {
+    selectNewCopyKeys()
+  }
+})
+
 async function openCopyToTargetSpaceModal(targetSpace: CopyTargetSpace) {
   if (!selectedEnv.value) return
   copyToSpaceTarget.value = targetSpace
   copyToSpaceType.value = isGlobalEnv(selectedEnv.value) ? 'variables' : 'all'
   copyToSpaceName.value = selectedEnv.value.name
   copyToSpaceTargetEnvId.value = ''
-  copyToSpaceSelectedKeys.value = (selectedEnv.value.variables || []).map(v => v.key)
+  copyToSpaceSelectedKeys.value = []
   copyToSpaceWithValue.value = true
   copyToSpaceModalVisible.value = true
 
@@ -468,6 +505,7 @@ async function openCopyToTargetSpaceModal(targetSpace: CopyTargetSpace) {
     if (targetSpaceEnvs.value.length > 0) {
       copyToSpaceTargetEnvId.value = targetSpaceEnvs.value[0].id
     }
+    selectNewCopyKeys()
   } catch {
     targetSpaceEnvs.value = []
   } finally {
@@ -566,10 +604,10 @@ async function handleCopyToTargetSpace() {
         }
       }
 
-      if (conflictKeys.length > 0) {
+      if (copyToSpaceWithValue.value && conflictKeys.length > 0) {
         Modal.confirm({
           title: `目标${label}环境已存在同名变量`,
-          content: `以下变量在「${targetEnv?.name}」中已存在，确认覆盖吗？(${conflictKeys.join(', ')})`,
+          content: `以下变量在「${targetEnv?.name}」中已存在，确认用当前源值覆盖吗？(${conflictKeys.join(', ')})`,
           okText: '确认覆盖',
           cancelText: '取消',
           onOk: doCopyVars,
@@ -731,13 +769,13 @@ async function saveAuthConfig() {
           <CheckCircleOutlined /> 当前激活: {{ activeEnv.name }}
         </a-tag>
         <a-button
-          v-if="selectedEnv && (currentSpace !== 'dev' || !selectedEnv.can_edit)"
+          v-if="selectedEnv && !isGlobalEnv(selectedEnv) && (currentSpace !== 'dev' || !isMyDevEnv(selectedEnv))"
           @click="openCopyToDevModal(selectedEnv)"
         >
           <CopyOutlined /> 复制到我的开发空间
         </a-button>
         <a-button
-          v-if="selectedEnv && canWriteBaseline && currentSpace !== 'baseline'"
+          v-if="selectedEnv && canCopyToBaseline && currentSpace !== 'baseline'"
           @click="openCopyToBaselineModal"
         >
           <SendOutlined /> 复制到基线
@@ -825,7 +863,7 @@ async function saveAuthConfig() {
                           <a-menu-item v-if="env.can_edit" key="rename">✏️ 重命名</a-menu-item>
                           <a-menu-item v-if="env.can_edit" key="duplicate"><CopyOutlined /> 同空间复制</a-menu-item>
                           <a-menu-item key="copyToDev"><CopyOutlined /> 复制到我的开发空间</a-menu-item>
-                          <a-menu-item v-if="canWriteBaseline && currentSpace !== 'baseline'" key="copyToBaseline">
+                          <a-menu-item v-if="canCopyToBaseline && currentSpace !== 'baseline'" key="copyToBaseline">
                             <SendOutlined /> 复制到基线
                           </a-menu-item>
                           <a-menu-item v-if="canWriteTest && currentSpace !== 'test'" key="copyToTest">
@@ -877,7 +915,7 @@ async function saveAuthConfig() {
                           <a-menu @click="(info: any) => handleEnvMenuClick(info.key, env)">
                             <a-menu-item key="rename">✏️ 重命名</a-menu-item>
                             <a-menu-item key="duplicate"><CopyOutlined /> 复制环境</a-menu-item>
-                            <a-menu-item v-if="canWriteBaseline" key="copyToBaseline"><SendOutlined /> 复制到基线</a-menu-item>
+                            <a-menu-item v-if="canCopyToBaseline" key="copyToBaseline"><SendOutlined /> 复制到基线</a-menu-item>
                             <a-menu-item v-if="canWriteTest" key="copyToTest"><SendOutlined /> 复制到测试空间</a-menu-item>
                             <a-menu-divider />
                             <a-menu-item key="delete" danger><DeleteOutlined /> 删除</a-menu-item>
@@ -1216,12 +1254,31 @@ async function saveAuthConfig() {
               </a-select-option>
             </a-select>
           </a-form-item>
-          <a-form-item label="勾选要复制的变量">
-            <a-checkbox-group v-model:value="copyToSpaceSelectedKeys" style="width: 100%">
+          <a-form-item>
+            <template #label>
+              <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 12px">
+                <span>勾选要复制的变量（默认仅勾选目标环境没有的新增变量）</span>
+                <a-space size="small">
+                  <a-button type="link" size="small" style="padding: 0" @click="selectNewCopyKeys">仅选新增</a-button>
+                  <a-button type="link" size="small" style="padding: 0" @click="selectAllCopyKeys">全选</a-button>
+                  <a-button type="link" size="small" style="padding: 0" @click="clearCopyKeys">清空</a-button>
+                </a-space>
+              </div>
+            </template>
+            <a-checkbox-group v-model:value="copyToSpaceSelectedKeys" style="width: 100%; max-height: 260px; overflow-y: auto">
               <div v-for="v in (selectedEnv?.variables || [])" :key="v.key" style="margin-bottom: 4px">
                 <a-checkbox :value="v.key">
                   <span style="font-family: monospace">{{ v.key }}</span>
-                  <span v-if="v.description" style="color: #8c8c8c; margin-left: 8px">({{ v.description }})</span>
+                  <a-tag
+                    v-if="targetEnvExistingKeySet.has(v.key)"
+                    color="default"
+                    size="small"
+                    style="margin-left: 8px; color: #8c8c8c"
+                  >
+                    已存在
+                  </a-tag>
+                  <a-tag v-else color="green" size="small" style="margin-left: 8px">新增</a-tag>
+                  <span v-if="v.description" style="color: #8c8c8c; margin-left: 4px">({{ v.description }})</span>
                 </a-checkbox>
               </div>
             </a-checkbox-group>
