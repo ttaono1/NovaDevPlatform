@@ -96,7 +96,10 @@ const myDevEnvs = computed(() => {
 
 const othersDevEnvsByOwner = computed(() => {
   if (currentSpace.value !== 'dev') return []
-  const others = environments.value.filter(e => e.owner_id !== currentUserId.value)
+  // 过滤掉他人名下自动惰性创建的空「全局公共环境」(0 个变量)，减少无效噪音
+  const others = environments.value.filter(
+    e => e.owner_id !== currentUserId.value && !(isGlobalEnv(e) && (e.variables || []).length === 0)
+  )
   const map = new Map<string, { owner_id: string; owner_name: string; envs: Environment[] }>()
   for (const env of others) {
     const oId = env.owner_id || 'unknown'
@@ -108,6 +111,9 @@ const othersDevEnvsByOwner = computed(() => {
   }
   return Array.from(map.values())
 })
+
+// 他人环境外层整体默认折叠，避免开发空间左侧列表过长
+const showOthersDevEnvs = ref(false)
 
 // 他人环境折叠状态（localStorage 持久化）
 const expandedOwners = ref<string[]>(
@@ -883,12 +889,17 @@ async function saveAuthConfig() {
                 </div>
               </div>
 
-              <!-- 2. 他人环境 (按 owner 分组，折叠手风琴) -->
+              <!-- 2. 他人环境 (默认整体折叠，按 owner 分组) -->
               <div v-if="othersDevEnvsByOwner.length > 0" style="margin-top: 16px">
-                <div class="group-header" style="color: #8c8c8c">
-                  <FolderOutlined /> 他人环境 (只读)
+                <div
+                  class="group-header"
+                  style="color: #8c8c8c; cursor: pointer; display: flex; align-items: center; justify-content: space-between; user-select: none"
+                  @click="showOthersDevEnvs = !showOthersDevEnvs"
+                >
+                  <span><FolderOutlined /> 他人环境 (只读 · {{ othersDevEnvsByOwner.length }} 人)</span>
+                  <span style="font-size: 11px">{{ showOthersDevEnvs ? '收起 ▾' : '展开 ▸' }}</span>
                 </div>
-                <a-collapse v-model:activeKey="expandedOwners" ghost size="small">
+                <a-collapse v-show="showOthersDevEnvs" v-model:activeKey="expandedOwners" ghost size="small">
                   <a-collapse-panel
                     v-for="grp in othersDevEnvsByOwner"
                     :key="grp.owner_id"
