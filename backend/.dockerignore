@@ -1,0 +1,27 @@
+# Python virtualenvs & caches
+venv/
+venv_*/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Secrets & local env files (must be mounted from outside Docker at runtime)
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# Runtime data & logs (mounted via volumes at runtime)
+storage/
+media/
+static/
+logs/
+*.log
+brain/
+
+# OS / IDE junk
+.DS_Store
+.vscode/
+.idea/
