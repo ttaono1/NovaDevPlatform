@@ -312,6 +312,37 @@ export const environmentApi = {
         http.delete(`/environments/${envId}/cert-variables/${key}/certs/${certId}`),
 }
 
+// ============== 预设脚本 (Preset Scripts) ==============
+
+export interface ApiPresetScript {
+    id: string
+    name: string
+    script_type: 'pre' | 'post'
+    language: string
+    description?: string | null
+    content: string
+    space: 'dev' | 'test'
+    owner_id?: string | null
+    owner_name?: string | null
+    can_edit: boolean
+    is_mine: boolean
+    created_at: string
+    updated_at: string
+}
+
+export const presetScriptApi = {
+    list: (params: { space: 'dev' | 'test'; script_type?: 'pre' | 'post'; language?: string; for_inject?: boolean }): Promise<ApiPresetScript[]> =>
+        http.get('/api-preset-scripts/', { params }),
+    create: (data: { name: string; script_type: 'pre' | 'post'; language?: string; description?: string; content: string; space: 'dev' | 'test' }): Promise<ApiPresetScript> =>
+        http.post('/api-preset-scripts/', data),
+    update: (id: string, data: { name?: string; script_type?: 'pre' | 'post'; language?: string; description?: string; content?: string }): Promise<ApiPresetScript> =>
+        http.put(`/api-preset-scripts/${id}`, data),
+    delete: (id: string): Promise<void> =>
+        http.delete(`/api-preset-scripts/${id}`),
+    copy: (id: string, data: { target_space: 'dev' | 'test'; name?: string }): Promise<ApiPresetScript> =>
+        http.post(`/api-preset-scripts/${id}/copy`, data),
+}
+
 // ============== 调试执行 ==============
 
 export const debugApi = {

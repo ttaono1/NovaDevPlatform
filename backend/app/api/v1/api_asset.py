@@ -7,6 +7,7 @@ API 资产路由
 import base64
 import copy
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -1838,6 +1839,77 @@ async def batch_delete_assets(
     return {"deleted_count": result.rowcount}
 
 
+_SINGLE_LINE_IMPORT_RE = re.compile(r"^(?:import\s+.+|from\s+[A-Za-z0-9_.]+\s+import\s+.+)$")
+_FUTURE_IMPORT_RE = re.compile(r"^from\s+__future__\s+import\s+.+$")
+
+
+def _split_top_level_imports(code: str) -> tuple[list[str], list[str], str]:
+    """提取脚本顶层单行 import，返回 (future_imports, normal_imports, body)。"""
+    future_imports: list[str] = []
+    normal_imports: list[str] = []
+    body_lines: list[str] = []
+    in_triple_quote: str | None = None
+
+    for raw_line in (code or "").replace("\r\n", "\n").split("\n"):
+        trimmed = raw_line.strip()
+        if in_triple_quote:
+            body_lines.append(raw_line)
+            if raw_line.count(in_triple_quote) % 2 == 1:
+                in_triple_quote = None
+            continue
+        for q in ('"""', "'''"):
+            if raw_line.count(q) % 2 == 1:
+                in_triple_quote = q
+                break
+        if in_triple_quote:
+            body_lines.append(raw_line)
+            continue
+
+        is_top_level = len(raw_line) > 0 and raw_line[0] not in (" ", "\t")
+        if (
+            is_top_level
+            and _SINGLE_LINE_IMPORT_RE.match(trimmed)
+            and "(" not in trimmed
+            and not trimmed.endswith("\\")
+        ):
+            if _FUTURE_IMPORT_RE.match(trimmed):
+                future_imports.append(trimmed)
+            else:
+                normal_imports.append(trimmed)
+        else:
+            body_lines.append(raw_line)
+
+    body = "\n".join(body_lines).strip("\n")
+    return future_imports, normal_imports, body
+
+
+def _merge_python_scripts_with_imports(existing: str, appended: str) -> str:
+    """与前端 mergePresetScripts 保持一致：将原有与新增脚本的顶层 import 提顶去重后拼接正文。
+
+    注意：本函数与 frontend/src/utils/presetScriptMerge.ts 的 mergePresetScripts 是同一套规则
+    （三引号跟踪 / 顶层判定 / `(` 与 `\\` 折行排除 / from __future__ 置顶去重），两处必须同步修改。
+    """
+    future_seen: dict[str, None] = {}
+    normal_seen: dict[str, None] = {}
+    blocks: list[str] = []
+
+    for part in (existing, appended):
+        fut, norm, body = _split_top_level_imports(part)
+        for line in fut:
+            future_seen.setdefault(line, None)
+        for line in norm:
+            normal_seen.setdefault(line, None)
+        if body:
+            blocks.append(body)
+
+    header_parts: list[str] = []
+    if future_seen:
+        header_parts.append("\n".join(future_seen.keys()))
+    if normal_seen:
+        header_parts.append("\n".join(normal_seen.keys()))
+    return "\n\n".join([*header_parts, *blocks])
+
+
 @router.post("/assets/batch-inject-script")
 async def batch_inject_script(
     request: ApiAssetBatchInjectScriptRequest,
@@ -1854,7 +1926,7 @@ async def batch_inject_script(
         cfg = copy.deepcopy(a.config or {})
         existing = (cfg.get(key) or "").rstrip()
         if request.mode == "append" and existing:
-            cfg[key] = existing + "\n\n" + request.script
+            cfg[key] = _merge_python_scripts_with_imports(existing, request.script)
         else:
             cfg[key] = request.script
         a.config = cfg

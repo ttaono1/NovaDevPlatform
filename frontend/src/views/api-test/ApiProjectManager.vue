@@ -54,17 +54,20 @@ import {
   ReloadOutlined,
   ClearOutlined,
   TagOutlined,
+  CodeOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
 
 import { projectApi } from '@/api'
-import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
+import { apiAssetApi, debugApi, environmentApi, testFileApi, presetScriptApi, type ApiPresetScript } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import ResponsiveActions, { type ActionItem } from '@/components/common/ResponsiveActions.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
+import PresetScriptManagerDrawer from './PresetScriptManagerDrawer.vue'
+import { mergePresetScripts } from '@/utils/presetScriptMerge'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
 // 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
@@ -2097,6 +2100,35 @@ function handleCopyResponseBody() {
 // ============ 编辑资产 ============
 const editDrawerVisible = ref(false)
 const editingAsset = ref<any>(null)
+const editAssetSnapshot = ref('')
+
+function isEditAssetDirty(): boolean {
+  if (editingAsset.value && !canEditRow(editingAsset.value)) return false
+  if (JSON.stringify(assetForm.value) !== editAssetSnapshot.value) return true
+  if (editViewMode.value === 'json') {
+    const currentJsonFromForm = JSON.stringify(buildExportObject(assetForm.value), null, 2)
+    if (jsonText.value !== currentJsonFromForm) return true
+  }
+  return false
+}
+
+function handleCloseEditDrawer() {
+  if (!isEditAssetDirty()) {
+    editDrawerVisible.value = false
+    return
+  }
+  Modal.confirm({
+    title: '当前接口有未保存的修改',
+    content: '关闭将丢失尚未保存的接口配置或脚本修改，确定要关闭吗？',
+    okText: '放弃修改并关闭',
+    okType: 'danger',
+    cancelText: '继续编辑',
+    zIndex: 1300,
+    onOk: () => {
+      editDrawerVisible.value = false
+    },
+  })
+}
 const editingSaving = ref(false)
 const devMetaPopoverOpen = ref(false)
 const getBodyEl = () => document.body as HTMLElement
@@ -2329,6 +2361,7 @@ async function handleEditAsset(asset: any) {
     pre_script: '', post_script: '', assertions: [], extractors: [],
   }
   applyConfigToForm(cfg, assetForm.value)
+  editAssetSnapshot.value = JSON.stringify(assetForm.value)
   editViewMode.value = 'form'
   editDrawerVisible.value = true
   // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
@@ -2368,6 +2401,10 @@ async function handleSaveAsset() {
     // 新建时按当前空间落位(编辑时空间不可变,不传)
     payload.space = space.value
   }
+  const targetSpace = editingAsset.value ? editingAsset.value.space : space.value
+  if (targetSpace !== 'dev') {
+    payload.folder_id = null
+  }
 
   try {
     if (editingAsset.value) {
@@ -2399,9 +2436,11 @@ function handleCreateAsset() {
   const defaultProjectId = (sidebarMode.value === 'project' && !['all', 'none'].includes(selectedProjectId.value))
     ? selectedProjectId.value
     : null
-  const defaultFolderId = (space.value === 'dev' && selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value))
-    ? selectedFolderKey.value
-    : (myFolderTree.value.find(f => f.is_default)?.id || null)
+  const defaultFolderId = space.value === 'dev'
+    ? ((selectedFolderKey.value && UUID_REGEX.test(selectedFolderKey.value))
+        ? selectedFolderKey.value
+        : (myFolderTree.value.find(f => f.is_default)?.id || null))
+    : null
   assetForm.value = {
     name: '',
     case_name: '',
@@ -2443,6 +2482,7 @@ function handleCreateAsset() {
     extractors: [],
     tags: [],
   }
+  editAssetSnapshot.value = JSON.stringify(assetForm.value)
   editViewMode.value = 'form'
   editDrawerVisible.value = true
   handleSyncDebugConfigFromEditForm()
@@ -3139,7 +3179,18 @@ async function handleSaveDebugConfig() {
 }
 
 // ============ 批量调试 ============
-const selectedAssetIds = ref<string[]>([])
+// 按空间隔离保存已勾选接口 ID：切空间时互不干扰且防误操作，切回原空间保留勾选不丢失
+const selectedAssetIdsBySpace = ref<Record<'baseline' | 'dev' | 'test', string[]>>({
+  baseline: [],
+  dev: [],
+  test: [],
+})
+const selectedAssetIds = computed<string[]>({
+  get: () => selectedAssetIdsBySpace.value[space.value] || [],
+  set: (val) => {
+    selectedAssetIdsBySpace.value[space.value] = val
+  },
+})
 const batchDebugging = ref(false)
 const batchResultVisible = ref(false)
 const batchResult = ref<{ total: number; passed: number; failed: number; results: any[] }>({ total: 0, passed: 0, failed: 0, results: [] })
@@ -3148,10 +3199,12 @@ const batchResult = ref<{ total: number; passed: number; failed: number; results
 // 方便批量调试完之后不用翻结果弹窗,直接在列表里定位失败的接口逐个调试。刷新页面会清空(不落库)。
 const assetDebugStatus = ref<Record<string, { status: 'success' | 'failed'; error?: string }>>({})
 
-const rowSelection = {
-  selectedRowKeys: selectedAssetIds,
-  onChange: (selectedKeys: string[]) => { selectedAssetIds.value = selectedKeys },
-}
+const rowSelection = computed(() => ({
+  selectedRowKeys: selectedAssetIds.value,
+  onChange: (selectedKeys: (string | number)[]) => {
+    selectedAssetIds.value = selectedKeys.map(String)
+  },
+}))
 
 // 导入接口资产用的隐藏文件选择框
 const importFileInput = ref<HTMLInputElement>()
@@ -3191,13 +3244,20 @@ async function handleExportAssets() {
     a.download = `api_assets_${Date.now()}.json`
     a.click()
     URL.revokeObjectURL(url)
-    message.success(`已导出 ${selectedAssetIds.value.length} 个接口`)
+    message.success(`已导出 ${selectedAssetIds.value.length} 个接口（系统标准 JSON 格式）`)
   } catch (e: any) {
     message.error('导出失败: ' + (e.message || '未知错误'))
   }
 }
 
+const importStandardVisible = ref(false)
+
 function handleImportAssets() {
+  importStandardVisible.value = true
+}
+
+function triggerStandardImportFile() {
+  importStandardVisible.value = false
   importFileInput.value?.click()
 }
 
@@ -3403,11 +3463,136 @@ async function handleConfirmBatchMaintain() {
   loadAssets()
 }
 
+// ============ 预设脚本管理与多选注入 ============
+const presetScriptsDrawerVisible = ref(false)
+const injectPresetScripts = ref<ApiPresetScript[]>([])
+const loadingInjectPresetScripts = ref(false)
+const batchInjectSelectedPresetIds = ref<string[]>([])
+const batchInjectDraftDirty = ref(false)
+const singlePrePresetIds = ref<string[]>([])
+const singlePostPresetIds = ref<string[]>([])
+
+async function loadInjectPresetScripts() {
+  if (space.value === 'baseline') {
+    injectPresetScripts.value = []
+    return
+  }
+  loadingInjectPresetScripts.value = true
+  try {
+    const res = await presetScriptApi.list({ space: space.value, for_inject: true })
+    injectPresetScripts.value = Array.isArray(res) ? res : []
+  } catch {
+    injectPresetScripts.value = []
+  } finally {
+    loadingInjectPresetScripts.value = false
+  }
+}
+
+function getInjectPresetsByType(scriptType: 'pre' | 'post') {
+  const list = injectPresetScripts.value.filter(s => s.script_type === scriptType)
+  return {
+    myDev: list.filter(s => s.space === 'dev'),
+    testPublic: list.filter(s => s.space === 'test'),
+  }
+}
+
+const batchInjectPresetGroups = computed(() => getInjectPresetsByType(batchInjectScriptType.value))
+const singlePrePresetGroups = computed(() => getInjectPresetsByType('pre'))
+const singlePostPresetGroups = computed(() => getInjectPresetsByType('post'))
+
+function onBatchPresetSelectionChange(ids: string[]) {
+  const selected = ids
+    .map(id => injectPresetScripts.value.find(s => s.id === id))
+    .filter((s): s is ApiPresetScript => !!s)
+
+  if (selected.length === 0) {
+    batchInjectSelectedPresetIds.value = []
+    if (!batchInjectDraftDirty.value) {
+      batchInjectScriptDraft.value = ''
+    }
+    return
+  }
+
+  const applySelection = () => {
+    batchInjectSelectedPresetIds.value = ids
+    batchInjectScriptDraft.value = mergePresetScripts(selected)
+    batchInjectDraftDirty.value = false
+  }
+
+  if (batchInjectDraftDirty.value && batchInjectScriptDraft.value.trim()) {
+    Modal.confirm({
+      title: '脚本内容已手动修改',
+      content: '更换预设脚本将覆盖下方已手动编辑的脚本内容，确定覆盖吗？',
+      okText: '覆盖生成',
+      cancelText: '保留当前编辑',
+      zIndex: 1300,
+      onOk: applySelection,
+    })
+    return
+  }
+
+  applySelection()
+}
+
+function applyPresetToSingleAsset(scriptType: 'pre' | 'post', mode: 'overwrite' | 'append') {
+  const ids = scriptType === 'pre' ? singlePrePresetIds.value : singlePostPresetIds.value
+  if (ids.length === 0) {
+    message.warning('请先选择至少一个预设脚本')
+    return
+  }
+  const selected = ids
+    .map(id => injectPresetScripts.value.find(s => s.id === id))
+    .filter((s): s is ApiPresetScript => !!s)
+  if (selected.length === 0) return
+
+  const field = scriptType === 'pre' ? 'pre_script' : 'post_script'
+  const existing = (assetForm.value[field] || '').trim()
+  if (mode === 'append' && existing) {
+    assetForm.value[field] = mergePresetScripts([
+      { name: '原有脚本', content: existing, isExisting: true },
+      ...selected.map(s => ({ ...s, isAppended: true })),
+    ])
+  } else {
+    assetForm.value[field] = mergePresetScripts(selected)
+  }
+  if (scriptType === 'pre') {
+    singlePrePresetIds.value = []
+  } else {
+    singlePostPresetIds.value = []
+  }
+  message.success(`已${mode === 'append' ? '追加' : '覆盖'}注入 ${selected.length} 个预设脚本`)
+}
+
+function openPresetScriptsDrawer() {
+  presetScriptsDrawerVisible.value = true
+}
+
+watch(batchInjectScriptType, () => {
+  batchInjectSelectedPresetIds.value = []
+  batchInjectDraftDirty.value = false
+})
+
+watch(editingAsset, () => {
+  singlePrePresetIds.value = []
+  singlePostPresetIds.value = []
+})
+
+watch(space, () => {
+  batchInjectSelectedPresetIds.value = []
+  batchInjectDraftDirty.value = false
+  singlePrePresetIds.value = []
+  singlePostPresetIds.value = []
+  loadInjectPresetScripts()
+}, { immediate: true })
+
 function openBatchInjectScript() {
   if (selectedAssetIds.value.length === 0) return
   batchInjectScriptType.value = 'pre'
   batchInjectScriptMode.value = 'overwrite'
   batchInjectScriptDraft.value = ''
+  batchInjectDraftDirty.value = false
+  batchInjectSelectedPresetIds.value = []
+  loadInjectPresetScripts()
   batchInjectScriptVisible.value = true
 }
 
@@ -3498,7 +3683,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     // 7. 导出
     {
       key: 'export',
-      label: `导出${hasSelected ? ` (${count})` : ''}`,
+      label: `导出 JSON${hasSelected ? ` (${count})` : ''}`,
       icon: DownloadOutlined,
       disabled: !hasSelected,
       onClick: handleExportAssets,
@@ -3506,7 +3691,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     // 8. 导入
     {
       key: 'import',
-      label: '导入',
+      label: '导入 JSON',
       icon: UploadOutlined,
       show: canWriteSpace.value,
       onClick: handleImportAssets,
@@ -3527,6 +3712,14 @@ const toolbarActions = computed<ActionItem[]>(() => {
       disabled: !hasSelected,
       show: space.value !== 'baseline' && canWriteSpace.value,
       onClick: openBatchInjectScript,
+    },
+    // 10.5 预设脚本管理（仅开发空间和测试空间展示，小屏自动随 ResponsiveActions 折叠进「更多」）
+    {
+      key: 'preset-scripts',
+      label: '预设脚本',
+      icon: CodeOutlined,
+      show: space.value !== 'baseline',
+      onClick: openPresetScriptsDrawer,
     },
     // 11. 批量删除（危险动作，排在末位）
     {
@@ -4625,6 +4818,23 @@ const toolbarActions = computed<ActionItem[]>(() => {
       </a-form>
     </a-modal>
 
+    <!-- 导入系统标准 JSON -->
+    <a-modal
+      v-model:open="importStandardVisible"
+      title="导入接口资产（系统标准 JSON）"
+      width="500px"
+      ok-text="选择 JSON 文件并导入"
+      cancel-text="取消"
+      @ok="triggerStandardImportFile"
+    >
+      <a-alert
+        type="info"
+        show-icon
+        message="文件格式说明"
+        description="仅支持导入本系统「导出 JSON」功能生成的标准接口资产 JSON 文件（.json）。导入后将自动归入当前正在查看的文件夹 / 项目 / 模块 / 服务下；如需导入 Apifox 数据，请使用「导入 Apifox」。"
+      />
+    </a-modal>
+
     <!-- 导入 Apifox(开发空间我的文件夹) -->
     <a-modal
       v-model:open="apifoxImportVisible"
@@ -4707,7 +4917,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     </a-modal>
 
     <!-- 批量注入脚本 -->
-    <a-modal v-model:open="batchInjectScriptVisible" title="批量注入脚本" :confirm-loading="batchInjectScriptSaving" @ok="confirmBatchInjectScript">
+    <a-modal v-model:open="batchInjectScriptVisible" title="批量注入脚本" width="min(680px, 94vw)" :confirm-loading="batchInjectScriptSaving" @ok="confirmBatchInjectScript">
       <p style="color: #8c8c8c; font-size: 12px; margin-bottom: 8px">已选中 {{ selectedAssetIds.length }} 个接口,将写入其前置/后置脚本(Python)。</p>
       <a-form layout="vertical">
         <a-form-item label="脚本类型">
@@ -4716,17 +4926,58 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-radio value="post">后置脚本</a-radio>
           </a-radio-group>
         </a-form-item>
+        <a-form-item>
+          <template #label>
+            <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px">
+              <span>从预设脚本选择（支持多选，自动整理 import 置顶）</span>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">
+                <CodeOutlined /> 管理预设脚本
+              </a-button>
+            </div>
+          </template>
+          <a-select
+            :value="batchInjectSelectedPresetIds"
+            mode="multiple"
+            allow-clear
+            show-search
+            option-filter-prop="label"
+            :loading="loadingInjectPresetScripts"
+            placeholder="可选：按顺序勾选 1 个或多个预设脚本自动填充下方代码"
+            style="width: 100%"
+            @change="(val: any) => onBatchPresetSelectionChange(val || [])"
+          >
+            <a-select-opt-group v-if="space === 'dev' && batchInjectPresetGroups.myDev.length > 0" label="我的开发脚本">
+              <a-select-option v-for="s in batchInjectPresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">
+                {{ s.name }}
+                <span v-if="s.description" style="color: #8c8c8c; font-size: 12px"> - {{ s.description }}</span>
+              </a-select-option>
+            </a-select-opt-group>
+            <a-select-opt-group v-if="batchInjectPresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+              <a-select-option v-for="s in batchInjectPresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">
+                {{ s.name }}
+                <span v-if="s.description" style="color: #8c8c8c; font-size: 12px"> - {{ s.description }}</span>
+              </a-select-option>
+            </a-select-opt-group>
+          </a-select>
+        </a-form-item>
         <a-form-item label="注入方式">
           <a-radio-group v-model:value="batchInjectScriptMode">
             <a-radio value="overwrite">覆盖(替换原有脚本)</a-radio>
             <a-radio value="append">追加(保留原脚本,末尾追加)</a-radio>
           </a-radio-group>
         </a-form-item>
-        <a-form-item label="脚本内容">
-          <a-textarea v-model:value="batchInjectScriptDraft" :rows="10" placeholder="Python 脚本,例如生成时间戳/nonce/签名等动态请求头" style="font-family: monospace; font-size: 12px" />
+        <a-form-item label="脚本内容（可微调）">
+          <a-textarea v-model:value="batchInjectScriptDraft" :rows="10" placeholder="Python 脚本,例如生成时间戳/nonce/签名等动态请求头" style="font-family: monospace; font-size: 12px" @input="batchInjectDraftDirty = true" />
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <!-- 预设脚本管理抽屉 -->
+    <PresetScriptManagerDrawer
+      v-model:open="presetScriptsDrawerVisible"
+      :space="space"
+      @changed="loadInjectPresetScripts"
+    />
 
     <!-- 批量维护(版本/项目/服务/模块) -->
     <a-modal
@@ -4828,12 +5079,12 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
     <!-- 编辑/调试一体抽屉 -->
     <a-drawer
-      v-model:open="editDrawerVisible"
+      :open="editDrawerVisible"
       :title="(editingAsset ? (space === 'dev' ? '接口调试：' : '编辑 / 调试：') + (assetForm.name || editingAsset.name) : '新建接口') + (assetForm.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
       :width="1320"
       :maskClosable="false"
-      @close="editDrawerVisible = false"
+      @close="handleCloseEditDrawer"
     >
       <div style="display: flex; gap: 16px; height: 100%; overflow: hidden">
       <!-- 左侧：编辑表单 -->
@@ -5214,6 +5465,28 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <span>前置脚本</span>
               <span v-if="assetForm.pre_script && assetForm.pre_script.trim()" class="req-tab-dot"></span>
             </template>
+            <div v-if="space !== 'baseline' && canWriteSpace" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px">
+              <a-select
+                v-model:value="singlePrePresetIds"
+                mode="multiple"
+                size="small"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="选择前置预设脚本（可多选）"
+                style="flex: 1; min-width: 220px"
+              >
+                <a-select-opt-group v-if="space === 'dev' && singlePrePresetGroups.myDev.length > 0" label="我的开发脚本">
+                  <a-select-option v-for="s in singlePrePresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group v-if="singlePrePresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+                  <a-select-option v-for="s in singlePrePresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+              </a-select>
+              <a-button size="small" :disabled="!singlePrePresetIds.length" @click="applyPresetToSingleAsset('pre', 'overwrite')">覆盖插入</a-button>
+              <a-button size="small" :disabled="!singlePrePresetIds.length" @click="applyPresetToSingleAsset('pre', 'append')">追加插入</a-button>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">管理预设</a-button>
+            </div>
             <a-textarea v-model:value="assetForm.pre_script" :rows="8" placeholder="# 例如：生成时间戳\nimport time\nvariables['timestamp'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
 
@@ -5276,6 +5549,28 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <span>后置脚本</span>
               <span v-if="assetForm.post_script && assetForm.post_script.trim()" class="req-tab-dot"></span>
             </template>
+            <div v-if="space !== 'baseline' && canWriteSpace" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px">
+              <a-select
+                v-model:value="singlePostPresetIds"
+                mode="multiple"
+                size="small"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="选择后置预设脚本（可多选）"
+                style="flex: 1; min-width: 220px"
+              >
+                <a-select-opt-group v-if="space === 'dev' && singlePostPresetGroups.myDev.length > 0" label="我的开发脚本">
+                  <a-select-option v-for="s in singlePostPresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group v-if="singlePostPresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+                  <a-select-option v-for="s in singlePostPresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+              </a-select>
+              <a-button size="small" :disabled="!singlePostPresetIds.length" @click="applyPresetToSingleAsset('post', 'overwrite')">覆盖插入</a-button>
+              <a-button size="small" :disabled="!singlePostPresetIds.length" @click="applyPresetToSingleAsset('post', 'append')">追加插入</a-button>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">管理预设</a-button>
+            </div>
             <a-textarea v-model:value="assetForm.post_script" :rows="8" placeholder="# 例如：处理响应数据\nprint(response)" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
         </a-tabs>
@@ -5619,7 +5914,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
       <template #footer>
         <div style="text-align: right">
-          <a-button style="margin-right: 8px" @click="editDrawerVisible = false">取消</a-button>
+          <a-button style="margin-right: 8px" @click="handleCloseEditDrawer">取消</a-button>
           <a-button type="primary" :loading="editingSaving" v-if="!editingAsset || canEditRow(editingAsset)" @click="handleSaveAsset">保存</a-button>
         </div>
       </template>
