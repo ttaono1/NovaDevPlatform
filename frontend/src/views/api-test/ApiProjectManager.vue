@@ -2100,6 +2100,35 @@ function handleCopyResponseBody() {
 // ============ 编辑资产 ============
 const editDrawerVisible = ref(false)
 const editingAsset = ref<any>(null)
+const editAssetSnapshot = ref('')
+
+function isEditAssetDirty(): boolean {
+  if (editingAsset.value && !canEditRow(editingAsset.value)) return false
+  if (JSON.stringify(assetForm.value) !== editAssetSnapshot.value) return true
+  if (editViewMode.value === 'json') {
+    const currentJsonFromForm = JSON.stringify(buildExportObject(assetForm.value), null, 2)
+    if (jsonText.value !== currentJsonFromForm) return true
+  }
+  return false
+}
+
+function handleCloseEditDrawer() {
+  if (!isEditAssetDirty()) {
+    editDrawerVisible.value = false
+    return
+  }
+  Modal.confirm({
+    title: '当前接口有未保存的修改',
+    content: '关闭将丢失尚未保存的接口配置或脚本修改，确定要关闭吗？',
+    okText: '放弃修改并关闭',
+    okType: 'danger',
+    cancelText: '继续编辑',
+    zIndex: 1300,
+    onOk: () => {
+      editDrawerVisible.value = false
+    },
+  })
+}
 const editingSaving = ref(false)
 const devMetaPopoverOpen = ref(false)
 const getBodyEl = () => document.body as HTMLElement
@@ -2332,6 +2361,7 @@ async function handleEditAsset(asset: any) {
     pre_script: '', post_script: '', assertions: [], extractors: [],
   }
   applyConfigToForm(cfg, assetForm.value)
+  editAssetSnapshot.value = JSON.stringify(assetForm.value)
   editViewMode.value = 'form'
   editDrawerVisible.value = true
   // 同步 debugConfig，让编辑抽屉右侧调试面板可直接使用当前配置发送
@@ -2446,6 +2476,7 @@ function handleCreateAsset() {
     extractors: [],
     tags: [],
   }
+  editAssetSnapshot.value = JSON.stringify(assetForm.value)
   editViewMode.value = 'form'
   editDrawerVisible.value = true
   handleSyncDebugConfigFromEditForm()
@@ -3194,13 +3225,20 @@ async function handleExportAssets() {
     a.download = `api_assets_${Date.now()}.json`
     a.click()
     URL.revokeObjectURL(url)
-    message.success(`已导出 ${selectedAssetIds.value.length} 个接口`)
+    message.success(`已导出 ${selectedAssetIds.value.length} 个接口（系统标准 JSON 格式）`)
   } catch (e: any) {
     message.error('导出失败: ' + (e.message || '未知错误'))
   }
 }
 
+const importStandardVisible = ref(false)
+
 function handleImportAssets() {
+  importStandardVisible.value = true
+}
+
+function triggerStandardImportFile() {
+  importStandardVisible.value = false
   importFileInput.value?.click()
 }
 
@@ -3626,7 +3664,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     // 7. 导出
     {
       key: 'export',
-      label: `导出${hasSelected ? ` (${count})` : ''}`,
+      label: `导出 JSON${hasSelected ? ` (${count})` : ''}`,
       icon: DownloadOutlined,
       disabled: !hasSelected,
       onClick: handleExportAssets,
@@ -3634,7 +3672,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     // 8. 导入
     {
       key: 'import',
-      label: '导入',
+      label: '导入 JSON',
       icon: UploadOutlined,
       show: canWriteSpace.value,
       onClick: handleImportAssets,
@@ -4761,6 +4799,23 @@ const toolbarActions = computed<ActionItem[]>(() => {
       </a-form>
     </a-modal>
 
+    <!-- 导入系统标准 JSON -->
+    <a-modal
+      v-model:open="importStandardVisible"
+      title="导入接口资产（系统标准 JSON）"
+      width="500px"
+      ok-text="选择 JSON 文件并导入"
+      cancel-text="取消"
+      @ok="triggerStandardImportFile"
+    >
+      <a-alert
+        type="info"
+        show-icon
+        message="文件格式说明"
+        description="仅支持导入本系统「导出 JSON」功能生成的标准接口资产 JSON 文件（.json）。导入后将自动归入当前正在查看的文件夹 / 项目 / 模块 / 服务下；如需导入 Apifox 数据，请使用「导入 Apifox」。"
+      />
+    </a-modal>
+
     <!-- 导入 Apifox(开发空间我的文件夹) -->
     <a-modal
       v-model:open="apifoxImportVisible"
@@ -5005,12 +5060,12 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
     <!-- 编辑/调试一体抽屉 -->
     <a-drawer
-      v-model:open="editDrawerVisible"
+      :open="editDrawerVisible"
       :title="(editingAsset ? (space === 'dev' ? '接口调试：' : '编辑 / 调试：') + (assetForm.name || editingAsset.name) : '新建接口') + (assetForm.protocol_type === 'mqtt' ? ' [MQTT]' : ' [HTTP]')"
       placement="right"
       :width="1320"
       :maskClosable="false"
-      @close="editDrawerVisible = false"
+      @close="handleCloseEditDrawer"
     >
       <div style="display: flex; gap: 16px; height: 100%; overflow: hidden">
       <!-- 左侧：编辑表单 -->
@@ -5840,7 +5895,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
       <template #footer>
         <div style="text-align: right">
-          <a-button style="margin-right: 8px" @click="editDrawerVisible = false">取消</a-button>
+          <a-button style="margin-right: 8px" @click="handleCloseEditDrawer">取消</a-button>
           <a-button type="primary" :loading="editingSaving" v-if="!editingAsset || canEditRow(editingAsset)" @click="handleSaveAsset">保存</a-button>
         </div>
       </template>
