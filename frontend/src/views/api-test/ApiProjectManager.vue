@@ -3173,7 +3173,18 @@ async function handleSaveDebugConfig() {
 }
 
 // ============ 批量调试 ============
-const selectedAssetIds = ref<string[]>([])
+// 按空间隔离保存已勾选接口 ID：切空间时互不干扰且防误操作，切回原空间保留勾选不丢失
+const selectedAssetIdsBySpace = ref<Record<'baseline' | 'dev' | 'test', string[]>>({
+  baseline: [],
+  dev: [],
+  test: [],
+})
+const selectedAssetIds = computed<string[]>({
+  get: () => selectedAssetIdsBySpace.value[space.value] || [],
+  set: (val) => {
+    selectedAssetIdsBySpace.value[space.value] = val
+  },
+})
 const batchDebugging = ref(false)
 const batchResultVisible = ref(false)
 const batchResult = ref<{ total: number; passed: number; failed: number; results: any[] }>({ total: 0, passed: 0, failed: 0, results: [] })
@@ -3182,10 +3193,12 @@ const batchResult = ref<{ total: number; passed: number; failed: number; results
 // 方便批量调试完之后不用翻结果弹窗,直接在列表里定位失败的接口逐个调试。刷新页面会清空(不落库)。
 const assetDebugStatus = ref<Record<string, { status: 'success' | 'failed'; error?: string }>>({})
 
-const rowSelection = {
-  selectedRowKeys: selectedAssetIds,
-  onChange: (selectedKeys: string[]) => { selectedAssetIds.value = selectedKeys },
-}
+const rowSelection = computed(() => ({
+  selectedRowKeys: selectedAssetIds.value,
+  onChange: (selectedKeys: (string | number)[]) => {
+    selectedAssetIds.value = selectedKeys.map(String)
+  },
+}))
 
 // 导入接口资产用的隐藏文件选择框
 const importFileInput = ref<HTMLInputElement>()
