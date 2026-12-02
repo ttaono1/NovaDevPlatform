@@ -54,17 +54,20 @@ import {
   ReloadOutlined,
   ClearOutlined,
   TagOutlined,
+  CodeOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
 
 import { projectApi } from '@/api'
-import { apiAssetApi, debugApi, environmentApi, testFileApi } from '@/api/apiTestApi'
+import { apiAssetApi, debugApi, environmentApi, testFileApi, presetScriptApi, type ApiPresetScript } from '@/api/apiTestApi'
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore } from '@/stores/space'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import ResponsiveActions, { type ActionItem } from '@/components/common/ResponsiveActions.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
+import PresetScriptManagerDrawer from './PresetScriptManagerDrawer.vue'
+import { mergePresetScripts } from '@/utils/presetScriptMerge'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
 // 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
@@ -3403,11 +3406,136 @@ async function handleConfirmBatchMaintain() {
   loadAssets()
 }
 
+// ============ 预设脚本管理与多选注入 ============
+const presetScriptsDrawerVisible = ref(false)
+const injectPresetScripts = ref<ApiPresetScript[]>([])
+const loadingInjectPresetScripts = ref(false)
+const batchInjectSelectedPresetIds = ref<string[]>([])
+const batchInjectDraftDirty = ref(false)
+const singlePrePresetIds = ref<string[]>([])
+const singlePostPresetIds = ref<string[]>([])
+
+async function loadInjectPresetScripts() {
+  if (space.value === 'baseline') {
+    injectPresetScripts.value = []
+    return
+  }
+  loadingInjectPresetScripts.value = true
+  try {
+    const res = await presetScriptApi.list({ space: space.value, for_inject: true })
+    injectPresetScripts.value = Array.isArray(res) ? res : []
+  } catch {
+    injectPresetScripts.value = []
+  } finally {
+    loadingInjectPresetScripts.value = false
+  }
+}
+
+function getInjectPresetsByType(scriptType: 'pre' | 'post') {
+  const list = injectPresetScripts.value.filter(s => s.script_type === scriptType)
+  return {
+    myDev: list.filter(s => s.space === 'dev'),
+    testPublic: list.filter(s => s.space === 'test'),
+  }
+}
+
+const batchInjectPresetGroups = computed(() => getInjectPresetsByType(batchInjectScriptType.value))
+const singlePrePresetGroups = computed(() => getInjectPresetsByType('pre'))
+const singlePostPresetGroups = computed(() => getInjectPresetsByType('post'))
+
+function onBatchPresetSelectionChange(ids: string[]) {
+  const selected = ids
+    .map(id => injectPresetScripts.value.find(s => s.id === id))
+    .filter((s): s is ApiPresetScript => !!s)
+
+  if (selected.length === 0) {
+    batchInjectSelectedPresetIds.value = []
+    if (!batchInjectDraftDirty.value) {
+      batchInjectScriptDraft.value = ''
+    }
+    return
+  }
+
+  const applySelection = () => {
+    batchInjectSelectedPresetIds.value = ids
+    batchInjectScriptDraft.value = mergePresetScripts(selected)
+    batchInjectDraftDirty.value = false
+  }
+
+  if (batchInjectDraftDirty.value && batchInjectScriptDraft.value.trim()) {
+    Modal.confirm({
+      title: '脚本内容已手动修改',
+      content: '更换预设脚本将覆盖下方已手动编辑的脚本内容，确定覆盖吗？',
+      okText: '覆盖生成',
+      cancelText: '保留当前编辑',
+      zIndex: 1300,
+      onOk: applySelection,
+    })
+    return
+  }
+
+  applySelection()
+}
+
+function applyPresetToSingleAsset(scriptType: 'pre' | 'post', mode: 'overwrite' | 'append') {
+  const ids = scriptType === 'pre' ? singlePrePresetIds.value : singlePostPresetIds.value
+  if (ids.length === 0) {
+    message.warning('请先选择至少一个预设脚本')
+    return
+  }
+  const selected = ids
+    .map(id => injectPresetScripts.value.find(s => s.id === id))
+    .filter((s): s is ApiPresetScript => !!s)
+  if (selected.length === 0) return
+
+  const field = scriptType === 'pre' ? 'pre_script' : 'post_script'
+  const existing = (assetForm.value[field] || '').trim()
+  if (mode === 'append' && existing) {
+    assetForm.value[field] = mergePresetScripts([
+      { name: '原有脚本', content: existing, isExisting: true },
+      ...selected.map(s => ({ ...s, isAppended: true })),
+    ])
+  } else {
+    assetForm.value[field] = mergePresetScripts(selected)
+  }
+  if (scriptType === 'pre') {
+    singlePrePresetIds.value = []
+  } else {
+    singlePostPresetIds.value = []
+  }
+  message.success(`已${mode === 'append' ? '追加' : '覆盖'}注入 ${selected.length} 个预设脚本`)
+}
+
+function openPresetScriptsDrawer() {
+  presetScriptsDrawerVisible.value = true
+}
+
+watch(batchInjectScriptType, () => {
+  batchInjectSelectedPresetIds.value = []
+  batchInjectDraftDirty.value = false
+})
+
+watch(editingAsset, () => {
+  singlePrePresetIds.value = []
+  singlePostPresetIds.value = []
+})
+
+watch(space, () => {
+  batchInjectSelectedPresetIds.value = []
+  batchInjectDraftDirty.value = false
+  singlePrePresetIds.value = []
+  singlePostPresetIds.value = []
+  loadInjectPresetScripts()
+}, { immediate: true })
+
 function openBatchInjectScript() {
   if (selectedAssetIds.value.length === 0) return
   batchInjectScriptType.value = 'pre'
   batchInjectScriptMode.value = 'overwrite'
   batchInjectScriptDraft.value = ''
+  batchInjectDraftDirty.value = false
+  batchInjectSelectedPresetIds.value = []
+  loadInjectPresetScripts()
   batchInjectScriptVisible.value = true
 }
 
@@ -3527,6 +3655,14 @@ const toolbarActions = computed<ActionItem[]>(() => {
       disabled: !hasSelected,
       show: space.value !== 'baseline' && canWriteSpace.value,
       onClick: openBatchInjectScript,
+    },
+    // 10.5 预设脚本管理（仅开发空间和测试空间展示，小屏自动随 ResponsiveActions 折叠进「更多」）
+    {
+      key: 'preset-scripts',
+      label: '预设脚本',
+      icon: CodeOutlined,
+      show: space.value !== 'baseline',
+      onClick: openPresetScriptsDrawer,
     },
     // 11. 批量删除（危险动作，排在末位）
     {
@@ -4707,7 +4843,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
     </a-modal>
 
     <!-- 批量注入脚本 -->
-    <a-modal v-model:open="batchInjectScriptVisible" title="批量注入脚本" :confirm-loading="batchInjectScriptSaving" @ok="confirmBatchInjectScript">
+    <a-modal v-model:open="batchInjectScriptVisible" title="批量注入脚本" width="min(680px, 94vw)" :confirm-loading="batchInjectScriptSaving" @ok="confirmBatchInjectScript">
       <p style="color: #8c8c8c; font-size: 12px; margin-bottom: 8px">已选中 {{ selectedAssetIds.length }} 个接口,将写入其前置/后置脚本(Python)。</p>
       <a-form layout="vertical">
         <a-form-item label="脚本类型">
@@ -4716,17 +4852,58 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-radio value="post">后置脚本</a-radio>
           </a-radio-group>
         </a-form-item>
+        <a-form-item>
+          <template #label>
+            <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px">
+              <span>从预设脚本选择（支持多选，自动整理 import 置顶）</span>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">
+                <CodeOutlined /> 管理预设脚本
+              </a-button>
+            </div>
+          </template>
+          <a-select
+            :value="batchInjectSelectedPresetIds"
+            mode="multiple"
+            allow-clear
+            show-search
+            option-filter-prop="label"
+            :loading="loadingInjectPresetScripts"
+            placeholder="可选：按顺序勾选 1 个或多个预设脚本自动填充下方代码"
+            style="width: 100%"
+            @change="(val: any) => onBatchPresetSelectionChange(val || [])"
+          >
+            <a-select-opt-group v-if="space === 'dev' && batchInjectPresetGroups.myDev.length > 0" label="我的开发脚本">
+              <a-select-option v-for="s in batchInjectPresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">
+                {{ s.name }}
+                <span v-if="s.description" style="color: #8c8c8c; font-size: 12px"> - {{ s.description }}</span>
+              </a-select-option>
+            </a-select-opt-group>
+            <a-select-opt-group v-if="batchInjectPresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+              <a-select-option v-for="s in batchInjectPresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">
+                {{ s.name }}
+                <span v-if="s.description" style="color: #8c8c8c; font-size: 12px"> - {{ s.description }}</span>
+              </a-select-option>
+            </a-select-opt-group>
+          </a-select>
+        </a-form-item>
         <a-form-item label="注入方式">
           <a-radio-group v-model:value="batchInjectScriptMode">
             <a-radio value="overwrite">覆盖(替换原有脚本)</a-radio>
             <a-radio value="append">追加(保留原脚本,末尾追加)</a-radio>
           </a-radio-group>
         </a-form-item>
-        <a-form-item label="脚本内容">
-          <a-textarea v-model:value="batchInjectScriptDraft" :rows="10" placeholder="Python 脚本,例如生成时间戳/nonce/签名等动态请求头" style="font-family: monospace; font-size: 12px" />
+        <a-form-item label="脚本内容（可微调）">
+          <a-textarea v-model:value="batchInjectScriptDraft" :rows="10" placeholder="Python 脚本,例如生成时间戳/nonce/签名等动态请求头" style="font-family: monospace; font-size: 12px" @input="batchInjectDraftDirty = true" />
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <!-- 预设脚本管理抽屉 -->
+    <PresetScriptManagerDrawer
+      v-model:open="presetScriptsDrawerVisible"
+      :space="space"
+      @changed="loadInjectPresetScripts"
+    />
 
     <!-- 批量维护(版本/项目/服务/模块) -->
     <a-modal
@@ -5214,6 +5391,28 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <span>前置脚本</span>
               <span v-if="assetForm.pre_script && assetForm.pre_script.trim()" class="req-tab-dot"></span>
             </template>
+            <div v-if="space !== 'baseline' && canWriteSpace" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px">
+              <a-select
+                v-model:value="singlePrePresetIds"
+                mode="multiple"
+                size="small"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="选择前置预设脚本（可多选）"
+                style="flex: 1; min-width: 220px"
+              >
+                <a-select-opt-group v-if="space === 'dev' && singlePrePresetGroups.myDev.length > 0" label="我的开发脚本">
+                  <a-select-option v-for="s in singlePrePresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group v-if="singlePrePresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+                  <a-select-option v-for="s in singlePrePresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+              </a-select>
+              <a-button size="small" :disabled="!singlePrePresetIds.length" @click="applyPresetToSingleAsset('pre', 'overwrite')">覆盖插入</a-button>
+              <a-button size="small" :disabled="!singlePrePresetIds.length" @click="applyPresetToSingleAsset('pre', 'append')">追加插入</a-button>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">管理预设</a-button>
+            </div>
             <a-textarea v-model:value="assetForm.pre_script" :rows="8" placeholder="# 例如：生成时间戳\nimport time\nvariables['timestamp'] = str(int(time.time()))" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
 
@@ -5276,6 +5475,28 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <span>后置脚本</span>
               <span v-if="assetForm.post_script && assetForm.post_script.trim()" class="req-tab-dot"></span>
             </template>
+            <div v-if="space !== 'baseline' && canWriteSpace" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px">
+              <a-select
+                v-model:value="singlePostPresetIds"
+                mode="multiple"
+                size="small"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="选择后置预设脚本（可多选）"
+                style="flex: 1; min-width: 220px"
+              >
+                <a-select-opt-group v-if="space === 'dev' && singlePostPresetGroups.myDev.length > 0" label="我的开发脚本">
+                  <a-select-option v-for="s in singlePostPresetGroups.myDev" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group v-if="singlePostPresetGroups.testPublic.length > 0" label="测试空间公共脚本">
+                  <a-select-option v-for="s in singlePostPresetGroups.testPublic" :key="s.id" :value="s.id" :label="s.name">{{ s.name }}</a-select-option>
+                </a-select-opt-group>
+              </a-select>
+              <a-button size="small" :disabled="!singlePostPresetIds.length" @click="applyPresetToSingleAsset('post', 'overwrite')">覆盖插入</a-button>
+              <a-button size="small" :disabled="!singlePostPresetIds.length" @click="applyPresetToSingleAsset('post', 'append')">追加插入</a-button>
+              <a-button type="link" size="small" style="padding: 0" @click="openPresetScriptsDrawer">管理预设</a-button>
+            </div>
             <a-textarea v-model:value="assetForm.post_script" :rows="8" placeholder="# 例如：处理响应数据\nprint(response)" style="font-family: monospace; font-size: 12px" />
           </a-tab-pane>
         </a-tabs>
