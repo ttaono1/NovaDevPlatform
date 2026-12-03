@@ -114,7 +114,7 @@ async def create_scheduled_task(
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
     if plan.plan_type != "ui":
-        require_space_write(user, plan.space, plan.owner_id)
+        require_space_write(user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     if task_in.environment_id:
         env = await load_env(db, task_in.environment_id)
@@ -156,7 +156,7 @@ async def update_scheduled_task(
 
     plan = await db.get(TestPlan, task.plan_id)
     if plan and plan.plan_type != "ui":
-        require_space_write(user, plan.space, plan.owner_id)
+        require_space_write(user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     update_data = task_in.model_dump(exclude_unset=True)
     effective_plan = plan
@@ -165,7 +165,7 @@ async def update_scheduled_task(
         if not new_plan:
             raise HTTPException(status_code=404, detail="测试计划不存在")
         if new_plan.plan_type != "ui":
-            require_space_write(user, new_plan.space, new_plan.owner_id)
+            require_space_write(user, new_plan.space, new_plan.owner_id, allow_test_on_baseline=True)
         effective_plan = new_plan
 
     effective_env_id = update_data.get("environment_id", task.environment_id)
@@ -211,7 +211,7 @@ async def delete_scheduled_task(
 
     plan = await db.get(TestPlan, task.plan_id)
     if plan and plan.plan_type != "ui":
-        require_space_write(user, plan.space, plan.owner_id)
+        require_space_write(user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     task.is_deleted = True
     db.add(task)
@@ -239,7 +239,7 @@ async def toggle_scheduled_task(
 
     plan = await db.get(TestPlan, task.plan_id)
     if plan and plan.plan_type != "ui":
-        require_space_write(user, plan.space, plan.owner_id)
+        require_space_write(user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     task.is_active = not task.is_active
     db.add(task)
@@ -272,7 +272,7 @@ async def trigger_scheduled_task(
 
     plan = await db.get(TestPlan, task.plan_id)
     if plan and plan.plan_type != "ui":
-        require_space_write(user, plan.space, plan.owner_id)
+        require_space_write(user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     # 导入执行函数
     from app.api.v1.execution import run_plan_async, _resolve_execution_space
