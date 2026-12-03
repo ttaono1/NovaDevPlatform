@@ -115,6 +115,7 @@ class DebuggerResponse(BaseModel):
     assertion_results: List[Dict[str, Any]] = Field(default_factory=list, description="断言结果")
     extracted_variables: Dict[str, Any] = Field(default_factory=dict, description="提取的变量")
     resolved_variables: Dict[str, Any] = Field(default_factory=dict, description="本次调试生效的变量快照(供定位替换结果)")
+    script_variables: Dict[str, Any] = Field(default_factory=dict, description="脚本输出/修改的变量(区别于提取器提取)")
     logs: List[str] = Field(default_factory=list, description="脚本 print() 输出日志")
 
 
@@ -983,12 +984,15 @@ async def debug_execute(
             preview["body"] = raw_body
         return preview
 
+    script_vars: Dict[str, Any] = {}
+
     def _sync_script_vars():
         vars_snapshot = script_env.get("variables")
         if isinstance(vars_snapshot, dict):
             for k, v in vars_snapshot.items():
                 if context.global_vars.get(k) != v or k in context.extracted_vars:
                     context.set(k, v, scope="extracted")
+                    script_vars[k] = v
         script_env["variables"] = context.variables
 
     def _script_error_hint(script_text: str, exc: BaseException) -> str:
@@ -1053,6 +1057,7 @@ async def debug_execute(
                     request=_build_substituted_request_preview(),
                     extracted_variables=context.extracted_vars,
                     resolved_variables=context.variables,
+                    script_variables=script_vars,
                     logs=script_logs,
                 )
 
@@ -1083,10 +1088,7 @@ async def debug_execute(
             try:
                 exec(request_data.post_script, script_env)
                 # 后置脚本也可能修改了变量
-                vars_snapshot = script_env.get("variables")
-                if isinstance(vars_snapshot, dict):
-                    for k, v in vars_snapshot.items():
-                        context.set(k, v, scope="extracted")
+                _sync_script_vars()
             except Exception as e:
                 import traceback
                 import sys
@@ -1118,6 +1120,7 @@ async def debug_execute(
             assertion_results=step_result.assertions_result,
             extracted_variables=context.extracted_vars,
             resolved_variables=context.variables,
+            script_variables=script_vars,
             error=step_result.error_message,
             logs=script_logs
         )
@@ -1132,6 +1135,7 @@ async def debug_execute(
             request=_build_substituted_request_preview(),
             extracted_variables=context.extracted_vars,
             resolved_variables=context.variables,
+            script_variables=script_vars,
             logs=script_logs
         )
 

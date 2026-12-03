@@ -2622,6 +2622,8 @@ function handleSyncDebugConfigFromEditForm() {
   debugResponse.body = ''
   debugResponse.assertionResults = []
   debugResponse.extractedVariables = {}
+  debugResponse.resolvedVariables = {}
+  debugResponse.scriptVariables = {}
   debugResponse.scriptLogs = []
   // 结果视图重置:回到「本次调试」,清空历史视图状态(历史需用户主动点「历史结果」再加载)
   resultViewMode.value = 'current'
@@ -2699,6 +2701,8 @@ const debugResponse = reactive({
   body: '',
   assertionResults: [] as any[],
   extractedVariables: {} as Record<string, any>,
+  resolvedVariables: {} as Record<string, any>,
+  scriptVariables: {} as Record<string, any>,
   scriptLogs: [] as string[],
 })
 
@@ -2714,6 +2718,24 @@ const activeHistoryMeta = ref<{ status: string; created_at: string } | null>(nul
 const displayResponse = computed(() =>
   resultViewMode.value === 'history' && activeHistoryResult.value ? activeHistoryResult.value : debugResponse
 )
+
+// 调试结果「变量」页:三组分区
+// 环境变量 = resolved 里剔除已提取(extracted)的 key,避免与提取/脚本列表重复
+const debugEnvVars = computed(() => {
+  const resp: any = displayResponse.value
+  const resolved = resp?.resolvedVariables || {}
+  const extracted = resp?.extractedVariables || {}
+  const extractedKeys = new Set(Object.keys(extracted))
+  return Object.fromEntries(Object.entries(resolved).filter(([k]) => !extractedKeys.has(k)))
+})
+// 变量提取(仅提取器) = extracted 里剔除脚本输出的 key
+const debugExtractorVars = computed(() => {
+  const resp: any = displayResponse.value
+  const extracted = resp?.extractedVariables || {}
+  const script = resp?.scriptVariables || {}
+  const scriptKeys = new Set(Object.keys(script))
+  return Object.fromEntries(Object.entries(extracted).filter(([k]) => !scriptKeys.has(k)))
+})
 
 function formatHistoryTime(iso: string): string {
   if (!iso) return ''
@@ -2831,6 +2853,8 @@ async function handleDebugAsset(record: any) {
   debugResponse.body = ''
   debugResponse.assertionResults = []
   debugResponse.extractedVariables = {}
+  debugResponse.resolvedVariables = {}
+  debugResponse.scriptVariables = {}
   debugResponse.scriptLogs = []
   debugDrawerVisible.value = true
 }
@@ -3097,6 +3121,8 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     debugResponse.body = bodyText || data.error || ''
     debugResponse.assertionResults = data.assertion_results || []
     debugResponse.extractedVariables = data.extracted_variables || {}
+    debugResponse.resolvedVariables = data.resolved_variables || {}
+    debugResponse.scriptVariables = data.script_variables || {}
     
     // 生成全面的结构化控制台日志
     debugResponse.scriptLogs = buildDetailedConsoleLogs(execPayload.config, execPayload, data, data.error)
@@ -5897,15 +5923,34 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 </div>
                 <a-empty v-else description="无断言结果" style="margin: 40px 0" />
               </a-tab-pane>
-              <a-tab-pane key="extracted-vars" :tab="'提取 (' + Object.keys(displayResponse.extractedVariables).length + ')'">
-                <div v-if="Object.keys(displayResponse.extractedVariables).length" class="response-content-scroll">
-                  <div v-for="(val, key) in displayResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
-                    <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
-                    <span style="margin: 0 8px; color: #8c8c8c">=</span>
-                    <span style="color: #d9d9d9">{{ val }}</span>
-                  </div>
+              <a-tab-pane key="extracted-vars" :tab="'变量 (' + (Object.keys(debugEnvVars).length + Object.keys(displayResponse.scriptVariables || {}).length + Object.keys(debugExtractorVars).length) + ')'">
+                <div v-if="Object.keys(debugEnvVars).length || Object.keys(displayResponse.scriptVariables || {}).length || Object.keys(debugExtractorVars).length" class="response-content-scroll">
+                  <template v-if="Object.keys(debugEnvVars).length">
+                    <div style="font-weight: 600; color: #8c8c8c; margin-bottom: 6px">环境变量 ({{ Object.keys(debugEnvVars).length }})</div>
+                    <div v-for="(val, key) in debugEnvVars" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                      <span style="color: #7cb305; font-weight: bold">{{ key }}</span>
+                      <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                      <span style="color: #d9d9d9">{{ val }}</span>
+                    </div>
+                  </template>
+                  <template v-if="Object.keys(displayResponse.scriptVariables || {}).length">
+                    <div style="font-weight: 600; color: #8c8c8c; margin: 12px 0 6px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 10px">脚本输出 ({{ Object.keys(displayResponse.scriptVariables || {}).length }})</div>
+                    <div v-for="(val, key) in displayResponse.scriptVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                      <span style="color: #fa8c16; font-weight: bold">{{ key }}</span>
+                      <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                      <span style="color: #d9d9d9">{{ val }}</span>
+                    </div>
+                  </template>
+                  <template v-if="Object.keys(debugExtractorVars).length">
+                    <div style="font-weight: 600; color: #8c8c8c; margin: 12px 0 6px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 10px">变量提取 ({{ Object.keys(debugExtractorVars).length }})</div>
+                    <div v-for="(val, key) in debugExtractorVars" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 12px; word-break: break-all">
+                      <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                      <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                      <span style="color: #d9d9d9">{{ val }}</span>
+                    </div>
+                  </template>
                 </div>
-                <a-empty v-else description="无提取变量" style="margin: 40px 0" />
+                <a-empty v-else description="无变量" style="margin: 40px 0" />
               </a-tab-pane>
               <a-tab-pane key="inline-console" :tab="'Console (' + displayResponse.scriptLogs.length + ')'">
                 <div class="response-content-scroll" style="padding: 0">
@@ -6297,15 +6342,34 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-empty v-else description="无断言结果" />
           </a-tab-pane>
 
-          <a-tab-pane key="extracted" :tab="'提取 (' + Object.keys(debugResponse.extractedVariables).length + ')'">
-            <div v-if="Object.keys(debugResponse.extractedVariables).length" style="padding: 12px; background: #141414; border-radius: 6px; max-height: 400px; overflow-y: auto;">
-              <div v-for="(val, key) in debugResponse.extractedVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 13px; word-break: break-all;">
-                <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
-                <span style="margin: 0 8px; color: #8c8c8c">=</span>
-                <span style="color: #d9d9d9">{{ val }}</span>
-              </div>
+          <a-tab-pane key="extracted" :tab="'变量 (' + (Object.keys(debugEnvVars).length + Object.keys(debugResponse.scriptVariables || {}).length + Object.keys(debugExtractorVars).length) + ')'">
+            <div v-if="Object.keys(debugEnvVars).length || Object.keys(debugResponse.scriptVariables || {}).length || Object.keys(debugExtractorVars).length" style="padding: 12px; background: #141414; border-radius: 6px; max-height: 400px; overflow-y: auto;">
+              <template v-if="Object.keys(debugEnvVars).length">
+                <div style="font-weight: 600; color: #8c8c8c; margin-bottom: 6px">环境变量 ({{ Object.keys(debugEnvVars).length }})</div>
+                <div v-for="(val, key) in debugEnvVars" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 13px; word-break: break-all;">
+                  <span style="color: #7cb305; font-weight: bold">{{ key }}</span>
+                  <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                  <span style="color: #d9d9d9">{{ val }}</span>
+                </div>
+              </template>
+              <template v-if="Object.keys(debugResponse.scriptVariables || {}).length">
+                <div style="font-weight: 600; color: #8c8c8c; margin: 12px 0 6px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 10px">脚本输出 ({{ Object.keys(debugResponse.scriptVariables || {}).length }})</div>
+                <div v-for="(val, key) in debugResponse.scriptVariables" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 13px; word-break: break-all;">
+                  <span style="color: #fa8c16; font-weight: bold">{{ key }}</span>
+                  <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                  <span style="color: #d9d9d9">{{ val }}</span>
+                </div>
+              </template>
+              <template v-if="Object.keys(debugExtractorVars).length">
+                <div style="font-weight: 600; color: #8c8c8c; margin: 12px 0 6px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 10px">变量提取 ({{ Object.keys(debugExtractorVars).length }})</div>
+                <div v-for="(val, key) in debugExtractorVars" :key="key" style="margin-bottom: 4px; font-family: monospace; font-size: 13px; word-break: break-all;">
+                  <span style="color: #1890ff; font-weight: bold">{{ key }}</span>
+                  <span style="margin: 0 8px; color: #8c8c8c">=</span>
+                  <span style="color: #d9d9d9">{{ val }}</span>
+                </div>
+              </template>
             </div>
-            <a-empty v-else description="无提取变量" />
+            <a-empty v-else description="无变量" />
           </a-tab-pane>
 
           <a-tab-pane key="console" :tab="'Console (' + debugResponse.scriptLogs.length + ')'">
