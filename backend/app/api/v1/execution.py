@@ -114,6 +114,7 @@ class DebuggerResponse(BaseModel):
     error: Optional[str] = None
     assertion_results: List[Dict[str, Any]] = Field(default_factory=list, description="断言结果")
     extracted_variables: Dict[str, Any] = Field(default_factory=dict, description="提取的变量")
+    resolved_variables: Dict[str, Any] = Field(default_factory=dict, description="本次调试生效的变量快照(供定位替换结果)")
     logs: List[str] = Field(default_factory=list, description="脚本 print() 输出日志")
 
 
@@ -964,6 +965,70 @@ async def debug_execute(
     except ImportError:
         pass
 
+    def _build_substituted_request_preview() -> Dict[str, Any]:
+        cfg = dict(request_data.config or {})
+        preview: Dict[str, Any] = {
+            "method": str(cfg.get("method", "GET")).upper(),
+            "url": context.substitute(cfg.get("url", "")),
+            "headers": context.substitute_dict(cfg.get("headers") or {}) if isinstance(cfg.get("headers"), dict) else {},
+            "params": context.substitute_dict(cfg.get("params") or {}) if isinstance(cfg.get("params"), dict) else {},
+            "body_type": cfg.get("body_type", "json"),
+        }
+        raw_body = cfg.get("body")
+        if isinstance(raw_body, dict):
+            preview["body"] = context.substitute_dict(raw_body)
+        elif isinstance(raw_body, str):
+            preview["body"] = context.substitute(raw_body)
+        else:
+            preview["body"] = raw_body
+        return preview
+
+    def _sync_script_vars():
+        vars_snapshot = script_env.get("variables")
+        if isinstance(vars_snapshot, dict):
+            for k, v in vars_snapshot.items():
+                if context.global_vars.get(k) != v or k in context.extracted_vars:
+                    context.set(k, v, scope="extracted")
+        script_env["variables"] = context.variables
+
+    def _script_error_hint(script_text: str, exc: BaseException) -> str:
+        """脚本异常时生成可定位的提示：出错行号/源码 + 脚本读取却为空的变量 + 当前环境/空间。
+
+        典型场景：脚本里 `secret_key = variables.get("secret_key")` 拿到 None，
+        后续 `secret_key.encode()` 抛 'NoneType' has no attribute 'encode'——
+        真实原因是当前所选环境(或所在空间)里没有该变量，而不是代码本身有问题。
+        """
+        import re as _re
+        import traceback as _tb
+
+        parts: List[str] = []
+        line_no = None
+        tb_obj = getattr(exc, "__traceback__", None)
+        if tb_obj is not None:
+            for entry in _tb.extract_tb(tb_obj):
+                if entry.filename == "<string>":
+                    line_no = entry.lineno
+        if line_no:
+            src_lines = (script_text or "").split("\n")
+            src = src_lines[line_no - 1].strip() if 0 < line_no <= len(src_lines) else ""
+            parts.append(f"出错位置: 第 {line_no} 行 `{src}`")
+
+        names = set(_re.findall(r"variables\.get\(\s*[\"']([^\"']+)[\"']", script_text or ""))
+        names |= set(_re.findall(r"variables\[\s*[\"']([^\"']+)[\"']\s*\](?!\s*=[^=])", script_text or ""))
+        ctx_vars = context.variables
+        missing = sorted(n for n in names if ctx_vars.get(n) is None)
+        if missing:
+            env_label = (
+                f"{env.name}({env.space})" if env is not None
+                else "未选择环境（仅全局公共环境变量生效）"
+            )
+            parts.append(
+                f"脚本读取的变量当前为空/不存在: {', '.join(missing)}；"
+                f"当前环境: {env_label}。请确认已选择包含这些变量的环境，"
+                f"且该变量在当前空间的环境里有值（跨空间复制时加密变量可能只复制了变量名）"
+            )
+        return "；".join(parts)
+
     try:
         # 1. 前置脚本
         if request_data.pre_script:
@@ -973,21 +1038,22 @@ async def debug_execute(
                 exec(request_data.pre_script, script_env)
                 # 脚本可能修改了请求对象，同步回请求配置
                 request_data.config.update(req_wrapper.to_dict())
-                # 脚本也可能通过 variables[key]=val 修改了变量，写回 context
-                vars_snapshot = script_env.get("variables")
-                if isinstance(vars_snapshot, dict):
-                    for k, v in vars_snapshot.items():
-                        context.set(k, v, scope="extracted")
-                # 刷新 script_env 中的 variables 为最新快照
-                script_env["variables"] = context.variables
+                _sync_script_vars()
             except Exception as e:
                 import traceback
+                _sync_script_vars()
                 script_logs.append(f"[ERROR] {traceback.format_exc()}")
+                hint = _script_error_hint(request_data.pre_script, e)
+                if hint:
+                    script_logs.append(f"[提示] {hint}")
                 return DebuggerResponse(
                     status="failed",
-                    error=f"前置脚本执行错误: {str(e)}",
+                    error=f"前置脚本执行错误: {str(e)}" + (f"（{hint}）" if hint else ""),
                     duration_ms=int((time.perf_counter() - start_time) * 1000),
-                    logs=script_logs
+                    request=_build_substituted_request_preview(),
+                    extracted_variables=context.extracted_vars,
+                    resolved_variables=context.variables,
+                    logs=script_logs,
                 )
 
         # 2. 发送请求
@@ -1047,10 +1113,11 @@ async def debug_execute(
         return DebuggerResponse(
             status="success" if is_passed else "failed",
             duration_ms=duration_ms,
-            request=step_result.request_data or None,
+            request=step_result.request_data or _build_substituted_request_preview(),
             response=step_result.response_data or None,
             assertion_results=step_result.assertions_result,
             extracted_variables=context.extracted_vars,
+            resolved_variables=context.variables,
             error=step_result.error_message,
             logs=script_logs
         )
@@ -1062,6 +1129,9 @@ async def debug_execute(
             status="failed",
             error=str(e),
             duration_ms=int((time.perf_counter() - start_time) * 1000),
+            request=_build_substituted_request_preview(),
+            extracted_variables=context.extracted_vars,
+            resolved_variables=context.variables,
             logs=script_logs
         )
 

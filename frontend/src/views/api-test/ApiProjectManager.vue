@@ -2955,6 +2955,26 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     logs.push(`[Environment]: ${envDisp}`)
   }
 
+  // 0. 本次请求引用的 {{变量}} 实际解析值（方便报错/500时定位哪个变量未定义或替换异常）
+  const resolvedVars = data?.resolved_variables || envVariables.value || {}
+  const rawBlob = JSON.stringify({
+    url: config?.url || config?.broker || '',
+    headers: config?.headers || {},
+    params: config?.params || {},
+    body: config?.body ?? config?.payload ?? '',
+  })
+  const usedVarNames = Array.from(new Set(Array.from(rawBlob.matchAll(/\{\{\s*([^}\s]+)\s*\}\}/g)).map(m => m[1])))
+  if (usedVarNames.length > 0) {
+    logs.push(`▶ 0. Variable Resolution (引用变量解析明细: ${usedVarNames.length})`)
+    usedVarNames.forEach((name) => {
+      if (Object.prototype.hasOwnProperty.call(resolvedVars, name)) {
+        logs.push(`   {{${name}}} => ${JSON.stringify(resolvedVars[name])}`)
+      } else {
+        logs.push(`   {{${name}}} => (未定义 / 未替换)`)
+      }
+    })
+  }
+
   // 1. 前置脚本与日志
   const scriptLogs = data?.logs || []
   logs.push(`▶ 1. Pre-Script Logs (前置处理与脚本日志: ${scriptLogs.length} 条)`)
@@ -2983,8 +3003,17 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     const bodyStr = typeof sentBody === 'object' ? JSON.stringify(sentBody, null, 2) : String(sentBody)
     logs.push(`   Body / Payload:`)
     bodyStr.split('\n').forEach(line => logs.push(`     ${line}`))
-  } else {
+  } else if (!(reqObj.body_files && reqObj.body_files.length)) {
     logs.push(`   Body: (Empty / 无请求体)`)
+  }
+  const sentFiles = reqObj.body_files || []
+  if (Array.isArray(sentFiles) && sentFiles.length > 0) {
+    logs.push(`   Multipart Files (${sentFiles.length}):`)
+    sentFiles.forEach((f: any) => {
+      logs.push(`     ${f.field_name}: ${f.filename}`)
+    })
+  } else if ((reqObj.body_type || config?.body_type) === 'multipart') {
+    logs.push(`   Multipart Files: (未解析到有效文件，请确认文件已重新选择并保存)`)
   }
 
   // 3. 完整响应详情

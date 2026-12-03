@@ -343,6 +343,19 @@ class HttpRunner(BaseRunner):
             elif body and isinstance(body, str):
                 body = context.substitute(body)
 
+            # 变量替换后立即写入 request_data，确保后续读文件 / 建客户端 / 请求发送任何环节异常时，
+            # 前端 Console 依然能看到变量替换后的真实 URL / Headers / Params / Body（而非原始 {{变量}}）
+            result.request_data = {
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "params": params,
+                "body": body,
+                "body_type": body_type,
+                "body_files": [],
+                "timeout": timeout,
+            }
+
             # multipart 文件字段:按 file_id 在运行时查库读字节——跟 MqttClientWrapper.connect()
             # 按 ca_cert_id/client_cert_id 查 Certificate 表解析证书是同一个模式(见本文件
             # ~800行),不是新发明一套"执行器碰数据库"的做法。惰性 import,不在模块顶部引入,
@@ -370,6 +383,9 @@ class HttpRunner(BaseRunner):
                         resolved_files[field_name] = (tf.filename, fh.read(), tf.content_type or "application/octet-stream")
                     file_meta_for_log.append({"field_name": field_name, "filename": tf.filename})
 
+            if file_meta_for_log:
+                result.request_data["body_files"] = file_meta_for_log
+
             # 构建请求
             client = await self._get_client(verify=verify_ssl)
             request_kwargs: dict[str, Any] = {
@@ -381,23 +397,13 @@ class HttpRunner(BaseRunner):
             if params:
                 request_kwargs["params"] = params
 
-            # 记录请求数据 (变量替换后)——body_files 只记字段名+原始文件名,不含二进制内容,
-            # 避免执行记录里存大体积数据
-            result.request_data = {
-                "method": method,
-                "url": url,
-                "headers": headers,
-                "params": params,
-                "body": body,
-                "body_type": body_type,
-                "body_files": file_meta_for_log,
-                "timeout": timeout
-            }
-
             # 设置请求体
             if body_type == "multipart" and method in ("POST", "PUT", "PATCH"):
-                # httpx 用 files= 时会自己生成带boundary的multipart Content-Type,不能像json分支
-                # 那样手动塞Content-Type头,会破坏请求
+                # httpx 用 files= / data= 发送 multipart 时会自己生成带 boundary 的 Content-Type，
+                # 若接口配置里残留了手写的 Content-Type（如 application/json 或不带 boundary 的 multipart/form-data），
+                # 必须先剔除，否则会覆盖 httpx 的 boundary 导致服务端解析文件失败。
+                for ct_key in [k for k in headers.keys() if k.lower() == "content-type"]:
+                    headers.pop(ct_key, None)
                 if resolved_files:
                     request_kwargs["files"] = resolved_files
                 if isinstance(body, dict) and body:
