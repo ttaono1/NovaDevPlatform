@@ -24,6 +24,7 @@ from app.models.suite_case import SuiteCase, ExecutionStatus as SuiteCaseStatus
 from app.models.case_execution import CaseExecutionRecord, ExecutionResult
 from app.models.api_asset import ApiModule, ApiAsset
 from app.models.api_preset_script import ApiPresetScript
+from app.models.api_sync import ApiSyncSource, ApiSyncVersion, ApiAssetSyncBinding, ApiAssetRevision
 from app.models.ui_element import UIElement, UIElementLocator
 from app.models.test_suite import TestSuite
 from app.models.test_scenario import TestScenario
@@ -106,6 +107,11 @@ __all__ = [
     "StepExecution",
     "ApiModule",
     "ApiAsset",
+    "ApiPresetScript",
+    "ApiSyncSource",
+    "ApiSyncVersion",
+    "ApiAssetSyncBinding",
+    "ApiAssetRevision",
     "BaseModel",
     "TimestampMixin",
     "SoftDeleteMixin",

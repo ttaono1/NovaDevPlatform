@@ -66,6 +66,10 @@ class Environment(BaseModel, SoftDeleteMixin):
         JSONB, nullable=True,
         comment="认证配置(登录请求+token提取规则),用于调试/执行前一键生成token并回写到本环境变量"
     )
+    env_tier: Mapped[str] = mapped_column(
+        String(20), default="shared_test", server_default="shared_test", nullable=False,
+        comment="环境等级: mock/isolated/shared_test/staging/prod（用于Mock异常矩阵与跨环境安全护栏）",
+    )
 
     # 关联关系
     project: Mapped["Project"] = relationship("Project", backref="environments")

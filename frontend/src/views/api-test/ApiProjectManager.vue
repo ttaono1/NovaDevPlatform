@@ -55,6 +55,7 @@ import {
   ClearOutlined,
   TagOutlined,
   CodeOutlined,
+  HistoryOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -67,6 +68,10 @@ import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import ResponsiveActions, { type ActionItem } from '@/components/common/ResponsiveActions.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 import PresetScriptManagerDrawer from './PresetScriptManagerDrawer.vue'
+import ApiSyncCenterDrawer from './ApiSyncCenterDrawer.vue'
+import AssetRevisionDrawer from './AssetRevisionDrawer.vue'
+import MockMatrixModal from './MockMatrixModal.vue'
+import { apiSyncApi, type ApiSyncSourceItem, type AssetSyncBindingInfo } from '@/api/apiSyncApi'
 import { mergePresetScripts } from '@/utils/presetScriptMerge'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
@@ -2338,6 +2343,7 @@ async function handleEditAsset(asset: any) {
   }
   editingAsset.value = target
   showDevMetaEdit.value = false
+  loadEditingAssetSyncBinding(target.id)
   const cfg = target.config || {}
   assetForm.value = {
     name: target.name || '',
@@ -2601,6 +2607,10 @@ function handleSyncDebugConfigFromEditForm() {
     debugConfig.params = f.params.map(p => ({ key: p.key, value: p.value, enabled: true }))
     if (debugConfig.params.length === 0) debugConfig.params.push({ key: '', value: '', enabled: true })
     debugConfig.headers = f.headers.map(h => ({ key: h.key, value: h.value, enabled: true }))
+    if (selectedMockScene.value) {
+      debugConfig.headers = debugConfig.headers.filter(h => (h.key || '').toLowerCase() !== 'x-mock-case')
+      debugConfig.headers.push({ key: 'X-Mock-Case', value: selectedMockScene.value, enabled: true })
+    }
     if (debugConfig.headers.length === 0) debugConfig.headers.push({ key: '', value: '', enabled: true })
     debugConfig.body = f.body
     debugConfig.body_type = f.body_type
@@ -3622,6 +3632,89 @@ function openPresetScriptsDrawer() {
   presetScriptsDrawerVisible.value = true
 }
 
+// ============ 外部 OpenAPI / Mock 平台接口同步、演进历史与 Mock 矩阵 ============
+const syncCenterDrawerVisible = ref(false)
+const revisionDrawerVisible = ref(false)
+const mockMatrixVisible = ref(false)
+const projectSyncSources = ref<ApiSyncSourceItem[]>([])
+const editingAssetBinding = ref<AssetSyncBindingInfo | null>(null)
+const selectedMockScene = ref<string | undefined>(undefined)
+
+const currentSyncProjectName = computed(() => {
+  const pid = selectedProjectId.value
+  if (!pid || pid === 'all' || pid === 'none') return ''
+  return projects.value.find(p => p.id === pid)?.name || ''
+})
+
+const syncToolbarBadgeText = computed(() => {
+  const primary = projectSyncSources.value[0]
+  if (!primary) return '接口同步'
+  const v = primary.current_version_seq ? ` v${primary.current_version_seq}` : ''
+  const pending = primary.pending_change_count > 0 ? ` · ${primary.pending_change_count}变更` : ''
+  return `接口同步${v}${pending}`
+})
+
+async function loadProjectSyncSources() {
+  if (space.value !== 'test' || !selectedProjectId.value || ['all', 'none'].includes(selectedProjectId.value)) {
+    projectSyncSources.value = []
+    return
+  }
+  try {
+    projectSyncSources.value = await apiSyncApi.listSources({
+      project_id: selectedProjectId.value,
+      space: 'test',
+    })
+  } catch {
+    projectSyncSources.value = []
+  }
+}
+
+watch([space, selectedProjectId], () => {
+  loadProjectSyncSources()
+}, { immediate: true })
+
+async function loadEditingAssetSyncBinding(assetId: string) {
+  selectedMockScene.value = undefined
+  editingAssetBinding.value = null
+  try {
+    editingAssetBinding.value = await apiSyncApi.getAssetBinding(assetId)
+  } catch {
+    editingAssetBinding.value = null
+  }
+}
+
+function openSyncCenterDrawer() {
+  if (['all', 'none'].includes(selectedProjectId.value)) {
+    message.warning('请先在左侧选择一个具体的测试项目作为同步承载项目')
+    return
+  }
+  syncCenterDrawerVisible.value = true
+}
+
+function openMockMatrixModal() {
+  if (!selectedAssetIds.value.length) {
+    message.warning('请先勾选至少一个接口')
+    return
+  }
+  mockMatrixVisible.value = true
+}
+
+function handleAfterSyncCompleted() {
+  loadProjectSyncSources()
+  loadModulesForFilter()
+  loadAssets()
+}
+
+async function handleAfterAssetRolledBack() {
+  await loadAssets()
+  if (editingAsset.value?.id) {
+    const fresh: any = await apiAssetApi.getAsset(editingAsset.value.id)
+    if (fresh) {
+      handleEditAsset(fresh)
+    }
+  }
+}
+
 watch(batchInjectScriptType, () => {
   batchInjectSelectedPresetIds.value = []
   batchInjectDraftDirty.value = false
@@ -3775,6 +3868,23 @@ const toolbarActions = computed<ActionItem[]>(() => {
       icon: CodeOutlined,
       show: space.value !== 'baseline',
       onClick: openPresetScriptsDrawer,
+    },
+    // 10.6 外部 OpenAPI / Mock 平台接口同步（测试空间专属）
+    {
+      key: 'api-sync-center',
+      label: syncToolbarBadgeText.value,
+      icon: SyncOutlined,
+      show: space.value === 'test' && canWriteSpace.value,
+      onClick: openSyncCenterDrawer,
+    },
+    // 10.7 一键 Mock 契约异常矩阵验证（支持 200/401/403/601/602/500/slow + 业务异常）
+    {
+      key: 'mock-matrix',
+      label: `Mock 矩阵${hasSelected ? ` (${count})` : ''}`,
+      icon: ThunderboltOutlined,
+      disabled: !hasSelected,
+      show: space.value === 'test',
+      onClick: openMockMatrixModal,
     },
     // 11. 批量删除（危险动作，排在末位）
     {
@@ -5034,6 +5144,30 @@ const toolbarActions = computed<ActionItem[]>(() => {
       @changed="loadInjectPresetScripts"
     />
 
+    <!-- 外部 OpenAPI / Mock 平台接口同步中心抽屉 -->
+    <ApiSyncCenterDrawer
+      v-model:open="syncCenterDrawerVisible"
+      :project-id="['all', 'none'].includes(selectedProjectId) ? undefined : selectedProjectId"
+      :project-name="currentSyncProjectName"
+      :space="space"
+      @synced="handleAfterSyncCompleted"
+    />
+
+    <!-- 单接口演进历史与一键回滚抽屉 -->
+    <AssetRevisionDrawer
+      v-model:open="revisionDrawerVisible"
+      :asset-id="editingAsset?.id"
+      :asset-name="editingAsset?.name"
+      @rolled-back="handleAfterAssetRolledBack"
+    />
+
+    <!-- 一键 Mock 契约异常矩阵验证弹窗 -->
+    <MockMatrixModal
+      v-model:open="mockMatrixVisible"
+      :asset-ids="selectedAssetIds"
+      :environment-id="selectedEnvId"
+    />
+
     <!-- 批量维护(版本/项目/服务/模块) -->
     <a-modal
       v-model:open="batchMaintainVisible"
@@ -5216,6 +5350,44 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <span>元数据提示</span>
                 </span>
               </a-popover>
+
+              <a-select
+                v-if="editingAsset && assetForm.protocol_type === 'http'"
+                v-model:value="selectedMockScene"
+                size="small"
+                allow-clear
+                placeholder="Mock场景(正常200)"
+                style="width: 170px"
+              >
+                <a-select-opt-group label="通用 Mock 异常 (X-Mock-Case)">
+                  <a-select-option
+                    v-for="gc in (editingAssetBinding?.global_mock_cases || [])"
+                    :key="gc.key"
+                    :value="gc.key"
+                  >
+                    {{ gc.key }} · {{ gc.label }}
+                  </a-select-option>
+                </a-select-opt-group>
+                <a-select-opt-group v-if="editingAssetBinding?.mock_cases?.length" label="专属业务异常">
+                  <a-select-option
+                    v-for="mc in editingAssetBinding.mock_cases"
+                    :key="mc.case"
+                    :value="mc.case"
+                  >
+                    {{ mc.code }} · {{ mc.message || mc.case }}
+                  </a-select-option>
+                </a-select-opt-group>
+              </a-select>
+
+              <a-button
+                v-if="editingAsset"
+                type="link"
+                size="small"
+                style="padding: 0 4px"
+                @click="revisionDrawerVisible = true"
+              >
+                <HistoryOutlined /> 演进历史
+              </a-button>
 
               <a-button
                 v-if="!editingAsset || canEditRow(editingAsset)"

@@ -1,0 +1,1655 @@
+"""
+外部 OpenAPI / Mock 平台接口同步、版本演进、三方差异合入与 Mock 矩阵验证路由
+
+设计要点：
+- 默认落入测试空间（test）独立基准项目，按「服务名 → 端类型 → 业务域」自动维护项目内 ApiModule 三级树，
+  零污染老基线空间与全局服务树；
+- 每次规范内容 SHA256 变化才递增版本号 v1 → v2 → v3，原始 YAML gzip 压缩落盘归档；
+- 三方差异对比（Base 快照 vs Remote 新版 vs Local 当前资产）自动保护真实测试数据、{{var}}、脚本与断言；
+- 单接口演进修订记录支持追溯与一键回滚；
+- 支持不膨胀资产树的「Mock 异常矩阵」一键并发验证（200/401/403/601/602/500/slow + 专属 x-mock-cases）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_active_user
+from app.core.database import get_async_session
+from app.models.api_asset import ApiAsset, ApiModule, ProtocolType
+from app.models.api_sync import (
+    ApiAssetRevision,
+    ApiAssetSyncBinding,
+    ApiSyncSource,
+    ApiSyncVersion,
+)
+from app.models.user import User
+from app.schemas.api_sync import (
+    ApiSyncSourceCreate,
+    ApiSyncSourceResponse,
+    ApiSyncSourceUpdate,
+    ApplyVersionDiffRequest,
+    CheckDiffRequest,
+    DeriveMockCasesRequest,
+    ImportFromSourceRequest,
+    MockMatrixRunRequest,
+    PreviewUrlRequest,
+    VersionLabelUpdate,
+)
+from app.services.api_test.env_space import load_env, resolve_env_context
+from app.services.api_test.openapi_sync import (
+    DEFAULT_GLOBAL_MOCK_CASES,
+    ParsedEndpoint,
+    ParsedOpenAPISpec,
+    apply_safe_merge_to_config,
+    build_mock_variant_config,
+    compare_two_specs,
+    compute_three_way_diff,
+    fetch_spec_from_url,
+    load_compressed_spec,
+    parse_openapi_full,
+    save_compressed_spec,
+)
+from app.services.api_test.space import require_space_write
+
+router = APIRouter()
+
+_VAR_SUB_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+async def _get_source_or_404(db: AsyncSession, source_id: uuid.UUID) -> ApiSyncSource:
+    src = await db.get(ApiSyncSource, source_id)
+    if not src or src.is_deleted:
+        raise HTTPException(status_code=404, detail="同步源不存在")
+    return src
+
+
+async def _get_or_create_module_hierarchy(
+    db: AsyncSession,
+    project_id: uuid.UUID | None,
+    names: list[str],
+    cache: dict[tuple[uuid.UUID | None, str], uuid.UUID],
+) -> uuid.UUID | None:
+    """幂等创建/复用项目内三级模块树：服务名 → 端类型 → 业务域。"""
+    parent_id: uuid.UUID | None = None
+    for raw_name in names:
+        name = (raw_name or "").strip()[:100]
+        if not name:
+            continue
+        cache_key = (parent_id, name)
+        if cache_key in cache:
+            parent_id = cache[cache_key]
+            continue
+        stmt = select(ApiModule).where(
+            ApiModule.is_deleted == False,  # noqa: E712
+            ApiModule.name == name,
+            ApiModule.category == "api",
+        )
+        if project_id is None:
+            stmt = stmt.where(ApiModule.project_id.is_(None))
+        else:
+            stmt = stmt.where(ApiModule.project_id == project_id)
+        if parent_id is None:
+            stmt = stmt.where(ApiModule.parent_id.is_(None))
+        else:
+            stmt = stmt.where(ApiModule.parent_id == parent_id)
+
+        mod = (await db.execute(stmt.limit(1))).scalar_one_or_none()
+        if not mod:
+            mod = ApiModule(
+                name=name,
+                parent_id=parent_id,
+                project_id=project_id,
+                category="api",
+            )
+            db.add(mod)
+            await db.flush()
+        cache[cache_key] = mod.id
+        parent_id = mod.id
+    return parent_id
+
+
+async def _next_revision_no(db: AsyncSession, asset_id: uuid.UUID) -> int:
+    cur = (
+        await db.execute(
+            select(func.max(ApiAssetRevision.revision_no)).where(ApiAssetRevision.asset_id == asset_id)
+        )
+    ).scalar_one_or_none()
+    return int(cur or 0) + 1
+
+
+async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSourceResponse:
+    # 查询是否有待确认版本
+    pending_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(
+                ApiSyncVersion.source_id == src.id,
+                ApiSyncVersion.status.in_(["pending_review", "partially_applied"]),
+            )
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    pending_cnt = 0
+    if pending_ver:
+        s = pending_ver.diff_from_prev_summary or {}
+        pending_cnt = int(s.get("added", 0)) + int(s.get("modified", 0)) + int(s.get("deprecated", 0))
+
+    bound_cnt = (
+        await db.execute(
+            select(func.count(ApiAssetSyncBinding.id))
+            .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+            .where(
+                ApiAssetSyncBinding.source_id == src.id,
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar_one() or 0
+
+    return ApiSyncSourceResponse(
+        id=src.id,
+        name=src.name,
+        source_type=src.source_type,
+        spec_url=src.spec_url,
+        meta_url=src.meta_url,
+        target_space=src.target_space,
+        target_project_id=src.target_project_id,
+        subscribed_services=list(src.subscribed_services or []),
+        subscribed_sides=list(src.subscribed_sides or []),
+        default_generate_options=dict(src.default_generate_options or {}),
+        sync_cron=src.sync_cron,
+        auto_notify=bool(src.auto_notify),
+        current_version_seq=int(src.current_version_seq or 0),
+        last_spec_hash=src.last_spec_hash,
+        last_synced_at=src.last_synced_at,
+        pending_version_id=pending_ver.id if pending_ver else None,
+        pending_change_count=pending_cnt,
+        bound_asset_count=int(bound_cnt),
+        created_at=src.created_at,
+        updated_at=src.updated_at,
+    )
+
+
+def _preview_response_from_parsed(parsed: ParsedOpenAPISpec, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    services_list = []
+    for svc_name, info in parsed.service_summary.items():
+        services_list.append({
+            "name": svc_name,
+            "count": info["count"],
+            "hash": info["hash"],
+            "sides": info["sides"],
+            "domains": info["domains"],
+            "mock_biz_endpoint_count": info["mock_biz_endpoint_count"],
+        })
+    return {
+        "title": parsed.title,
+        "version": parsed.version,
+        "description": parsed.description,
+        "spec_hash": parsed.spec_hash,
+        "endpoint_count": len(parsed.endpoints),
+        "servers": parsed.servers,
+        "global_mock_cases": parsed.global_mock_cases,
+        "services": services_list,
+        "meta": meta or {},
+    }
+
+
+# ==============================================================================
+# 1. 同步源 CRUD
+# ==============================================================================
+
+
+@router.get("/sources", response_model=list[ApiSyncSourceResponse])
+async def list_sync_sources(
+    project_id: uuid.UUID | None = Query(None),
+    space: str | None = Query(None),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    stmt = select(ApiSyncSource).where(ApiSyncSource.is_deleted == False)  # noqa: E712
+    if project_id:
+        stmt = stmt.where(ApiSyncSource.target_project_id == project_id)
+    if space:
+        stmt = stmt.where(ApiSyncSource.target_space == space)
+    stmt = stmt.order_by(ApiSyncSource.created_at.desc())
+    sources = (await db.execute(stmt)).scalars().all()
+    return [await _serialize_source(db, s) for s in sources]
+
+
+@router.post("/sources", response_model=ApiSyncSourceResponse, status_code=201)
+async def create_sync_source(
+    payload: ApiSyncSourceCreate,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    require_space_write(user, payload.target_space or "test", owner_id=user.id)
+    src = ApiSyncSource(
+        name=payload.name.strip(),
+        source_type=payload.source_type,
+        spec_url=(payload.spec_url or "").strip() or None,
+        meta_url=(payload.meta_url or "").strip() or None,
+        target_space=payload.target_space or "test",
+        target_project_id=payload.target_project_id,
+        subscribed_services=payload.subscribed_services,
+        subscribed_sides=payload.subscribed_sides,
+        default_generate_options=payload.default_generate_options,
+        sync_cron=payload.sync_cron,
+        auto_notify=payload.auto_notify,
+        created_by_id=user.id,
+        updated_by_id=user.id,
+    )
+    db.add(src)
+    await db.commit()
+    await db.refresh(src)
+    return await _serialize_source(db, src)
+
+
+@router.put("/sources/{source_id}", response_model=ApiSyncSourceResponse)
+async def update_sync_source(
+    source_id: uuid.UUID,
+    payload: ApiSyncSourceUpdate,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    for attr in (
+        "name", "spec_url", "meta_url", "subscribed_services", "subscribed_sides",
+        "default_generate_options", "sync_cron", "auto_notify",
+    ):
+        val = getattr(payload, attr, None)
+        if val is not None:
+            setattr(src, attr, val)
+    src.updated_by_id = user.id
+    await db.commit()
+    await db.refresh(src)
+    return await _serialize_source(db, src)
+
+
+@router.delete("/sources/{source_id}")
+async def delete_sync_source(
+    source_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    src.is_deleted = True
+    src.deleted_at = _utc_now()
+    src.updated_by_id = user.id
+    await db.commit()
+    return {"message": "已删除同步源"}
+
+
+# ==============================================================================
+# 2. 在线 / 本地 YAML 预览服务树
+# ==============================================================================
+
+
+@router.post("/preview-url")
+async def preview_openapi_url(
+    payload: PreviewUrlRequest,
+    user: User = Depends(get_current_active_user),
+):
+    try:
+        raw, meta = await fetch_spec_from_url(payload.spec_url.strip(), payload.meta_url)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 地址失败: {exc}") from exc
+    try:
+        parsed = parse_openapi_full(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+    return _preview_response_from_parsed(parsed, meta)
+
+
+@router.post("/preview-file")
+async def preview_openapi_file(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_active_user),
+):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    try:
+        parsed = parse_openapi_full(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+    return _preview_response_from_parsed(parsed, {"filename": file.filename})
+
+
+# ==============================================================================
+# 3. 按服务导入 + 创建 v1 快照与绑定
+# ==============================================================================
+
+
+async def _do_import_endpoints(
+    db: AsyncSession,
+    src: ApiSyncSource,
+    user: User,
+    raw_bytes: bytes,
+    parsed: ParsedOpenAPISpec,
+    services: list[str],
+    sides: list[str],
+    version_label: str | None,
+    generate_global_mock_cases: list[str],
+    generate_biz_mock_cases: bool,
+    overwrite_existing: bool,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    svc_set = set(services)
+    side_set = set(sides or [])
+
+    selected_eps = [
+        ep for ep in parsed.endpoints
+        if ep.service in svc_set and (not side_set or ep.side in side_set)
+    ]
+    if not selected_eps:
+        raise HTTPException(status_code=400, detail="所选服务/端类型下未匹配到任何接口")
+
+    # 决定版本：若首次或 hash 变化，则创建新版本；若与当前版本 hash 一致（例如分批补导其他服务），复用当前版本
+    latest_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(ApiSyncVersion.source_id == src.id)
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if latest_ver and latest_ver.spec_hash == parsed.spec_hash:
+        sync_ver = latest_ver
+    else:
+        next_seq = (int(src.current_version_seq or 0)) + 1
+        rel_path = save_compressed_spec(str(src.id), next_seq, parsed.spec_hash, raw_bytes)
+        prev_summary = (latest_ver.service_summary or {}) if latest_ver else {}
+        svc_summary = {}
+        for s_name, s_info in parsed.service_summary.items():
+            prev_h = (prev_summary.get(s_name) or {}).get("hash")
+            svc_summary[s_name] = {**s_info, "changed": prev_h is not None and prev_h != s_info["hash"]}
+        sync_ver = ApiSyncVersion(
+            source_id=src.id,
+            version_seq=next_seq,
+            version_label=version_label or f"v{next_seq}" + ("-初始基线" if next_seq == 1 else ""),
+            spec_hash=parsed.spec_hash,
+            git_commit=(meta or {}).get("gitCommit"),
+            raw_file_path=rel_path,
+            endpoint_count=len(parsed.endpoints),
+            service_summary=svc_summary,
+            global_mock_cases=parsed.global_mock_cases,
+            diff_from_prev_summary={"added": len(selected_eps), "modified": 0, "deprecated": 0, "breaking": 0},
+            diff_payload=[],
+            status="applied",
+            applied_by_id=user.id,
+            applied_at=_utc_now(),
+            created_by_id=user.id,
+            updated_by_id=user.id,
+        )
+        db.add(sync_ver)
+        await db.flush()
+        src.current_version_seq = next_seq
+        src.last_spec_hash = parsed.spec_hash
+
+    # 查询已有绑定，避免重复导入
+    existing_rows = (
+        await db.execute(
+            select(ApiAssetSyncBinding, ApiAsset)
+            .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+            .where(
+                ApiAssetSyncBinding.source_id == src.id,
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).all()
+    existing_map: dict[tuple[str, str], tuple[ApiAssetSyncBinding, ApiAsset]] = {
+        (b.operation_key, b.case_variant): (b, a) for b, a in existing_rows
+    }
+
+    global_case_lookup = {str(c.get("key")): c for c in (parsed.global_mock_cases or DEFAULT_GLOBAL_MOCK_CASES)}
+    module_cache: dict[tuple[uuid.UUID | None, str], uuid.UUID] = {}
+    ver_tag = f"v{sync_ver.version_seq}"
+
+    # 排序基数
+    max_sort = (
+        await db.execute(
+            select(func.max(ApiAsset.sort_key)).where(
+                ApiAsset.space == src.target_space,
+                ApiAsset.project_id == src.target_project_id,
+            )
+        )
+    ).scalar_one_or_none()
+    sort_cursor = Decimal(max_sort) if max_sort is not None else Decimal(0)
+
+    imported_positive = 0
+    imported_mock_cases = 0
+    skipped = 0
+    now = _utc_now()
+
+    for ep in selected_eps:
+        mod_id = await _get_or_create_module_hierarchy(
+            db, src.target_project_id, [ep.service, ep.side, ep.domain], module_cache
+        )
+        pos_key = (ep.operation_key, "positive_200")
+        pos_tags = [f"service:{ep.service}", f"tier:{ep.safety_tier}", f"auth:{ep.auth_mode}"]
+        if ep.deprecated:
+            pos_tags.append("deprecated")
+
+        if pos_key in existing_map:
+            if not overwrite_existing:
+                skipped += 1
+            else:
+                b, a = existing_map[pos_key]
+                a.config = ep.config
+                a.version = ver_tag
+                a.module_id = mod_id
+                a.updated_by_id = user.id
+                b.base_schema_snapshot = ep.schema_snapshot
+                b.base_sample_snapshot = ep.sample_snapshot
+                b.mock_cases = ep.mock_cases
+                b.synced_version_seq = sync_ver.version_seq
+                b.last_synced_at = now
+                db.add(
+                    ApiAssetRevision(
+                        asset_id=a.id,
+                        sync_version_id=sync_ver.id,
+                        sync_version_seq=sync_ver.version_seq,
+                        revision_no=await _next_revision_no(db, a.id),
+                        change_type="sync_overwritten",
+                        change_summary=f"重新导入覆盖 ({ver_tag})",
+                        field_diffs=[],
+                        config_snapshot=copy.deepcopy(ep.config),
+                        operator_id=user.id,
+                    )
+                )
+                imported_positive += 1
+        else:
+            sort_cursor += Decimal(1)
+            asset = ApiAsset(
+                name=ep.summary,
+                case_name="正向 200",
+                case_type="positive",
+                version=ver_tag,
+                protocol_type=ProtocolType.HTTP,
+                project_id=src.target_project_id,
+                module_id=mod_id,
+                config=ep.config,
+                description=ep.description or None,
+                tags=pos_tags,
+                space=src.target_space,
+                sort_key=sort_cursor,
+                created_by_id=user.id,
+                updated_by_id=user.id,
+            )
+            db.add(asset)
+            await db.flush()
+
+            binding = ApiAssetSyncBinding(
+                asset_id=asset.id,
+                source_id=src.id,
+                operation_key=ep.operation_key,
+                operation_id=ep.operation_id,
+                case_variant="positive_200",
+                service_name=ep.service,
+                side=ep.side,
+                domain=ep.domain,
+                auth_mode=ep.auth_mode,
+                sign_mode=ep.sign_mode,
+                safety_tier=ep.safety_tier,
+                synced_version_seq=sync_ver.version_seq,
+                base_schema_snapshot=ep.schema_snapshot,
+                base_sample_snapshot=ep.sample_snapshot,
+                mock_cases=ep.mock_cases,
+                is_deprecated=ep.deprecated,
+                last_synced_at=now,
+            )
+            db.add(binding)
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_id=sync_ver.id,
+                    sync_version_seq=sync_ver.version_seq,
+                    revision_no=1,
+                    change_type="imported",
+                    change_summary=f"从「{src.name}」首次导入 ({ver_tag})",
+                    field_diffs=[],
+                    config_snapshot=copy.deepcopy(ep.config),
+                    operator_id=user.id,
+                )
+            )
+            existing_map[pos_key] = (binding, asset)
+            imported_positive += 1
+
+        # 可选派生通用 Mock 异常资产
+        for g_key in generate_global_mock_cases or []:
+            gc = global_case_lookup.get(str(g_key))
+            if not gc:
+                continue
+            variant = f"mock_{g_key}"
+            if (ep.operation_key, variant) in existing_map:
+                continue
+            m_cfg = build_mock_variant_config(
+                ep.config,
+                case_key=str(g_key),
+                expected_code=gc.get("code", 200),
+                expected_http_status=int(gc.get("httpStatus", 200)),
+            )
+            sort_cursor += Decimal(1)
+            m_asset = ApiAsset(
+                name=f"{ep.summary} [Mock:{g_key} {gc.get('label', '')}]"[:200],
+                case_name=f"Mock异常 {g_key} {gc.get('label', '')}".strip(),
+                case_type="exception",
+                version=ver_tag,
+                protocol_type=ProtocolType.HTTP,
+                project_id=src.target_project_id,
+                module_id=mod_id,
+                config=m_cfg,
+                description=f"Mock 通用异常场景：{gc.get('message', '')}",
+                tags=["mock-case", f"mock:{g_key}", f"service:{ep.service}"],
+                space=src.target_space,
+                sort_key=sort_cursor,
+                created_by_id=user.id,
+                updated_by_id=user.id,
+            )
+            db.add(m_asset)
+            await db.flush()
+            db.add(
+                ApiAssetSyncBinding(
+                    asset_id=m_asset.id,
+                    source_id=src.id,
+                    operation_key=ep.operation_key,
+                    operation_id=ep.operation_id,
+                    case_variant=variant,
+                    service_name=ep.service,
+                    side=ep.side,
+                    domain=ep.domain,
+                    auth_mode=ep.auth_mode,
+                    sign_mode=ep.sign_mode,
+                    safety_tier="isolated_only",
+                    synced_version_seq=sync_ver.version_seq,
+                    base_schema_snapshot=ep.schema_snapshot,
+                    base_sample_snapshot=ep.sample_snapshot,
+                    mock_cases=[],
+                    is_deprecated=ep.deprecated,
+                    last_synced_at=now,
+                )
+            )
+            imported_mock_cases += 1
+
+        # 可选派生接口专属 x-mock-cases 业务异常资产
+        if generate_biz_mock_cases and ep.mock_cases:
+            for mc in ep.mock_cases:
+                ck = str(mc.get("case") or "")
+                if not ck:
+                    continue
+                variant = f"mock_biz:{ck}"[:80]
+                if (ep.operation_key, variant) in existing_map:
+                    continue
+                m_cfg = build_mock_variant_config(
+                    ep.config,
+                    case_key=ck,
+                    expected_code=mc.get("code"),
+                    expected_http_status=int(mc.get("status") or 200),
+                )
+                sort_cursor += Decimal(1)
+                m_asset = ApiAsset(
+                    name=f"{ep.summary} [业务异常:{mc.get('code')} {ck}]"[:200],
+                    case_name=f"业务异常 {mc.get('code')} {mc.get('message', ck)}"[:255],
+                    case_type="exception",
+                    version=ver_tag,
+                    protocol_type=ProtocolType.HTTP,
+                    project_id=src.target_project_id,
+                    module_id=mod_id,
+                    config=m_cfg,
+                    description=f"专属业务异常({ck}): {mc.get('message', '')}",
+                    tags=["mock-case", "mock:biz", f"service:{ep.service}"],
+                    space=src.target_space,
+                    sort_key=sort_cursor,
+                    created_by_id=user.id,
+                    updated_by_id=user.id,
+                )
+                db.add(m_asset)
+                await db.flush()
+                db.add(
+                    ApiAssetSyncBinding(
+                        asset_id=m_asset.id,
+                        source_id=src.id,
+                        operation_key=ep.operation_key,
+                        operation_id=ep.operation_id,
+                        case_variant=variant,
+                        service_name=ep.service,
+                        side=ep.side,
+                        domain=ep.domain,
+                        auth_mode=ep.auth_mode,
+                        sign_mode=ep.sign_mode,
+                        safety_tier="isolated_only",
+                        synced_version_seq=sync_ver.version_seq,
+                        base_schema_snapshot=ep.schema_snapshot,
+                        base_sample_snapshot=ep.sample_snapshot,
+                        mock_cases=[],
+                        is_deprecated=ep.deprecated,
+                        last_synced_at=now,
+                    )
+                )
+                imported_mock_cases += 1
+
+    # 更新同步源已订阅的服务集合与时间
+    merged_services = sorted(set(src.subscribed_services or []) | svc_set)
+    src.subscribed_services = merged_services
+    if sides:
+        src.subscribed_sides = sorted(set(src.subscribed_sides or []) | side_set)
+    src.last_synced_at = now
+    src.updated_by_id = user.id
+
+    await db.commit()
+    return {
+        "version_id": str(sync_ver.id),
+        "version_seq": sync_ver.version_seq,
+        "version_label": sync_ver.version_label,
+        "imported_positive": imported_positive,
+        "imported_mock_cases": imported_mock_cases,
+        "skipped": skipped,
+        "subscribed_services": merged_services,
+    }
+
+
+@router.post("/sources/{source_id}/import")
+async def import_from_sync_source(
+    source_id: uuid.UUID,
+    payload: ImportFromSourceRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    if not src.spec_url:
+        raise HTTPException(status_code=400, detail="同步源未配置在线 spec_url，请使用上传文件导入")
+    try:
+        raw, meta = await fetch_spec_from_url(src.spec_url, src.meta_url)
+        parsed = parse_openapi_full(raw)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 失败: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+
+    return await _do_import_endpoints(
+        db=db,
+        src=src,
+        user=user,
+        raw_bytes=raw,
+        parsed=parsed,
+        services=payload.services,
+        sides=payload.sides,
+        version_label=payload.version_label,
+        generate_global_mock_cases=payload.generate_global_mock_cases,
+        generate_biz_mock_cases=payload.generate_biz_mock_cases,
+        overwrite_existing=payload.overwrite_existing,
+        meta=meta,
+    )
+
+
+@router.post("/sources/{source_id}/import-file")
+async def import_file_to_sync_source(
+    source_id: uuid.UUID,
+    file: UploadFile = File(...),
+    services_json: str = Form("[]"),
+    sides_json: str = Form("[]"),
+    version_label: str | None = Form(None),
+    generate_global_mock_cases_json: str = Form("[]"),
+    generate_biz_mock_cases: bool = Form(False),
+    overwrite_existing: bool = Form(False),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    raw = await file.read()
+    try:
+        parsed = parse_openapi_full(raw)
+        services = json.loads(services_json or "[]")
+        sides = json.loads(sides_json or "[]")
+        gen_global = json.loads(generate_global_mock_cases_json or "[]")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"文件或参数解析失败: {exc}") from exc
+
+    if not services:
+        services = list(parsed.service_summary.keys())
+
+    return await _do_import_endpoints(
+        db=db,
+        src=src,
+        user=user,
+        raw_bytes=raw,
+        parsed=parsed,
+        services=services,
+        sides=sides,
+        version_label=version_label,
+        generate_global_mock_cases=gen_global,
+        generate_biz_mock_cases=generate_biz_mock_cases,
+        overwrite_existing=overwrite_existing,
+        meta={"filename": file.filename},
+    )
+
+
+# ==============================================================================
+# 4. 检查更新（自动升版 vN）+ 三方差异查看与确认合入
+# ==============================================================================
+
+
+async def _run_check_diff(
+    db: AsyncSession,
+    src: ApiSyncSource,
+    user: User,
+    raw_bytes: bytes,
+    parsed: ParsedOpenAPISpec,
+    force: bool = False,
+    version_label: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    now = _utc_now()
+    src.last_synced_at = now
+
+    if not force and src.last_spec_hash and src.last_spec_hash == parsed.spec_hash:
+        await db.commit()
+        return {
+            "changed": False,
+            "message": "远端规范内容未发生变化（SHA256 一致），无需升版",
+            "current_version_seq": src.current_version_seq,
+        }
+
+    # 读取当前已绑定的正向资产
+    rows = (
+        await db.execute(
+            select(ApiAssetSyncBinding, ApiAsset)
+            .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+            .where(
+                ApiAssetSyncBinding.source_id == src.id,
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).all()
+
+    summary, diff_items = compute_three_way_diff(
+        remote_endpoints=parsed.endpoints,
+        bindings_with_assets=rows,
+        subscribed_services=src.subscribed_services or None,
+        subscribed_sides=src.subscribed_sides or None,
+    )
+
+    prev_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(ApiSyncVersion.source_id == src.id)
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    prev_svc_summary = (prev_ver.service_summary or {}) if prev_ver else {}
+
+    svc_summary = {}
+    for s_name, s_info in parsed.service_summary.items():
+        prev_h = (prev_svc_summary.get(s_name) or {}).get("hash")
+        svc_summary[s_name] = {
+            **s_info,
+            "changed": prev_h is None or prev_h != s_info["hash"],
+        }
+
+    next_seq = int(src.current_version_seq or 0) + 1
+    rel_path = save_compressed_spec(str(src.id), next_seq, parsed.spec_hash, raw_bytes)
+    has_actionable = (summary["added"] + summary["modified"] + summary["deprecated"]) > 0
+
+    ver = ApiSyncVersion(
+        source_id=src.id,
+        version_seq=next_seq,
+        version_label=version_label or f"v{next_seq}",
+        spec_hash=parsed.spec_hash,
+        git_commit=(meta or {}).get("gitCommit"),
+        raw_file_path=rel_path,
+        endpoint_count=len(parsed.endpoints),
+        service_summary=svc_summary,
+        global_mock_cases=parsed.global_mock_cases,
+        diff_from_prev_summary=summary,
+        diff_payload=diff_items,
+        status="pending_review" if has_actionable else "applied",
+        applied_by_id=None if has_actionable else user.id,
+        applied_at=None if has_actionable else now,
+        created_by_id=user.id,
+        updated_by_id=user.id,
+    )
+    db.add(ver)
+    src.current_version_seq = next_seq
+    src.last_spec_hash = parsed.spec_hash
+    src.updated_by_id = user.id
+    await db.commit()
+    await db.refresh(ver)
+
+    return {
+        "changed": True,
+        "version_id": str(ver.id),
+        "version_seq": ver.version_seq,
+        "version_label": ver.version_label,
+        "status": ver.status,
+        "summary": summary,
+        "diff_count": len(diff_items),
+        "service_summary": svc_summary,
+    }
+
+
+@router.post("/sources/{source_id}/check-diff")
+async def check_source_diff(
+    source_id: uuid.UUID,
+    payload: CheckDiffRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    if not src.spec_url:
+        raise HTTPException(status_code=400, detail="同步源未配置在线 spec_url")
+    try:
+        raw, meta = await fetch_spec_from_url(src.spec_url, src.meta_url)
+        parsed = parse_openapi_full(raw)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 失败: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+
+    return await _run_check_diff(db, src, user, raw, parsed, payload.force, payload.version_label, meta)
+
+
+@router.post("/sources/{source_id}/check-diff-file")
+async def check_source_diff_file(
+    source_id: uuid.UUID,
+    file: UploadFile = File(...),
+    force: bool = Form(False),
+    version_label: str | None = Form(None),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """通过上传新版 YAML 触发升版与三方 Diff（便于离线验证 v1 → v2 演进流程）。"""
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    raw = await file.read()
+    try:
+        parsed = parse_openapi_full(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+    return await _run_check_diff(db, src, user, raw, parsed, force, version_label, {"filename": file.filename})
+
+
+@router.get("/sources/{source_id}/versions")
+async def list_source_versions(
+    source_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    await _get_source_or_404(db, source_id)
+    versions = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(ApiSyncVersion.source_id == source_id)
+            .order_by(ApiSyncVersion.version_seq.desc())
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(v.id),
+            "source_id": str(v.source_id),
+            "version_seq": v.version_seq,
+            "version_label": v.version_label or f"v{v.version_seq}",
+            "spec_hash": v.spec_hash,
+            "git_commit": v.git_commit,
+            "endpoint_count": v.endpoint_count,
+            "service_summary": v.service_summary or {},
+            "diff_from_prev_summary": v.diff_from_prev_summary or {},
+            "status": v.status,
+            "created_at": v.created_at,
+            "applied_at": v.applied_at,
+        }
+        for v in versions
+    ]
+
+
+@router.put("/versions/{version_id}")
+async def update_version_meta(
+    version_id: uuid.UUID,
+    payload: VersionLabelUpdate,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    ver = await db.get(ApiSyncVersion, version_id)
+    if not ver:
+        raise HTTPException(status_code=404, detail="规范版本不存在")
+    src = await _get_source_or_404(db, ver.source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    if payload.version_label is not None:
+        ver.version_label = payload.version_label.strip() or f"v{ver.version_seq}"
+    if payload.status in ("pending_review", "partially_applied", "applied", "ignored"):
+        ver.status = payload.status
+    ver.updated_by_id = user.id
+    await db.commit()
+    return {"id": str(ver.id), "version_label": ver.version_label, "status": ver.status}
+
+
+@router.get("/versions/{version_id}/diff")
+async def get_version_diff(
+    version_id: uuid.UUID,
+    recompute: bool = Query(True, description="待确认状态默认按当前最新本地资产实时重算三方 Diff"),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    ver = await db.get(ApiSyncVersion, version_id)
+    if not ver:
+        raise HTTPException(status_code=404, detail="规范版本不存在")
+    src = await _get_source_or_404(db, ver.source_id)
+
+    summary = ver.diff_from_prev_summary or {}
+    diff_items = ver.diff_payload or []
+
+    # 若仍在待确认状态且有归档快照，实时基于最新本地资产重算，确保能看到测试刚刚改过的真实数据！
+    if recompute and ver.status in ("pending_review", "partially_applied") and ver.raw_file_path:
+        try:
+            raw = load_compressed_spec(ver.raw_file_path)
+            parsed = parse_openapi_full(raw)
+            rows = (
+                await db.execute(
+                    select(ApiAssetSyncBinding, ApiAsset)
+                    .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+                    .where(
+                        ApiAssetSyncBinding.source_id == src.id,
+                        ApiAsset.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).all()
+            summary, diff_items = compute_three_way_diff(
+                remote_endpoints=parsed.endpoints,
+                bindings_with_assets=rows,
+                subscribed_services=src.subscribed_services or None,
+                subscribed_sides=src.subscribed_sides or None,
+            )
+            ver.diff_from_prev_summary = summary
+            ver.diff_payload = diff_items
+            await db.commit()
+        except Exception:
+            pass
+
+    return {
+        "version_id": str(ver.id),
+        "version_seq": ver.version_seq,
+        "version_label": ver.version_label or f"v{ver.version_seq}",
+        "status": ver.status,
+        "summary": summary,
+        "items": diff_items,
+    }
+
+
+@router.post("/versions/{version_id}/apply")
+async def apply_version_diff(
+    version_id: uuid.UUID,
+    payload: ApplyVersionDiffRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    ver = await db.get(ApiSyncVersion, version_id)
+    if not ver:
+        raise HTTPException(status_code=404, detail="规范版本不存在")
+    src = await _get_source_or_404(db, ver.source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+
+    diff_map = {item["operation_key"]: item for item in (ver.diff_payload or [])}
+    module_cache: dict[tuple[uuid.UUID | None, str], uuid.UUID] = {}
+    ver_tag = f"v{ver.version_seq}"
+    now = _utc_now()
+
+    counts = {"imported": 0, "merged": 0, "overwritten": 0, "deprecated": 0, "ignored": 0}
+
+    for dec in payload.decisions:
+        item = diff_map.get(dec.operation_key)
+        if not item or dec.action == "ignore":
+            counts["ignored"] += 1
+            continue
+
+        if dec.action == "import_new" and item.get("change_type") == "added":
+            mod_id = await _get_or_create_module_hierarchy(
+                db, src.target_project_id, [item["service"], item["side"], item["domain"]], module_cache
+            )
+            rcfg = item.get("remote_config") or {}
+            asset = ApiAsset(
+                name=item["summary"],
+                case_name="正向 200",
+                case_type="positive",
+                version=ver_tag,
+                protocol_type=ProtocolType.HTTP,
+                project_id=src.target_project_id,
+                module_id=mod_id,
+                config=rcfg,
+                description=item.get("description") or None,
+                tags=[
+                    f"service:{item['service']}",
+                    f"tier:{item.get('safety_tier', 'isolated_only')}",
+                    f"auth:{item.get('remote_auth_mode', 'required')}",
+                ],
+                space=src.target_space,
+                created_by_id=user.id,
+                updated_by_id=user.id,
+            )
+            db.add(asset)
+            await db.flush()
+            db.add(
+                ApiAssetSyncBinding(
+                    asset_id=asset.id,
+                    source_id=src.id,
+                    operation_key=item["operation_key"],
+                    operation_id=item.get("operation_id"),
+                    case_variant="positive_200",
+                    service_name=item["service"],
+                    side=item["side"],
+                    domain=item["domain"],
+                    auth_mode=item.get("remote_auth_mode") or "required",
+                    sign_mode=item.get("remote_sign_mode") or "none",
+                    safety_tier=item.get("safety_tier") or "isolated_only",
+                    synced_version_seq=ver.version_seq,
+                    base_schema_snapshot=item.get("remote_schema_snapshot") or {},
+                    base_sample_snapshot=item.get("remote_sample_snapshot") or {},
+                    mock_cases=item.get("remote_mock_cases") or [],
+                    is_deprecated=False,
+                    last_synced_at=now,
+                )
+            )
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_id=ver.id,
+                    sync_version_seq=ver.version_seq,
+                    revision_no=1,
+                    change_type="imported",
+                    change_summary=f"差异同步新增导入 ({ver_tag})",
+                    field_diffs=[],
+                    config_snapshot=copy.deepcopy(rcfg),
+                    operator_id=user.id,
+                )
+            )
+            counts["imported"] += 1
+            continue
+
+        asset_id_str = item.get("asset_id")
+        if not asset_id_str:
+            continue
+        asset = await db.get(ApiAsset, uuid.UUID(asset_id_str))
+        binding = (
+            await db.execute(
+                select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == uuid.UUID(asset_id_str))
+            )
+        ).scalar_one_or_none()
+        if not asset or not binding:
+            continue
+
+        if dec.action == "mark_deprecated":
+            tags = list(asset.tags or [])
+            if "deprecated" not in tags:
+                tags.append("deprecated")
+            asset.tags = tags
+            asset.version = ver_tag
+            asset.updated_by_id = user.id
+            binding.is_deprecated = True
+            binding.synced_version_seq = ver.version_seq
+            binding.last_synced_at = now
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_id=ver.id,
+                    sync_version_seq=ver.version_seq,
+                    revision_no=await _next_revision_no(db, asset.id),
+                    change_type="deprecated",
+                    change_summary=f"标记为已废弃 ({ver_tag})",
+                    field_diffs=[],
+                    config_snapshot=copy.deepcopy(asset.config or {}),
+                    operator_id=user.id,
+                )
+            )
+            counts["deprecated"] += 1
+            continue
+
+        if dec.action in ("merge_safe", "overwrite_sample"):
+            new_cfg, applied_diffs = apply_safe_merge_to_config(
+                local_config=asset.config or {},
+                diff_item=item,
+                mode=dec.action,
+                field_decisions=dec.field_decisions,
+            )
+            asset.config = new_cfg
+            asset.version = ver_tag
+            asset.updated_by_id = user.id
+
+            binding.base_schema_snapshot = item.get("remote_schema_snapshot") or binding.base_schema_snapshot
+            binding.base_sample_snapshot = item.get("remote_sample_snapshot") or binding.base_sample_snapshot
+            binding.mock_cases = item.get("remote_mock_cases") if item.get("remote_mock_cases") is not None else binding.mock_cases
+            binding.auth_mode = item.get("remote_auth_mode") or binding.auth_mode
+            binding.sign_mode = item.get("remote_sign_mode") or binding.sign_mode
+            binding.synced_version_seq = ver.version_seq
+            binding.last_synced_at = now
+
+            summary_parts = [f"{d['location']}.{d['field']}({d.get('applied_action', d['change_type'])})" for d in applied_diffs[:6]]
+            change_summary = (
+                f"{'安全合入' if dec.action == 'merge_safe' else '覆盖示例'} ({ver_tag}): "
+                + ("、".join(summary_parts) if summary_parts else "刷新元信息与快照")
+            )
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_id=ver.id,
+                    sync_version_seq=ver.version_seq,
+                    revision_no=await _next_revision_no(db, asset.id),
+                    change_type="sync_merged" if dec.action == "merge_safe" else "sync_overwritten",
+                    change_summary=change_summary,
+                    field_diffs=applied_diffs,
+                    config_snapshot=copy.deepcopy(new_cfg),
+                    operator_id=user.id,
+                )
+            )
+            if dec.action == "merge_safe":
+                counts["merged"] += 1
+            else:
+                counts["overwritten"] += 1
+
+    # 更新版本处理状态
+    total_items = len(ver.diff_payload or [])
+    handled = counts["imported"] + counts["merged"] + counts["overwritten"] + counts["deprecated"]
+    if handled >= total_items or total_items == 0:
+        ver.status = "applied"
+    elif handled > 0:
+        ver.status = "partially_applied"
+    ver.applied_by_id = user.id
+    ver.applied_at = now
+
+    await db.commit()
+    return {"status": ver.status, "counts": counts}
+
+
+# ==============================================================================
+# 5. 跨版本对比（vA <-> vB）
+# ==============================================================================
+
+
+@router.get("/sources/{source_id}/compare")
+async def compare_source_versions(
+    source_id: uuid.UUID,
+    from_version: int = Query(..., ge=1),
+    to_version: int = Query(..., ge=1),
+    service: str | None = Query(None),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    await _get_source_or_404(db, source_id)
+    v_from = (
+        await db.execute(
+            select(ApiSyncVersion).where(
+                ApiSyncVersion.source_id == source_id,
+                ApiSyncVersion.version_seq == from_version,
+            )
+        )
+    ).scalar_one_or_none()
+    v_to = (
+        await db.execute(
+            select(ApiSyncVersion).where(
+                ApiSyncVersion.source_id == source_id,
+                ApiSyncVersion.version_seq == to_version,
+            )
+        )
+    ).scalar_one_or_none()
+    if not v_from or not v_to:
+        raise HTTPException(status_code=404, detail="指定的对比版本不存在")
+    if not v_from.raw_file_path or not v_to.raw_file_path:
+        raise HTTPException(status_code=400, detail="历史版本缺少原始快照文件，无法跨版本对比")
+
+    spec_from = parse_openapi_full(load_compressed_spec(v_from.raw_file_path))
+    spec_to = parse_openapi_full(load_compressed_spec(v_to.raw_file_path))
+    result = compare_two_specs(spec_from, spec_to, service_filter=service)
+    return {
+        "from_version": {"seq": v_from.version_seq, "label": v_from.version_label or f"v{v_from.version_seq}"},
+        "to_version": {"seq": v_to.version_seq, "label": v_to.version_label or f"v{v_to.version_seq}"},
+        "service": service,
+        **result,
+    }
+
+
+# ==============================================================================
+# 6. 单接口绑定元信息、演进历史与一键回滚
+# ==============================================================================
+
+
+@router.get("/assets/{asset_id}/binding")
+async def get_asset_sync_binding(
+    asset_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    binding = (
+        await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset_id))
+    ).scalar_one_or_none()
+    if not binding:
+        return {"bound": False, "global_mock_cases": DEFAULT_GLOBAL_MOCK_CASES, "mock_cases": []}
+
+    latest_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(ApiSyncVersion.source_id == binding.source_id)
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else DEFAULT_GLOBAL_MOCK_CASES)
+    return {
+        "bound": True,
+        "source_id": str(binding.source_id),
+        "operation_key": binding.operation_key,
+        "case_variant": binding.case_variant,
+        "service_name": binding.service_name,
+        "side": binding.side,
+        "domain": binding.domain,
+        "auth_mode": binding.auth_mode,
+        "sign_mode": binding.sign_mode,
+        "safety_tier": binding.safety_tier,
+        "synced_version_seq": binding.synced_version_seq,
+        "is_deprecated": binding.is_deprecated,
+        "mock_cases": binding.mock_cases or [],
+        "global_mock_cases": global_cases,
+        "last_synced_at": binding.last_synced_at,
+    }
+
+
+@router.get("/assets/{asset_id}/revisions")
+async def list_asset_revisions(
+    asset_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    revs = (
+        await db.execute(
+            select(ApiAssetRevision)
+            .where(ApiAssetRevision.asset_id == asset_id)
+            .order_by(ApiAssetRevision.revision_no.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "revision_no": r.revision_no,
+            "sync_version_seq": r.sync_version_seq,
+            "change_type": r.change_type,
+            "change_summary": r.change_summary,
+            "field_diffs": r.field_diffs or [],
+            "config_snapshot": r.config_snapshot or {},
+            "created_at": r.created_at,
+        }
+        for r in revs
+    ]
+
+
+@router.post("/assets/{asset_id}/rollback/{revision_id}")
+async def rollback_asset_revision(
+    asset_id: uuid.UUID,
+    revision_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    asset = await db.get(ApiAsset, asset_id)
+    if not asset or asset.is_deleted:
+        raise HTTPException(status_code=404, detail="接口资产不存在")
+    require_space_write(user, asset.space, owner_id=asset.owner_id)
+
+    target_rev = await db.get(ApiAssetRevision, revision_id)
+    if not target_rev or target_rev.asset_id != asset.id:
+        raise HTTPException(status_code=404, detail="目标修订记录不存在")
+
+    restored_cfg = copy.deepcopy(target_rev.config_snapshot or {})
+    asset.config = restored_cfg
+    if target_rev.sync_version_seq:
+        asset.version = f"v{target_rev.sync_version_seq}"
+    asset.updated_by_id = user.id
+
+    new_rev = ApiAssetRevision(
+        asset_id=asset.id,
+        sync_version_id=target_rev.sync_version_id,
+        sync_version_seq=target_rev.sync_version_seq,
+        revision_no=await _next_revision_no(db, asset.id),
+        change_type="rollback",
+        change_summary=f"回滚到历史修订 r{target_rev.revision_no}"
+        + (f" (v{target_rev.sync_version_seq})" if target_rev.sync_version_seq else ""),
+        field_diffs=[],
+        config_snapshot=restored_cfg,
+        operator_id=user.id,
+    )
+    db.add(new_rev)
+    await db.commit()
+    return {"message": f"已回滚到修订 r{target_rev.revision_no}", "revision_no": new_rev.revision_no}
+
+
+# ==============================================================================
+# 7. 按需派生独立 Mock 异常用例 & 一键 Mock 契约异常矩阵验证
+# ==============================================================================
+
+
+@router.post("/sources/{source_id}/derive-mock-cases")
+async def derive_mock_cases_for_assets(
+    source_id: uuid.UUID,
+    payload: DeriveMockCasesRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+
+    latest_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(ApiSyncVersion.source_id == src.id)
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else DEFAULT_GLOBAL_MOCK_CASES)
+    global_lookup = {str(c.get("key")): c for c in global_cases}
+
+    rows = (
+        await db.execute(
+            select(ApiAsset, ApiAssetSyncBinding)
+            .outerjoin(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id)
+            .where(ApiAsset.id.in_(payload.asset_ids), ApiAsset.is_deleted == False)  # noqa: E712
+        )
+    ).all()
+
+    created = 0
+    skipped = 0
+    now = _utc_now()
+    for asset, binding in rows:
+        op_key = binding.operation_key if binding else f"{(asset.config or {}).get('method', 'GET')} {(asset.config or {}).get('url', '')}"
+        existing_variants = set(
+            (
+                await db.execute(
+                    select(ApiAssetSyncBinding.case_variant)
+                    .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+                    .where(
+                        ApiAssetSyncBinding.source_id == src.id,
+                        ApiAssetSyncBinding.operation_key == op_key,
+                        ApiAsset.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalars().all()
+        )
+        targets: list[tuple[str, str, str, Any, int, str]] = []
+        for g_key in payload.global_cases:
+            gc = global_lookup.get(str(g_key))
+            if gc:
+                targets.append((
+                    f"mock_{g_key}",
+                    str(g_key),
+                    f"Mock异常 {g_key} {gc.get('label', '')}".strip(),
+                    gc.get("code", 200),
+                    int(gc.get("httpStatus", 200)),
+                    str(gc.get("message", "")),
+                ))
+        if payload.include_biz_cases and binding and binding.mock_cases:
+            for mc in binding.mock_cases:
+                ck = str(mc.get("case") or "")
+                if ck:
+                    targets.append((
+                        f"mock_biz:{ck}"[:80],
+                        ck,
+                        f"业务异常 {mc.get('code')} {mc.get('message', ck)}"[:255],
+                        mc.get("code"),
+                        int(mc.get("status") or 200),
+                        str(mc.get("message", "")),
+                    ))
+
+        for variant, header_val, case_name, exp_code, exp_http, desc in targets:
+            if variant in existing_variants:
+                skipped += 1
+                continue
+            m_cfg = build_mock_variant_config(asset.config or {}, header_val, exp_code, exp_http)
+            m_asset = ApiAsset(
+                name=f"{asset.name} [{case_name}]"[:200],
+                case_name=case_name,
+                case_type="exception",
+                version=asset.version,
+                protocol_type=ProtocolType.HTTP,
+                project_id=asset.project_id,
+                module_id=asset.module_id,
+                config=m_cfg,
+                description=desc or None,
+                tags=["mock-case", f"mock:{header_val}"],
+                space=asset.space,
+                created_by_id=user.id,
+                updated_by_id=user.id,
+            )
+            db.add(m_asset)
+            await db.flush()
+            db.add(
+                ApiAssetSyncBinding(
+                    asset_id=m_asset.id,
+                    source_id=src.id,
+                    operation_key=op_key,
+                    case_variant=variant,
+                    service_name=binding.service_name if binding else "",
+                    side=binding.side if binding else "",
+                    domain=binding.domain if binding else "",
+                    safety_tier="isolated_only",
+                    synced_version_seq=binding.synced_version_seq if binding else (src.current_version_seq or 1),
+                    last_synced_at=now,
+                )
+            )
+            existing_variants.add(variant)
+            created += 1
+
+    await db.commit()
+    return {"created": created, "skipped": skipped}
+
+
+def _subst(val: Any, env_vars: dict[str, str]) -> Any:
+    if isinstance(val, str):
+        return _VAR_SUB_RE.sub(lambda m: env_vars.get(m.group(1), m.group(0)), val)
+    if isinstance(val, dict):
+        return {k: _subst(v, env_vars) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_subst(v, env_vars) for v in val]
+    return val
+
+
+@router.post("/mock-matrix-run")
+async def run_mock_matrix(
+    payload: MockMatrixRunRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    一键 Mock 契约异常矩阵验证（零资产膨胀）：
+    对选中的正向基准接口并发执行 200 + 401/403/601/602/500/slow + 专属 x-mock-cases，
+    验证 HTTP 状态码、$.code 业务码及慢接口延迟，返回完整矩阵报告。
+    """
+    env_vars: dict[str, str] = {"token": "mock-token", "app_key": "test", "lang": "zh-CN"}
+    base_url = (payload.base_url or "").strip().rstrip("/")
+    if payload.environment_id:
+        env = await load_env(db, payload.environment_id)
+        if env:
+            _, merged_vars, _ = await resolve_env_context(db, env, env.space, env.owner_id)
+            env_vars.update(merged_vars)
+            if not base_url:
+                base_url = (merged_vars.get("base_url") or merged_vars.get("BASE_URL") or "").strip().rstrip("/")
+    if not base_url:
+        base_url = "http://172.16.14.201:3000"
+
+    rows = (
+        await db.execute(
+            select(ApiAsset, ApiAssetSyncBinding)
+            .outerjoin(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id)
+            .where(ApiAsset.id.in_(payload.asset_ids), ApiAsset.is_deleted == False)  # noqa: E712
+        )
+    ).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="未找到可执行的接口资产")
+
+    global_lookup = {str(c["key"]): c for c in DEFAULT_GLOBAL_MOCK_CASES}
+    sem = asyncio.Semaphore(payload.concurrency)
+
+    async def _run_one_case(
+        client: httpx.AsyncClient,
+        cfg: dict[str, Any],
+        case_key: str,
+        label: str,
+        exp_http: int,
+        exp_code: Any,
+        min_delay_ms: int = 0,
+    ) -> dict[str, Any]:
+        method = str(cfg.get("method") or "GET").upper()
+        raw_url = str(_subst(cfg.get("url") or "", env_vars))
+        url = raw_url if raw_url.startswith(("http://", "https://")) else f"{base_url}/{raw_url.lstrip('/')}"
+        headers = {str(k): str(v) for k, v in (_subst(cfg.get("headers") or {}, env_vars)).items()}
+        params = _subst(cfg.get("params") or {}, env_vars)
+        if case_key != "200":
+            headers["X-Mock-Case"] = case_key
+
+        body_type = cfg.get("body_type") or "none"
+        body_raw = _subst(cfg.get("body"), env_vars)
+        req_kwargs: dict[str, Any] = {"headers": headers, "params": params}
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            if body_type == "json":
+                if isinstance(body_raw, str):
+                    try:
+                        req_kwargs["json"] = json.loads(body_raw) if body_raw.strip() else {}
+                    except Exception:
+                        req_kwargs["content"] = body_raw
+                elif body_raw is not None:
+                    req_kwargs["json"] = body_raw
+            elif body_type == "form" and isinstance(body_raw, dict):
+                req_kwargs["data"] = body_raw
+            elif body_type == "multipart":
+                req_kwargs["data"] = body_raw if isinstance(body_raw, dict) else {}
+
+        t0 = time.perf_counter()
+        async with sem:
+            try:
+                resp = await client.request(method, url, **req_kwargs)
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                actual_http = resp.status_code
+                actual_code = None
+                actual_msg = None
+                try:
+                    j = resp.json()
+                    if isinstance(j, dict):
+                        actual_code = j.get("code")
+                        actual_msg = j.get("message")
+                except Exception:
+                    pass
+
+                passed = actual_http == exp_http
+                errors: list[str] = []
+                if actual_http != exp_http:
+                    errors.append(f"HTTP {actual_http} != {exp_http}")
+                if exp_code is not None and str(actual_code) != str(exp_code):
+                    passed = False
+                    errors.append(f"$.code={actual_code} != {exp_code}")
+                if min_delay_ms and elapsed_ms < min_delay_ms:
+                    passed = False
+                    errors.append(f"耗时 {elapsed_ms}ms < 期望 {min_delay_ms}ms")
+
+                return {
+                    "case_key": case_key,
+                    "label": label,
+                    "passed": passed,
+                    "http_status": actual_http,
+                    "expected_code": exp_code,
+                    "actual_code": actual_code,
+                    "message": actual_msg,
+                    "elapsed_ms": elapsed_ms,
+                    "error": "; ".join(errors) if errors else None,
+                }
+            except Exception as exc:
+                return {
+                    "case_key": case_key,
+                    "label": label,
+                    "passed": False,
+                    "http_status": None,
+                    "expected_code": exp_code,
+                    "actual_code": None,
+                    "message": None,
+                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                    "error": str(exc),
+                }
+
+    results = []
+    total_cases = 0
+    passed_cases = 0
+
+    async with httpx.AsyncClient(timeout=payload.timeout_seconds) as client:
+        for asset, binding in rows:
+            cfg = asset.config or {}
+            tasks = []
+            for gk in payload.global_cases:
+                if gk == "200":
+                    tasks.append(_run_one_case(client, cfg, "200", "正向 200", 200, 200, 0))
+                elif gk in global_lookup:
+                    gc = global_lookup[gk]
+                    min_ms = 2500 if gk == "slow" else 0
+                    tasks.append(
+                        _run_one_case(
+                            client, cfg, gk, gc["label"], int(gc.get("httpStatus", 200)), gc.get("code"), min_ms
+                        )
+                    )
+            if payload.include_biz_cases and binding and binding.mock_cases:
+                for mc in binding.mock_cases:
+                    ck = str(mc.get("case") or "")
+                    if ck:
+                        tasks.append(
+                            _run_one_case(
+                                client,
+                                cfg,
+                                ck,
+                                f"业务:{mc.get('code')} {mc.get('message', ck)}",
+                                int(mc.get("status") or 200),
+                                mc.get("code"),
+                                0,
+                            )
+                        )
+            case_results = await asyncio.gather(*tasks)
+            total_cases += len(case_results)
+            ep_passed = sum(1 for r in case_results if r["passed"])
+            passed_cases += ep_passed
+            results.append({
+                "asset_id": str(asset.id),
+                "name": asset.name,
+                "method": cfg.get("method"),
+                "url": cfg.get("url"),
+                "service_name": binding.service_name if binding else "",
+                "total": len(case_results),
+                "passed": ep_passed,
+                "failed": len(case_results) - ep_passed,
+                "cases": case_results,
+            })
+
+    return {
+        "base_url": base_url,
+        "endpoint_count": len(results),
+        "total_cases": total_cases,
+        "passed_cases": passed_cases,
+        "failed_cases": total_cases - passed_cases,
+        "pass_rate": round((passed_cases / total_cases) * 100, 1) if total_cases else 0.0,
+        "results": results,
+    }

@@ -1,0 +1,123 @@
+"""外部 OpenAPI / Mock 接口同步与版本演进 Schemas"""
+
+from datetime import datetime
+from typing import Any, Optional
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class ApiSyncSourceCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=150)
+    source_type: str = Field(default="openapi_url")
+    spec_url: Optional[str] = None
+    meta_url: Optional[str] = None
+    target_space: str = Field(default="test")
+    target_project_id: Optional[UUID] = None
+    subscribed_services: list[str] = Field(default_factory=list)
+    subscribed_sides: list[str] = Field(default_factory=list)
+    default_generate_options: dict[str, Any] = Field(default_factory=dict)
+    sync_cron: Optional[str] = None
+    auto_notify: bool = False
+
+
+class ApiSyncSourceUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=150)
+    spec_url: Optional[str] = None
+    meta_url: Optional[str] = None
+    subscribed_services: Optional[list[str]] = None
+    subscribed_sides: Optional[list[str]] = None
+    default_generate_options: Optional[dict[str, Any]] = None
+    sync_cron: Optional[str] = None
+    auto_notify: Optional[bool] = None
+
+
+class ApiSyncSourceResponse(BaseModel):
+    id: UUID
+    name: str
+    source_type: str
+    spec_url: Optional[str] = None
+    meta_url: Optional[str] = None
+    target_space: str
+    target_project_id: Optional[UUID] = None
+    subscribed_services: list[str] = Field(default_factory=list)
+    subscribed_sides: list[str] = Field(default_factory=list)
+    default_generate_options: dict[str, Any] = Field(default_factory=dict)
+    sync_cron: Optional[str] = None
+    auto_notify: bool = False
+    current_version_seq: int = 0
+    last_spec_hash: Optional[str] = None
+    last_synced_at: Optional[datetime] = None
+    pending_version_id: Optional[UUID] = None
+    pending_change_count: int = 0
+    bound_asset_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class PreviewUrlRequest(BaseModel):
+    spec_url: str = Field(..., min_length=1)
+    meta_url: Optional[str] = None
+
+
+class ImportFromSourceRequest(BaseModel):
+    services: list[str] = Field(..., min_length=1, description="要导入的服务名列表")
+    sides: list[str] = Field(default_factory=list, description="可选按端类型过滤（客户端/管理端/内部接口）")
+    version_label: Optional[str] = Field(None, max_length=120, description="首版标签，如 v1-初始基线")
+    generate_global_mock_cases: list[str] = Field(
+        default_factory=list,
+        description="是否顺便派生独立 Mock 异常资产，如 ['401','403','601','602','500','slow']",
+    )
+    generate_biz_mock_cases: bool = Field(
+        default=False, description="是否顺便派生接口专属 x-mock-cases 异常资产"
+    )
+    overwrite_existing: bool = Field(
+        default=False, description="若已存在同 key 绑定，是否跳过（False）或刷新"
+    )
+
+
+class CheckDiffRequest(BaseModel):
+    force: bool = Field(default=False, description="即使 SHA256 未变也强制生成对比")
+    version_label: Optional[str] = Field(None, max_length=120)
+
+
+class VersionLabelUpdate(BaseModel):
+    version_label: Optional[str] = Field(None, max_length=120)
+    status: Optional[str] = None
+
+
+class ApplyDiffDecision(BaseModel):
+    operation_key: str
+    action: str = Field(
+        ...,
+        description="import_new / merge_safe / overwrite_sample / mark_deprecated / ignore",
+    )
+    field_decisions: dict[str, str] = Field(
+        default_factory=dict,
+        description="字段级覆盖决策: {'body:fieldA': 'apply_remote' | 'keep_local' | 'apply_remove'}",
+    )
+
+
+class ApplyVersionDiffRequest(BaseModel):
+    decisions: list[ApplyDiffDecision] = Field(default_factory=list)
+
+
+class DeriveMockCasesRequest(BaseModel):
+    asset_ids: list[UUID] = Field(..., min_length=1)
+    global_cases: list[str] = Field(default_factory=lambda: ["401", "403", "601", "602", "500", "slow"])
+    include_biz_cases: bool = Field(default=True)
+
+
+class MockMatrixRunRequest(BaseModel):
+    asset_ids: list[UUID] = Field(..., min_length=1)
+    environment_id: Optional[UUID] = None
+    base_url: Optional[str] = Field(None, description="不传 environment_id 时可直接指定 Mock Server 地址")
+    global_cases: list[str] = Field(
+        default_factory=lambda: ["200", "401", "403", "601", "602", "500", "slow"]
+    )
+    include_biz_cases: bool = Field(default=True)
+    concurrency: int = Field(default=6, ge=1, le=20)
+    timeout_seconds: float = Field(default=10.0, ge=2.0, le=30.0)

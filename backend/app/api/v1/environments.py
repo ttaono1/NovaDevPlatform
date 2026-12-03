@@ -175,6 +175,7 @@ async def create_environment(
         description=data.description,
         is_active=data.is_active,
         is_global=False,
+        env_tier=data.env_tier or "shared_test",
         project_id=data.project_id,
         space=data.space,
         owner_id=user.id if data.space == "dev" else None,
@@ -222,6 +223,8 @@ async def update_environment(
         env.is_active = data.is_active
         if env.is_active and not env.is_global:
             await _deactivate_siblings(db, env)
+    if data.env_tier is not None:
+        env.env_tier = data.env_tier
 
     # 更新变量(全量替换)
     if data.variables is not None:

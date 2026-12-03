@@ -1,0 +1,859 @@
+<script setup lang="ts">
+import { ref, computed, watch } from 'vue'
+import { message, Modal } from 'ant-design-vue'
+import dayjs from 'dayjs'
+import {
+  SyncOutlined,
+  CloudDownloadOutlined,
+  UploadOutlined,
+  PlusOutlined,
+  CheckCircleOutlined,
+  DiffOutlined,
+  HistoryOutlined,
+  LockOutlined,
+  WarningOutlined,
+  DeleteOutlined,
+  SwapOutlined,
+} from '@ant-design/icons-vue'
+import {
+  apiSyncApi,
+  type ApiSyncSourceItem,
+  type OpenAPIPreviewResult,
+  type ApiSyncVersionItem,
+  type EndpointDiffItem,
+} from '@/api/apiSyncApi'
+
+const props = defineProps<{
+  open: boolean
+  projectId?: string
+  projectName?: string
+  space: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:open', val: boolean): void
+  (e: 'synced'): void
+}>()
+
+const visible = computed({
+  get: () => props.open,
+  set: (v) => emit('update:open', v),
+})
+
+const activeTab = ref<'sync' | 'diff' | 'versions'>('sync')
+const loadingSources = ref(false)
+const sources = ref<ApiSyncSourceItem[]>([])
+const activeSourceId = ref<string>('')
+
+const activeSource = computed(() => sources.value.find((s) => s.id === activeSourceId.value) || null)
+
+// === 新建/编辑同步源表单 ===
+const createFormVisible = ref(false)
+const savingSource = ref(false)
+const sourceForm = ref({
+  name: 'UG Platform Mock',
+  spec_url: 'http://172.16.14.201:3000/openapi.yaml',
+  meta_url: '',
+})
+
+// === Tab 1: 预览 & 按服务导入 ===
+const importMode = ref<'url' | 'file'>('url')
+const previewLoading = ref(false)
+const previewData = ref<OpenAPIPreviewResult | null>(null)
+const uploadedFile = ref<File | null>(null)
+const selectedServices = ref<string[]>([])
+const selectedSides = ref<string[]>([])
+const versionLabelDraft = ref('')
+const genGlobalMockCases = ref<string[]>([])
+const genBizMockCases = ref(false)
+const overwriteExisting = ref(false)
+const importing = ref(false)
+const checkingDiff = ref(false)
+
+const ALL_SIDES = ['客户端', '管理端', '内部接口']
+const GLOBAL_MOCK_OPTIONS = [
+  { label: '401 登录已过期', value: '401' },
+  { label: '403 无权限', value: '403' },
+  { label: '601 缺少必填项', value: '601' },
+  { label: '602 格式不正确', value: '602' },
+  { label: '500 系统繁忙', value: '500' },
+  { label: 'slow 慢接口(3s)', value: 'slow' },
+]
+
+// === Tab 2: 三方差异查看与确认合入 ===
+const loadingDiff = ref(false)
+const activeDiffVersionId = ref<string>('')
+const diffVersionMeta = ref<{ seq: number; label: string; status: string } | null>(null)
+const diffSummary = ref<Record<string, number>>({})
+const diffItems = ref<EndpointDiffItem[]>([])
+const diffFilterType = ref<'all' | 'added' | 'modified' | 'deprecated'>('all')
+const diffFilterService = ref<string>('all')
+const itemActions = ref<Record<string, string>>({})
+const fieldActions = ref<Record<string, Record<string, string>>>({})
+const expandedKeys = ref<string[]>([])
+const applyingDiff = ref(false)
+
+const filteredDiffItems = computed(() =>
+  diffItems.value.filter((it) => {
+    if (diffFilterType.value !== 'all' && it.change_type !== diffFilterType.value) return false
+    if (diffFilterService.value !== 'all' && it.service !== diffFilterService.value) return false
+    return true
+  })
+)
+
+const diffServices = computed(() => Array.from(new Set(diffItems.value.map((i) => i.service))).sort())
+
+// === Tab 3: 版本管理 & 跨版本对比 ===
+const loadingVersions = ref(false)
+const versions = ref<ApiSyncVersionItem[]>([])
+const editingLabelId = ref<string | null>(null)
+const editingLabelText = ref('')
+const compareFrom = ref<number | undefined>(undefined)
+const compareTo = ref<number | undefined>(undefined)
+const compareService = ref<string | undefined>(undefined)
+const comparing = ref(false)
+const compareResult = ref<any>(null)
+
+async function loadSources() {
+  if (!props.projectId || props.projectId === 'all' || props.projectId === 'none') {
+    sources.value = []
+    return
+  }
+  loadingSources.value = true
+  try {
+    const list = await apiSyncApi.listSources({ project_id: props.projectId, space: props.space })
+    sources.value = list || []
+    if (sources.value.length > 0) {
+      if (!activeSourceId.value || !sources.value.some((s) => s.id === activeSourceId.value)) {
+        activeSourceId.value = sources.value[0].id
+      }
+      createFormVisible.value = false
+      await loadVersions()
+      const pending = activeSource.value?.pending_version_id
+      if (pending) {
+        activeDiffVersionId.value = pending
+      }
+    } else {
+      activeSourceId.value = ''
+      createFormVisible.value = true
+    }
+  } catch (e: any) {
+    message.error('加载同步源失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    loadingSources.value = false
+  }
+}
+
+async function handleCreateSource() {
+  if (!props.projectId || props.projectId === 'all' || props.projectId === 'none') {
+    message.warning('请先在左侧选择一个具体的测试项目')
+    return
+  }
+  if (!sourceForm.value.name.trim()) {
+    message.warning('请输入同步源名称')
+    return
+  }
+  savingSource.value = true
+  try {
+    const created = await apiSyncApi.createSource({
+      name: sourceForm.value.name.trim(),
+      source_type: sourceForm.value.spec_url.trim() ? 'openapi_url' : 'local_yaml',
+      spec_url: sourceForm.value.spec_url.trim() || undefined,
+      meta_url: sourceForm.value.meta_url.trim() || undefined,
+      target_space: props.space || 'test',
+      target_project_id: props.projectId,
+    })
+    message.success('同步源已创建')
+    createFormVisible.value = false
+    await loadSources()
+    activeSourceId.value = created.id
+  } catch (e: any) {
+    message.error('创建失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    savingSource.value = false
+  }
+}
+
+async function handleDeleteSource(src: ApiSyncSourceItem) {
+  Modal.confirm({
+    title: `删除同步源「${src.name}」？`,
+    content: '不会删除已导入的接口资产，仅解除同步源配置与版本记录。',
+    okType: 'danger',
+    onOk: async () => {
+      await apiSyncApi.deleteSource(src.id)
+      message.success('已删除')
+      await loadSources()
+    },
+  })
+}
+
+async function handlePreviewUrl() {
+  const url = activeSource.value?.spec_url || sourceForm.value.spec_url
+  if (!url?.trim()) {
+    message.warning('请先填写 OpenAPI YAML 地址')
+    return
+  }
+  previewLoading.value = true
+  try {
+    previewData.value = await apiSyncApi.previewUrl(url.trim(), activeSource.value?.meta_url || undefined)
+    if (activeSource.value?.subscribed_services?.length) {
+      selectedServices.value = [...activeSource.value.subscribed_services]
+    } else {
+      selectedServices.value = []
+    }
+    message.success(`解析成功：共 ${previewData.value.services.length} 个服务、${previewData.value.endpoint_count} 个接口`)
+  } catch (e: any) {
+    message.error('拉取预览失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+function handleFileBeforeUpload(file: File) {
+  uploadedFile.value = file
+  previewLoading.value = true
+  apiSyncApi
+    .previewFile(file)
+    .then((res) => {
+      previewData.value = res
+      message.success(`本地文件解析成功：${res.services.length} 个服务、${res.endpoint_count} 个接口`)
+    })
+    .catch((e: any) => {
+      message.error('文件解析失败: ' + (e.response?.data?.detail || e.message))
+    })
+    .finally(() => {
+      previewLoading.value = false
+    })
+  return false
+}
+
+async function handleImport() {
+  if (!activeSource.value) {
+    message.warning('请先创建同步源')
+    return
+  }
+  if (!selectedServices.value.length) {
+    message.warning('请至少勾选一个服务')
+    return
+  }
+  importing.value = true
+  try {
+    const opts = {
+      services: selectedServices.value,
+      sides: selectedSides.value,
+      version_label: versionLabelDraft.value.trim() || undefined,
+      generate_global_mock_cases: genGlobalMockCases.value,
+      generate_biz_mock_cases: genBizMockCases.value,
+      overwrite_existing: overwriteExisting.value,
+    }
+    const res: any =
+      importMode.value === 'file' && uploadedFile.value
+        ? await apiSyncApi.importFileToSource(activeSource.value.id, uploadedFile.value, opts)
+        : await apiSyncApi.importFromSource(activeSource.value.id, opts)
+
+    message.success(
+      `导入完成（v${res.version_seq}）：正向 ${res.imported_positive} 条` +
+        (res.imported_mock_cases ? `，异常 ${res.imported_mock_cases} 条` : '') +
+        (res.skipped ? `，跳过已存在 ${res.skipped} 条` : '')
+    )
+    await loadSources()
+    emit('synced')
+  } catch (e: any) {
+    message.error('导入失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    importing.value = false
+  }
+}
+
+async function handleCheckDiff(force = false) {
+  if (!activeSource.value) return
+  checkingDiff.value = true
+  try {
+    const res: any = await apiSyncApi.checkDiff(activeSource.value.id, { force })
+    if (!res.changed) {
+      message.info(res.message || '远端规范无变化')
+      return
+    }
+    message.success(`已生成新版本 v${res.version_seq}：新增 ${res.summary.added} / 修改 ${res.summary.modified} / 废弃 ${res.summary.deprecated}`)
+    await loadSources()
+    activeDiffVersionId.value = res.version_id
+    activeTab.value = 'diff'
+    await loadDiffForVersion(res.version_id)
+  } catch (e: any) {
+    message.error('检查更新失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    checkingDiff.value = false
+  }
+}
+
+function handleCheckDiffUpload(file: File) {
+  if (!activeSource.value) return false
+  checkingDiff.value = true
+  apiSyncApi
+    .checkDiffFile(activeSource.value.id, file, { force: true })
+    .then(async (res: any) => {
+      message.success(`基于上传文件生成 v${res.version_seq}：新增 ${res.summary.added} / 修改 ${res.summary.modified} / 废弃 ${res.summary.deprecated}`)
+      await loadSources()
+      activeDiffVersionId.value = res.version_id
+      activeTab.value = 'diff'
+      await loadDiffForVersion(res.version_id)
+    })
+    .catch((e: any) => {
+      message.error('差异对比失败: ' + (e.response?.data?.detail || e.message))
+    })
+    .finally(() => {
+      checkingDiff.value = false
+    })
+  return false
+}
+
+async function loadVersions() {
+  if (!activeSourceId.value) {
+    versions.value = []
+    return
+  }
+  loadingVersions.value = true
+  try {
+    versions.value = await apiSyncApi.listVersions(activeSourceId.value)
+    if (versions.value.length >= 2) {
+      compareTo.value = versions.value[0].version_seq
+      compareFrom.value = versions.value[1].version_seq
+    } else if (versions.value.length === 1) {
+      compareFrom.value = versions.value[0].version_seq
+      compareTo.value = versions.value[0].version_seq
+    }
+  } finally {
+    loadingVersions.value = false
+  }
+}
+
+async function loadDiffForVersion(versionId: string) {
+  if (!versionId) return
+  loadingDiff.value = true
+  try {
+    const res = await apiSyncApi.getVersionDiff(versionId, true)
+    diffVersionMeta.value = { seq: res.version_seq, label: res.version_label, status: res.status }
+    diffSummary.value = res.summary || {}
+    diffItems.value = res.items || []
+    const actMap: Record<string, string> = {}
+    const fMap: Record<string, Record<string, string>> = {}
+    for (const it of diffItems.value) {
+      actMap[it.operation_key] = it.default_action
+      fMap[it.operation_key] = {}
+      for (const fd of it.field_diffs || []) {
+        fMap[it.operation_key][`${fd.location}:${fd.field}`] = fd.default_action
+      }
+    }
+    itemActions.value = actMap
+    fieldActions.value = fMap
+    expandedKeys.value = diffItems.value.filter((i) => i.change_type === 'modified').slice(0, 3).map((i) => i.operation_key)
+  } catch (e: any) {
+    message.error('加载差异失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    loadingDiff.value = false
+  }
+}
+
+async function handleApplyDiff() {
+  if (!activeDiffVersionId.value || !diffItems.value.length) return
+  applyingDiff.value = true
+  try {
+    const decisions = diffItems.value.map((it) => ({
+      operation_key: it.operation_key,
+      action: itemActions.value[it.operation_key] || 'ignore',
+      field_decisions: fieldActions.value[it.operation_key] || {},
+    }))
+    const res: any = await apiSyncApi.applyVersionDiff(activeDiffVersionId.value, decisions)
+    const c = res.counts || {}
+    message.success(
+      `合入完成：新增 ${c.imported || 0} / 安全合并 ${c.merged || 0} / 覆盖示例 ${c.overwritten || 0} / 标记废弃 ${c.deprecated || 0}`
+    )
+    await loadSources()
+    await loadDiffForVersion(activeDiffVersionId.value)
+    emit('synced')
+  } catch (e: any) {
+    message.error('应用同步失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    applyingDiff.value = false
+  }
+}
+
+async function handleSaveVersionLabel(ver: ApiSyncVersionItem) {
+  try {
+    await apiSyncApi.updateVersion(ver.id, { version_label: editingLabelText.value })
+    editingLabelId.value = null
+    message.success('版本标签已更新')
+    await loadVersions()
+  } catch (e: any) {
+    message.error('更新失败: ' + (e.response?.data?.detail || e.message))
+  }
+}
+
+async function handleCompareVersions() {
+  if (!activeSourceId.value || !compareFrom.value || !compareTo.value) return
+  comparing.value = true
+  try {
+    compareResult.value = await apiSyncApi.compareVersions(
+      activeSourceId.value,
+      compareFrom.value,
+      compareTo.value,
+      compareService.value
+    )
+  } catch (e: any) {
+    message.error('跨版本对比失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    comparing.value = false
+  }
+}
+
+function toggleSelectAllServices(checked: boolean) {
+  if (!previewData.value) return
+  selectedServices.value = checked ? previewData.value.services.map((s) => s.name) : []
+}
+
+function formatVal(v: any): string {
+  if (v === undefined || v === null) return '—'
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+
+watch(
+  () => props.open,
+  async (val) => {
+    if (val) {
+      await loadSources()
+      if (activeTab.value === 'diff' && activeDiffVersionId.value) {
+        await loadDiffForVersion(activeDiffVersionId.value)
+      }
+    }
+  }
+)
+
+watch(activeTab, async (tab) => {
+  if (tab === 'versions') {
+    await loadVersions()
+  } else if (tab === 'diff') {
+    if (!activeDiffVersionId.value && versions.value.length > 0) {
+      activeDiffVersionId.value = activeSource.value?.pending_version_id || versions.value[0].id
+    }
+    if (activeDiffVersionId.value) {
+      await loadDiffForVersion(activeDiffVersionId.value)
+    }
+  }
+})
+</script>
+
+<template>
+  <a-drawer
+    v-model:open="visible"
+    :title="`接口同步中心 · ${projectName || '当前测试项目'}`"
+    width="960"
+    :body-style="{ padding: '16px 20px' }"
+  >
+    <!-- 顶部同步源选择条 -->
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap">
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <span style="font-weight: 500; color: #475569">同步源:</span>
+        <a-select
+          v-if="sources.length"
+          v-model:value="activeSourceId"
+          style="width: 240px"
+          size="small"
+          @change="loadVersions"
+        >
+          <a-select-option v-for="s in sources" :key="s.id" :value="s.id">
+            {{ s.name }} (v{{ s.current_version_seq || 0 }})
+          </a-select-option>
+        </a-select>
+        <a-tag v-if="activeSource" color="blue">已绑定 {{ activeSource.bound_asset_count }} 条接口</a-tag>
+        <a-tag v-if="activeSource && activeSource.pending_change_count > 0" color="orange">
+          {{ activeSource.pending_change_count }} 项变更待确认
+        </a-tag>
+      </div>
+      <div style="display: flex; gap: 8px">
+        <a-button size="small" @click="createFormVisible = !createFormVisible">
+          <PlusOutlined /> {{ createFormVisible ? '收起新建' : '新建同步源' }}
+        </a-button>
+        <a-button
+          v-if="activeSource"
+          size="small"
+          danger
+          @click="handleDeleteSource(activeSource)"
+        >
+          <DeleteOutlined />
+        </a-button>
+      </div>
+    </div>
+
+    <!-- 新建同步源折叠卡片 -->
+    <a-card v-if="createFormVisible" size="small" style="margin-bottom: 14px; background: #f8fafc">
+      <a-form layout="vertical" size="small">
+        <a-row :gutter="12">
+          <a-col :span="8">
+            <a-form-item label="同步源名称" required>
+              <a-input v-model:value="sourceForm.name" placeholder="如：UG Platform Mock" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="16">
+            <a-form-item label="OpenAPI YAML / JSON 在线地址">
+              <a-input v-model:value="sourceForm.spec_url" placeholder="http://172.16.14.201:3000/openapi.yaml" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <div style="display: flex; justify-content: flex-end; gap: 8px">
+          <a-button size="small" @click="createFormVisible = false">取消</a-button>
+          <a-button size="small" type="primary" :loading="savingSource" @click="handleCreateSource">保存同步源</a-button>
+        </div>
+      </a-form>
+    </a-card>
+
+    <a-tabs v-model:activeKey="activeTab" size="small">
+      <!-- ==================== TAB 1: 同步数据 ==================== -->
+      <a-tab-pane key="sync">
+        <template #tab><CloudDownloadOutlined /> 同步数据</template>
+
+        <div v-if="activeSource" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0">
+          <div style="font-size: 12.5px; color: #334155">
+            <div><strong>拉取地址：</strong><code>{{ activeSource.spec_url || '（仅本地上传模式）' }}</code></div>
+            <div style="margin-top: 4px; color: #64748b">
+              当前版本：<strong>v{{ activeSource.current_version_seq || 0 }}</strong>
+              <span style="margin-left: 12px">最近检查：{{ activeSource.last_synced_at ? dayjs(activeSource.last_synced_at).format('YYYY-MM-DD HH:mm:ss') : '尚未同步' }}</span>
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <a-button type="primary" size="small" :loading="checkingDiff" :disabled="!activeSource.spec_url" @click="handleCheckDiff(false)">
+              <SyncOutlined /> 检查更新 (拉取Diff)
+            </a-button>
+            <a-upload :show-upload-list="false" accept=".yaml,.yml,.json" :before-upload="handleCheckDiffUpload">
+              <a-button size="small" :loading="checkingDiff">
+                <UploadOutlined /> 上传新版 YAML 对比
+              </a-button>
+            </a-upload>
+          </div>
+        </div>
+
+        <!-- 预览 & 按服务导入区 -->
+        <a-card size="small" title="按服务拉取与导入（落入当前测试项目三级模块树，零影响基线）">
+          <template #extra>
+            <a-radio-group v-model:value="importMode" size="small" button-style="solid">
+              <a-radio-button value="url">在线 URL 拉取</a-radio-button>
+              <a-radio-button value="file">本地上传 YAML</a-radio-button>
+            </a-radio-group>
+          </template>
+
+          <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 12px">
+            <template v-if="importMode === 'url'">
+              <a-input
+                :value="activeSource?.spec_url || sourceForm.spec_url"
+                disabled
+                size="small"
+                style="flex: 1"
+              />
+              <a-button type="primary" ghost size="small" :loading="previewLoading" @click="handlePreviewUrl">
+                <CloudDownloadOutlined /> 拉取并解析服务清单
+              </a-button>
+            </template>
+            <template v-else>
+              <a-upload :show-upload-list="false" accept=".yaml,.yml,.json" :before-upload="handleFileBeforeUpload">
+                <a-button size="small" :loading="previewLoading">
+                  <UploadOutlined /> 选择 OpenAPI YAML / JSON 文件
+                </a-button>
+              </a-upload>
+              <span v-if="uploadedFile" style="font-size: 12px; color: #475569">已选：{{ uploadedFile.name }}</span>
+            </template>
+          </div>
+
+          <div v-if="previewData">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
+              <span style="font-size: 13px; font-weight: 500">
+                {{ previewData.title }} · 共 {{ previewData.services.length }} 个服务 / {{ previewData.endpoint_count }} 个接口
+              </span>
+              <a-space size="small">
+                <a-button size="small" type="link" @click="toggleSelectAllServices(true)">全选</a-button>
+                <a-button size="small" type="link" @click="toggleSelectAllServices(false)">清空</a-button>
+              </a-space>
+            </div>
+
+            <a-checkbox-group v-model:value="selectedServices" style="width: 100%; margin-bottom: 12px">
+              <a-row :gutter="[8, 8]">
+                <a-col v-for="svc in previewData.services" :key="svc.name" :span="8">
+                  <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 10px; background: #fff">
+                    <a-checkbox :value="svc.name">
+                      <strong>{{ svc.name }}</strong>
+                      <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
+                    </a-checkbox>
+                    <div style="font-size: 11px; color: #64748b; margin-top: 2px; padding-left: 22px">
+                      <span v-for="(cnt, side) in svc.sides" :key="side" style="margin-right: 6px">{{ side }}:{{ cnt }}</span>
+                    </div>
+                  </div>
+                </a-col>
+              </a-row>
+            </a-checkbox-group>
+
+            <a-divider style="margin: 10px 0" />
+
+            <a-row :gutter="12">
+              <a-col :span="12">
+                <div style="font-size: 12px; color: #475569; margin-bottom: 4px">按端类型过滤（不选表示全部）：</div>
+                <a-checkbox-group v-model:value="selectedSides" :options="ALL_SIDES" />
+              </a-col>
+              <a-col :span="12">
+                <div style="font-size: 12px; color: #475569; margin-bottom: 4px">首版/本次版本标签（可选）：</div>
+                <a-input v-model:value="versionLabelDraft" size="small" placeholder="如：v1-初始基线" />
+              </a-col>
+            </a-row>
+
+            <div style="margin-top: 10px; padding: 8px 10px; background: #f8fafc; border-radius: 6px">
+              <div style="font-size: 12px; color: #334155; font-weight: 500; margin-bottom: 6px">
+                可选：同步时顺便派生独立 Mock 异常资产（推荐默认不勾选，保持目录清爽，调试时用「Mock 场景切换/异常矩阵」动态跑）：
+              </div>
+              <a-checkbox-group v-model:value="genGlobalMockCases" :options="GLOBAL_MOCK_OPTIONS" />
+              <div style="margin-top: 6px">
+                <a-checkbox v-model:checked="genBizMockCases">同时派生接口专属业务异常（x-mock-cases）</a-checkbox>
+                <a-checkbox v-model:checked="overwriteExisting" style="margin-left: 16px">覆盖已绑定的同名接口</a-checkbox>
+              </div>
+            </div>
+
+            <div style="margin-top: 12px; display: flex; justify-content: flex-end">
+              <a-button type="primary" :loading="importing" :disabled="!selectedServices.length || !activeSource" @click="handleImport">
+                一键导入已选 {{ selectedServices.length }} 个服务
+              </a-button>
+            </div>
+          </div>
+        </a-card>
+      </a-tab-pane>
+
+      <!-- ==================== TAB 2: 查看差异 ==================== -->
+      <a-tab-pane key="diff">
+        <template #tab>
+          <DiffOutlined /> 查看差异
+          <a-badge v-if="activeSource && activeSource.pending_change_count > 0" :count="activeSource.pending_change_count" :offset="[6, -2]" size="small" />
+        </template>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <a-select
+              v-model:value="activeDiffVersionId"
+              size="small"
+              style="width: 210px"
+              placeholder="选择版本"
+              @change="loadDiffForVersion"
+            >
+              <a-select-option v-for="v in versions" :key="v.id" :value="v.id">
+                v{{ v.version_seq }} · {{ v.version_label }} ({{ v.status === 'applied' ? '已合入' : '待确认' }})
+              </a-select-option>
+            </a-select>
+            <a-radio-group v-model:value="diffFilterType" size="small">
+              <a-radio-button value="all">全部 ({{ diffItems.length }})</a-radio-button>
+              <a-radio-button value="added">新增 ({{ diffSummary.added || 0 }})</a-radio-button>
+              <a-radio-button value="modified">变更 ({{ diffSummary.modified || 0 }})</a-radio-button>
+              <a-radio-button value="deprecated">废弃 ({{ diffSummary.deprecated || 0 }})</a-radio-button>
+            </a-radio-group>
+            <a-select v-model:value="diffFilterService" size="small" style="width: 130px">
+              <a-select-option value="all">全部服务</a-select-option>
+              <a-select-option v-for="s in diffServices" :key="s" :value="s">{{ s }}</a-select-option>
+            </a-select>
+          </div>
+          <a-button
+            type="primary"
+            size="small"
+            :loading="applyingDiff"
+            :disabled="!diffItems.length"
+            @click="handleApplyDiff"
+          >
+            <CheckCircleOutlined /> 确认合入所选变更
+          </a-button>
+        </div>
+
+        <a-alert
+          type="info"
+          show-icon
+          style="margin-bottom: 10px; font-size: 12px"
+          message="三方合并安全保护：测试已改为真实数据或 {{变量}} 的字段默认自动锁定保留（Keep Local）；前置/后置脚本、变量提取器与自定义断言永不覆盖。"
+        />
+
+        <a-spin :spinning="loadingDiff">
+          <a-empty v-if="!filteredDiffItems.length" description="当前版本暂无待处理差异" />
+          <div v-else style="display: flex; flex-direction: column; gap: 10px; max-height: 540px; overflow-y: auto">
+            <div
+              v-for="item in filteredDiffItems"
+              :key="item.operation_key"
+              style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #fff"
+            >
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <a-tag :color="item.change_type === 'added' ? 'green' : item.change_type === 'deprecated' ? 'red' : 'orange'">
+                    {{ item.change_type === 'added' ? '新增' : item.change_type === 'deprecated' ? '废弃' : '变更' }}
+                  </a-tag>
+                  <a-tag v-if="item.breaking" color="volcano"><WarningOutlined /> 破坏性</a-tag>
+                  <a-tag color="blue">{{ item.service }}</a-tag>
+                  <code style="font-size: 12px; font-weight: 600">{{ item.method }} {{ item.path }}</code>
+                  <span style="font-size: 12px; color: #64748b">{{ item.summary }}</span>
+                </div>
+                <a-select v-model:value="itemActions[item.operation_key]" size="small" style="width: 155px">
+                  <a-select-option v-if="item.change_type === 'added'" value="import_new">导入为新接口</a-select-option>
+                  <a-select-option v-if="item.change_type === 'modified'" value="merge_safe">安全合并(护真数)</a-select-option>
+                  <a-select-option v-if="item.change_type === 'modified'" value="overwrite_sample">覆盖为新示例</a-select-option>
+                  <a-select-option v-if="item.change_type === 'deprecated'" value="mark_deprecated">标记废弃(不删)</a-select-option>
+                  <a-select-option value="ignore">暂不处理(忽略)</a-select-option>
+                </a-select>
+              </div>
+
+              <div v-if="item.meta_changes && item.meta_changes.length" style="margin-top: 6px; font-size: 12px; color: #b45309">
+                元信息变化：{{ item.meta_changes.join('；') }}
+              </div>
+
+              <!-- 字段级三方 Diff 表格 -->
+              <div v-if="item.field_diffs && item.field_diffs.length" style="margin-top: 8px">
+                <table style="width: 100%; border-collapse: collapse; font-size: 12px">
+                  <thead>
+                    <tr style="background: #f8fafc; text-align: left">
+                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">位置/字段</th>
+                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">变化说明</th>
+                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">本地当前值</th>
+                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">远端新版示例</th>
+                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0; width: 135px">合入决策</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="fd in item.field_diffs" :key="`${fd.location}:${fd.field}`">
+                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0">
+                        <a-tag size="small">{{ fd.location }}</a-tag>
+                        <code>{{ fd.field }}</code>
+                        <a-tag v-if="fd.local_customized" color="purple" style="margin-left: 4px"><LockOutlined />真实值</a-tag>
+                      </td>
+                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; color: #475569">{{ fd.reason }}</td>
+                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; max-width: 150px; overflow: hidden; text-overflow: ellipsis">
+                        <code>{{ formatVal(fd.local_value) }}</code>
+                      </td>
+                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; max-width: 150px; overflow: hidden; text-overflow: ellipsis">
+                        <code>{{ formatVal(fd.remote_value) }}</code>
+                      </td>
+                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0">
+                        <a-select
+                          v-if="fieldActions[item.operation_key]"
+                          v-model:value="fieldActions[item.operation_key][`${fd.location}:${fd.field}`]"
+                          size="small"
+                          style="width: 125px"
+                          :disabled="itemActions[item.operation_key] !== 'merge_safe'"
+                        >
+                          <a-select-option value="keep_local">保留本地值</a-select-option>
+                          <a-select-option v-if="fd.change_type !== 'removed'" value="apply_remote">采用远端值</a-select-option>
+                          <a-select-option v-if="fd.change_type === 'removed'" value="apply_remove">移除该字段</a-select-option>
+                        </a-select>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </a-spin>
+      </a-tab-pane>
+
+      <!-- ==================== TAB 3: 版本管理 & 跨版本对比 ==================== -->
+      <a-tab-pane key="versions">
+        <template #tab><HistoryOutlined /> 版本管理 ({{ versions.length }})</template>
+
+        <!-- 跨版本演进对比工具栏 -->
+        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; background: #f8fafc; border-radius: 6px; flex-wrap: wrap">
+          <SwapOutlined style="color: #2563eb" />
+          <span style="font-size: 12.5px; font-weight: 500">跨版本演进对比：</span>
+          <a-select v-model:value="compareFrom" size="small" style="width: 120px" placeholder="起始版本">
+            <a-select-option v-for="v in versions" :key="v.id" :value="v.version_seq">v{{ v.version_seq }}</a-select-option>
+          </a-select>
+          <span>→</span>
+          <a-select v-model:value="compareTo" size="small" style="width: 120px" placeholder="目标版本">
+            <a-select-option v-for="v in versions" :key="v.id" :value="v.version_seq">v{{ v.version_seq }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="compareService" size="small" allow-clear style="width: 140px" placeholder="按服务筛选">
+            <a-select-option v-for="s in activeSource?.subscribed_services || []" :key="s" :value="s">{{ s }}</a-select-option>
+          </a-select>
+          <a-button size="small" type="primary" :loading="comparing" :disabled="!compareFrom || !compareTo" @click="handleCompareVersions">
+            对比演进差异
+          </a-button>
+        </div>
+
+        <a-card v-if="compareResult" size="small" style="margin-bottom: 12px; border-color: #93c5fd">
+          <template #title>
+            演进对比：v{{ compareResult.from_version.seq }} → v{{ compareResult.to_version.seq }}
+            <a-tag color="green" style="margin-left: 8px">新增 {{ compareResult.summary.added }}</a-tag>
+            <a-tag color="orange">修改 {{ compareResult.summary.modified }}</a-tag>
+            <a-tag color="red">移除 {{ compareResult.summary.removed }}</a-tag>
+          </template>
+          <template #extra>
+            <a-button type="link" size="small" @click="compareResult = null">关闭</a-button>
+          </template>
+          <div style="max-height: 200px; overflow-y: auto; font-size: 12px">
+            <div v-for="a in compareResult.added" :key="'a-' + a.operation_key" style="color: #15803d">+ [{{ a.service }}] {{ a.operation_key }} · {{ a.summary }}</div>
+            <div v-for="m in compareResult.modified" :key="'m-' + m.operation_key" style="color: #b45309">
+              ~ [{{ m.service }}] {{ m.operation_key }} · {{ m.summary }} ({{ m.field_diffs.length }} 字段变动)
+            </div>
+            <div v-for="r in compareResult.removed" :key="'r-' + r.operation_key" style="color: #b91c1c">- [{{ r.service }}] {{ r.operation_key }} · {{ r.summary }}</div>
+            <div v-if="!compareResult.added.length && !compareResult.modified.length && !compareResult.removed.length" style="color: #64748b">
+              两个版本在所选范围内完全一致
+            </div>
+          </div>
+        </a-card>
+
+        <a-spin :spinning="loadingVersions">
+          <a-table
+            :data-source="versions"
+            row-key="id"
+            size="small"
+            :pagination="{ pageSize: 10 }"
+          >
+            <a-table-column title="版本" data-index="version_seq" width="80">
+              <template #default="{ record }">
+                <a-tag color="geekblue">v{{ record.version_seq }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="迭代标签" data-index="version_label" width="180">
+              <template #default="{ record }">
+                <div v-if="editingLabelId === record.id" style="display: flex; gap: 4px">
+                  <a-input v-model:value="editingLabelText" size="small" @pressEnter="handleSaveVersionLabel(record)" />
+                  <a-button size="small" type="link" @click="handleSaveVersionLabel(record)">存</a-button>
+                </div>
+                <span v-else style="cursor: pointer" @click="editingLabelId = record.id; editingLabelText = record.version_label">
+                  {{ record.version_label }}
+                </span>
+              </template>
+            </a-table-column>
+            <a-table-column title="变更摘要" width="220">
+              <template #default="{ record }">
+                <a-space size="small">
+                  <a-tag color="green">+{{ record.diff_from_prev_summary?.added || 0 }}</a-tag>
+                  <a-tag color="orange">~{{ record.diff_from_prev_summary?.modified || 0 }}</a-tag>
+                  <a-tag color="red">-{{ record.diff_from_prev_summary?.deprecated || 0 }}</a-tag>
+                </a-space>
+              </template>
+            </a-table-column>
+            <a-table-column title="状态" width="90">
+              <template #default="{ record }">
+                <a-tag :color="record.status === 'applied' ? 'green' : 'orange'">
+                  {{ record.status === 'applied' ? '已合入' : '待确认' }}
+                </a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="拉取时间" width="145">
+              <template #default="{ record }">
+                {{ dayjs(record.created_at).format('MM-DD HH:mm:ss') }}
+              </template>
+            </a-table-column>
+            <a-table-column title="操作" width="90">
+              <template #default="{ record }">
+                <a-button
+                  type="link"
+                  size="small"
+                  @click="activeDiffVersionId = record.id; activeTab = 'diff'; loadDiffForVersion(record.id)"
+                >
+                  看差异
+                </a-button>
+              </template>
+            </a-table-column>
+          </a-table>
+        </a-spin>
+      </a-tab-pane>
+    </a-tabs>
+  </a-drawer>
+</template>

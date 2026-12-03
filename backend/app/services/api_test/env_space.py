@@ -254,6 +254,7 @@ def serialize_env(env: Environment, user: User | None, owner_names: dict | None 
         "description": env.description,
         "is_active": env.is_active,
         "is_global": env.is_global,
+        "env_tier": getattr(env, "env_tier", None) or "shared_test",
         "space": env.space or "baseline",
         "owner_id": env.owner_id,
         "owner_name": (owner_names or {}).get(env.owner_id) if env.owner_id else None,

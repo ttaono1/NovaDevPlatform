@@ -1,0 +1,262 @@
+/**
+ * 外部 OpenAPI / Mock 平台接口同步、版本演进与 Mock 异常矩阵 API
+ */
+
+import http from './index'
+
+export interface ApiSyncSourceItem {
+  id: string
+  name: string
+  source_type: string
+  spec_url?: string | null
+  meta_url?: string | null
+  target_space: string
+  target_project_id?: string | null
+  subscribed_services: string[]
+  subscribed_sides: string[]
+  default_generate_options: Record<string, any>
+  sync_cron?: string | null
+  auto_notify: boolean
+  current_version_seq: number
+  last_spec_hash?: string | null
+  last_synced_at?: string | null
+  pending_version_id?: string | null
+  pending_change_count: number
+  bound_asset_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface PreviewServiceInfo {
+  name: string
+  count: number
+  hash: string
+  sides: Record<string, number>
+  domains: Record<string, number>
+  mock_biz_endpoint_count: number
+}
+
+export interface OpenAPIPreviewResult {
+  title: string
+  version: string
+  description: string
+  spec_hash: string
+  endpoint_count: number
+  servers: { url: string; description?: string }[]
+  global_mock_cases: { key: string; code: number; label: string; message: string; delayMs?: number }[]
+  services: PreviewServiceInfo[]
+  meta: Record<string, any>
+}
+
+export interface ApiSyncVersionItem {
+  id: string
+  source_id: string
+  version_seq: number
+  version_label: string
+  spec_hash: string
+  git_commit?: string | null
+  endpoint_count: number
+  service_summary: Record<string, { count: number; hash: string; changed?: boolean }>
+  diff_from_prev_summary: { added?: number; modified?: number; deprecated?: number; breaking?: number; unchanged?: number }
+  status: 'pending_review' | 'partially_applied' | 'applied' | 'ignored'
+  created_at: string
+  applied_at?: string | null
+}
+
+export interface FieldDiffItem {
+  location: 'params' | 'headers' | 'body'
+  field: string
+  change_type: 'added' | 'removed' | 'schema_changed' | 'sample_updated'
+  breaking: boolean
+  local_customized: boolean
+  base_value: any
+  remote_value: any
+  local_value: any
+  default_action: 'apply_remote' | 'keep_local' | 'apply_remove'
+  reason: string
+}
+
+export interface EndpointDiffItem {
+  operation_key: string
+  service: string
+  side: string
+  domain: string
+  method: string
+  path: string
+  summary: string
+  change_type: 'added' | 'modified' | 'deprecated'
+  breaking: boolean
+  asset_id?: string | null
+  asset_name?: string | null
+  safety_tier?: string
+  meta_changes?: string[]
+  field_diffs: FieldDiffItem[]
+  customized_field_count?: number
+  default_action: 'import_new' | 'merge_safe' | 'overwrite_sample' | 'mark_deprecated' | 'ignore'
+}
+
+export interface AssetSyncBindingInfo {
+  bound: boolean
+  source_id?: string
+  operation_key?: string
+  case_variant?: string
+  service_name?: string
+  side?: string
+  domain?: string
+  auth_mode?: string
+  sign_mode?: string
+  safety_tier?: string
+  synced_version_seq?: number
+  is_deprecated?: boolean
+  mock_cases: { case: string; code?: number; message?: string; status?: number }[]
+  global_mock_cases: { key: string; code: number; label: string; message: string; delayMs?: number }[]
+  last_synced_at?: string | null
+}
+
+export interface AssetRevisionItem {
+  id: string
+  revision_no: number
+  sync_version_seq?: number | null
+  change_type: string
+  change_summary?: string | null
+  field_diffs: any[]
+  config_snapshot: Record<string, any>
+  created_at: string
+}
+
+export const apiSyncApi = {
+  listSources: (params?: { project_id?: string; space?: string }) =>
+    http.get<any, ApiSyncSourceItem[]>('/api-sync/sources', { params }),
+
+  createSource: (data: {
+    name: string
+    source_type?: string
+    spec_url?: string
+    meta_url?: string
+    target_space?: string
+    target_project_id?: string
+    subscribed_services?: string[]
+    subscribed_sides?: string[]
+    sync_cron?: string
+    auto_notify?: boolean
+  }) => http.post<any, ApiSyncSourceItem>('/api-sync/sources', data),
+
+  updateSource: (sourceId: string, data: Record<string, any>) =>
+    http.put<any, ApiSyncSourceItem>(`/api-sync/sources/${sourceId}`, data),
+
+  deleteSource: (sourceId: string) => http.delete(`/api-sync/sources/${sourceId}`),
+
+  previewUrl: (spec_url: string, meta_url?: string) =>
+    http.post<any, OpenAPIPreviewResult>('/api-sync/preview-url', { spec_url, meta_url }, { timeout: 60000 }),
+
+  previewFile: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return http.post<any, OpenAPIPreviewResult>('/api-sync/preview-file', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
+    })
+  },
+
+  importFromSource: (
+    sourceId: string,
+    data: {
+      services: string[]
+      sides?: string[]
+      version_label?: string
+      generate_global_mock_cases?: string[]
+      generate_biz_mock_cases?: boolean
+      overwrite_existing?: boolean
+    }
+  ) => http.post(`/api-sync/sources/${sourceId}/import`, data, { timeout: 120000 }),
+
+  importFileToSource: (
+    sourceId: string,
+    file: File,
+    options: {
+      services: string[]
+      sides?: string[]
+      version_label?: string
+      generate_global_mock_cases?: string[]
+      generate_biz_mock_cases?: boolean
+      overwrite_existing?: boolean
+    }
+  ) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('services_json', JSON.stringify(options.services || []))
+    fd.append('sides_json', JSON.stringify(options.sides || []))
+    if (options.version_label) fd.append('version_label', options.version_label)
+    fd.append('generate_global_mock_cases_json', JSON.stringify(options.generate_global_mock_cases || []))
+    fd.append('generate_biz_mock_cases', String(!!options.generate_biz_mock_cases))
+    fd.append('overwrite_existing', String(!!options.overwrite_existing))
+    return http.post(`/api-sync/sources/${sourceId}/import-file`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    })
+  },
+
+  checkDiff: (sourceId: string, data?: { force?: boolean; version_label?: string }) =>
+    http.post(`/api-sync/sources/${sourceId}/check-diff`, data || {}, { timeout: 90000 }),
+
+  checkDiffFile: (sourceId: string, file: File, opts?: { force?: boolean; version_label?: string }) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('force', String(!!opts?.force))
+    if (opts?.version_label) fd.append('version_label', opts.version_label)
+    return http.post(`/api-sync/sources/${sourceId}/check-diff-file`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 90000,
+    })
+  },
+
+  listVersions: (sourceId: string) =>
+    http.get<any, ApiSyncVersionItem[]>(`/api-sync/sources/${sourceId}/versions`),
+
+  updateVersion: (versionId: string, data: { version_label?: string; status?: string }) =>
+    http.put(`/api-sync/versions/${versionId}`, data),
+
+  getVersionDiff: (versionId: string, recompute = true) =>
+    http.get<any, {
+      version_id: string
+      version_seq: number
+      version_label: string
+      status: string
+      summary: Record<string, number>
+      items: EndpointDiffItem[]
+    }>(`/api-sync/versions/${versionId}/diff`, { params: { recompute }, timeout: 60000 }),
+
+  applyVersionDiff: (
+    versionId: string,
+    decisions: { operation_key: string; action: string; field_decisions?: Record<string, string> }[]
+  ) => http.post(`/api-sync/versions/${versionId}/apply`, { decisions }, { timeout: 120000 }),
+
+  compareVersions: (sourceId: string, from_version: number, to_version: number, service?: string) =>
+    http.get(`/api-sync/sources/${sourceId}/compare`, {
+      params: { from_version, to_version, service: service || undefined },
+      timeout: 60000,
+    }),
+
+  getAssetBinding: (assetId: string) =>
+    http.get<any, AssetSyncBindingInfo>(`/api-sync/assets/${assetId}/binding`),
+
+  listAssetRevisions: (assetId: string) =>
+    http.get<any, AssetRevisionItem[]>(`/api-sync/assets/${assetId}/revisions`),
+
+  rollbackAssetRevision: (assetId: string, revisionId: string) =>
+    http.post(`/api-sync/assets/${assetId}/rollback/${revisionId}`),
+
+  deriveMockCases: (
+    sourceId: string,
+    data: { asset_ids: string[]; global_cases: string[]; include_biz_cases: boolean }
+  ) => http.post(`/api-sync/sources/${sourceId}/derive-mock-cases`, data, { timeout: 60000 }),
+
+  runMockMatrix: (data: {
+    asset_ids: string[]
+    environment_id?: string
+    base_url?: string
+    global_cases: string[]
+    include_biz_cases: boolean
+    concurrency?: number
+  }) => http.post('/api-sync/mock-matrix-run', data, { timeout: 180000 }),
+}
