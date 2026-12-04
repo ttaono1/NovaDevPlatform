@@ -866,6 +866,44 @@ def _get_runner(step_type: str):
 
 # ============== REST API ==============
 
+async def _auto_refresh_expired_jwt(
+    db: AsyncSession,
+    env: Any,
+    user: User,
+    merged_env_vars: Dict[str, Any],
+    frontend_vars: Optional[Dict[str, Any]],
+    mask: str,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """若环境配置了自动登录且环境内 JWT Token 已过期（未被前端手动替换为其他值），自动刷新返回 (var_name, new_token, log_msg)。"""
+    if env is None or not getattr(env, "auth_config", None):
+        return None, None, None
+    target_var = (env.auth_config or {}).get("target_variable") or "token"
+    env_tok = merged_env_vars.get(target_var)
+    cur_tok = (frontend_vars or {}).get(target_var) if frontend_vars else env_tok
+    if not (isinstance(env_tok, str) and env_tok.count(".") == 2):
+        return None, None, None
+    is_expired_jwt = False
+    try:
+        seg = env_tok.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        jwt_payload = json.loads(base64.urlsafe_b64decode(seg))
+        exp_ts = jwt_payload.get("exp")
+        if isinstance(exp_ts, (int, float)) and exp_ts <= time.time() + 10:
+            is_expired_jwt = True
+    except Exception:
+        return None, None, None
+    if not is_expired_jwt or cur_tok not in (env_tok, mask, None, ""):
+        return None, None, None
+    try:
+        from app.api.v1.environments import generate_token as _gen_env_token
+        tok_res = await _gen_env_token(env_id=env.id, payload=None, db=db, user=user)
+        if tok_res and getattr(tok_res, "value", None):
+            return target_var, tok_res.value, f"[auto-token] 检测到环境 {target_var} 已过期，已自动刷新本次调试 Token"
+    except Exception as tok_exc:
+        return target_var, None, f"[auto-token] 自动刷新过期 {target_var} 失败: {getattr(tok_exc, 'detail', None) or tok_exc}"
+    return None, None, None
+
+
 @router.post("/debugger/execute", response_model=DebuggerResponse)
 async def debug_execute(
     request_data: DebuggerRequest,
@@ -937,6 +975,24 @@ async def debug_execute(
             if v == MASK and k in merged_env_vars:
                 continue
             context.set(k, v, scope="global")
+
+    _tok_var, _new_tok, _tok_log = await _auto_refresh_expired_jwt(
+        db=db, env=env, user=user, merged_env_vars=merged_env_vars,
+        frontend_vars=request_data.variables, mask=MASK,
+    )
+    if _tok_var and _new_tok:
+        context.set(_tok_var, _new_tok, scope="global")
+    if _tok_log:
+        script_logs.append(_tok_log)
+
+    _tok_var, _new_tok, _tok_log = await _auto_refresh_expired_jwt(
+        db=db, env=env, user=user, merged_env_vars=merged_env_vars,
+        frontend_vars=request_data.variables, mask=MASK,
+    )
+    if _tok_var and _new_tok:
+        context.set(_tok_var, _new_tok, scope="global")
+    if _tok_log:
+        script_logs.append(_tok_log)
 
     # 包装 Request 对象供脚本使用
     variables_dict = context.variables
@@ -1745,6 +1801,15 @@ async def batch_debug_execute(
             raise HTTPException(status_code=400, detail="开发空间调试只能使用本人或资产归属人的开发环境")
     global_env, merged_env_vars, _ = await resolve_env_context(db, env, ctx_space, ctx_owner)
     check_env_usable(user, env, global_env)
+
+    _b_tok_var, _b_new_tok, _ = await _auto_refresh_expired_jwt(
+        db=db, env=env, user=user, merged_env_vars=merged_env_vars,
+        frontend_vars=request.variables, mask=MASK,
+    )
+    if _b_tok_var and _b_new_tok:
+        merged_env_vars[_b_tok_var] = _b_new_tok
+        if request.variables and _b_tok_var in request.variables:
+            request.variables[_b_tok_var] = _b_new_tok
 
     for asset_id in request.asset_ids:
         asset = assets_map.get(asset_id)
