@@ -95,10 +95,14 @@ async function ensureFreshToken(): Promise<boolean> {
     return false
   }
   try {
-    await environmentApi.generateToken(selectedEnvId.value)
+    const tokRes: any = await environmentApi.generateToken(selectedEnvId.value)
     const env: any = await environmentApi.get(selectedEnvId.value)
     const variables: Record<string, string> = {}
     ;(env.variables || []).forEach((v: any) => { if (v.key) variables[v.key] = v.value })
+    // 无基线/他空间写权限时后端仅在内存返回新 token，不会落库，需用返回值覆盖本地变量
+    if (tokRes?.variable && tokRes?.value) {
+      variables[tokRes.variable] = tokRes.value
+    }
     envVariables.value = variables
     return true
   } catch (e: any) {
