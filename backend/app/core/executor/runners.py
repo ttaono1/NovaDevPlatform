@@ -324,6 +324,17 @@ class HttpRunner(BaseRunner):
             # 提取配置
             method = step_config.get("method", "GET").upper()
             url = context.substitute(step_config.get("url", ""))
+            if isinstance(url, str) and url.startswith("/"):
+                base_url = (
+                    context.get("base_url")
+                    or context.get("BASE_URL")
+                    or context.get("domain")
+                    or context.get("host")
+                    or context.get("api_base_url")
+                    or ""
+                )
+                if isinstance(base_url, str) and base_url.strip():
+                    url = base_url.strip().rstrip("/") + url
             headers = step_config.get("headers", {})
             params = step_config.get("params", {})
             body = step_config.get("body")

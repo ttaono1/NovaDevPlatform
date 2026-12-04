@@ -259,4 +259,40 @@ export const apiSyncApi = {
     include_biz_cases: boolean
     concurrency?: number
   }) => http.post('/api-sync/mock-matrix-run', data, { timeout: 180000 }),
+
+  startAiAutoTest: (data: {
+    asset_ids?: string[]
+    project_id?: string
+    environment_id: string
+    refresh_token?: boolean
+    read_only_only?: boolean
+    max_heal_rounds?: number
+    batch_size?: number
+    model_id?: string
+  }) => http.post<any, { job_id: string; status: string }>('/api-sync/ai-auto-test/start', data, { timeout: 30000 }),
+
+  getAiAutoTestStatus: (jobId: string) =>
+    http.get<any, {
+      job_id: string
+      status: 'running' | 'completed' | 'failed'
+      progress?: { phase: string; completed: number; total: number; message: string; logs: string[] }
+      report?: any
+      error?: string
+    }>(`/api-sync/ai-auto-test/status/${jobId}`, { timeout: 15000 }),
+
+  runAiAutoTest: (data: {
+    asset_ids: string[]
+    environment_id: string
+    refresh_token?: boolean
+    read_only_only?: boolean
+    max_heal_rounds?: number
+    model_id?: string
+  }) => http.post('/api-sync/ai-auto-test/run', data, { timeout: 300000 }),
+
+  saveAiAutoTestConfigs: (items: {
+    asset_id: string
+    config: Record<string, any>
+    bound_pre_script_name?: string | null
+    summary?: string
+  }[]) => http.post('/api-sync/ai-auto-test/save', { items }, { timeout: 60000 }),
 }

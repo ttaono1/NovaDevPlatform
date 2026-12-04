@@ -90,7 +90,7 @@ watch(
           :key="rev.id"
           :color="changeTypeLabel[rev.change_type]?.color || 'blue'"
         >
-          <div style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #fff">
+          <div style="border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 10px 12px; background: rgba(148, 163, 184, 0.06)">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
               <div style="display: flex; align-items: center; gap: 6px">
                 <HistoryOutlined style="color: #64748b" />
@@ -110,7 +110,7 @@ watch(
                 <RollbackOutlined /> 回滚到此版本
               </a-button>
             </div>
-            <div v-if="rev.change_summary" style="margin-top: 6px; font-size: 12.5px; color: #334155">
+            <div v-if="rev.change_summary" style="margin-top: 6px; font-size: 12.5px; opacity: 0.9">
               {{ rev.change_summary }}
             </div>
             <a-collapse ghost size="small" style="margin-top: 6px">

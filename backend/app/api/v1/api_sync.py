@@ -41,6 +41,8 @@ from app.schemas.api_sync import (
     ApiSyncSourceCreate,
     ApiSyncSourceResponse,
     ApiSyncSourceUpdate,
+    AiAutoTestRunRequest,
+    AiAutoTestSaveRequest,
     ApplyVersionDiffRequest,
     CheckDiffRequest,
     DeriveMockCasesRequest,
@@ -51,7 +53,6 @@ from app.schemas.api_sync import (
 )
 from app.services.api_test.env_space import load_env, resolve_env_context
 from app.services.api_test.openapi_sync import (
-    DEFAULT_GLOBAL_MOCK_CASES,
     ParsedEndpoint,
     ParsedOpenAPISpec,
     apply_safe_merge_to_config,
@@ -423,7 +424,7 @@ async def _do_import_endpoints(
         (b.operation_key, b.case_variant): (b, a) for b, a in existing_rows
     }
 
-    global_case_lookup = {str(c.get("key")): c for c in (parsed.global_mock_cases or DEFAULT_GLOBAL_MOCK_CASES)}
+    global_case_lookup = {str(c.get("key")): c for c in (parsed.global_mock_cases or []) if isinstance(c, dict) and c.get("key")}
     module_cache: dict[tuple[uuid.UUID | None, str], uuid.UUID] = {}
     ver_tag = f"v{sync_ver.version_seq}"
 
@@ -1169,6 +1170,27 @@ async def apply_version_diff(
             else:
                 counts["overwritten"] += 1
 
+            # 同步更新引用该资产的下游测试步骤（TestStep）的请求定义
+            from app.models.test_step import TestStep
+            linked_steps = (
+                await db.execute(
+                    select(TestStep).where(
+                        TestStep.asset_id == asset.id,
+                        TestStep.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalars().all()
+            for step in linked_steps:
+                scfg = dict(step.step_config or {})
+                scfg["method"] = new_cfg.get("method", scfg.get("method"))
+                scfg["url"] = new_cfg.get("url", scfg.get("url"))
+                scfg["headers"] = new_cfg.get("headers", {})
+                scfg["params"] = new_cfg.get("params", {})
+                scfg["body"] = new_cfg.get("body")
+                scfg["body_type"] = new_cfg.get("body_type", "none")
+                step.step_config = scfg
+                counts["synced_steps"] = counts.get("synced_steps", 0) + 1
+
     # 更新版本处理状态
     total_items = len(ver.diff_payload or [])
     handled = counts["imported"] + counts["merged"] + counts["overwritten"] + counts["deprecated"]
@@ -1245,7 +1267,7 @@ async def get_asset_sync_binding(
         await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset_id))
     ).scalar_one_or_none()
     if not binding:
-        return {"bound": False, "global_mock_cases": DEFAULT_GLOBAL_MOCK_CASES, "mock_cases": []}
+        return {"bound": False, "global_mock_cases": [], "mock_cases": []}
 
     latest_ver = (
         await db.execute(
@@ -1255,7 +1277,7 @@ async def get_asset_sync_binding(
             .limit(1)
         )
     ).scalar_one_or_none()
-    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else DEFAULT_GLOBAL_MOCK_CASES)
+    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else [])
     return {
         "bound": True,
         "source_id": str(binding.source_id),
@@ -1366,8 +1388,8 @@ async def derive_mock_cases_for_assets(
             .limit(1)
         )
     ).scalar_one_or_none()
-    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else DEFAULT_GLOBAL_MOCK_CASES)
-    global_lookup = {str(c.get("key")): c for c in global_cases}
+    global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else [])
+    global_lookup = {str(c.get("key")): c for c in global_cases if isinstance(c, dict) and c.get("key")}
 
     rows = (
         await db.execute(
@@ -1484,17 +1506,23 @@ async def run_mock_matrix(
     对选中的正向基准接口并发执行 200 + 401/403/601/602/500/slow + 专属 x-mock-cases，
     验证 HTTP 状态码、$.code 业务码及慢接口延迟，返回完整矩阵报告。
     """
-    env_vars: dict[str, str] = {"token": "mock-token", "app_key": "test", "lang": "zh-CN"}
+    env_vars: dict[str, str] = {}
     base_url = (payload.base_url or "").strip().rstrip("/")
     if payload.environment_id:
         env = await load_env(db, payload.environment_id)
         if env:
             _, merged_vars, _ = await resolve_env_context(db, env, env.space, env.owner_id)
             env_vars.update(merged_vars)
+            if "auth_token" in merged_vars and "token" not in merged_vars:
+                env_vars["token"] = merged_vars["auth_token"]
+            elif "token" in merged_vars and "auth_token" not in merged_vars:
+                env_vars["auth_token"] = merged_vars["token"]
             if not base_url:
                 base_url = (merged_vars.get("base_url") or merged_vars.get("BASE_URL") or "").strip().rstrip("/")
-    if not base_url:
-        base_url = "http://172.16.14.201:3000"
+    if base_url:
+        # 显式传入的 Mock Server 地址优先覆盖环境里的 base_url，避免误打真实环境
+        env_vars["base_url"] = base_url
+        env_vars["BASE_URL"] = base_url
 
     rows = (
         await db.execute(
@@ -1506,7 +1534,25 @@ async def run_mock_matrix(
     if not rows:
         raise HTTPException(status_code=404, detail="未找到可执行的接口资产")
 
-    global_lookup = {str(c["key"]): c for c in DEFAULT_GLOBAL_MOCK_CASES}
+    # 动态读取同步源最新版本中从 OpenAPI 解析出的 x-mock-global-cases，不硬编码
+    source_ids = {b.source_id for _, b in rows if b and b.source_id}
+    global_lookup: dict[str, dict[str, Any]] = {}
+    if source_ids:
+        ver_rows = (
+            await db.execute(
+                select(ApiSyncVersion)
+                .where(ApiSyncVersion.source_id.in_(source_ids))
+                .order_by(ApiSyncVersion.version_seq.desc())
+            )
+        ).scalars().all()
+        seen_src = set()
+        for v in ver_rows:
+            if v.source_id in seen_src:
+                continue
+            seen_src.add(v.source_id)
+            for gc in (v.global_mock_cases or []):
+                if isinstance(gc, dict) and gc.get("key"):
+                    global_lookup.setdefault(str(gc["key"]), gc)
     sem = asyncio.Semaphore(payload.concurrency)
 
     async def _run_one_case(
@@ -1594,55 +1640,58 @@ async def run_mock_matrix(
                     "error": str(exc),
                 }
 
-    results = []
-    total_cases = 0
-    passed_cases = 0
-
-    async with httpx.AsyncClient(timeout=payload.timeout_seconds) as client:
-        for asset, binding in rows:
-            cfg = asset.config or {}
-            tasks = []
-            for gk in payload.global_cases:
-                if gk == "200":
-                    tasks.append(_run_one_case(client, cfg, "200", "正向 200", 200, 200, 0))
-                elif gk in global_lookup:
-                    gc = global_lookup[gk]
-                    min_ms = 2500 if gk == "slow" else 0
+    async def _run_endpoint(asset: ApiAsset, binding: ApiAssetSyncBinding | None) -> dict[str, Any]:
+        cfg = asset.config or {}
+        tasks = []
+        for gk in payload.global_cases:
+            if gk == "200":
+                tasks.append(_run_one_case(client, cfg, "200", "正向 200", 200, 200, 0))
+            elif gk in global_lookup:
+                gc = global_lookup[gk]
+                min_ms = 2500 if gk == "slow" else 0
+                tasks.append(
+                    _run_one_case(
+                        client, cfg, gk, gc["label"], int(gc.get("httpStatus", 200)), gc.get("code"), min_ms
+                    )
+                )
+            else:
+                exp_code = 200 if gk == "slow" else (int(gk) if gk.isdigit() else None)
+                min_ms = 2500 if gk == "slow" else 0
+                tasks.append(_run_one_case(client, cfg, gk, gk, 200, exp_code, min_ms))
+        if payload.include_biz_cases and binding and binding.mock_cases:
+            for mc in binding.mock_cases:
+                ck = str(mc.get("case") or "")
+                if ck:
                     tasks.append(
                         _run_one_case(
-                            client, cfg, gk, gc["label"], int(gc.get("httpStatus", 200)), gc.get("code"), min_ms
+                            client,
+                            cfg,
+                            ck,
+                            f"业务:{mc.get('code')} {mc.get('message', ck)}",
+                            int(mc.get("status") or 200),
+                            mc.get("code"),
+                            0,
                         )
                     )
-            if payload.include_biz_cases and binding and binding.mock_cases:
-                for mc in binding.mock_cases:
-                    ck = str(mc.get("case") or "")
-                    if ck:
-                        tasks.append(
-                            _run_one_case(
-                                client,
-                                cfg,
-                                ck,
-                                f"业务:{mc.get('code')} {mc.get('message', ck)}",
-                                int(mc.get("status") or 200),
-                                mc.get("code"),
-                                0,
-                            )
-                        )
-            case_results = await asyncio.gather(*tasks)
-            total_cases += len(case_results)
-            ep_passed = sum(1 for r in case_results if r["passed"])
-            passed_cases += ep_passed
-            results.append({
-                "asset_id": str(asset.id),
-                "name": asset.name,
-                "method": cfg.get("method"),
-                "url": cfg.get("url"),
-                "service_name": binding.service_name if binding else "",
-                "total": len(case_results),
-                "passed": ep_passed,
-                "failed": len(case_results) - ep_passed,
-                "cases": case_results,
-            })
+        case_results = await asyncio.gather(*tasks)
+        ep_passed = sum(1 for r in case_results if r["passed"])
+        return {
+            "asset_id": str(asset.id),
+            "name": asset.name,
+            "method": cfg.get("method"),
+            "url": cfg.get("url"),
+            "service_name": binding.service_name if binding else "",
+            "total": len(case_results),
+            "passed": ep_passed,
+            "failed": len(case_results) - ep_passed,
+            "cases": case_results,
+        }
+
+    async with httpx.AsyncClient(timeout=payload.timeout_seconds, verify=False) as client:
+        results = list(await asyncio.gather(*[_run_endpoint(asset, binding) for asset, binding in rows]))
+
+    total_cases = sum(ep["total"] for ep in results)
+    passed_cases = sum(ep["passed"] for ep in results)
 
     return {
         "base_url": base_url,
@@ -1653,3 +1702,176 @@ async def run_mock_matrix(
         "pass_rate": round((passed_cases / total_cases) * 100, 1) if total_cases else 0.0,
         "results": results,
     }
+
+
+# ==============================================================================
+# 8. AI 自动编排、自愈测试与人工复核保存（阶段 3）
+# ==============================================================================
+
+
+@router.post("/ai-auto-test/start")
+async def start_ai_auto_test_job(
+    payload: AiAutoTestRunRequest,
+    user: User = Depends(get_current_active_user),
+):
+    """启动后台异步 AI 自动测试任务，避免 Nginx 60s / Gunicorn 120s 超时，并支持前端实时轮询进度。"""
+    from app.core.database import async_session_factory
+    from app.core.redis import redis_client
+    from app.services.api_test.ai_auto_tester import run_ai_auto_test
+
+    job_id = str(uuid.uuid4())
+    redis_key = f"ai_auto_test:job:{job_id}"
+    init_state = {
+        "job_id": job_id,
+        "status": "running",
+        "progress": {
+            "phase": "init",
+            "completed": 0,
+            "total": len(payload.asset_ids) if payload.asset_ids else 0,
+            "message": "正在刷新环境 Token 并分块分析接口优先级...",
+            "logs": ["正在初始化任务..."],
+            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        },
+        "report": None,
+        "error": None,
+    }
+    await redis_client.set(redis_key, json.dumps(init_state, ensure_ascii=False), ex=7200)
+
+    async def _bg_worker() -> None:
+        state = dict(init_state)
+
+        async def _on_progress(ev: dict[str, Any]) -> None:
+            logs = list(state["progress"].get("logs") or [])
+            msg = ev.get("message")
+            if msg and (not logs or logs[-1] != msg):
+                logs.append(msg)
+            state["progress"] = {
+                "phase": ev.get("phase", "running"),
+                "completed": ev.get("completed", 0),
+                "total": ev.get("total", len(payload.asset_ids) or 1),
+                "message": msg or "",
+                "logs": logs[-30:],
+                "token_usage": ev.get("token_usage") or state["progress"].get("token_usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+            await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=7200)
+
+        try:
+            async with async_session_factory() as bg_db:
+                bg_user = await bg_db.get(User, user.id)
+                report = await run_ai_auto_test(
+                    db=bg_db,
+                    asset_ids=payload.asset_ids,
+                    project_id=payload.project_id,
+                    environment_id=payload.environment_id,
+                    refresh_token=payload.refresh_token,
+                    read_only_only=payload.read_only_only,
+                    max_heal_rounds=payload.max_heal_rounds,
+                    batch_size=payload.batch_size,
+                    model_id=payload.model_id,
+                    user=bg_user,
+                    progress_cb=_on_progress,
+                )
+            state["status"] = "completed"
+            state["report"] = report
+            state["progress"]["completed"] = report.get("total", state["progress"]["total"])
+            state["progress"]["total"] = report.get("total", state["progress"]["total"])
+            state["progress"]["message"] = "AI 自动测试全部完成"
+            state["progress"]["token_usage"] = report.get("token_usage") or state["progress"].get("token_usage")
+        except Exception as exc:
+            state["status"] = "failed"
+            state["error"] = str(exc)
+        await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=7200)
+
+    asyncio.create_task(_bg_worker())
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/ai-auto-test/status/{job_id}")
+async def get_ai_auto_test_status(
+    job_id: str,
+    user: User = Depends(get_current_active_user),
+):
+    """查询异步 AI 自动测试任务实时进度与最终报告。"""
+    from app.core.redis import redis_client
+
+    raw = await redis_client.get(f"ai_auto_test:job:{job_id}")
+    if not raw:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return json.loads(raw)
+
+
+@router.post("/ai-auto-test/run")
+async def run_ai_auto_test_endpoint(
+    payload: AiAutoTestRunRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    AI 自动编排执行与异常自愈测试：
+    - 仅在内存运行，不直接修改数据库资产；
+    - 返回完整测试报告供人工复核，复核后可选择「保存配置」或「放弃配置」。
+    """
+    from app.services.api_test.ai_auto_tester import run_ai_auto_test
+
+    try:
+        return await run_ai_auto_test(
+            db=db,
+            asset_ids=payload.asset_ids,
+            project_id=payload.project_id,
+            environment_id=payload.environment_id,
+            refresh_token=payload.refresh_token,
+            read_only_only=payload.read_only_only,
+            max_heal_rounds=payload.max_heal_rounds,
+            batch_size=payload.batch_size,
+            model_id=payload.model_id,
+            user=user,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/ai-auto-test/save")
+async def save_ai_auto_test_configs(
+    payload: AiAutoTestSaveRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """人工复核通过后，将 AI 自愈/验证通过的接口配置持久化到 ApiAsset，并写入修订历史。"""
+    now = _utc_now()
+    saved = 0
+    for item in payload.items:
+        asset = await db.get(ApiAsset, item.asset_id)
+        if not asset or asset.is_deleted:
+            continue
+        require_space_write(user, asset.space, owner_id=asset.owner_id)
+
+        new_cfg = copy.deepcopy(item.config or {})
+        asset.config = new_cfg
+        asset.debug_status = "success"
+        asset.last_debug_at = now
+        asset.debug_error = None
+        asset.updated_by_id = user.id
+
+        binding = (
+            await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
+        ).scalar_one_or_none()
+        summary = item.summary or (
+            f"AI 自动测试通过并保存配置"
+            + (f"（绑定脚本：{item.bound_pre_script_name}）" if item.bound_pre_script_name else "")
+        )
+        db.add(
+            ApiAssetRevision(
+                asset_id=asset.id,
+                sync_version_seq=binding.synced_version_seq if binding else None,
+                revision_no=await _next_revision_no(db, asset.id),
+                change_type="ai_healed",
+                change_summary=summary,
+                field_diffs=[],
+                config_snapshot=new_cfg,
+                operator_id=user.id,
+            )
+        )
+        saved += 1
+
+    await db.commit()
+    return {"saved": saved, "message": f"已保存 {saved} 条通过的配置并记入修订历史"}

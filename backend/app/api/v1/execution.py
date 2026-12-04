@@ -925,6 +925,11 @@ async def debug_execute(
 
     for k, v in merged_env_vars.items():
         context.set(k, v, scope="global")
+    # 兼容 {{token}} 与 {{auth_token}} 两种常用环境变量命名
+    if "auth_token" in merged_env_vars and "token" not in merged_env_vars:
+        context.set("token", merged_env_vars["auth_token"], scope="global")
+    elif "token" in merged_env_vars and "auth_token" not in merged_env_vars:
+        context.set("auth_token", merged_env_vars["token"], scope="global")
 
     # 注入前端传入变量(忽略未改动的打码占位符避免覆盖服务端真实值)
     if request_data.variables:
@@ -968,9 +973,21 @@ async def debug_execute(
 
     def _build_substituted_request_preview() -> Dict[str, Any]:
         cfg = dict(request_data.config or {})
+        resolved_url = context.substitute(cfg.get("url", ""))
+        if isinstance(resolved_url, str) and resolved_url.startswith("/"):
+            base_url = (
+                context.get("base_url")
+                or context.get("BASE_URL")
+                or context.get("domain")
+                or context.get("host")
+                or context.get("api_base_url")
+                or ""
+            )
+            if isinstance(base_url, str) and base_url.strip():
+                resolved_url = base_url.strip().rstrip("/") + resolved_url
         preview: Dict[str, Any] = {
             "method": str(cfg.get("method", "GET")).upper(),
-            "url": context.substitute(cfg.get("url", "")),
+            "url": resolved_url,
             "headers": context.substitute_dict(cfg.get("headers") or {}) if isinstance(cfg.get("headers"), dict) else {},
             "params": context.substitute_dict(cfg.get("params") or {}) if isinstance(cfg.get("params"), dict) else {},
             "body_type": cfg.get("body_type", "json"),

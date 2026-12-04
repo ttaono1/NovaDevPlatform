@@ -1241,11 +1241,43 @@ async def update_asset(
         if folder.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能移动到本人的文件夹")
 
+    old_config = copy.deepcopy(asset.config or {}) if "config" in update_data else None
+
     for field, value in update_data.items():
         setattr(asset, field, value)
     asset.updated_by_id = user.id
 
     db.add(asset)
+
+    # 若该资产绑定了外部同步源且 config 发生变更，自动追加修订记录 r(n)，支持演进追溯与任意版本回滚
+    if "config" in update_data and update_data["config"] != old_config:
+        from sqlalchemy import func as sa_func
+        from app.models.api_sync import ApiAssetRevision, ApiAssetSyncBinding
+
+        binding = (
+            await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
+        ).scalar_one_or_none()
+        if binding:
+            max_rev = (
+                await db.execute(
+                    select(sa_func.coalesce(sa_func.max(ApiAssetRevision.revision_no), 0)).where(
+                        ApiAssetRevision.asset_id == asset.id
+                    )
+                )
+            ).scalar_one()
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_seq=binding.synced_version_seq,
+                    revision_no=int(max_rev) + 1,
+                    change_type="manual_edited",
+                    change_summary="手工编辑并保存接口配置",
+                    field_diffs=[],
+                    config_snapshot=copy.deepcopy(asset.config or {}),
+                    operator_id=user.id,
+                )
+            )
+
     await db.commit()
     await db.refresh(asset)
     return asset

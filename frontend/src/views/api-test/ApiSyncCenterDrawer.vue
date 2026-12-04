@@ -71,14 +71,12 @@ const importing = ref(false)
 const checkingDiff = ref(false)
 
 const ALL_SIDES = ['客户端', '管理端', '内部接口']
-const GLOBAL_MOCK_OPTIONS = [
-  { label: '401 登录已过期', value: '401' },
-  { label: '403 无权限', value: '403' },
-  { label: '601 缺少必填项', value: '601' },
-  { label: '602 格式不正确', value: '602' },
-  { label: '500 系统繁忙', value: '500' },
-  { label: 'slow 慢接口(3s)', value: 'slow' },
-]
+const globalMockOptions = computed(() =>
+  (previewData.value?.global_mock_cases || []).map((c: any) => ({
+    label: `${c.key} ${c.label || c.message || ''}`.trim(),
+    value: String(c.key),
+  }))
+)
 
 // === Tab 2: 三方差异查看与确认合入 ===
 const loadingDiff = ref(false)
@@ -453,7 +451,7 @@ watch(activeTab, async (tab) => {
     <!-- 顶部同步源选择条 -->
     <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap">
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-        <span style="font-weight: 500; color: #475569">同步源:</span>
+        <span style="font-weight: 500; opacity: 0.85">同步源:</span>
         <a-select
           v-if="sources.length"
           v-model:value="activeSourceId"
@@ -486,7 +484,7 @@ watch(activeTab, async (tab) => {
     </div>
 
     <!-- 新建同步源折叠卡片 -->
-    <a-card v-if="createFormVisible" size="small" style="margin-bottom: 14px; background: #f8fafc">
+    <a-card v-if="createFormVisible" size="small" style="margin-bottom: 14px; background: rgba(148, 163, 184, 0.08)">
       <a-form layout="vertical" size="small">
         <a-row :gutter="12">
           <a-col :span="8">
@@ -512,8 +510,8 @@ watch(activeTab, async (tab) => {
       <a-tab-pane key="sync">
         <template #tab><CloudDownloadOutlined /> 同步数据</template>
 
-        <div v-if="activeSource" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0">
-          <div style="font-size: 12.5px; color: #334155">
+        <div v-if="activeSource" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: rgba(148, 163, 184, 0.08); border-radius: 6px; border: 1px solid rgba(148, 163, 184, 0.25)">
+          <div style="font-size: 12.5px; opacity: 0.9">
             <div><strong>拉取地址：</strong><code>{{ activeSource.spec_url || '（仅本地上传模式）' }}</code></div>
             <div style="margin-top: 4px; color: #64748b">
               当前版本：<strong>v{{ activeSource.current_version_seq || 0 }}</strong>
@@ -559,7 +557,7 @@ watch(activeTab, async (tab) => {
                   <UploadOutlined /> 选择 OpenAPI YAML / JSON 文件
                 </a-button>
               </a-upload>
-              <span v-if="uploadedFile" style="font-size: 12px; color: #475569">已选：{{ uploadedFile.name }}</span>
+              <span v-if="uploadedFile" style="font-size: 12px; opacity: 0.8">已选：{{ uploadedFile.name }}</span>
             </template>
           </div>
 
@@ -577,7 +575,7 @@ watch(activeTab, async (tab) => {
             <a-checkbox-group v-model:value="selectedServices" style="width: 100%; margin-bottom: 12px">
               <a-row :gutter="[8, 8]">
                 <a-col v-for="svc in previewData.services" :key="svc.name" :span="8">
-                  <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 10px; background: #fff">
+                  <div style="border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 6px 10px; background: rgba(148, 163, 184, 0.06)">
                     <a-checkbox :value="svc.name">
                       <strong>{{ svc.name }}</strong>
                       <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
@@ -594,20 +592,21 @@ watch(activeTab, async (tab) => {
 
             <a-row :gutter="12">
               <a-col :span="12">
-                <div style="font-size: 12px; color: #475569; margin-bottom: 4px">按端类型过滤（不选表示全部）：</div>
+                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px">按端类型过滤（不选表示全部）：</div>
                 <a-checkbox-group v-model:value="selectedSides" :options="ALL_SIDES" />
               </a-col>
               <a-col :span="12">
-                <div style="font-size: 12px; color: #475569; margin-bottom: 4px">首版/本次版本标签（可选）：</div>
+                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px">首版/本次版本标签（可选）：</div>
                 <a-input v-model:value="versionLabelDraft" size="small" placeholder="如：v1-初始基线" />
               </a-col>
             </a-row>
 
-            <div style="margin-top: 10px; padding: 8px 10px; background: #f8fafc; border-radius: 6px">
-              <div style="font-size: 12px; color: #334155; font-weight: 500; margin-bottom: 6px">
+            <div style="margin-top: 10px; padding: 8px 10px; background: rgba(148, 163, 184, 0.08); border-radius: 6px">
+              <div style="font-size: 12px; opacity: 0.9; font-weight: 500; margin-bottom: 6px">
                 可选：同步时顺便派生独立 Mock 异常资产（推荐默认不勾选，保持目录清爽，调试时用「Mock 场景切换/异常矩阵」动态跑）：
               </div>
-              <a-checkbox-group v-model:value="genGlobalMockCases" :options="GLOBAL_MOCK_OPTIONS" />
+              <a-checkbox-group v-if="globalMockOptions.length" v-model:value="genGlobalMockCases" :options="globalMockOptions" />
+              <span v-else style="font-size: 12px; color: #94a3b8">当前 OpenAPI 规范未声明 x-mock-global-cases 通用异常</span>
               <div style="margin-top: 6px">
                 <a-checkbox v-model:checked="genBizMockCases">同时派生接口专属业务异常（x-mock-cases）</a-checkbox>
                 <a-checkbox v-model:checked="overwriteExisting" style="margin-left: 16px">覆盖已绑定的同名接口</a-checkbox>
@@ -678,7 +677,7 @@ watch(activeTab, async (tab) => {
             <div
               v-for="item in filteredDiffItems"
               :key="item.operation_key"
-              style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #fff"
+              style="border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 10px 12px; background: rgba(148, 163, 184, 0.06)"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
@@ -707,29 +706,29 @@ watch(activeTab, async (tab) => {
               <div v-if="item.field_diffs && item.field_diffs.length" style="margin-top: 8px">
                 <table style="width: 100%; border-collapse: collapse; font-size: 12px">
                   <thead>
-                    <tr style="background: #f8fafc; text-align: left">
-                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">位置/字段</th>
-                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">变化说明</th>
-                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">本地当前值</th>
-                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0">远端新版示例</th>
-                      <th style="padding: 4px 6px; border: 1px solid #e2e8f0; width: 135px">合入决策</th>
+                    <tr style="background: rgba(148, 163, 184, 0.12); text-align: left">
+                      <th style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">位置/字段</th>
+                      <th style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">变化说明</th>
+                      <th style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">本地当前值</th>
+                      <th style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">远端新版示例</th>
+                      <th style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25); width: 135px">合入决策</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-for="fd in item.field_diffs" :key="`${fd.location}:${fd.field}`">
-                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0">
+                      <td style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">
                         <a-tag size="small">{{ fd.location }}</a-tag>
                         <code>{{ fd.field }}</code>
                         <a-tag v-if="fd.local_customized" color="purple" style="margin-left: 4px"><LockOutlined />真实值</a-tag>
                       </td>
-                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; color: #475569">{{ fd.reason }}</td>
-                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; max-width: 150px; overflow: hidden; text-overflow: ellipsis">
+                      <td style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25); color: #94a3b8">{{ fd.reason }}</td>
+                      <td style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25); max-width: 150px; overflow: hidden; text-overflow: ellipsis">
                         <code>{{ formatVal(fd.local_value) }}</code>
                       </td>
-                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0; max-width: 150px; overflow: hidden; text-overflow: ellipsis">
+                      <td style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25); max-width: 150px; overflow: hidden; text-overflow: ellipsis">
                         <code>{{ formatVal(fd.remote_value) }}</code>
                       </td>
-                      <td style="padding: 4px 6px; border: 1px solid #e2e8f0">
+                      <td style="padding: 4px 6px; border: 1px solid rgba(148, 163, 184, 0.25)">
                         <a-select
                           v-if="fieldActions[item.operation_key]"
                           v-model:value="fieldActions[item.operation_key][`${fd.location}:${fd.field}`]"
@@ -756,7 +755,7 @@ watch(activeTab, async (tab) => {
         <template #tab><HistoryOutlined /> 版本管理 ({{ versions.length }})</template>
 
         <!-- 跨版本演进对比工具栏 -->
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; background: #f8fafc; border-radius: 6px; flex-wrap: wrap">
+        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; background: rgba(148, 163, 184, 0.08); border-radius: 6px; flex-wrap: wrap">
           <SwapOutlined style="color: #2563eb" />
           <span style="font-size: 12.5px; font-weight: 500">跨版本演进对比：</span>
           <a-select v-model:value="compareFrom" size="small" style="width: 120px" placeholder="起始版本">

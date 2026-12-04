@@ -121,3 +121,25 @@ class MockMatrixRunRequest(BaseModel):
     include_biz_cases: bool = Field(default=True)
     concurrency: int = Field(default=6, ge=1, le=20)
     timeout_seconds: float = Field(default=10.0, ge=2.0, le=30.0)
+
+
+class AiAutoTestRunRequest(BaseModel):
+    asset_ids: list[UUID] = Field(default_factory=list, description="指定接口ID列表；为空且传 project_id 时自动拉取整个项目")
+    project_id: Optional[UUID] = Field(None, description="整个项目一键 AI 测试时传入项目ID（自动分块排队，最大 300 个）")
+    environment_id: UUID
+    refresh_token: bool = Field(default=True, description="执行前是否自动调用环境 auth_config 刷新 Token")
+    read_only_only: bool = Field(default=True, description="是否仅执行只读接口（安全模式跳过写/删接口）")
+    max_heal_rounds: int = Field(default=3, ge=1, le=5, description="单接口最大自愈重试轮次")
+    batch_size: int = Field(default=15, ge=5, le=30, description="自动分批执行时每批接口数量")
+    model_id: Optional[str] = None
+
+
+class AiAutoTestSaveItem(BaseModel):
+    asset_id: UUID
+    config: dict[str, Any]
+    bound_pre_script_name: Optional[str] = None
+    summary: Optional[str] = None
+
+
+class AiAutoTestSaveRequest(BaseModel):
+    items: list[AiAutoTestSaveItem] = Field(..., min_length=1)

@@ -14,6 +14,7 @@ import { message, Modal } from 'ant-design-vue'
 import dayjs from 'dayjs'
 import {
   PlusOutlined,
+  RobotOutlined,
   MenuUnfoldOutlined,
   ProjectOutlined,
   GlobalOutlined,
@@ -71,6 +72,7 @@ import PresetScriptManagerDrawer from './PresetScriptManagerDrawer.vue'
 import ApiSyncCenterDrawer from './ApiSyncCenterDrawer.vue'
 import AssetRevisionDrawer from './AssetRevisionDrawer.vue'
 import MockMatrixModal from './MockMatrixModal.vue'
+import AiAutoTestModal from './AiAutoTestModal.vue'
 import { apiSyncApi, type ApiSyncSourceItem, type AssetSyncBindingInfo } from '@/api/apiSyncApi'
 import { mergePresetScripts } from '@/utils/presetScriptMerge'
 
@@ -3636,6 +3638,7 @@ function openPresetScriptsDrawer() {
 const syncCenterDrawerVisible = ref(false)
 const revisionDrawerVisible = ref(false)
 const mockMatrixVisible = ref(false)
+const aiAutoTestVisible = ref(false)
 const projectSyncSources = ref<ApiSyncSourceItem[]>([])
 const editingAssetBinding = ref<AssetSyncBindingInfo | null>(null)
 const selectedMockScene = ref<string | undefined>(undefined)
@@ -3699,10 +3702,23 @@ function openMockMatrixModal() {
   mockMatrixVisible.value = true
 }
 
-function handleAfterSyncCompleted() {
-  loadProjectSyncSources()
-  loadModulesForFilter()
-  loadAssets()
+function openAiAutoTestModal() {
+  const targetIds = selectedAssetIds.value.length ? selectedAssetIds.value : assets.value.map((a: any) => a.id)
+  if (!targetIds.length) {
+    message.warning('当前列表暂无可测试的接口')
+    return
+  }
+  aiAutoTestVisible.value = true
+}
+
+function openAssetRevisionDrawer(record: any) {
+  editingAsset.value = record
+  revisionDrawerVisible.value = true
+}
+
+async function handleAfterSyncCompleted() {
+  await Promise.all([loadProjectSyncSources(), loadModulesForFilter()])
+  await loadAssets()
 }
 
 async function handleAfterAssetRolledBack() {
@@ -3885,6 +3901,15 @@ const toolbarActions = computed<ActionItem[]>(() => {
       disabled: !hasSelected,
       show: space.value === 'test',
       onClick: openMockMatrixModal,
+    },
+    // 10.8 AI 自动编排与自愈测试（阶段 3）
+    {
+      key: 'ai-auto-test',
+      label: `AI 自动测试${hasSelected ? ` (${count})` : ''}`,
+      icon: RobotOutlined,
+      disabled: !assets.value.length,
+      show: space.value !== 'baseline',
+      onClick: openAiAutoTestModal,
     },
     // 11. 批量删除（危险动作，排在末位）
     {
@@ -4845,6 +4870,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <a-tooltip title="复制到我的开发文件夹 / 测试空间">
                     <a-button type="link" size="small" class="action-icon-btn" @click="openCopySpace(record)"><SendOutlined /></a-button>
                   </a-tooltip>
+                  <a-tooltip title="演进历史 / 版本回滚" v-if="space !== 'dev'">
+                    <a-button type="link" size="small" class="action-icon-btn" @click="openAssetRevisionDrawer(record)"><HistoryOutlined /></a-button>
+                  </a-tooltip>
                   <a-tooltip title="同步接口" v-if="space !== 'dev'">
                     <a-button type="link" size="small" class="action-icon-btn" @click="handleManualSync(record)"><SyncOutlined /></a-button>
                   </a-tooltip>
@@ -5166,6 +5194,16 @@ const toolbarActions = computed<ActionItem[]>(() => {
       v-model:open="mockMatrixVisible"
       :asset-ids="selectedAssetIds"
       :environment-id="selectedEnvId"
+    />
+
+    <!-- AI 自动编排与自愈测试弹窗（阶段 3） -->
+    <AiAutoTestModal
+      v-model:open="aiAutoTestVisible"
+      :asset-ids="selectedAssetIds.length ? selectedAssetIds : assets.map((a: any) => a.id)"
+      :project-id="selectedProjectId === 'all' || selectedProjectId === 'none' ? undefined : selectedProjectId"
+      :space="space"
+      :default-env-id="selectedEnvId"
+      @saved="loadAssets"
     />
 
     <!-- 批量维护(版本/项目/服务/模块) -->
@@ -6039,6 +6077,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <a-tag :color="item.status === 'success' ? 'success' : 'error'" style="font-size: 11px">
                   {{ item.status === 'success' ? '成功' : '失败' }}
                 </a-tag>
+                <a-tag v-if="typeof item.error === 'string' && item.error.startsWith('[AI]')" color="purple" style="font-size: 10px; line-height: 16px; padding: 0 4px">
+                  AI
+                </a-tag>
                 <span class="history-item-time">{{ formatHistoryTime(item.created_at) }}</span>
                 <span v-if="i === 0" class="history-latest-pill">最新</span>
               </div>
@@ -6056,6 +6097,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <div class="meta-left">
               <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
                 {{ displayResponse.status }} {{ displayResponse.statusText }}
+              </a-tag>
+              <a-tag v-if="displayResponse.source === 'ai_auto_test'" color="purple" style="font-size: 11px">
+                AI 自动测试
               </a-tag>
               <span style="font-size: 12px; color: #8c8c8c">⏱️ {{ displayResponse.time }}ms</span>
             </div>

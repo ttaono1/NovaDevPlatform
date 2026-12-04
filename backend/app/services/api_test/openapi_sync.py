@@ -37,15 +37,6 @@ SNAPSHOT_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "storage", "api_sync_snapshots")
 )
 
-DEFAULT_GLOBAL_MOCK_CASES: list[dict[str, Any]] = [
-    {"key": "401", "httpStatus": 200, "code": 401, "label": "登录已过期", "message": "登录已过期，请重新登录"},
-    {"key": "403", "httpStatus": 200, "code": 403, "label": "无权限", "message": "暂无操作权限"},
-    {"key": "601", "httpStatus": 200, "code": 601, "label": "缺少必填项", "message": "请填写所有必填项"},
-    {"key": "602", "httpStatus": 200, "code": 602, "label": "格式不正确", "message": "信息格式不正确"},
-    {"key": "500", "httpStatus": 200, "code": 500, "label": "系统繁忙", "message": "系统繁忙，请稍后再试"},
-    {"key": "slow", "httpStatus": 200, "code": 200, "delayMs": 3000, "label": "慢接口 (3s)", "message": "延迟 3 秒返回正常响应"},
-]
-
 _READ_ONLY_POST_SUFFIXES = (
     "/page", "/list", "/query", "/search", "/preview", "/check",
     "/validate", "/verify", "/count", "/stats", "/summary", "/detail",
@@ -518,12 +509,52 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
     gw_rules = spec.get("x-gateway-rules") or {}
     injected_lower = {str(h).lower() for h in (gw_rules.get("injectedHeaders") or [])}
 
-    # 优先读取开发 P0 扩展 x-mock-global-cases，否则使用内置默认 6 场景
-    ext_global = spec.get("x-mock-global-cases") or {}
-    if isinstance(ext_global, dict) and isinstance(ext_global.get("cases"), list) and ext_global["cases"]:
-        global_mock_cases = ext_global["cases"]
+    # 仅从 OpenAPI 规范的 x-mock-global-cases 解析通用异常定义，不硬编码
+    ext_global = spec.get("x-mock-global-cases")
+    if isinstance(ext_global, dict) and isinstance(ext_global.get("cases"), list):
+        global_mock_cases = [c for c in ext_global["cases"] if isinstance(c, dict) and c.get("key")]
+    elif isinstance(ext_global, list):
+        global_mock_cases = [c for c in ext_global if isinstance(c, dict) and c.get("key")]
     else:
-        global_mock_cases = copy.deepcopy(DEFAULT_GLOBAL_MOCK_CASES)
+        global_mock_cases = []
+
+    # 从 components.securitySchemes 与 components.parameters / x-gateway-rules 解析声明的公共请求头
+    comp_params = (spec.get("components") or {}).get("parameters") or {}
+    comp_header_defs: dict[str, dict[str, Any]] = {}
+    for _, p_def in comp_params.items():
+        if isinstance(p_def, dict) and p_def.get("in") == "header" and p_def.get("name"):
+            h_name = str(p_def["name"])
+            if h_name.lower() in injected_lower:
+                continue
+            p_sch = _resolve_schema(spec, p_def.get("schema") or {})
+            ex_val = p_def.get("example")
+            if ex_val is None:
+                ex_val = p_sch.get("default") if p_sch.get("default") is not None else p_sch.get("example")
+            comp_header_defs[h_name] = {
+                "name": h_name,
+                "description": str(p_def.get("description") or ""),
+                "example": "" if ex_val is None else str(ex_val),
+            }
+
+    sec_schemes = (spec.get("components") or {}).get("securitySchemes") or {}
+    has_bearer_scheme = any(
+        isinstance(s, dict) and s.get("type") == "http" and str(s.get("scheme", "")).lower() == "bearer"
+        for s in sec_schemes.values()
+    )
+    gw_common_headers: dict[str, str] = {}
+    raw_common = gw_rules.get("commonHeaders") or gw_rules.get("requiredHeaders")
+    if isinstance(raw_common, dict):
+        for hk, hv in raw_common.items():
+            if str(hk).lower() not in injected_lower:
+                gw_common_headers[str(hk)] = str(hv) if hv is not None else f"{{{{{hk}}}}}"
+    elif isinstance(raw_common, list):
+        for item in raw_common:
+            if isinstance(item, dict) and item.get("name"):
+                hk = str(item["name"])
+                if hk.lower() not in injected_lower:
+                    gw_common_headers[hk] = str(item.get("example") or item.get("value") or f"{{{{{hk}}}}}")
+            elif isinstance(item, str) and item.lower() not in injected_lower:
+                gw_common_headers[item] = f"{{{{{item}}}}}"
 
     endpoints: list[ParsedEndpoint] = []
 
@@ -582,21 +613,38 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
                     header_params_sample[name] = str_val
                     schema_headers[name] = meta
 
-            # 按网关规则自动补全公共请求头（参数化环境变量，切 Mock/真实环境通用）
+            # 严格按 OpenAPI 规范（securitySchemes / components.parameters / x-gateway-rules / parameters）组装请求头
             headers: dict[str, str] = {}
-            if auth_mode == "required":
-                headers["Authorization"] = "Bearer {{token}}"
-            if side in ("客户端", "管理端"):
-                headers.setdefault("X-Language", "zh-CN")
-            if sign_mode in ("app", "openapi"):
-                headers.setdefault("X-App-Key", "{{app_key}}")
+            if auth_mode == "required" and has_bearer_scheme:
+                headers["Authorization"] = "Bearer {{auth_token}}"
+            # 从 components.parameters 动态继承全局网关头（根据其 description 区分签名头与通用头）
+            _SIGN_VAR_MAP = {
+                "x-app-key": "{{app_key}}",
+                "x-timestamp": "{{xtimestamp}}",
+                "x-nonce": "{{xnonce}}",
+                "x-sign": "{{xsign}}",
+            }
+            for hk, hmeta in comp_header_defs.items():
+                hk_lower = hk.lower()
+                desc = hmeta["description"]
+                is_sign_hdr = ("签名" in desc) or (hk_lower in _SIGN_VAR_MAP)
+                if is_sign_hdr:
+                    if sign_mode in ("app", "openapi"):
+                        headers.setdefault(hk, _SIGN_VAR_MAP.get(hk_lower, hmeta["example"] or f"{{{{{hk}}}}}"))
+                elif side in ("客户端", "管理端"):
+                    if hmeta["example"]:
+                        headers.setdefault(hk, hmeta["example"])
+            for hk, hv in gw_common_headers.items():
+                headers.setdefault(hk, hv)
             for hk, hv in header_params_sample.items():
                 headers.setdefault(hk, hv)
 
-            # 替换路径参数占位符，让导入后点一次发送即可跑通 Mock，同时 canonical key 保持 {id}
+            # 替换路径参数占位符并拼接 {{base_url}} 前缀，兼顾 UI 可读性与切环境执行
             concrete_url = path
             for pk, pv in path_params_sample.items():
                 concrete_url = concrete_url.replace(f"{{{pk}}}", pv)
+            if not concrete_url.startswith(("http://", "https://", "{{")):
+                concrete_url = "{{base_url}}" + (concrete_url if concrete_url.startswith("/") else "/" + concrete_url)
 
             # 解析 requestBody
             rb = detail.get("requestBody") or {}
@@ -648,16 +696,23 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
                         "body": json.dumps(resp_sample, ensure_ascii=False, indent=2),
                     })
 
-            # 默认断言（HTTP 200 + 统一响应壳 $.code == 200）
+            # 默认断言（从 responses 声明的 2xx 状态码及 Schema code 示例动态解析）
+            resp_map = detail.get("responses") or {}
+            success_http_codes = [str(k) for k in resp_map.keys() if str(k).isdigit() and str(k).startswith("2")]
+            expected_http = success_http_codes[0] if success_http_codes else "200"
             assertions: list[dict[str, Any]] = [
-                {"assertion_type": "status_code", "path": None, "operator": "eq", "expected": "200"},
+                {"assertion_type": "status_code", "path": None, "operator": "eq", "expected": expected_http},
             ]
             if resp_200_json:
                 r200_resolved = _resolve_schema(spec, resp_200_json)
-                if isinstance(r200_resolved.get("properties"), dict) and "code" in r200_resolved["properties"]:
-                    assertions.append(
-                        {"assertion_type": "jsonpath", "path": "$.code", "operator": "eq", "expected": "200"}
-                    )
+                props = r200_resolved.get("properties")
+                if isinstance(props, dict) and "code" in props:
+                    code_prop = _resolve_schema(spec, props["code"])
+                    exp_code = code_prop.get("example") if code_prop.get("example") is not None else code_prop.get("default")
+                    if exp_code is not None:
+                        assertions.append(
+                            {"assertion_type": "jsonpath", "path": "$.code", "operator": "eq", "expected": str(exp_code)}
+                        )
 
             # 专属业务异常 x-mock-cases
             raw_mock_cases = detail.get("x-mock-cases") or []
