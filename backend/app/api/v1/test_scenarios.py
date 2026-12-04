@@ -165,7 +165,7 @@ async def list_scenarios(
 
     reads = []
     for s in scenarios:
-        can_edit = True if s.category == "ui" else can_write_space(current_user, s.space, s.owner_id)
+        can_edit = True if s.category == "ui" else can_write_space(current_user, s.space, s.owner_id, allow_test_on_baseline=True)
         read = _attach_stats(s, steps_by_scenario.get(s.id, []), owner_names.get(s.owner_id), can_edit)
         if s.environment_id and s.environment_id in env_map:
             read.environment_name = env_map[s.environment_id]
@@ -190,7 +190,7 @@ async def get_scenario(
         raise HTTPException(status_code=404, detail="测试场景不存在")
     steps = [(step.step_type, step.step_config) for step in scenario.steps]
     owner_names = await load_owner_names(db, [scenario.owner_id])
-    can_edit = True if scenario.category == "ui" else can_write_space(current_user, scenario.space, scenario.owner_id)
+    can_edit = True if scenario.category == "ui" else can_write_space(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
     read = _attach_stats(scenario, steps, owner_names.get(scenario.owner_id), can_edit)
     if scenario.environment_id:
         env = await db.get(Environment, scenario.environment_id)
@@ -208,7 +208,7 @@ async def create_scenario(
     """创建测试场景（可选：随场景一次性批量创建步骤，见 TestScenarioCreate.steps 说明）"""
     _check_space(data.space)
     if data.category != "ui":
-        require_space_write(current_user, data.space, owner_id=current_user.id)
+        require_space_write(current_user, data.space, owner_id=current_user.id, allow_test_on_baseline=True)
 
     owner_id = current_user.id if (data.space == "dev" and data.category != "ui") else None
 
@@ -301,7 +301,7 @@ async def copy_scenario(
     # 目标空间写权限校验(UI 自动化场景豁免空间写校验)
     target_owner = current_user.id if (target_space == "dev" and source.category != "ui") else None
     if source.category != "ui":
-        require_space_write(current_user, target_space, owner_id=target_owner)
+        require_space_write(current_user, target_space, owner_id=target_owner, allow_test_on_baseline=True)
 
     scenario_exclude = {
         "id", "created_at", "updated_at", "created_by_id", "updated_by_id",
@@ -584,7 +584,7 @@ async def update_scenario(
         raise HTTPException(status_code=404, detail="测试场景不存在")
 
     if scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     updates = data.model_dump(exclude_unset=True)
 
@@ -631,7 +631,7 @@ async def delete_scenario(
         raise HTTPException(status_code=404, detail="测试场景不存在")
 
     if scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     await db.delete(scenario)
     await db.flush()
@@ -655,7 +655,7 @@ async def execute_single_step(
         raise HTTPException(status_code=404, detail="测试场景不存在")
 
     if scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     step_res = await db.execute(select(TestStep).where(TestStep.id == step_id, TestStep.scenario_id == scenario_id))
     step = step_res.scalar_one_or_none()

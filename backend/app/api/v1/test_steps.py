@@ -83,7 +83,7 @@ async def create_step(
     if not scenario:
         raise HTTPException(status_code=404, detail="测试场景不存在")
     if scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     if data.asset_id:
         await _ensure_step_asset_space(db, data.scenario_id, data.asset_id)
@@ -108,7 +108,7 @@ async def update_step(
 
     scenario = await db.get(TestScenario, step.scenario_id)
     if scenario and scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     updates = data.model_dump(exclude_unset=True)
     # 只在这次请求显式绑定了资产时校验空间(不因历史遗留的不一致数据卡住无关字段的更新)
@@ -134,7 +134,7 @@ async def delete_step(
 
     scenario = await db.get(TestScenario, step.scenario_id)
     if scenario and scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     await db.delete(step)
     await db.flush()
@@ -156,7 +156,7 @@ async def reorder_steps(
     """重排步骤顺序"""
     scenario = await db.get(TestScenario, request.scenario_id)
     if scenario and scenario.category != "ui":
-        require_space_write(current_user, scenario.space, scenario.owner_id)
+        require_space_write(current_user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     for idx, step_id in enumerate(request.step_ids):
         result = await db.execute(

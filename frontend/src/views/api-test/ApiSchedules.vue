@@ -55,7 +55,7 @@ const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInf
 const isTest = computed(() => userStore.role === 'test')
 const currentUserId = computed(() => userStore.userInfo?.id)
 
-const canWriteBaseline = computed(() => isAdmin.value || !!userStore.hasPermission('api:asset:baseline:edit'))
+const canWriteBaseline = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:baseline:edit'))
 const canWriteTest = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:test:edit'))
 
 // 弹窗表单状态

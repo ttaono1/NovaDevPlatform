@@ -20,12 +20,20 @@ from app.models.user import User
 DEFAULT_FOLDER_NAME = "默认文件夹"
 
 
-def require_space_write(user: User, space: str, owner_id: uuid.UUID | None = None) -> None:
+def require_space_write(
+    user: User,
+    space: str,
+    owner_id: uuid.UUID | None = None,
+    *,
+    allow_test_on_baseline: bool = False,
+) -> None:
     """接口测试空间写权限校验。
 
     baseline/test 走权限点(baseline -> api:asset:baseline:edit,test -> api:asset:test:edit);
     dev 空间走 owner 归属(仅本人 owner_id 可写);superuser 直通。
-    test 空间额外放行有效角色为 test 的用户(即便没有单独的权限点)。
+    test 空间额外放行有效角色为 test 的用户(即便没有单独的权限点);
+    当 allow_test_on_baseline=True（用于测试场景/步骤/测试计划/定时任务等编排对象）时，
+    同样放行有效角色为 test 的用户在 baseline 空间创建/编辑/删除。
     """
     if user.is_superuser:
         return
@@ -40,16 +48,29 @@ def require_space_write(user: User, space: str, owner_id: uuid.UUID | None = Non
     if required not in user.all_permissions:
         if space == "test" and get_user_role(user) == "test":
             return
+        if space == "baseline" and allow_test_on_baseline and get_user_role(user) == "test":
+            return
         raise HTTPException(
             status_code=403,
             detail=f"RBAC_ERROR: 无 {space} 空间编辑权限",
         )
 
 
-def can_write_space(user: User, space: str, owner_id: uuid.UUID | None = None) -> bool:
+def can_write_space(
+    user: User,
+    space: str,
+    owner_id: uuid.UUID | None = None,
+    *,
+    allow_test_on_baseline: bool = False,
+) -> bool:
     """require_space_write 的布尔版本(不抛异常)"""
     try:
-        require_space_write(user, space, owner_id)
+        require_space_write(
+            user,
+            space,
+            owner_id,
+            allow_test_on_baseline=allow_test_on_baseline,
+        )
         return True
     except HTTPException:
         return False

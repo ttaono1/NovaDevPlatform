@@ -3411,7 +3411,7 @@ async def verify_self_healing_patch(
     scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
     if scenario.category != "ui":
         from app.services.api_test.space import require_space_write
-        require_space_write(user, scenario.space, scenario.owner_id)
+        require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
     scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
 
     from app.services.api_test.env_space import unmask_snapshot
@@ -3475,7 +3475,7 @@ async def approve_self_healing_patch(
     scenario = await _load_scenario_with_steps(db, str(first_step.scenario_id))
     if scenario.category != "ui":
         from app.services.api_test.space import require_space_write
-        require_space_write(user, scenario.space, scenario.owner_id)
+        require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     # 更新已有步骤:step_config/assertions/extractors 按 override 里实际带的key更新,
     # 没带的字段保持原值不变——update_assertion类补丁只改assertions、不动step_config,
@@ -3576,7 +3576,7 @@ async def reject_self_healing_patch(
         scenario = await db.get(TestScenario, execution.scenario_id)
         if scenario and scenario.category != "ui":
             from app.services.api_test.space import require_space_write
-            require_space_write(user, scenario.space, scenario.owner_id)
+            require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
 
     for d in (attempt.patch_json or {}).get("diagnoses", []):
         if d.get("patch"):
@@ -3913,7 +3913,7 @@ async def sync_step_debug_config(
         if not scenario:
             raise HTTPException(status_code=404, detail="关联场景不存在")
         if scenario.category != "ui":
-            require_space_write(user, scenario.space, scenario.owner_id)
+            require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
         _apply_step_override(step, payload)
         synced_targets.append("scenario")
 
@@ -3956,7 +3956,7 @@ async def revalidate_self_healing_patch(
     scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
     if scenario.category != "ui":
         from app.services.api_test.space import require_space_write
-        require_space_write(user, scenario.space, scenario.owner_id)
+        require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
     scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
     verify_steps = self_healing.select_verify_steps(scenario_steps, attempt.target_step_ids, {})
 
