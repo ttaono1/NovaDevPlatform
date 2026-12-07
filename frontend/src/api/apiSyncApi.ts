@@ -98,6 +98,7 @@ export interface EndpointDiffItem {
 export interface AssetSyncBindingInfo {
   bound: boolean
   source_id?: string
+  mock_base_url?: string | null
   operation_key?: string
   case_variant?: string
   service_name?: string

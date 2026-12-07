@@ -63,6 +63,7 @@ from app.services.api_test.openapi_sync import (
     load_compressed_spec,
     parse_openapi_full,
     save_compressed_spec,
+    side_matches,
 )
 from app.services.api_test.space import require_space_write
 
@@ -342,6 +343,30 @@ async def preview_openapi_file(
 # ==============================================================================
 
 
+def _build_synced_tags(
+    service: str,
+    side: str | None,
+    safety_tier: str,
+    auth_mode: str,
+    deprecated: bool = False,
+) -> list[str]:
+    tags: list[str] = []
+    if side:
+        tags.append(f"side:{side}")
+    tags.extend([f"service:{service}", f"tier:{safety_tier}", f"auth:{auth_mode}"])
+    if deprecated:
+        tags.append("deprecated")
+    return tags
+
+
+def _merge_synced_tags(existing_tags: list[str] | None, sys_tags: list[str]) -> list[str]:
+    custom = [
+        str(t) for t in (existing_tags or [])
+        if not str(t).startswith(("side:", "service:", "tier:", "auth:")) and t != "deprecated"
+    ]
+    return list(sys_tags) + custom
+
+
 async def _do_import_endpoints(
     db: AsyncSession,
     src: ApiSyncSource,
@@ -361,7 +386,7 @@ async def _do_import_endpoints(
 
     selected_eps = [
         ep for ep in parsed.endpoints
-        if ep.service in svc_set and (not side_set or ep.side in side_set)
+        if ep.service in svc_set and side_matches(ep.side, side_set)
     ]
     if not selected_eps:
         raise HTTPException(status_code=400, detail="所选服务/端类型下未匹配到任何接口")
@@ -449,9 +474,7 @@ async def _do_import_endpoints(
             db, src.target_project_id, [ep.service, ep.side, ep.domain], module_cache
         )
         pos_key = (ep.operation_key, "positive_200")
-        pos_tags = [f"service:{ep.service}", f"tier:{ep.safety_tier}", f"auth:{ep.auth_mode}"]
-        if ep.deprecated:
-            pos_tags.append("deprecated")
+        pos_tags = _build_synced_tags(ep.service, ep.side, ep.safety_tier, ep.auth_mode, ep.deprecated)
 
         if pos_key in existing_map:
             if not overwrite_existing:
@@ -461,7 +484,14 @@ async def _do_import_endpoints(
                 a.config = ep.config
                 a.version = ver_tag
                 a.module_id = mod_id
+                a.tags = _merge_synced_tags(a.tags, pos_tags)
                 a.updated_by_id = user.id
+                b.service_name = ep.service
+                b.side = ep.side
+                b.domain = ep.domain
+                b.auth_mode = ep.auth_mode
+                b.sign_mode = ep.sign_mode
+                b.safety_tier = ep.safety_tier
                 b.base_schema_snapshot = ep.schema_snapshot
                 b.base_sample_snapshot = ep.sample_snapshot
                 b.mock_cases = ep.mock_cases
@@ -563,7 +593,7 @@ async def _do_import_endpoints(
                 module_id=mod_id,
                 config=m_cfg,
                 description=f"Mock 通用异常场景：{gc.get('message', '')}",
-                tags=["mock-case", f"mock:{g_key}", f"service:{ep.service}"],
+                tags=["mock-case", f"side:{ep.side}", f"mock:{g_key}", f"service:{ep.service}"],
                 space=src.target_space,
                 sort_key=sort_cursor,
                 created_by_id=user.id,
@@ -620,7 +650,7 @@ async def _do_import_endpoints(
                     module_id=mod_id,
                     config=m_cfg,
                     description=f"专属业务异常({ck}): {mc.get('message', '')}",
-                    tags=["mock-case", "mock:biz", f"service:{ep.service}"],
+                    tags=["mock-case", f"side:{ep.side}", "mock:biz", f"service:{ep.service}"],
                     space=src.target_space,
                     sort_key=sort_cursor,
                     created_by_id=user.id,
@@ -1042,11 +1072,12 @@ async def apply_version_diff(
                 module_id=mod_id,
                 config=rcfg,
                 description=item.get("description") or None,
-                tags=[
-                    f"service:{item['service']}",
-                    f"tier:{item.get('safety_tier', 'isolated_only')}",
-                    f"auth:{item.get('remote_auth_mode', 'required')}",
-                ],
+                tags=_build_synced_tags(
+                    service=item["service"],
+                    side=item.get("side"),
+                    safety_tier=item.get("safety_tier", "isolated_only"),
+                    auth_mode=item.get("remote_auth_mode", "required"),
+                ),
                 space=src.target_space,
                 created_by_id=user.id,
                 updated_by_id=user.id,
@@ -1144,8 +1175,19 @@ async def apply_version_diff(
             binding.mock_cases = item.get("remote_mock_cases") if item.get("remote_mock_cases") is not None else binding.mock_cases
             binding.auth_mode = item.get("remote_auth_mode") or binding.auth_mode
             binding.sign_mode = item.get("remote_sign_mode") or binding.sign_mode
+            binding.side = item.get("side") or binding.side
             binding.synced_version_seq = ver.version_seq
             binding.last_synced_at = now
+            asset.tags = _merge_synced_tags(
+                asset.tags,
+                _build_synced_tags(
+                    service=binding.service_name,
+                    side=binding.side,
+                    safety_tier=binding.safety_tier,
+                    auth_mode=binding.auth_mode,
+                    deprecated=binding.is_deprecated,
+                ),
+            )
 
             summary_parts = [f"{d['location']}.{d['field']}({d.get('applied_action', d['change_type'])})" for d in applied_diffs[:6]]
             change_summary = (
@@ -1278,9 +1320,17 @@ async def get_asset_sync_binding(
         )
     ).scalar_one_or_none()
     global_cases = (latest_ver.global_mock_cases if latest_ver and latest_ver.global_mock_cases else [])
+    mock_base_url = None
+    src = await db.get(ApiSyncSource, binding.source_id)
+    if src and src.spec_url and src.spec_url.startswith(("http://", "https://")):
+        from urllib.parse import urlsplit
+        parsed_u = urlsplit(src.spec_url)
+        if parsed_u.scheme and parsed_u.netloc:
+            mock_base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
     return {
         "bound": True,
         "source_id": str(binding.source_id),
+        "mock_base_url": mock_base_url,
         "operation_key": binding.operation_key,
         "case_variant": binding.case_variant,
         "service_name": binding.service_name,
@@ -1597,13 +1647,15 @@ async def run_mock_matrix(
                 actual_http = resp.status_code
                 actual_code = None
                 actual_msg = None
+                resp_body_text = ""
                 try:
                     j = resp.json()
                     if isinstance(j, dict):
                         actual_code = j.get("code")
                         actual_msg = j.get("message")
+                    resp_body_text = json.dumps(j, ensure_ascii=False, indent=2)[:8000]
                 except Exception:
-                    pass
+                    resp_body_text = (resp.text or "")[:8000]
 
                 passed = actual_http == exp_http
                 errors: list[str] = []
@@ -1626,6 +1678,8 @@ async def run_mock_matrix(
                     "message": actual_msg,
                     "elapsed_ms": elapsed_ms,
                     "error": "; ".join(errors) if errors else None,
+                    "response_body": resp_body_text,
+                    "response_headers": dict(resp.headers),
                 }
             except Exception as exc:
                 return {
@@ -1638,6 +1692,8 @@ async def run_mock_matrix(
                     "message": None,
                     "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                     "error": str(exc),
+                    "response_body": None,
+                    "response_headers": {},
                 }
 
     async def _run_endpoint(asset: ApiAsset, binding: ApiAssetSyncBinding | None) -> dict[str, Any]:

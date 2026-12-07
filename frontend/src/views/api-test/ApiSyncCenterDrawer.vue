@@ -70,13 +70,26 @@ const overwriteExisting = ref(false)
 const importing = ref(false)
 const checkingDiff = ref(false)
 
-const ALL_SIDES = ['客户端', '管理端', '内部接口']
+// 核心三类 + 「其他」（YAML 里的调试运维/开放接口/商户开放接口/第三方回调/服务回调/外部平台对接/调用方待确认等，后端按非核心端类型统一匹配）
+const ALL_SIDES = [
+  { label: '客户端', value: '客户端' },
+  { label: '管理端', value: '管理端' },
+  { label: '内部接口', value: '内部接口' },
+  { label: '其他（调试运维/开放接口/回调等）', value: '其他' },
+]
 const globalMockOptions = computed(() =>
   (previewData.value?.global_mock_cases || []).map((c: any) => ({
     label: `${c.key} ${c.label || c.message || ''}`.trim(),
     value: String(c.key),
   }))
 )
+const selectedMockBizEndpointCount = computed(() => {
+  if (!previewData.value || !selectedServices.value.length) return 0
+  const selectedSet = new Set(selectedServices.value)
+  return previewData.value.services
+    .filter((s) => selectedSet.has(s.name))
+    .reduce((sum, s) => sum + (s.mock_biz_endpoint_count || 0), 0)
+})
 
 // === Tab 2: 三方差异查看与确认合入 ===
 const loadingDiff = ref(false)
@@ -226,16 +239,35 @@ function handleFileBeforeUpload(file: File) {
 }
 
 async function handleImport() {
-  if (!activeSource.value) {
-    message.warning('请先创建同步源')
-    return
-  }
   if (!selectedServices.value.length) {
     message.warning('请至少勾选一个服务')
     return
   }
+  if (!props.projectId || props.projectId === 'all' || props.projectId === 'none') {
+    message.warning('请先在左侧选择一个具体的测试项目后再导入')
+    return
+  }
   importing.value = true
   try {
+    let targetSourceId = activeSource.value?.id
+    // 用户填写了同步源表单并直接拉取预览后点导入时，自动先保存同步源，无需多点一次「保存同步源」
+    if (!targetSourceId) {
+      const srcName = sourceForm.value.name.trim() || previewData.value?.title || 'OpenAPI 同步源'
+      const specUrl = importMode.value === 'url' ? sourceForm.value.spec_url.trim() : ''
+      const created = await apiSyncApi.createSource({
+        name: srcName,
+        source_type: specUrl ? 'openapi_url' : 'local_yaml',
+        spec_url: specUrl || undefined,
+        meta_url: sourceForm.value.meta_url.trim() || undefined,
+        target_space: props.space || 'test',
+        target_project_id: props.projectId,
+      })
+      targetSourceId = created.id
+      createFormVisible.value = false
+      await loadSources()
+      activeSourceId.value = created.id
+    }
+
     const opts = {
       services: selectedServices.value,
       sides: selectedSides.value,
@@ -246,8 +278,8 @@ async function handleImport() {
     }
     const res: any =
       importMode.value === 'file' && uploadedFile.value
-        ? await apiSyncApi.importFileToSource(activeSource.value.id, uploadedFile.value, opts)
-        : await apiSyncApi.importFromSource(activeSource.value.id, opts)
+        ? await apiSyncApi.importFileToSource(targetSourceId, uploadedFile.value, opts)
+        : await apiSyncApi.importFromSource(targetSourceId, opts)
 
     message.success(
       `导入完成（v${res.version_seq}）：正向 ${res.imported_positive} 条` +
@@ -572,31 +604,47 @@ watch(activeTab, async (tab) => {
               </a-space>
             </div>
 
-            <a-checkbox-group v-model:value="selectedServices" style="width: 100%; margin-bottom: 12px">
-              <a-row :gutter="[8, 8]">
-                <a-col v-for="svc in previewData.services" :key="svc.name" :span="8">
-                  <div style="border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 6px 10px; background: rgba(148, 163, 184, 0.06)">
-                    <a-checkbox :value="svc.name">
-                      <strong>{{ svc.name }}</strong>
-                      <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
-                    </a-checkbox>
-                    <div style="font-size: 11px; color: #64748b; margin-top: 2px; padding-left: 22px">
-                      <span v-for="(cnt, side) in svc.sides" :key="side" style="margin-right: 6px">{{ side }}:{{ cnt }}</span>
-                    </div>
+            <a-checkbox-group v-model:value="selectedServices" style="display: block; width: 100%; margin-bottom: 12px">
+              <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%">
+                <div
+                  v-for="svc in previewData.services"
+                  :key="svc.name"
+                  style="min-width: 0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 8px 10px; background: rgba(148, 163, 184, 0.06); display: flex; flex-direction: column; justify-content: flex-start"
+                >
+                  <a-checkbox :value="svc.name" style="margin-inline-start: 0">
+                    <strong>{{ svc.name }}</strong>
+                    <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
+                    <a-tag
+                      v-if="svc.mock_biz_endpoint_count > 0"
+                      color="purple"
+                      style="margin-left: 4px"
+                      :title="`其中 ${svc.mock_biz_endpoint_count} 个接口声明了 x-mock-cases 专属业务异常`"
+                    >
+                      x-mock:{{ svc.mock_biz_endpoint_count }}
+                    </a-tag>
+                  </a-checkbox>
+                  <div
+                    style="display: flex; flex-wrap: wrap; gap: 2px 8px; white-space: normal; font-size: 11px; color: #94a3b8; margin-top: 4px; padding-left: 24px; line-height: 1.5"
+                  >
+                    <span v-for="(cnt, side) in svc.sides" :key="side" style="white-space: nowrap">{{ side }}:{{ cnt }}</span>
                   </div>
-                </a-col>
-              </a-row>
+                </div>
+              </div>
             </a-checkbox-group>
 
             <a-divider style="margin: 10px 0" />
 
-            <a-row :gutter="12">
-              <a-col :span="12">
-                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px">按端类型过滤（不选表示全部）：</div>
-                <a-checkbox-group v-model:value="selectedSides" :options="ALL_SIDES" />
+            <a-row :gutter="12" align="middle">
+              <a-col :span="14">
+                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 6px">按端类型过滤（不选表示全部）：</div>
+                <a-checkbox-group
+                  v-model:value="selectedSides"
+                  :options="ALL_SIDES"
+                  style="display: flex; flex-wrap: wrap; gap: 6px 12px"
+                />
               </a-col>
-              <a-col :span="12">
-                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px">首版/本次版本标签（可选）：</div>
+              <a-col :span="10">
+                <div style="font-size: 12px; opacity: 0.8; margin-bottom: 6px">首版/本次版本标签（可选）：</div>
                 <a-input v-model:value="versionLabelDraft" size="small" placeholder="如：v1-初始基线" />
               </a-col>
             </a-row>
@@ -608,13 +656,35 @@ watch(activeTab, async (tab) => {
               <a-checkbox-group v-if="globalMockOptions.length" v-model:value="genGlobalMockCases" :options="globalMockOptions" />
               <span v-else style="font-size: 12px; color: #94a3b8">当前 OpenAPI 规范未声明 x-mock-global-cases 通用异常</span>
               <div style="margin-top: 6px">
-                <a-checkbox v-model:checked="genBizMockCases">同时派生接口专属业务异常（x-mock-cases）</a-checkbox>
+                <a-checkbox v-model:checked="genBizMockCases">
+                  同时派生接口专属业务异常（x-mock-cases）
+                  <span v-if="selectedServices.length" style="font-size: 11px; margin-left: 4px; color: #94a3b8">
+                    {{ selectedMockBizEndpointCount > 0 ? `(所选服务含 ${selectedMockBizEndpointCount} 个接口)` : '(所选服务均无)' }}
+                  </span>
+                </a-checkbox>
                 <a-checkbox v-model:checked="overwriteExisting" style="margin-left: 16px">覆盖已绑定的同名接口</a-checkbox>
               </div>
             </div>
 
-            <div style="margin-top: 12px; display: flex; justify-content: flex-end">
-              <a-button type="primary" :loading="importing" :disabled="!selectedServices.length || !activeSource" @click="handleImport">
+            <div style="margin-top: 12px; display: flex; justify-content: flex-end; align-items: center; gap: 10px">
+              <span
+                v-if="!projectId || projectId === 'all' || projectId === 'none'"
+                style="font-size: 12px; color: #f59e0b"
+              >
+                请先在左侧选择一个具体测试项目后才能导入
+              </span>
+              <span
+                v-else-if="!activeSource"
+                style="font-size: 12px; color: #94a3b8"
+              >
+                点击将自动保存同步源「{{ sourceForm.name || previewData.title || 'OpenAPI 同步源' }}」并导入
+              </span>
+              <a-button
+                type="primary"
+                :loading="importing"
+                :disabled="!selectedServices.length"
+                @click="handleImport"
+              >
                 一键导入已选 {{ selectedServices.length }} 个服务
               </a-button>
             </div>
@@ -686,6 +756,7 @@ watch(activeTab, async (tab) => {
                   </a-tag>
                   <a-tag v-if="item.breaking" color="volcano"><WarningOutlined /> 破坏性</a-tag>
                   <a-tag color="blue">{{ item.service }}</a-tag>
+                  <a-tag v-if="item.side" color="cyan">{{ item.side }}</a-tag>
                   <code style="font-size: 12px; font-weight: 600">{{ item.method }} {{ item.path }}</code>
                   <span style="font-size: 12px; color: #64748b">{{ item.summary }}</span>
                 </div>

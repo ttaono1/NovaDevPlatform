@@ -411,18 +411,108 @@ def _parse_tag_hierarchy(tags: list[str] | None, path: str, op_detail: dict[str,
     return svc, "通用", "默认模块"
 
 
+# 同步面板「按端类型过滤」里的三个核心端类型；其余 YAML 端类型（调试运维/开放接口/第三方回调/调用方待确认...）统一归入「其他」
+CORE_SIDES = ("客户端", "管理端", "内部接口")
+OTHER_SIDE_LABEL = "其他"
+
+# 签名类请求头由 sign_mode 统一处理，不在 securitySchemes 注入逻辑里重复生成
+_SIGN_HEADER_NAMES = {"x-app-key", "x-timestamp", "x-nonce", "x-sign"}
+
+
+def side_matches(side: str, side_filter: set[str] | list[str] | None) -> bool:
+    """端类型过滤：空过滤=全部；命中原名；或勾选了「其他」且该端类型不在核心三类里。"""
+    flt = set(side_filter or [])
+    if not flt:
+        return True
+    if side in flt:
+        return True
+    return OTHER_SIDE_LABEL in flt and side not in CORE_SIDES
+
+
+def _snake_var(name: str) -> str:
+    """把 scheme/请求头名转成环境变量名约定：X-Internal-Token -> x_internal_token，AdminServiceBearer -> admin_service_bearer。"""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name))
+    return re.sub(r"[^0-9a-zA-Z]+", "_", spaced).strip("_").lower()
+
+
+def _scheme_kind(scheme: Any) -> str:
+    if not isinstance(scheme, dict):
+        return "other"
+    if scheme.get("type") == "http" and str(scheme.get("scheme", "")).lower() == "bearer":
+        return "bearer"
+    if scheme.get("type") == "apiKey" and scheme.get("in") == "header" and scheme.get("name"):
+        return "header"
+    return "other"
+
+
+def _primary_bearer_scheme(sec_schemes: dict[str, Any] | None) -> str | None:
+    """网关登录令牌对应的 bearer scheme：优先 OpenAPI 惯例名 Authorization，否则取第一个 http bearer。"""
+    schemes = sec_schemes or {}
+    if _scheme_kind(schemes.get("Authorization")) == "bearer":
+        return "Authorization"
+    for n, s in schemes.items():
+        if _scheme_kind(s) == "bearer":
+            return str(n)
+    return None
+
+
+def _analyze_security(security: Any) -> dict[str, Any] | None:
+    """解析 OpenAPI security 要求。None=未声明；names=引用到的 scheme；anonymous=允许免鉴权（[] 或含 {}）。"""
+    if not isinstance(security, list):
+        return None
+    names: list[str] = []
+    anonymous = len(security) == 0
+    for req in security:
+        if not isinstance(req, dict):
+            continue
+        if not req:
+            anonymous = True
+        for n in req.keys():
+            if str(n) not in names:
+                names.append(str(n))
+    return {"names": names, "anonymous": anonymous}
+
+
+def _is_sign_scheme(scheme: Any) -> bool:
+    return _scheme_kind(scheme) == "header" and str(scheme.get("name", "")).lower() in _SIGN_HEADER_NAMES
+
+
 def _infer_auth_and_sign(
     path: str,
     side: str,
     op_detail: dict[str, Any],
     gw_rules: dict[str, Any],
+    security: dict[str, Any] | None = None,
+    sec_schemes: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """推断鉴权模式与签名模式（优先读 P0 x-auth-mode/x-sign-mode，兜底走 x-gateway-rules）。"""
+    """推断鉴权模式与签名模式。
+
+    优先级：显式 x-auth-mode/x-sign-mode > OpenAPI security/securitySchemes、x-gateway-signature、x-access-path
+    > x-gateway-rules 白名单 > 路径前缀兜底（兼容未声明这些字段的老版 YAML）。
+    """
+    schemes = sec_schemes or {}
     auth_mode = op_detail.get("x-auth-mode")
     sign_mode = op_detail.get("x-sign-mode")
+    is_service_only = str(op_detail.get("x-access-path") or "").lower() == "service"
+
+    if not auth_mode and security is not None:
+        names = security["names"]
+        primary = _primary_bearer_scheme(schemes)
+        if not names:
+            auth_mode = "none"
+        elif primary and primary in names:
+            auth_mode = "optional" if security["anonymous"] else "required"
+        elif security["anonymous"]:
+            auth_mode = "optional"
+        elif all(_is_sign_scheme(schemes.get(n)) for n in names):
+            auth_mode = "signature"
+        elif is_service_only or side == "内部接口":
+            auth_mode = "internal"
+        else:
+            auth_mode = "credential"
 
     if not auth_mode:
-        if side == "内部接口" or not (path.startswith("/api/") or path.startswith("/admin/")):
+        if is_service_only or side == "内部接口" or not (path.startswith("/api/") or path.startswith("/admin/")):
             auth_mode = "internal"
         elif _matches_any(path, gw_rules.get("authWhiteList") or []):
             auth_mode = "none"
@@ -432,7 +522,14 @@ def _infer_auth_and_sign(
             auth_mode = "required"
 
     if not sign_mode:
-        if side == "内部接口" or path.startswith("/admin/") or not path.startswith("/api/"):
+        declared_sig = str(op_detail.get("x-gateway-signature") or "").strip().lower()
+        if declared_sig in ("app", "openapi", "none"):
+            sign_mode = declared_sig
+        elif security is not None and any(_is_sign_scheme(schemes.get(n)) for n in security["names"]):
+            sign_mode = "openapi"
+
+    if not sign_mode:
+        if side in ("内部接口", "管理端") or path.startswith("/admin/") or "/admin/" in path or not path.startswith("/api/"):
             sign_mode = "none"
         elif _matches_any(path, gw_rules.get("signWhiteList") or []):
             sign_mode = "none"
@@ -537,6 +634,7 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
             }
 
     sec_schemes = (spec.get("components") or {}).get("securitySchemes") or {}
+    primary_bearer = _primary_bearer_scheme(sec_schemes)
     has_bearer_scheme = any(
         isinstance(s, dict) and s.get("type") == "http" and str(s.get("scheme", "")).lower() == "bearer"
         for s in sec_schemes.values()
@@ -572,7 +670,11 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
             summary = str(detail.get("summary") or operation_id or path).strip()[:200]
             description = str(detail.get("description") or "").strip()
             service, side, domain = _parse_tag_hierarchy(detail.get("tags"), path, detail)
-            auth_mode, sign_mode = _infer_auth_and_sign(path, side, detail, gw_rules)
+            op_security = detail["security"] if "security" in detail else spec.get("security")
+            sec_info = _analyze_security(op_security)
+            auth_mode, sign_mode = _infer_auth_and_sign(
+                path, side, detail, gw_rules, security=sec_info, sec_schemes=sec_schemes,
+            )
             safety_tier = _infer_safety_tier(m_upper, path)
             deprecated = bool(detail.get("deprecated", False))
 
@@ -590,7 +692,11 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
                 loc = rp.get("in")
                 if not name or not loc:
                     continue
-                if loc == "header" and (rp.get("x-injected") is True or name.lower() in injected_lower):
+                if loc == "header" and (
+                    rp.get("x-injected") is True
+                    or rp.get("x-gateway-injected") is True
+                    or name.lower() in injected_lower
+                ):
                     # 过滤网关注入头（X-User-Id 等），防止客户端误传
                     continue
                 p_schema = _resolve_schema(spec, rp.get("schema") or {})
@@ -610,34 +716,52 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
                     query_params_sample[name] = str_val
                     schema_params[name] = meta
                 elif loc == "header":
-                    header_params_sample[name] = str_val
+                    # 签名类头在单接口 parameters 里被 $ref 引用时同样映射到动态变量占位符
+                    _sign_vars = {
+                        "x-app-key": "{{app_key}}",
+                        "x-timestamp": "{{xtimestamp}}",
+                        "x-nonce": "{{xnonce}}",
+                        "x-sign": "{{xsign}}",
+                    }
+                    header_params_sample[name] = _sign_vars.get(name.lower(), str_val)
                     schema_headers[name] = meta
 
-            # 严格按 OpenAPI 规范（securitySchemes / components.parameters / x-gateway-rules / parameters）组装请求头
+            # 严格按 OpenAPI 规范（securitySchemes / x-gateway-rules / operation parameters / sign_mode）组装请求头
+            # 注意：components.parameters 是供 $ref 引用的可复用定义库，不能无差别复制到每个接口
             headers: dict[str, str] = {}
             if auth_mode == "required" and has_bearer_scheme:
                 headers["Authorization"] = "Bearer {{auth_token}}"
-            # 从 components.parameters 动态继承全局网关头（根据其 description 区分签名头与通用头）
             _SIGN_VAR_MAP = {
-                "x-app-key": "{{app_key}}",
-                "x-timestamp": "{{xtimestamp}}",
-                "x-nonce": "{{xnonce}}",
-                "x-sign": "{{xsign}}",
+                "x-app-key": ("X-App-Key", "{{app_key}}"),
+                "x-timestamp": ("X-Timestamp", "{{xtimestamp}}"),
+                "x-nonce": ("X-Nonce", "{{xnonce}}"),
+                "x-sign": ("X-Sign", "{{xsign}}"),
             }
-            for hk, hmeta in comp_header_defs.items():
-                hk_lower = hk.lower()
-                desc = hmeta["description"]
-                is_sign_hdr = ("签名" in desc) or (hk_lower in _SIGN_VAR_MAP)
-                if is_sign_hdr:
-                    if sign_mode in ("app", "openapi"):
-                        headers.setdefault(hk, _SIGN_VAR_MAP.get(hk_lower, hmeta["example"] or f"{{{{{hk}}}}}"))
-                elif side in ("客户端", "管理端"):
-                    if hmeta["example"]:
-                        headers.setdefault(hk, hmeta["example"])
             for hk, hv in gw_common_headers.items():
                 headers.setdefault(hk, hv)
             for hk, hv in header_params_sample.items():
                 headers.setdefault(hk, hv)
+            if sign_mode in ("app", "openapi"):
+                lower_hdrs = {k.lower() for k in headers}
+                for sk_lower, (canon_k, var_val) in _SIGN_VAR_MAP.items():
+                    if sk_lower not in lower_hdrs:
+                        headers[canon_k] = var_val
+            # 按 securitySchemes 声明补齐非网关登录令牌的鉴权头（如服务间 X-Internal-Token）：变量名按头名 snake_case 约定，
+            # 不硬编码任何业务头；环境里配置同名变量即可替换。允许匿名访问的接口不强加
+            if sec_info and sec_info["names"] and not sec_info["anonymous"]:
+                lower_keys = {k.lower() for k in headers}
+                for sname in sec_info["names"]:
+                    scheme = sec_schemes.get(sname)
+                    kind = _scheme_kind(scheme)
+                    if kind == "bearer" and sname != primary_bearer and "authorization" not in lower_keys:
+                        headers["Authorization"] = "Bearer {{" + _snake_var(sname) + "}}"
+                        lower_keys.add("authorization")
+                    elif kind == "header":
+                        hn = str(scheme["name"])
+                        if hn.lower() in _SIGN_HEADER_NAMES or hn.lower() in injected_lower or hn.lower() in lower_keys:
+                            continue
+                        headers[hn] = str(scheme.get("example") or "{{" + _snake_var(hn) + "}}")
+                        lower_keys.add(hn.lower())
 
             # 替换路径参数占位符并拼接 {{base_url}} 前缀，兼顾 UI 可读性与切环境执行
             concrete_url = path
@@ -1011,7 +1135,7 @@ def compute_three_way_diff(
     for ep in remote_endpoints:
         if svc_filter and ep.service not in svc_filter:
             continue
-        if side_filter and ep.side not in side_filter:
+        if side_filter and not side_matches(ep.side, side_filter):
             continue
         remote_map[ep.operation_key] = ep
 

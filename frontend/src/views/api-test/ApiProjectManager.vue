@@ -75,6 +75,12 @@ import MockMatrixModal from './MockMatrixModal.vue'
 import AiAutoTestModal from './AiAutoTestModal.vue'
 import { apiSyncApi, type ApiSyncSourceItem, type AssetSyncBindingInfo } from '@/api/apiSyncApi'
 import { mergePresetScripts } from '@/utils/presetScriptMerge'
+import {
+  extractAssertionsFromResponse,
+  diffAssertionsWithExisting,
+  applyAssertionsMerge,
+  type DraftAssertionItem,
+} from '@/utils/mockAssertionHelper'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
 // 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
@@ -797,6 +803,14 @@ function resetFilters() {
 // 编辑态用同一个 draft 数组暂存,失焦/回车再提交保存,避免逐字符触发接口更新
 const editingTagsRowId = ref<string | null>(null)
 const editingTagsDraft = ref<string[]>([])
+function getAssetTagColor(tag: string) {
+  if (tag === 'side:客户端') return 'blue'
+  if (tag === 'side:管理端') return 'volcano'
+  if (tag === 'side:内部接口') return 'orange'
+  if (tag.startsWith('side:')) return 'cyan'
+  return 'purple'
+}
+
 function startEditTags(record: any) {
   if (!canEditRow(record)) return
   editingTagsRowId.value = record.id
@@ -2613,10 +2627,6 @@ function handleSyncDebugConfigFromEditForm() {
     debugConfig.params = f.params.map(p => ({ key: p.key, value: p.value, enabled: true }))
     if (debugConfig.params.length === 0) debugConfig.params.push({ key: '', value: '', enabled: true })
     debugConfig.headers = f.headers.map(h => ({ key: h.key, value: h.value, enabled: true }))
-    if (selectedMockScene.value) {
-      debugConfig.headers = debugConfig.headers.filter(h => (h.key || '').toLowerCase() !== 'x-mock-case')
-      debugConfig.headers.push({ key: 'X-Mock-Case', value: selectedMockScene.value, enabled: true })
-    }
     if (debugConfig.headers.length === 0) debugConfig.headers.push({ key: '', value: '', enabled: true })
     debugConfig.body = f.body
     debugConfig.body_type = f.body_type
@@ -2713,6 +2723,7 @@ const debugResponse = reactive({
   status: 0,
   statusText: '',
   time: 0,
+  source: '' as string,
   headers: [] as { key: string; value: string }[],
   body: '',
   assertionResults: [] as any[],
@@ -2876,7 +2887,13 @@ async function handleDebugAsset(record: any) {
 }
 
 async function handleSendDebug() {
-  if (!(await ensureFreshToken())) return
+  const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
+  const isMockRun = !isMqtt && debugTargetMode.value === 'mock'
+  if (isMockRun && !mockDebugUrl.value.trim()) {
+    message.warning('请填写 Mock 服务地址')
+    return
+  }
+  if (!isMockRun && !(await ensureFreshToken())) return
   // 点「发送」自动切回「本次调试」视图(历史结果非本次,避免误读)
   resultViewMode.value = 'current'
   selectedHistoryId.value = null
@@ -2884,7 +2901,6 @@ async function handleSendDebug() {
   activeHistoryMeta.value = null
   debugSending.value = true
   try {
-    const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
     let execPayload: any
 
     if (isMqtt) {
@@ -2973,6 +2989,23 @@ async function handleSendDebug() {
         extractors: debugConfig.extractors.filter((e: any) => e.enabled && e.name).map((e: any) => ({
           name: e.name, source: e.source, expression: e.expression, type: e.type,
         })),
+      }
+      // Mock 模式仅在本次发送快照中切换目标域名与 X-Mock-Case，不改动已保存资产配置
+      if (isMockRun) {
+        const mockBase = mockDebugUrl.value.trim().replace(/\/+$/, '')
+        execPayload.variables.base_url = mockBase
+        execPayload.variables.BASE_URL = mockBase
+        if (/^https?:\/\//i.test(execPayload.config.url || '')) {
+          execPayload.config.url = execPayload.config.url.replace(/^https?:\/\/[^/]+/i, mockBase)
+        }
+        const cleanedHeaders: Record<string, any> = {}
+        Object.entries(execPayload.config.headers || {}).forEach(([k, v]) => {
+          if (k.toLowerCase() !== 'x-mock-case') cleanedHeaders[k] = v
+        })
+        if (selectedMockScene.value) {
+          cleanedHeaders['X-Mock-Case'] = selectedMockScene.value
+        }
+        execPayload.config.headers = cleanedHeaders
       }
     }
 
@@ -3122,6 +3155,7 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
       debugResponse.statusText = isMqtt ? 'FAILED' : (resp.status_code ? 'Error' : 'Execution Failed')
     }
     debugResponse.time = data.duration_ms
+    debugResponse.source = isMockRun ? 'mock' : ''
     const respHeaders = resp.headers || {}
     debugResponse.headers = Object.keys(respHeaders).map(k => ({ key: k, value: respHeaders[k] }))
     let bodyText = resp.text || ''
@@ -3151,7 +3185,8 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     } catch {}
 
     const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
-    if (debugAsset.value?.id) {
+    // Mock 调试结果仅用于实时查看与提取断言，不覆盖真实环境的通过/失败状态与历史快照
+    if (debugAsset.value?.id && !isMockRun) {
       const debugResult: { status: 'success' | 'failed'; error: string | null; result?: Record<string, any> } = {
         status: (success && allAssertionsPassed) ? 'success' : 'failed',
         error: data.error || null,
@@ -3646,6 +3681,23 @@ const aiAutoTestVisible = ref(false)
 const projectSyncSources = ref<ApiSyncSourceItem[]>([])
 const editingAssetBinding = ref<AssetSyncBindingInfo | null>(null)
 const selectedMockScene = ref<string | undefined>(undefined)
+const debugTargetMode = ref<'real' | 'mock'>('real')
+const mockDebugUrl = ref('http://172.16.14.201:3000')
+const mockMatrixSingleAssetId = ref<string | null>(null)
+
+const DEFAULT_MOCK_GLOBAL_CASES = [
+  { key: '401', label: '登录已过期' },
+  { key: '403', label: '无访问权限' },
+  { key: '601', label: '缺少必填参数' },
+  { key: '602', label: '参数格式错误' },
+  { key: '500', label: '系统繁忙' },
+  { key: 'slow', label: '慢响应 (3s)' },
+]
+const availableGlobalMockCases = computed(() =>
+  editingAssetBinding.value?.global_mock_cases?.length
+    ? editingAssetBinding.value.global_mock_cases
+    : DEFAULT_MOCK_GLOBAL_CASES
+)
 
 const currentSyncProjectName = computed(() => {
   const pid = selectedProjectId.value
@@ -3682,9 +3734,13 @@ watch([space, selectedProjectId], () => {
 
 async function loadEditingAssetSyncBinding(assetId: string) {
   selectedMockScene.value = undefined
+  debugTargetMode.value = 'real'
   editingAssetBinding.value = null
   try {
     editingAssetBinding.value = await apiSyncApi.getAssetBinding(assetId)
+    if (editingAssetBinding.value?.mock_base_url) {
+      mockDebugUrl.value = editingAssetBinding.value.mock_base_url
+    }
   } catch {
     editingAssetBinding.value = null
   }
@@ -3703,7 +3759,65 @@ function openMockMatrixModal() {
     message.warning('请先勾选至少一个接口')
     return
   }
+  mockMatrixSingleAssetId.value = null
   mockMatrixVisible.value = true
+}
+
+function openSingleEndpointMockMatrix() {
+  if (!editingAsset.value?.id) return
+  mockMatrixSingleAssetId.value = editingAsset.value.id
+  mockMatrixVisible.value = true
+}
+
+function applyExtractedAssertions(incoming: DraftAssertionItem[]) {
+  const current = (assetForm.value.assertions || []).map((a: any) => ({
+    field: String(a.field || ''),
+    operator: String(a.operator || 'eq'),
+    expected: String(a.expected ?? ''),
+    enabled: a.enabled !== false,
+  }))
+  const { conflicts, toAdd } = diffAssertionsWithExisting(current, incoming)
+
+  const commitMerge = (overwriteConflicts: boolean) => {
+    const { merged, added, updated } = applyAssertionsMerge(current, incoming, overwriteConflicts)
+    if (!added && !updated) {
+      message.info('当前响应中的关键断言均已存在且一致，无需变更')
+      return
+    }
+    assetForm.value.assertions = merged
+    debugConfig.assertions = merged.map((a) => ({ ...a }))
+    const parts: string[] = []
+    if (updated) parts.push(`更新 ${updated} 条`)
+    if (added) parts.push(`新增 ${added} 条`)
+    message.success(`断言已${parts.join('、')}（记得点击保存生效）`)
+  }
+
+  if (!conflicts.length) {
+    commitMerge(false)
+    return
+  }
+
+  const preview = conflicts
+    .slice(0, 3)
+    .map((c) => `${c.field}（原: ${c.oldExpected || '空'} → 新: ${c.newExpected || '空'}）`)
+    .join('；')
+  const extraHint = toAdd.length ? `，并将新增 ${toAdd.length} 条新字段断言` : ''
+  Modal.confirm({
+    title: '已有断言与当前响应存在期望值差异',
+    content: `检测到 ${conflicts.length} 条期望值不同：${preview}${conflicts.length > 3 ? ' 等' : ''}${extraHint}。是否用当前响应值覆盖冲突断言？`,
+    okText: '覆盖冲突并追加',
+    cancelText: '仅保留原断言',
+    onOk: () => commitMerge(true),
+  })
+}
+
+function handleExtractAssertionsFromResponse() {
+  const items = extractAssertionsFromResponse(displayResponse.value?.status, displayResponse.value?.body)
+  if (!items.length) {
+    message.warning('当前响应暂无可提取的 JSON/状态码断言')
+    return
+  }
+  applyExtractedAssertions(items)
 }
 
 function openAiAutoTestModal() {
@@ -4842,7 +4956,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   @keydown.enter="saveInlineTags(record)"
                 />
                 <div v-else style="cursor: pointer; min-height: 22px" @click="startEditTags(record)">
-                  <a-tag v-for="t in (record.tags || [])" :key="t" color="purple">{{ t }}</a-tag>
+                  <a-tag v-for="t in (record.tags || [])" :key="t" :color="getAssetTagColor(t)">{{ t }}</a-tag>
                   <span v-if="!record.tags?.length" style="color: #8c8c8c">点击添加标签</span>
                 </div>
               </template>
@@ -5195,9 +5309,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
     <!-- 一键 Mock 契约异常矩阵验证弹窗 -->
     <MockMatrixModal
-      v-model:open="mockMatrixVisible"
-      :asset-ids="selectedAssetIds"
+      :open="mockMatrixVisible"
+      @update:open="(v: boolean) => { mockMatrixVisible = v; if (!v) mockMatrixSingleAssetId = null }"
+      :asset-ids="mockMatrixSingleAssetId ? [mockMatrixSingleAssetId] : selectedAssetIds"
       :environment-id="selectedEnvId"
+      :default-base-url="mockDebugUrl"
+      :can-apply-assertions="Boolean(mockMatrixSingleAssetId)"
+      @apply-assertions="applyExtractedAssertions"
     />
 
     <!-- AI 自动编排与自愈测试弹窗（阶段 3） -->
@@ -5378,7 +5496,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                       <div class="meta-item full" v-if="assetForm.tags?.length">
                         <span class="meta-k">标签:</span>
                         <span class="meta-v">
-                          <a-tag v-for="t in assetForm.tags" :key="t" color="purple" size="small">{{ t }}</a-tag>
+                          <a-tag v-for="t in assetForm.tags" :key="t" :color="getAssetTagColor(t)" size="small">{{ t }}</a-tag>
                         </span>
                       </div>
                     </div>
@@ -5392,34 +5510,6 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <span>元数据提示</span>
                 </span>
               </a-popover>
-
-              <a-select
-                v-if="editingAsset && assetForm.protocol_type === 'http'"
-                v-model:value="selectedMockScene"
-                size="small"
-                allow-clear
-                placeholder="Mock场景(正常200)"
-                style="width: 170px"
-              >
-                <a-select-opt-group label="通用 Mock 异常 (X-Mock-Case)">
-                  <a-select-option
-                    v-for="gc in (editingAssetBinding?.global_mock_cases || [])"
-                    :key="gc.key"
-                    :value="gc.key"
-                  >
-                    {{ gc.key }} · {{ gc.label }}
-                  </a-select-option>
-                </a-select-opt-group>
-                <a-select-opt-group v-if="editingAssetBinding?.mock_cases?.length" label="专属业务异常">
-                  <a-select-option
-                    v-for="mc in editingAssetBinding.mock_cases"
-                    :key="mc.case"
-                    :value="mc.case"
-                  >
-                    {{ mc.code }} · {{ mc.message || mc.case }}
-                  </a-select-option>
-                </a-select-opt-group>
-              </a-select>
 
               <a-button
                 v-if="editingAsset"
@@ -6016,14 +6106,29 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <ThunderboltOutlined style="color: #38bdf8" />
               <span>调试响应</span>
             </span>
-            <span class="panel-sub-hint">使用当前表单实时发送</span>
+            <a-radio-group
+              v-if="assetForm.protocol_type === 'http'"
+              v-model:value="debugTargetMode"
+              size="small"
+              button-style="solid"
+              style="margin-left: 6px"
+            >
+              <a-radio-button value="real">真实环境</a-radio-button>
+              <a-radio-button value="mock">Mock</a-radio-button>
+            </a-radio-group>
+            <span v-else class="panel-sub-hint">使用当前表单实时发送</span>
           </div>
           <div class="panel-header-actions">
-            <a-checkbox v-model:checked="regenerateTokenBeforeRun" class="token-checkbox" title="调试前调用环境预置规则重新生成并注入 Token">
+            <a-checkbox
+              v-if="debugTargetMode === 'real'"
+              v-model:checked="regenerateTokenBeforeRun"
+              class="token-checkbox"
+              title="调试前调用环境预置规则重新生成并注入 Token"
+            >
               重新生成 Token
             </a-checkbox>
             <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug" class="quick-send-btn">
-              <SendOutlined /> {{ (editingAsset?.protocol_type === 'mqtt' || assetForm.protocol_type === 'mqtt') ? '执行' : '发送' }}
+              <SendOutlined /> {{ (editingAsset?.protocol_type === 'mqtt' || assetForm.protocol_type === 'mqtt') ? '执行' : (debugTargetMode === 'mock' ? 'Mock 发送' : '发送') }}
             </a-button>
           </div>
         </div>
@@ -6042,6 +6147,48 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-select-option value="mqtt_subscribe">📥 仅订阅</a-select-option>
             <a-select-option value="mqtt_pub_sub">🔄 发布+订阅</a-select-option>
           </a-select>
+        </div>
+
+        <!-- Mock 调试控制条（仅切换到 Mock 模式时展开，零打扰真实调试） -->
+        <div
+          v-if="assetForm.protocol_type === 'http' && debugTargetMode === 'mock'"
+          style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.28)"
+        >
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="font-size: 11.5px; color: #22d3ee; white-space: nowrap">Mock 地址</span>
+            <a-input v-model:value="mockDebugUrl" size="small" style="flex: 1" placeholder="http://172.16.14.201:3000" />
+            <a-button
+              v-if="editingAsset?.id"
+              type="link"
+              size="small"
+              style="padding: 0 4px; height: auto"
+              @click="openSingleEndpointMockMatrix"
+            >
+              全场景矩阵
+            </a-button>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="font-size: 11.5px; color: #94a3b8; white-space: nowrap">模拟场景</span>
+            <a-select
+              v-model:value="selectedMockScene"
+              size="small"
+              allow-clear
+              show-search
+              placeholder="正常 200（默认示例，不传 X-Mock-Case）"
+              style="flex: 1"
+            >
+              <a-select-opt-group label="通用契约异常 (X-Mock-Case)">
+                <a-select-option v-for="gc in availableGlobalMockCases" :key="gc.key" :value="gc.key">
+                  {{ gc.key }} · {{ gc.label }}
+                </a-select-option>
+              </a-select-opt-group>
+              <a-select-opt-group v-if="editingAssetBinding?.mock_cases?.length" label="专属业务异常 (x-mock-cases)">
+                <a-select-option v-for="mc in editingAssetBinding.mock_cases" :key="mc.case" :value="mc.case">
+                  {{ mc.code }} · {{ mc.message || mc.case }}
+                </a-select-option>
+              </a-select-opt-group>
+            </a-select>
+          </div>
         </div>
 
         <!-- 结果视图切换 (本次调试 vs 历史结果) -->
@@ -6102,12 +6249,25 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
                 {{ displayResponse.status }} {{ displayResponse.statusText }}
               </a-tag>
+              <a-tag v-if="displayResponse.source === 'mock'" color="cyan" style="font-size: 11px">
+                Mock
+              </a-tag>
               <a-tag v-if="displayResponse.source === 'ai_auto_test'" color="purple" style="font-size: 11px">
                 AI 自动测试
               </a-tag>
               <span style="font-size: 12px; color: #8c8c8c">⏱️ {{ displayResponse.time }}ms</span>
             </div>
             <div class="meta-actions">
+              <a-button
+                v-if="resultViewMode === 'current' && displayResponse.body"
+                type="link"
+                size="small"
+                class="meta-action-btn"
+                @click="handleExtractAssertionsFromResponse"
+                title="自动从当前响应提取状态码与核心字段断言到左侧断言栏"
+              >
+                <ThunderboltOutlined /> 提取断言
+              </a-button>
               <a-button type="link" size="small" class="meta-action-btn" @click="handleCopyResponseBody" title="复制 Body 到剪贴板">
                 <CopyOutlined /> 复制 Body
               </a-button>

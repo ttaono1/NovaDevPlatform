@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import { ThunderboltOutlined, CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons-vue'
+import { ThunderboltOutlined, CheckCircleOutlined, CloseCircleOutlined, CopyOutlined } from '@ant-design/icons-vue'
 import { apiSyncApi } from '@/api/apiSyncApi'
+import { extractAssertionsFromResponse, type DraftAssertionItem } from '@/utils/mockAssertionHelper'
 
 const props = defineProps<{
   open: boolean
   assetIds: string[]
   environmentId?: string | null
+  defaultBaseUrl?: string | null
+  canApplyAssertions?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
+  (e: 'applyAssertions', items: DraftAssertionItem[]): void
 }>()
 
 const visible = computed({
@@ -25,6 +29,17 @@ const includeBizCases = ref(true)
 const running = ref(false)
 const report = ref<any>(null)
 const statusFilter = ref<'all' | 'passed' | 'failed'>('all')
+const activeCaseByAsset = ref<Record<string, string>>({})
+
+watch(
+  () => [props.open, props.defaultBaseUrl] as const,
+  ([isOpen, nextUrl]) => {
+    if (isOpen && nextUrl && nextUrl.trim()) {
+      baseUrl.value = nextUrl.trim()
+    }
+  },
+  { immediate: true }
+)
 
 const CASE_OPTIONS = [
   { label: '正向 200', value: '200' },
@@ -51,6 +66,7 @@ async function handleRun() {
   running.value = true
   report.value = null
   statusFilter.value = 'all'
+  activeCaseByAsset.value = {}
   try {
     report.value = await apiSyncApi.runMockMatrix({
       asset_ids: props.assetIds,
@@ -59,6 +75,12 @@ async function handleRun() {
       global_cases: selectedCases.value,
       include_biz_cases: includeBizCases.value,
     })
+    // 单接口默认自动展开第一个场景（优先失败场景或 200），无需额外点选即可看到 Mock 返回 JSON
+    const eps = report.value?.results || []
+    if (eps.length === 1 && eps[0]?.cases?.length) {
+      const targetCase = eps[0].cases.find((c: any) => !c.passed) || eps[0].cases[0]
+      activeCaseByAsset.value = { [eps[0].asset_id]: targetCase.case_key }
+    }
     message.success(
       `Mock 矩阵验证完成：通过 ${report.value.passed_cases}/${report.value.total_cases} (${report.value.pass_rate}%)`
     )
@@ -67,6 +89,37 @@ async function handleRun() {
   } finally {
     running.value = false
   }
+}
+
+function toggleActiveCase(assetId: string, caseKey: string) {
+  if (activeCaseByAsset.value[assetId] === caseKey) {
+    const next = { ...activeCaseByAsset.value }
+    delete next[assetId]
+    activeCaseByAsset.value = next
+  } else {
+    activeCaseByAsset.value = { ...activeCaseByAsset.value, [assetId]: caseKey }
+  }
+}
+
+function getActiveCase(ep: any) {
+  const key = activeCaseByAsset.value[ep.asset_id]
+  if (!key) return null
+  return (ep.cases || []).find((c: any) => c.case_key === key) || null
+}
+
+function copyCaseBody(c: any) {
+  if (!c?.response_body) return
+  navigator.clipboard?.writeText(String(c.response_body))
+  message.success('Mock 响应已复制')
+}
+
+function handleApplyCaseAssertions(c: any) {
+  const items = extractAssertionsFromResponse(c?.http_status, c?.response_body)
+  if (!items.length) {
+    message.warning('当前响应暂无可提取的断言')
+    return
+  }
+  emit('applyAssertions', items)
 }
 </script>
 
@@ -139,14 +192,62 @@ async function handleRun() {
             <a-tooltip
               v-for="c in ep.cases"
               :key="c.case_key"
-              :title="c.error || `HTTP ${c.http_status}, $.code=${c.actual_code}, ${c.elapsed_ms}ms, ${c.message || ''}`"
+              :title="`点击查看完整返回 · ${c.error || `HTTP ${c.http_status}, $.code=${c.actual_code}, ${c.elapsed_ms}ms`}`"
             >
-              <a-tag :color="c.passed ? 'success' : 'error'" style="cursor: pointer; margin: 0">
+              <a-tag
+                :color="c.passed ? 'success' : 'error'"
+                :style="{
+                  cursor: 'pointer',
+                  margin: 0,
+                  outline: activeCaseByAsset[ep.asset_id] === c.case_key ? '2px solid #38bdf8' : 'none',
+                }"
+                @click="toggleActiveCase(ep.asset_id, c.case_key)"
+              >
                 <CheckCircleOutlined v-if="c.passed" />
                 <CloseCircleOutlined v-else />
                 {{ c.case_key }} ({{ c.actual_code ?? 'ERR' }} · {{ c.elapsed_ms }}ms)
               </a-tag>
             </a-tooltip>
+          </div>
+
+          <div
+            v-if="getActiveCase(ep)"
+            style="margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(56, 189, 248, 0.35)"
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap">
+              <span style="font-size: 11.5px; color: #38bdf8">
+                <strong>{{ getActiveCase(ep).case_key }}</strong>
+                <span style="color: #94a3b8; margin-left: 6px">
+                  {{ getActiveCase(ep).label }} · HTTP {{ getActiveCase(ep).http_status ?? 'ERR' }} · {{ getActiveCase(ep).elapsed_ms }}ms
+                </span>
+              </span>
+              <div style="display: flex; gap: 4px; align-items: center">
+                <a-button
+                  v-if="canApplyAssertions && getActiveCase(ep).response_body"
+                  type="link"
+                  size="small"
+                  style="padding: 0 6px; height: auto"
+                  @click="handleApplyCaseAssertions(getActiveCase(ep))"
+                >
+                  <ThunderboltOutlined /> 提取断言到当前用例
+                </a-button>
+                <a-button
+                  v-if="getActiveCase(ep).response_body"
+                  type="link"
+                  size="small"
+                  style="padding: 0 6px; height: auto"
+                  @click="copyCaseBody(getActiveCase(ep))"
+                >
+                  <CopyOutlined /> 复制
+                </a-button>
+              </div>
+            </div>
+            <div v-if="getActiveCase(ep).error" style="font-size: 11.5px; color: #f87171; margin-bottom: 4px">
+              {{ getActiveCase(ep).error }}
+            </div>
+            <pre
+              style="margin: 0; max-height: 220px; overflow: auto; font-size: 11.5px; line-height: 1.5; color: #e2e8f0; white-space: pre-wrap; word-break: break-all"
+            >{{ getActiveCase(ep).response_body || '(空响应)' }}</pre>
           </div>
         </div>
       </div>
