@@ -25,6 +25,7 @@ from app.services.api_test.space import (
 )
 from app.core.database import get_async_session
 from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService, ProtocolType
+from app.models.api_sync import ApiAssetRevision, ApiAssetSyncBinding
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
@@ -1251,16 +1252,13 @@ async def update_asset(
 
     # 若该资产绑定了外部同步源且 config 发生变更，自动追加修订记录 r(n)，支持演进追溯与任意版本回滚
     if "config" in update_data and update_data["config"] != old_config:
-        from sqlalchemy import func as sa_func
-        from app.models.api_sync import ApiAssetRevision, ApiAssetSyncBinding
-
         binding = (
             await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
         ).scalar_one_or_none()
         if binding:
             max_rev = (
                 await db.execute(
-                    select(sa_func.coalesce(sa_func.max(ApiAssetRevision.revision_no), 0)).where(
+                    select(func.coalesce(func.max(ApiAssetRevision.revision_no), 0)).where(
                         ApiAssetRevision.asset_id == asset.id
                     )
                 )
@@ -1280,6 +1278,7 @@ async def update_asset(
 
     await db.commit()
     await db.refresh(asset)
+    await _attach_revision_counts(db, [asset])
     return asset
 
 
@@ -2040,6 +2039,24 @@ async def _get_ordered_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUI
     return ordered
 
 
+async def _attach_revision_counts(db: AsyncSession, assets: list[ApiAsset]) -> list[ApiAsset]:
+    """批量统计单接口演进修订记录数，供前端按需展示演进历史入口。"""
+    if not assets:
+        return assets
+    asset_ids = [a.id for a in assets]
+    rows = (
+        await db.execute(
+            select(ApiAssetRevision.asset_id, func.count(ApiAssetRevision.id))
+            .where(ApiAssetRevision.asset_id.in_(asset_ids))
+            .group_by(ApiAssetRevision.asset_id)
+        )
+    ).all()
+    count_map = {aid: int(cnt) for aid, cnt in rows}
+    for a in assets:
+        setattr(a, "revision_count", count_map.get(a.id, 0))
+    return assets
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
@@ -2183,7 +2200,7 @@ async def list_assets(
         query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
         result = await db.execute(query)
         assets = result.scalars().all()
-    return list(assets)
+    return await _attach_revision_counts(db, list(assets))
 
 
 @router.get("/assets/{asset_id}", response_model=ApiAssetResponse)
@@ -2198,6 +2215,7 @@ async def get_asset(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
+    await _attach_revision_counts(db, [asset])
     return asset
 
 

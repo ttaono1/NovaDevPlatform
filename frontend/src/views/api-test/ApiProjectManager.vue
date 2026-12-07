@@ -2434,7 +2434,10 @@ async function handleSaveAsset() {
 
   try {
     if (editingAsset.value) {
-      await apiAssetApi.updateAsset(editingAsset.value.id, payload)
+      const updated: any = await apiAssetApi.updateAsset(editingAsset.value.id, payload)
+      if (updated?.revision_count !== undefined) {
+        editingAsset.value.revision_count = updated.revision_count
+      }
       message.success('保存成功')
     } else {
       // 这里的逻辑可以根据你的后端 API 调整
@@ -3267,7 +3270,7 @@ async function handleSaveDebugConfig() {
   }
 
   try {
-    await apiAssetApi.updateAsset(debugAsset.value.id, {
+    const updated: any = await apiAssetApi.updateAsset(debugAsset.value.id, {
       name: debugAsset.value.name,
       module_id: debugAsset.value.module_id,
       service_id: debugAsset.value.service_id,
@@ -3277,6 +3280,12 @@ async function handleSaveDebugConfig() {
     message.success('调试配置已保存')
     loadAssets()
     debugAsset.value.config = config
+    if (updated?.revision_count !== undefined) {
+      debugAsset.value.revision_count = updated.revision_count
+      if (editingAsset.value?.id === debugAsset.value.id) {
+        editingAsset.value.revision_count = updated.revision_count
+      }
+    }
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -4988,7 +4997,10 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <a-tooltip title="复制到我的开发文件夹 / 测试空间">
                     <a-button type="link" size="small" class="action-icon-btn" @click="openCopySpace(record)"><SendOutlined /></a-button>
                   </a-tooltip>
-                  <a-tooltip title="演进历史 / 版本回滚" v-if="space !== 'dev'">
+                  <a-tooltip
+                    :title="`演进历史 / 版本回滚 (${record.revision_count} 条)`"
+                    v-if="space !== 'dev' && (record.revision_count || 0) > 0"
+                  >
                     <a-button type="link" size="small" class="action-icon-btn" @click="openAssetRevisionDrawer(record)"><HistoryOutlined /></a-button>
                   </a-tooltip>
                   <a-tooltip title="同步接口" v-if="space !== 'dev'">
@@ -5512,13 +5524,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </a-popover>
 
               <a-button
-                v-if="editingAsset"
+                v-if="editingAsset && (editingAsset.revision_count || 0) > 0"
                 type="link"
                 size="small"
                 style="padding: 0 4px"
                 @click="revisionDrawerVisible = true"
               >
-                <HistoryOutlined /> 演进历史
+                <HistoryOutlined /> 演进历史 ({{ editingAsset.revision_count }})
               </a-button>
 
               <a-button
