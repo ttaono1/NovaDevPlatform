@@ -2040,7 +2040,7 @@ async def _get_ordered_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUI
 
 
 async def _attach_revision_counts(db: AsyncSession, assets: list[ApiAsset]) -> list[ApiAsset]:
-    """批量统计单接口演进修订记录数，供前端按需展示演进历史入口。"""
+    """批量统计单接口演进修订记录数及综合废弃状态，供前端按需展示演进历史与废弃提醒。"""
     if not assets:
         return assets
     asset_ids = [a.id for a in assets]
@@ -2052,8 +2052,20 @@ async def _attach_revision_counts(db: AsyncSession, assets: list[ApiAsset]) -> l
         )
     ).all()
     count_map = {aid: int(cnt) for aid, cnt in rows}
+
+    dep_rows = (
+        await db.execute(
+            select(ApiAssetSyncBinding.asset_id, ApiAssetSyncBinding.is_deprecated).where(
+                ApiAssetSyncBinding.asset_id.in_(asset_ids),
+                ApiAssetSyncBinding.is_deprecated == True,  # noqa: E712
+            )
+        )
+    ).all()
+    dep_ids = {aid for aid, _ in dep_rows}
+
     for a in assets:
         setattr(a, "revision_count", count_map.get(a.id, 0))
+        setattr(a, "is_deprecated", (a.id in dep_ids) or ("deprecated" in (a.tags or [])))
     return assets
 
 

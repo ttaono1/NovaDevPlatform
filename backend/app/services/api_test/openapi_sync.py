@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -92,6 +93,154 @@ async def fetch_spec_from_url(spec_url: str, meta_url: str | None = None) -> tup
         if not meta.get("etag") and resp.headers.get("etag"):
             meta["etag"] = resp.headers.get("etag")
         return resp.content, meta
+
+
+_PORTAL_DATA_RE = re.compile(
+    r'<script[^>]*\bid=["\']portal-data["\'][^>]*>(.*?)</script>',
+    re.S | re.I,
+)
+_DEFAULT_REQ_CHANGE_LABELS = {
+    "added": "新增",
+    "changed": "修改",
+    "reused": "直接复用",
+    "removed": "下线",
+}
+
+
+async def fetch_portal_requirements(spec_url: str | None) -> dict[str, Any]:
+    """尝试从同源 Mock 门户首页 `<script id="portal-data">` 拉取需求清单（非门户源静默降级）。"""
+    empty = {"requirements": [], "change_labels": dict(_DEFAULT_REQ_CHANGE_LABELS)}
+    if not spec_url or not spec_url.startswith(("http://", "https://")):
+        return empty
+    parts = urlsplit(spec_url.strip())
+    if not parts.scheme or not parts.netloc:
+        return empty
+    portal_url = f"{parts.scheme}://{parts.netloc}/"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0)) as client:
+            resp = await client.get(portal_url)
+            if resp.status_code != 200:
+                return empty
+            m = _PORTAL_DATA_RE.search(resp.text or "")
+            if not m:
+                return empty
+            data = json.loads(m.group(1))
+            reqs = data.get("requirements") if isinstance(data, dict) else []
+            labels = data.get("requirementChanges") if isinstance(data, dict) else None
+            return {
+                "requirements": reqs if isinstance(reqs, list) else [],
+                "change_labels": {**_DEFAULT_REQ_CHANGE_LABELS, **(labels if isinstance(labels, dict) else {})},
+            }
+    except Exception:
+        return empty
+
+
+def build_portal_requirements_view(
+    portal_data: dict[str, Any] | None,
+    parsed: "ParsedOpenAPISpec | None" = None,
+) -> list[dict[str, Any]]:
+    """将门户原始 requirements 映射为带 operation_key 与服务/端/业务域归属的结构化列表。"""
+    if not portal_data:
+        return []
+    raw_reqs = portal_data.get("requirements") or []
+    labels = portal_data.get("change_labels") or _DEFAULT_REQ_CHANGE_LABELS
+
+    by_opkey: dict[str, ParsedEndpoint] = {}
+    by_opid: dict[str, ParsedEndpoint] = {}
+    if parsed:
+        for ep in parsed.endpoints:
+            by_opkey[ep.operation_key] = ep
+            if ep.operation_id:
+                by_opid[ep.operation_id] = ep
+
+    result: list[dict[str, Any]] = []
+    for req in raw_reqs:
+        if not isinstance(req, dict) or not req.get("id"):
+            continue
+        ops_out: list[dict[str, Any]] = []
+        counts = {"added": 0, "changed": 0, "reused": 0, "removed": 0, "active": 0}
+        seen_keys: set[str] = set()
+        for raw_op in req.get("operations") or []:
+            if not isinstance(raw_op, dict):
+                continue
+            method = str(raw_op.get("method") or "").upper().strip()
+            path = str(raw_op.get("path") or "").strip()
+            op_id = raw_op.get("operationId")
+            op_key = f"{method} {path}".strip() if (method and path) else ""
+
+            matched_ep = by_opkey.get(op_key) if op_key else None
+            if matched_ep is None and op_id:
+                matched_ep = by_opid.get(str(op_id))
+            if matched_ep and not op_key:
+                op_key = matched_ep.operation_key
+            if not op_key:
+                continue
+
+            change = str(raw_op.get("change") or "changed")
+            if change in counts:
+                counts[change] += 1
+            if change != "removed":
+                counts["active"] += 1
+
+            # 防重复键（同一需求中仅按首个定义记录）
+            dedup_k = f"{change}:{op_key}"
+            if dedup_k in seen_keys:
+                continue
+            seen_keys.add(dedup_k)
+
+            ops_out.append({
+                "operation_key": op_key,
+                "operation_id": op_id,
+                "method": matched_ep.method if matched_ep else method,
+                "path": matched_ep.path if matched_ep else path,
+                "title": str(raw_op.get("title") or (matched_ep.summary if matched_ep else op_key)),
+                "change": change,
+                "change_label": str(labels.get(change, change)),
+                "change_summary": str(raw_op.get("summary") or ""),
+                "service": matched_ep.service if matched_ep else "",
+                "side": matched_ep.side if matched_ep else "",
+                "domain": matched_ep.domain if matched_ep else "",
+                "in_spec": matched_ep is not None,
+            })
+
+        result.append({
+            "id": str(req["id"]),
+            "title": str(req.get("title") or req["id"]),
+            "owner": str(req.get("owner") or ""),
+            "branch": str(req.get("branch") or ""),
+            "baseline_commit": req.get("baselineCommit"),
+            "review_commit": req.get("reviewCommit"),
+            "archived_on": req.get("archivedOn"),
+            "sources": [
+                {"label": str(s.get("label") or "需求文档"), "url": str(s.get("url") or "")}
+                for s in (req.get("sources") or [])
+                if isinstance(s, dict) and s.get("url")
+            ],
+            "counts": counts,
+            "operations": ops_out,
+        })
+    return result
+
+
+def extract_service_code_and_controller(
+    operation_id: str | None,
+    x_source: str | None = None,
+) -> tuple[str | None, str | None]:
+    """从 operationId（如 'ug-pay.PayCtrl.create'）和 x-source 提取微服务编码及 Controller 名。"""
+    svc_code: str | None = None
+    ctrl_name: str | None = None
+    if operation_id and "." in operation_id:
+        parts = [p.strip() for p in operation_id.split(".") if p.strip()]
+        if parts and re.match(r"^[a-zA-Z0-9_-]+$", parts[0]):
+            svc_code = parts[0].lower()
+        if len(parts) >= 2 and "Controller" in parts[1]:
+            ctrl_name = parts[1]
+    if x_source and "." in x_source:
+        for seg in x_source.split("."):
+            if seg.endswith("Controller"):
+                ctrl_name = seg
+                break
+    return svc_code, ctrl_name
 
 
 def _ant_pattern_to_regex(pattern: str) -> re.Pattern:
@@ -573,6 +722,7 @@ class ParsedEndpoint:
     schema_snapshot: dict[str, Any]
     sample_snapshot: dict[str, Any]
     mock_cases: list[dict[str, Any]] = field(default_factory=list)
+    x_source: str = ""
 
 
 @dataclass
@@ -905,6 +1055,7 @@ def parse_openapi_full(raw_content: bytes | str) -> ParsedOpenAPISpec:
                     schema_snapshot=schema_snapshot,
                     sample_snapshot=sample_snapshot,
                     mock_cases=mock_cases,
+                    x_source=str(detail.get("x-source") or ""),
                 )
             )
 

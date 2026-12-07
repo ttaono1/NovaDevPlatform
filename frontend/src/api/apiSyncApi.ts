@@ -4,6 +4,38 @@
 
 import http from './index'
 
+export interface PortalRequirementOp {
+  operation_key: string
+  operation_id?: string | null
+  method: string
+  path: string
+  title: string
+  change: 'added' | 'changed' | 'reused' | 'removed' | string
+  change_label: string
+  change_summary?: string
+  service?: string
+  side?: string
+  domain?: string
+  in_spec?: boolean
+}
+
+export interface PortalRequirementItem {
+  id: string
+  title: string
+  owner?: string
+  branch?: string
+  baseline_commit?: string | null
+  review_commit?: string | null
+  archived_on?: string | null
+  sources?: { label: string; url: string }[]
+  counts: { added?: number; changed?: number; reused?: number; removed?: number; active?: number }
+  operations: PortalRequirementOp[]
+  matched_asset_ids?: string[]
+  matched_changed_asset_ids?: string[]
+  asset_change_map?: Record<string, string>
+  matched_count?: number
+}
+
 export interface ApiSyncSourceItem {
   id: string
   name: string
@@ -23,6 +55,7 @@ export interface ApiSyncSourceItem {
   pending_version_id?: string | null
   pending_change_count: number
   bound_asset_count: number
+  requirements?: PortalRequirementItem[]
   created_at: string
   updated_at: string
 }
@@ -45,6 +78,7 @@ export interface OpenAPIPreviewResult {
   servers: { url: string; description?: string }[]
   global_mock_cases: { key: string; code: number; label: string; message: string; delayMs?: number }[]
   services: PreviewServiceInfo[]
+  requirements?: PortalRequirementItem[]
   meta: Record<string, any>
 }
 
@@ -164,12 +198,24 @@ export const apiSyncApi = {
     data: {
       services: string[]
       sides?: string[]
+      domains?: string[]
+      operation_keys?: string[]
+      requirement_id?: string
+      requirement_title?: string
+      merge_existing_safe?: boolean
+      mark_removed_operation_keys?: string[]
       version_label?: string
       generate_global_mock_cases?: string[]
       generate_biz_mock_cases?: boolean
       overwrite_existing?: boolean
     }
   ) => http.post(`/api-sync/sources/${sourceId}/import`, data, { timeout: 120000 }),
+
+  refreshRequirements: (sourceId: string) =>
+    http.post<any, ApiSyncSourceItem>(`/api-sync/sources/${sourceId}/refresh-requirements`, {}, { timeout: 60000 }),
+
+  backfillServices: (sourceId: string) =>
+    http.post<any, { updated: number; total_checked: number }>(`/api-sync/sources/${sourceId}/backfill-services`),
 
   importFileToSource: (
     sourceId: string,

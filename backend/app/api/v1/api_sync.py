@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
-from app.models.api_asset import ApiAsset, ApiModule, ProtocolType
+from app.models.api_asset import ApiAsset, ApiModule, ApiService, ProtocolType
 from app.models.api_sync import (
     ApiAssetRevision,
     ApiAssetSyncBinding,
@@ -57,8 +57,11 @@ from app.services.api_test.openapi_sync import (
     ParsedOpenAPISpec,
     apply_safe_merge_to_config,
     build_mock_variant_config,
+    build_portal_requirements_view,
     compare_two_specs,
     compute_three_way_diff,
+    extract_service_code_and_controller,
+    fetch_portal_requirements,
     fetch_spec_from_url,
     load_compressed_spec,
     parse_openapi_full,
@@ -137,6 +140,146 @@ async def _next_revision_no(db: AsyncSession, asset_id: uuid.UUID) -> int:
     return int(cur or 0) + 1
 
 
+_UG_CODE_RE = re.compile(r"(ug-[a-z0-9-]+)", re.I)
+
+
+async def _load_service_lookup(db: AsyncSession) -> dict[str, Any]:
+    """加载全局 ApiService 微服务树映射，便于按 ug-* 编码与 Controller 名自动归类。"""
+    rows = (
+        await db.execute(
+            select(ApiService).where(ApiService.is_deleted == False)  # noqa: E712
+            .order_by(ApiService.sort_order.asc(), ApiService.name.asc())
+        )
+    ).scalars().all()
+    by_id = {r.id: r for r in rows}
+    top_by_code: dict[str, uuid.UUID] = {}
+    top_by_name: dict[str, uuid.UUID] = {}
+    descendants_by_top: dict[uuid.UUID, dict[str, uuid.UUID]] = {}
+    max_sort = 0
+
+    def _find_top(node: ApiService) -> uuid.UUID:
+        cur = node
+        seen: set[uuid.UUID] = set()
+        while cur.parent_id and cur.parent_id in by_id and cur.id not in seen:
+            seen.add(cur.id)
+            cur = by_id[cur.parent_id]
+        return cur.id
+
+    for r in rows:
+        max_sort = max(max_sort, int(r.sort_order or 0))
+        if r.parent_id is None:
+            top_by_name[r.name.strip().lower()] = r.id
+            m = _UG_CODE_RE.search(r.name)
+            if m:
+                top_by_code[m.group(1).lower()] = r.id
+            descendants_by_top.setdefault(r.id, {})
+        else:
+            top_id = _find_top(r)
+            descendants_by_top.setdefault(top_id, {})[r.name.strip().lower()] = r.id
+
+    return {
+        "top_by_code": top_by_code,
+        "top_by_name": top_by_name,
+        "top_ids": set(top_by_name.values()),
+        "descendants_by_top": descendants_by_top,
+        "max_sort": max_sort,
+    }
+
+
+async def _resolve_or_create_service_id(
+    db: AsyncSession,
+    cache: dict[str, Any],
+    service_name_cn: str,
+    operation_id: str | None = None,
+    x_source: str | None = None,
+) -> uuid.UUID | None:
+    """根据 operationId 前缀（如 ug-pay）与 Controller 名匹配或创建最多两级（父服务 -> 子服务）的 ApiService。"""
+    svc_code, ctrl_name = extract_service_code_and_controller(operation_id, x_source)
+    cn_clean = (service_name_cn or "").strip()
+    top_id: uuid.UUID | None = None
+
+    if svc_code:
+        top_id = cache["top_by_code"].get(svc_code)
+    if top_id is None and cn_clean:
+        top_id = cache["top_by_name"].get(cn_clean.lower())
+        if top_id is None:
+            for existing_name, eid in cache["top_by_name"].items():
+                if cn_clean.lower() in existing_name:
+                    top_id = eid
+                    break
+
+    if top_id is None:
+        if not svc_code and not cn_clean:
+            return None
+        cache["max_sort"] += 1
+        if svc_code and cn_clean and svc_code not in cn_clean.lower():
+            node_name = f"{svc_code} · {cn_clean}"[:100]
+        else:
+            node_name = (svc_code or cn_clean)[:100]
+        new_svc = ApiService(name=node_name, parent_id=None, sort_order=cache["max_sort"])
+        db.add(new_svc)
+        await db.flush()
+        top_id = new_svc.id
+        cache["top_by_name"][node_name.lower()] = top_id
+        cache["top_ids"].add(top_id)
+        if svc_code:
+            cache["top_by_code"][svc_code] = top_id
+        cache["descendants_by_top"].setdefault(top_id, {})
+
+    if ctrl_name:
+        child_map = cache["descendants_by_top"].setdefault(top_id, {})
+        ctrl_id = child_map.get(ctrl_name.lower())
+        if ctrl_id:
+            return ctrl_id
+        # 未找到同名子服务时，直接挂到顶级父服务下（严格最多两级：父服务 -> 子服务）
+        cache["max_sort"] += 1
+        sub_svc = ApiService(name=ctrl_name[:100], parent_id=top_id, sort_order=cache["max_sort"])
+        db.add(sub_svc)
+        await db.flush()
+        child_map[ctrl_name.lower()] = sub_svc.id
+        return sub_svc.id
+    return top_id
+
+
+def _compact_portal_requirements(reqs_view: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """精简需求映射结构后缓存进同步源，避免冗余膨胀。"""
+    compact: list[dict[str, Any]] = []
+    for r in reqs_view or []:
+        compact.append({
+            "id": r.get("id"),
+            "title": r.get("title"),
+            "owner": r.get("owner") or "",
+            "branch": r.get("branch") or "",
+            "archived_on": r.get("archived_on"),
+            "sources": r.get("sources") or [],
+            "counts": r.get("counts") or {},
+            "operations": [
+                {
+                    "operation_key": op.get("operation_key") or "",
+                    "change": op.get("change") or "changed",
+                    "change_label": op.get("change_label") or op.get("change") or "changed",
+                    "title": op.get("title") or "",
+                    "service": op.get("service") or "",
+                    "side": op.get("side") or "",
+                    "domain": op.get("domain") or "",
+                    "change_summary": op.get("change_summary") or "",
+                }
+                for op in (r.get("operations") or [])
+                if op.get("operation_key")
+            ],
+        })
+    return compact
+
+
+def _store_portal_requirements(src: ApiSyncSource, reqs_view: list[dict[str, Any]]) -> None:
+    """将门户需求快照写入 default_generate_options（浅拷贝触发 SQLAlchemy JSONB 更新）。"""
+    if reqs_view is None:
+        return
+    opts = dict(src.default_generate_options or {})
+    opts["portal_requirements"] = _compact_portal_requirements(reqs_view)
+    src.default_generate_options = opts
+
+
 async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSourceResponse:
     # 查询是否有待确认版本
     pending_ver = (
@@ -156,16 +299,51 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
         s = pending_ver.diff_from_prev_summary or {}
         pending_cnt = int(s.get("added", 0)) + int(s.get("modified", 0)) + int(s.get("deprecated", 0))
 
-    bound_cnt = (
+    bound_rows = (
         await db.execute(
-            select(func.count(ApiAssetSyncBinding.id))
+            select(ApiAssetSyncBinding.operation_key, ApiAssetSyncBinding.case_variant, ApiAssetSyncBinding.asset_id)
             .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
             .where(
                 ApiAssetSyncBinding.source_id == src.id,
                 ApiAsset.is_deleted == False,  # noqa: E712
             )
         )
-    ).scalar_one() or 0
+    ).all()
+    bound_cnt = len(bound_rows)
+    pos_asset_by_opkey: dict[str, str] = {
+        op_key: str(asset_id)
+        for op_key, variant, asset_id in bound_rows
+        if variant == "positive_200"
+    }
+
+    raw_opts = dict(src.default_generate_options or {})
+    cached_reqs = raw_opts.pop("portal_requirements", None) or []
+    enriched_reqs: list[dict[str, Any]] = []
+    for r in cached_reqs:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        matched_ids: list[str] = []
+        changed_ids: list[str] = []
+        asset_change_map: dict[str, str] = {}
+        for op in r.get("operations") or []:
+            ok = op.get("operation_key")
+            ch = op.get("change") or "changed"
+            if not ok or ch == "removed":
+                continue
+            aid = pos_asset_by_opkey.get(ok)
+            if aid:
+                if aid not in asset_change_map:
+                    matched_ids.append(aid)
+                    asset_change_map[aid] = ch
+                if ch in ("added", "changed") and aid not in changed_ids:
+                    changed_ids.append(aid)
+        enriched_reqs.append({
+            **r,
+            "matched_asset_ids": matched_ids,
+            "matched_changed_asset_ids": changed_ids,
+            "asset_change_map": asset_change_map,
+            "matched_count": len(matched_ids),
+        })
 
     return ApiSyncSourceResponse(
         id=src.id,
@@ -177,7 +355,7 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
         target_project_id=src.target_project_id,
         subscribed_services=list(src.subscribed_services or []),
         subscribed_sides=list(src.subscribed_sides or []),
-        default_generate_options=dict(src.default_generate_options or {}),
+        default_generate_options=raw_opts,
         sync_cron=src.sync_cron,
         auto_notify=bool(src.auto_notify),
         current_version_seq=int(src.current_version_seq or 0),
@@ -186,12 +364,17 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
         pending_version_id=pending_ver.id if pending_ver else None,
         pending_change_count=pending_cnt,
         bound_asset_count=int(bound_cnt),
+        requirements=enriched_reqs,
         created_at=src.created_at,
         updated_at=src.updated_at,
     )
 
 
-def _preview_response_from_parsed(parsed: ParsedOpenAPISpec, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+def _preview_response_from_parsed(
+    parsed: ParsedOpenAPISpec,
+    meta: dict[str, Any] | None = None,
+    requirements: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     services_list = []
     for svc_name, info in parsed.service_summary.items():
         services_list.append({
@@ -211,6 +394,7 @@ def _preview_response_from_parsed(parsed: ParsedOpenAPISpec, meta: dict[str, Any
         "servers": parsed.servers,
         "global_mock_cases": parsed.global_mock_cases,
         "services": services_list,
+        "requirements": requirements or [],
         "meta": meta or {},
     }
 
@@ -312,15 +496,20 @@ async def preview_openapi_url(
     payload: PreviewUrlRequest,
     user: User = Depends(get_current_active_user),
 ):
+    spec_url = payload.spec_url.strip()
     try:
-        raw, meta = await fetch_spec_from_url(payload.spec_url.strip(), payload.meta_url)
+        (raw, meta), portal_data = await asyncio.gather(
+            fetch_spec_from_url(spec_url, payload.meta_url),
+            fetch_portal_requirements(spec_url),
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 地址失败: {exc}") from exc
     try:
         parsed = parse_openapi_full(raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
-    return _preview_response_from_parsed(parsed, meta)
+    reqs_view = build_portal_requirements_view(portal_data, parsed)
+    return _preview_response_from_parsed(parsed, meta, requirements=reqs_view)
 
 
 @router.post("/preview-file")
@@ -380,16 +569,29 @@ async def _do_import_endpoints(
     generate_biz_mock_cases: bool,
     overwrite_existing: bool,
     meta: dict[str, Any] | None = None,
+    domains: list[str] | None = None,
+    operation_keys: list[str] | None = None,
+    requirement_id: str | None = None,
+    requirement_title: str | None = None,
+    merge_existing_safe: bool = False,
+    mark_removed_operation_keys: list[str] | None = None,
+    portal_requirements_view: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    svc_set = set(services)
+    svc_set = set(services or [])
     side_set = set(sides or [])
+    domain_set = set(domains or [])
+    op_key_set = set(operation_keys or [])
+    removed_key_set = set(mark_removed_operation_keys or [])
 
     selected_eps = [
         ep for ep in parsed.endpoints
-        if ep.service in svc_set and side_matches(ep.side, side_set)
+        if (not svc_set or ep.service in svc_set)
+        and side_matches(ep.side, side_set)
+        and (not domain_set or ep.domain in domain_set)
+        and (not op_key_set or ep.operation_key in op_key_set)
     ]
-    if not selected_eps:
-        raise HTTPException(status_code=400, detail="所选服务/端类型下未匹配到任何接口")
+    if not selected_eps and not removed_key_set:
+        raise HTTPException(status_code=400, detail="所选服务/模块/需求下未匹配到任何接口")
 
     # 决定版本：若首次或 hash 变化，则创建新版本；若与当前版本 hash 一致（例如分批补导其他服务），复用当前版本
     latest_ver = (
@@ -451,6 +653,7 @@ async def _do_import_endpoints(
 
     global_case_lookup = {str(c.get("key")): c for c in (parsed.global_mock_cases or []) if isinstance(c, dict) and c.get("key")}
     module_cache: dict[tuple[uuid.UUID | None, str], uuid.UUID] = {}
+    service_cache = await _load_service_lookup(db)
     ver_tag = f"v{sync_ver.version_seq}"
 
     # 排序基数
@@ -465,25 +668,33 @@ async def _do_import_endpoints(
     sort_cursor = Decimal(max_sort) if max_sort is not None else Decimal(0)
 
     imported_positive = 0
+    merged_existing = 0
+    marked_deprecated = 0
     imported_mock_cases = 0
     skipped = 0
     now = _utc_now()
+    req_prefix = f"需求「{requirement_title or requirement_id}」" if (requirement_title or requirement_id) else ""
 
     for ep in selected_eps:
         mod_id = await _get_or_create_module_hierarchy(
             db, src.target_project_id, [ep.service, ep.side, ep.domain], module_cache
         )
+        svc_id = await _resolve_or_create_service_id(
+            db, service_cache, ep.service, ep.operation_id, ep.x_source
+        )
         pos_key = (ep.operation_key, "positive_200")
         pos_tags = _build_synced_tags(ep.service, ep.side, ep.safety_tier, ep.auth_mode, ep.deprecated)
 
         if pos_key in existing_map:
-            if not overwrite_existing:
-                skipped += 1
-            else:
-                b, a = existing_map[pos_key]
+            b, a = existing_map[pos_key]
+            if svc_id and a.service_id is None:
+                a.service_id = svc_id
+            if overwrite_existing:
                 a.config = ep.config
                 a.version = ver_tag
                 a.module_id = mod_id
+                if svc_id:
+                    a.service_id = svc_id
                 a.tags = _merge_synced_tags(a.tags, pos_tags)
                 a.updated_by_id = user.id
                 b.service_name = ep.service
@@ -504,13 +715,69 @@ async def _do_import_endpoints(
                         sync_version_seq=sync_ver.version_seq,
                         revision_no=await _next_revision_no(db, a.id),
                         change_type="sync_overwritten",
-                        change_summary=f"重新导入覆盖 ({ver_tag})",
+                        change_summary=f"{req_prefix}重新导入覆盖 ({ver_tag})".strip(),
                         field_diffs=[],
                         config_snapshot=copy.deepcopy(ep.config),
                         operator_id=user.id,
                     )
                 )
                 imported_positive += 1
+            elif merge_existing_safe:
+                _, ep_diffs = compute_three_way_diff(
+                    remote_endpoints=[ep],
+                    bindings_with_assets=[(b, a)],
+                    subscribed_services=None,
+                    subscribed_sides=None,
+                )
+                mod_item = next((d for d in ep_diffs if d.get("change_type") == "modified"), None)
+                if mod_item:
+                    new_cfg, applied_diffs = apply_safe_merge_to_config(
+                        local_config=a.config or {},
+                        diff_item=mod_item,
+                        mode="merge_safe",
+                    )
+                    a.config = new_cfg
+                    a.version = ver_tag
+                    a.module_id = mod_id
+                    if svc_id:
+                        a.service_id = svc_id
+                    a.tags = _merge_synced_tags(a.tags, pos_tags)
+                    a.updated_by_id = user.id
+                    b.operation_id = ep.operation_id or b.operation_id
+                    b.service_name = ep.service
+                    b.side = ep.side
+                    b.domain = ep.domain
+                    b.auth_mode = ep.auth_mode
+                    b.sign_mode = ep.sign_mode
+                    b.safety_tier = ep.safety_tier
+                    b.base_schema_snapshot = ep.schema_snapshot
+                    b.base_sample_snapshot = ep.sample_snapshot
+                    b.mock_cases = ep.mock_cases
+                    b.is_deprecated = ep.deprecated
+                    b.synced_version_seq = sync_ver.version_seq
+                    b.last_synced_at = now
+                    summary_parts = [f"{d['location']}.{d['field']}({d.get('applied_action', d['change_type'])})" for d in applied_diffs[:6]]
+                    db.add(
+                        ApiAssetRevision(
+                            asset_id=a.id,
+                            sync_version_id=sync_ver.id,
+                            sync_version_seq=sync_ver.version_seq,
+                            revision_no=await _next_revision_no(db, a.id),
+                            change_type="sync_merged",
+                            change_summary=f"{req_prefix}安全合入 ({ver_tag}): " + ("、".join(summary_parts) if summary_parts else "刷新元信息与快照"),
+                            field_diffs=applied_diffs,
+                            config_snapshot=copy.deepcopy(new_cfg),
+                            operator_id=user.id,
+                        )
+                    )
+                    merged_existing += 1
+                else:
+                    # 无字段变动时仅刷新绑定版本与 mock_cases
+                    b.mock_cases = ep.mock_cases
+                    b.last_synced_at = now
+                    skipped += 1
+            else:
+                skipped += 1
         else:
             sort_cursor += Decimal(1)
             asset = ApiAsset(
@@ -521,6 +788,7 @@ async def _do_import_endpoints(
                 protocol_type=ProtocolType.HTTP,
                 project_id=src.target_project_id,
                 module_id=mod_id,
+                service_id=svc_id,
                 config=ep.config,
                 description=ep.description or None,
                 tags=pos_tags,
@@ -559,7 +827,7 @@ async def _do_import_endpoints(
                     sync_version_seq=sync_ver.version_seq,
                     revision_no=1,
                     change_type="imported",
-                    change_summary=f"从「{src.name}」首次导入 ({ver_tag})",
+                    change_summary=f"{req_prefix}首次导入 ({ver_tag})" if req_prefix else f"从「{src.name}」首次导入 ({ver_tag})",
                     field_diffs=[],
                     config_snapshot=copy.deepcopy(ep.config),
                     operator_id=user.id,
@@ -591,6 +859,7 @@ async def _do_import_endpoints(
                 protocol_type=ProtocolType.HTTP,
                 project_id=src.target_project_id,
                 module_id=mod_id,
+                service_id=svc_id,
                 config=m_cfg,
                 description=f"Mock 通用异常场景：{gc.get('message', '')}",
                 tags=["mock-case", f"side:{ep.side}", f"mock:{g_key}", f"service:{ep.service}"],
@@ -648,6 +917,7 @@ async def _do_import_endpoints(
                     protocol_type=ProtocolType.HTTP,
                     project_id=src.target_project_id,
                     module_id=mod_id,
+                    service_id=svc_id,
                     config=m_cfg,
                     description=f"专属业务异常({ck}): {mc.get('message', '')}",
                     tags=["mock-case", f"side:{ep.side}", "mock:biz", f"service:{ep.service}"],
@@ -681,11 +951,46 @@ async def _do_import_endpoints(
                 )
                 imported_mock_cases += 1
 
-    # 更新同步源已订阅的服务集合与时间
-    merged_services = sorted(set(src.subscribed_services or []) | svc_set)
+    # 标记需求中已下线的本地接口为 deprecated
+    for rem_key in removed_key_set:
+        pair = existing_map.get((rem_key, "positive_200"))
+        if not pair:
+            continue
+        b, a = pair
+        if b.is_deprecated:
+            continue
+        tags = list(a.tags or [])
+        if "deprecated" not in tags:
+            tags.append("deprecated")
+        a.tags = tags
+        a.version = ver_tag
+        a.updated_by_id = user.id
+        b.is_deprecated = True
+        b.synced_version_seq = sync_ver.version_seq
+        b.last_synced_at = now
+        db.add(
+            ApiAssetRevision(
+                asset_id=a.id,
+                sync_version_id=sync_ver.id,
+                sync_version_seq=sync_ver.version_seq,
+                revision_no=await _next_revision_no(db, a.id),
+                change_type="deprecated",
+                change_summary=f"{req_prefix}下线接口标记废弃 ({ver_tag})".strip(),
+                field_diffs=[],
+                config_snapshot=copy.deepcopy(a.config or {}),
+                operator_id=user.id,
+            )
+        )
+        marked_deprecated += 1
+
+    # 更新同步源已订阅的服务集合、门户需求缓存与时间
+    imported_svc_names = {ep.service for ep in selected_eps}
+    merged_services = sorted(set(src.subscribed_services or []) | svc_set | imported_svc_names)
     src.subscribed_services = merged_services
     if sides:
         src.subscribed_sides = sorted(set(src.subscribed_sides or []) | side_set)
+    if portal_requirements_view is not None:
+        _store_portal_requirements(src, portal_requirements_view)
     src.last_synced_at = now
     src.updated_by_id = user.id
 
@@ -695,8 +1000,11 @@ async def _do_import_endpoints(
         "version_seq": sync_ver.version_seq,
         "version_label": sync_ver.version_label,
         "imported_positive": imported_positive,
+        "merged_existing": merged_existing,
+        "marked_deprecated": marked_deprecated,
         "imported_mock_cases": imported_mock_cases,
         "skipped": skipped,
+        "requirement_id": requirement_id,
         "subscribed_services": merged_services,
     }
 
@@ -713,13 +1021,17 @@ async def import_from_sync_source(
     if not src.spec_url:
         raise HTTPException(status_code=400, detail="同步源未配置在线 spec_url，请使用上传文件导入")
     try:
-        raw, meta = await fetch_spec_from_url(src.spec_url, src.meta_url)
+        (raw, meta), portal_data = await asyncio.gather(
+            fetch_spec_from_url(src.spec_url, src.meta_url),
+            fetch_portal_requirements(src.spec_url),
+        )
         parsed = parse_openapi_full(raw)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 失败: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
 
+    reqs_view = build_portal_requirements_view(portal_data, parsed)
     return await _do_import_endpoints(
         db=db,
         src=src,
@@ -733,6 +1045,13 @@ async def import_from_sync_source(
         generate_biz_mock_cases=payload.generate_biz_mock_cases,
         overwrite_existing=payload.overwrite_existing,
         meta=meta,
+        domains=payload.domains,
+        operation_keys=payload.operation_keys,
+        requirement_id=payload.requirement_id,
+        requirement_title=payload.requirement_title,
+        merge_existing_safe=payload.merge_existing_safe,
+        mark_removed_operation_keys=payload.mark_removed_operation_keys,
+        portal_requirements_view=reqs_view if portal_data.get("requirements") is not None else None,
     )
 
 
@@ -883,6 +1202,66 @@ async def _run_check_diff(
     }
 
 
+@router.post("/sources/{source_id}/refresh-requirements", response_model=ApiSyncSourceResponse)
+async def refresh_source_requirements(
+    source_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """刷新同源 Mock 门户需求清单缓存（不重新生成版本或覆盖本地接口）。"""
+    src = await _get_source_or_404(db, source_id)
+    if not src.spec_url:
+        raise HTTPException(status_code=400, detail="同步源未配置在线 spec_url")
+    try:
+        (raw, _), portal_data = await asyncio.gather(
+            fetch_spec_from_url(src.spec_url, src.meta_url),
+            fetch_portal_requirements(src.spec_url),
+        )
+        parsed = parse_openapi_full(raw)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"拉取门户需求失败: {exc}") from exc
+    reqs_view = build_portal_requirements_view(portal_data, parsed)
+    _store_portal_requirements(src, reqs_view)
+    src.updated_by_id = user.id
+    await db.commit()
+    await db.refresh(src)
+    return await _serialize_source(db, src)
+
+
+@router.post("/sources/{source_id}/backfill-services")
+async def backfill_source_services(
+    source_id: uuid.UUID,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """为同步源已导入但缺少 service_id 的历史接口自动匹配/补齐微服务树归属。"""
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+    rows = (
+        await db.execute(
+            select(ApiAssetSyncBinding, ApiAsset)
+            .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+            .where(
+                ApiAssetSyncBinding.source_id == src.id,
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).all()
+    service_cache = await _load_service_lookup(db)
+    updated = 0
+    for binding, asset in rows:
+        if asset.service_id is not None and asset.service_id not in service_cache["top_ids"]:
+            continue
+        svc_id = await _resolve_or_create_service_id(
+            db, service_cache, binding.service_name, binding.operation_id
+        )
+        if svc_id and svc_id != asset.service_id:
+            asset.service_id = svc_id
+            updated += 1
+    await db.commit()
+    return {"updated": updated, "total_checked": len(rows)}
+
+
 @router.post("/sources/{source_id}/check-diff")
 async def check_source_diff(
     source_id: uuid.UUID,
@@ -895,12 +1274,18 @@ async def check_source_diff(
     if not src.spec_url:
         raise HTTPException(status_code=400, detail="同步源未配置在线 spec_url")
     try:
-        raw, meta = await fetch_spec_from_url(src.spec_url, src.meta_url)
+        (raw, meta), portal_data = await asyncio.gather(
+            fetch_spec_from_url(src.spec_url, src.meta_url),
+            fetch_portal_requirements(src.spec_url),
+        )
         parsed = parse_openapi_full(raw)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"拉取 OpenAPI 失败: {exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
+
+    if portal_data.get("requirements"):
+        _store_portal_requirements(src, build_portal_requirements_view(portal_data, parsed))
 
     return await _run_check_diff(db, src, user, raw, parsed, payload.force, payload.version_label, meta)
 
@@ -1046,6 +1431,7 @@ async def apply_version_diff(
 
     diff_map = {item["operation_key"]: item for item in (ver.diff_payload or [])}
     module_cache: dict[tuple[uuid.UUID | None, str], uuid.UUID] = {}
+    service_cache = await _load_service_lookup(db)
     ver_tag = f"v{ver.version_seq}"
     now = _utc_now()
 
@@ -1061,6 +1447,9 @@ async def apply_version_diff(
             mod_id = await _get_or_create_module_hierarchy(
                 db, src.target_project_id, [item["service"], item["side"], item["domain"]], module_cache
             )
+            svc_id = await _resolve_or_create_service_id(
+                db, service_cache, item["service"], item.get("operation_id")
+            )
             rcfg = item.get("remote_config") or {}
             asset = ApiAsset(
                 name=item["summary"],
@@ -1070,6 +1459,7 @@ async def apply_version_diff(
                 protocol_type=ProtocolType.HTTP,
                 project_id=src.target_project_id,
                 module_id=mod_id,
+                service_id=svc_id,
                 config=rcfg,
                 description=item.get("description") or None,
                 tags=_build_synced_tags(
@@ -1168,6 +1558,10 @@ async def apply_version_diff(
             )
             asset.config = new_cfg
             asset.version = ver_tag
+            if asset.service_id is None:
+                asset.service_id = await _resolve_or_create_service_id(
+                    db, service_cache, item.get("service") or binding.service_name, item.get("operation_id") or binding.operation_id
+                )
             asset.updated_by_id = user.id
 
             binding.base_schema_snapshot = item.get("remote_schema_snapshot") or binding.base_schema_snapshot

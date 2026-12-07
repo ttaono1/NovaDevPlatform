@@ -173,6 +173,7 @@ class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
     last_debug_at: Optional[datetime] = Field(None, description="最近一次调试时间,只读")
     debug_error: Optional[str] = Field(None, description="调试失败原因,只读")
     revision_count: int = Field(0, description="单接口演进修订记录数,只读")
+    is_deprecated: bool = Field(False, description="是否已废弃/下线(由同步绑定状态或 deprecated 标签综合得出),只读")
 
     model_config = ConfigDict(from_attributes=True)
 

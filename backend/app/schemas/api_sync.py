@@ -51,6 +51,10 @@ class ApiSyncSourceResponse(BaseModel):
     pending_version_id: Optional[UUID] = None
     pending_change_count: int = 0
     bound_asset_count: int = 0
+    requirements: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="从同源 Mock 门户缓存的需求清单及当前项目命中的本地资产映射",
+    )
     created_at: datetime
     updated_at: datetime
 
@@ -64,8 +68,18 @@ class PreviewUrlRequest(BaseModel):
 
 
 class ImportFromSourceRequest(BaseModel):
-    services: list[str] = Field(..., min_length=1, description="要导入的服务名列表")
+    services: list[str] = Field(default_factory=list, description="要导入的服务名列表；空且传 operation_keys 时按精确接口导入")
     sides: list[str] = Field(default_factory=list, description="可选按端类型过滤（客户端/管理端/内部接口）")
+    domains: list[str] = Field(default_factory=list, description="可选按业务域/接口模块名称过滤")
+    operation_keys: list[str] = Field(default_factory=list, description="可选按精确 operation_key（METHOD path）过滤，用于按需求同步")
+    requirement_id: Optional[str] = Field(None, max_length=120, description="可选关联的 Mock 平台需求 ID")
+    requirement_title: Optional[str] = Field(None, max_length=200, description="可选关联的 Mock 平台需求标题")
+    merge_existing_safe: bool = Field(
+        default=False, description="若已存在同 key 绑定且契约有变更，是否执行三方安全合并（保护真实数据与断言）"
+    )
+    mark_removed_operation_keys: list[str] = Field(
+        default_factory=list, description="需求中已下线的 operation_key 列表，若本地存在则标为 deprecated"
+    )
     version_label: Optional[str] = Field(None, max_length=120, description="首版标签，如 v1-初始基线")
     generate_global_mock_cases: list[str] = Field(
         default_factory=list,
@@ -75,7 +89,7 @@ class ImportFromSourceRequest(BaseModel):
         default=False, description="是否顺便派生接口专属 x-mock-cases 异常资产"
     )
     overwrite_existing: bool = Field(
-        default=False, description="若已存在同 key 绑定，是否跳过（False）或刷新"
+        default=False, description="若已存在同 key 绑定，是否跳过（False）或全量覆盖（True）"
     )
 
 

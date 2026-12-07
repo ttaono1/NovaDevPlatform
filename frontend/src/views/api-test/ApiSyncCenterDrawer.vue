@@ -19,6 +19,7 @@ import {
   apiSyncApi,
   type ApiSyncSourceItem,
   type OpenAPIPreviewResult,
+  type PortalRequirementItem,
   type ApiSyncVersionItem,
   type EndpointDiffItem,
 } from '@/api/apiSyncApi'
@@ -32,7 +33,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
-  (e: 'synced'): void
+  (e: 'synced', payload?: { requirementId?: string; requirementTitle?: string; goFilter?: boolean }): void
 }>()
 
 const visible = computed({
@@ -56,12 +57,14 @@ const sourceForm = ref({
   meta_url: '',
 })
 
-// === Tab 1: 预览 & 按服务导入 ===
+// === Tab 1: 预览 & 按服务/模块/需求导入 ===
 const importMode = ref<'url' | 'file'>('url')
+const syncScopeMode = ref<'service' | 'requirement'>('service')
 const previewLoading = ref(false)
 const previewData = ref<OpenAPIPreviewResult | null>(null)
 const uploadedFile = ref<File | null>(null)
 const selectedServices = ref<string[]>([])
+const selectedDomains = ref<string[]>([])
 const selectedSides = ref<string[]>([])
 const versionLabelDraft = ref('')
 const genGlobalMockCases = ref<string[]>([])
@@ -69,6 +72,19 @@ const genBizMockCases = ref(false)
 const overwriteExisting = ref(false)
 const importing = ref(false)
 const checkingDiff = ref(false)
+
+// === 按需求同步状态 ===
+const selectedReqId = ref<string>('')
+const showArchivedReqs = ref(false)
+const selectedReqChangeTypes = ref<string[]>(['added', 'changed'])
+const checkedReqOpKeys = ref<string[]>([])
+const reqMergeSafe = ref(true)
+const reqMarkRemoved = ref(true)
+const lastSyncBanner = ref<{
+  text: string
+  requirementId?: string
+  requirementTitle?: string
+} | null>(null)
 
 // 核心三类 + 「其他」（YAML 里的调试运维/开放接口/商户开放接口/第三方回调/服务回调/外部平台对接/调用方待确认等，后端按非核心端类型统一匹配）
 const ALL_SIDES = [
@@ -89,6 +105,66 @@ const selectedMockBizEndpointCount = computed(() => {
   return previewData.value.services
     .filter((s) => selectedSet.has(s.name))
     .reduce((sum, s) => sum + (s.mock_biz_endpoint_count || 0), 0)
+})
+
+const availableDomains = computed(() => {
+  if (!previewData.value || !selectedServices.value.length) return []
+  const selectedSet = new Set(selectedServices.value)
+  const items: { service: string; domain: string; count: number }[] = []
+  for (const s of previewData.value.services) {
+    if (!selectedSet.has(s.name)) continue
+    Object.entries(s.domains || {}).forEach(([dom, cnt]) => {
+      items.push({ service: s.name, domain: dom, count: Number(cnt || 0) })
+    })
+  }
+  return items
+})
+
+const portalRequirements = computed<PortalRequirementItem[]>(() => previewData.value?.requirements || [])
+const activeRequirements = computed(() => portalRequirements.value.filter((r) => !r.archived_on))
+const archivedRequirements = computed(() => portalRequirements.value.filter((r) => Boolean(r.archived_on)))
+const selectedRequirement = computed(() =>
+  portalRequirements.value.find((r) => r.id === selectedReqId.value) || null
+)
+
+function sideMatchesClient(epSide: string | undefined, sides: string[]): boolean {
+  if (!sides.length) return true
+  const s = (epSide || '').trim()
+  const core = new Set(['客户端', '管理端', '内部接口'])
+  return sides.includes(s) || (sides.includes('其他') && !core.has(s))
+}
+
+const filteredReqActiveOps = computed(() => {
+  const req = selectedRequirement.value
+  if (!req) return []
+  const cSet = new Set(selectedReqChangeTypes.value)
+  return (req.operations || []).filter(
+    (op) =>
+      op.change !== 'removed' &&
+      op.in_spec !== false &&
+      (!cSet.size || cSet.has(op.change)) &&
+      sideMatchesClient(op.side, selectedSides.value)
+  )
+})
+
+const selectedReqRemovedKeys = computed(() => {
+  const req = selectedRequirement.value
+  if (!req) return []
+  return (req.operations || [])
+    .filter((op) => op.change === 'removed')
+    .map((op) => op.operation_key)
+})
+
+watch(
+  () => [selectedReqId.value, selectedReqChangeTypes.value.join(','), selectedSides.value.join(',')],
+  () => {
+    checkedReqOpKeys.value = filteredReqActiveOps.value.map((op) => op.operation_key)
+  }
+)
+
+watch(selectedServices, () => {
+  const valid = new Set(availableDomains.value.map((d) => d.domain))
+  selectedDomains.value = selectedDomains.value.filter((d) => valid.has(d))
 })
 
 // === Tab 2: 三方差异查看与确认合入 ===
@@ -205,6 +281,7 @@ async function handlePreviewUrl() {
     return
   }
   previewLoading.value = true
+  lastSyncBanner.value = null
   try {
     previewData.value = await apiSyncApi.previewUrl(url.trim(), activeSource.value?.meta_url || undefined)
     if (activeSource.value?.subscribed_services?.length) {
@@ -212,7 +289,19 @@ async function handlePreviewUrl() {
     } else {
       selectedServices.value = []
     }
-    message.success(`解析成功：共 ${previewData.value.services.length} 个服务、${previewData.value.endpoint_count} 个接口`)
+    selectedDomains.value = []
+    const reqs = previewData.value.requirements || []
+    const firstActive = reqs.find((r) => !r.archived_on) || reqs[0]
+    if (firstActive) {
+      selectedReqId.value = firstActive.id
+      const hasAddOrChange = (firstActive.counts?.added || 0) + (firstActive.counts?.changed || 0) > 0
+      selectedReqChangeTypes.value = hasAddOrChange ? ['added', 'changed'] : ['reused']
+      checkedReqOpKeys.value = filteredReqActiveOps.value.map((op) => op.operation_key)
+    } else if (syncScopeMode.value === 'requirement') {
+      syncScopeMode.value = 'service'
+    }
+    const reqHint = reqs.length ? `，含 ${reqs.length} 个需求` : ''
+    message.success(`解析成功：共 ${previewData.value.services.length} 个服务、${previewData.value.endpoint_count} 个接口${reqHint}`)
   } catch (e: any) {
     message.error('拉取预览失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -238,9 +327,30 @@ function handleFileBeforeUpload(file: File) {
   return false
 }
 
+function selectRequirementCard(req: PortalRequirementItem) {
+  selectedReqId.value = req.id
+  const hasAddOrChange = (req.counts?.added || 0) + (req.counts?.changed || 0) > 0
+  selectedReqChangeTypes.value = hasAddOrChange ? ['added', 'changed'] : ['reused']
+}
+
+function goFilterRequirementInList() {
+  if (!lastSyncBanner.value?.requirementId) return
+  emit('synced', {
+    requirementId: lastSyncBanner.value.requirementId,
+    requirementTitle: lastSyncBanner.value.requirementTitle,
+    goFilter: true,
+  })
+  visible.value = false
+}
+
 async function handleImport() {
-  if (!selectedServices.value.length) {
+  const isReqMode = syncScopeMode.value === 'requirement' && Boolean(selectedRequirement.value)
+  if (!isReqMode && !selectedServices.value.length) {
     message.warning('请至少勾选一个服务')
+    return
+  }
+  if (isReqMode && !checkedReqOpKeys.value.length && !(reqMarkRemoved.value && selectedReqRemovedKeys.value.length)) {
+    message.warning('当前筛选条件下没有可同步的接口')
     return
   }
   if (!props.projectId || props.projectId === 'all' || props.projectId === 'none') {
@@ -248,6 +358,7 @@ async function handleImport() {
     return
   }
   importing.value = true
+  lastSyncBanner.value = null
   try {
     let targetSourceId = activeSource.value?.id
     // 用户填写了同步源表单并直接拉取预览后点导入时，自动先保存同步源，无需多点一次「保存同步源」
@@ -268,26 +379,56 @@ async function handleImport() {
       activeSourceId.value = created.id
     }
 
-    const opts = {
-      services: selectedServices.value,
-      sides: selectedSides.value,
-      version_label: versionLabelDraft.value.trim() || undefined,
-      generate_global_mock_cases: genGlobalMockCases.value,
-      generate_biz_mock_cases: genBizMockCases.value,
-      overwrite_existing: overwriteExisting.value,
-    }
+    const opts = isReqMode
+      ? {
+          services: [],
+          sides: selectedSides.value,
+          operation_keys: checkedReqOpKeys.value,
+          requirement_id: selectedRequirement.value!.id,
+          requirement_title: selectedRequirement.value!.title,
+          merge_existing_safe: reqMergeSafe.value,
+          mark_removed_operation_keys: reqMarkRemoved.value ? selectedReqRemovedKeys.value : [],
+          version_label: versionLabelDraft.value.trim() || undefined,
+          generate_global_mock_cases: genGlobalMockCases.value,
+          generate_biz_mock_cases: genBizMockCases.value,
+          overwrite_existing: overwriteExisting.value,
+        }
+      : {
+          services: selectedServices.value,
+          sides: selectedSides.value,
+          domains: selectedDomains.value,
+          version_label: versionLabelDraft.value.trim() || undefined,
+          generate_global_mock_cases: genGlobalMockCases.value,
+          generate_biz_mock_cases: genBizMockCases.value,
+          overwrite_existing: overwriteExisting.value,
+        }
+
     const res: any =
       importMode.value === 'file' && uploadedFile.value
         ? await apiSyncApi.importFileToSource(targetSourceId, uploadedFile.value, opts)
         : await apiSyncApi.importFromSource(targetSourceId, opts)
 
-    message.success(
-      `导入完成（v${res.version_seq}）：正向 ${res.imported_positive} 条` +
-        (res.imported_mock_cases ? `，异常 ${res.imported_mock_cases} 条` : '') +
-        (res.skipped ? `，跳过已存在 ${res.skipped} 条` : '')
-    )
+    const summaryText =
+      `同步完成（v${res.version_seq}）：新增 ${res.imported_positive} 条` +
+      (res.merged_existing ? `，安全合入更新 ${res.merged_existing} 条` : '') +
+      (res.marked_deprecated ? `，标废弃 ${res.marked_deprecated} 条` : '') +
+      (res.imported_mock_cases ? `，Mock异常 ${res.imported_mock_cases} 条` : '') +
+      (res.skipped ? `，无变化/跳过 ${res.skipped} 条` : '')
+
+    message.success(summaryText)
+    if (isReqMode && selectedRequirement.value) {
+      lastSyncBanner.value = {
+        text: summaryText,
+        requirementId: selectedRequirement.value.id,
+        requirementTitle: selectedRequirement.value.title,
+      }
+    }
     await loadSources()
-    emit('synced')
+    emit('synced', isReqMode && selectedRequirement.value ? {
+      requirementId: selectedRequirement.value.id,
+      requirementTitle: selectedRequirement.value.title,
+      goFilter: false,
+    } : undefined)
   } catch (e: any) {
     message.error('导入失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -594,43 +735,195 @@ watch(activeTab, async (tab) => {
           </div>
 
           <div v-if="previewData">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
-              <span style="font-size: 13px; font-weight: 500">
-                {{ previewData.title }} · 共 {{ previewData.services.length }} 个服务 / {{ previewData.endpoint_count }} 个接口
-              </span>
-              <a-space size="small">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap">
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+                <span style="font-size: 13px; font-weight: 500">
+                  {{ previewData.title }} · {{ previewData.services.length }} 服务 / {{ previewData.endpoint_count }} 接口
+                </span>
+                <a-radio-group
+                  v-if="portalRequirements.length"
+                  v-model:value="syncScopeMode"
+                  size="small"
+                  button-style="solid"
+                >
+                  <a-radio-button value="service">按服务 / 模块</a-radio-button>
+                  <a-radio-button value="requirement">按需求同步 ({{ activeRequirements.length }})</a-radio-button>
+                </a-radio-group>
+              </div>
+              <a-space v-if="syncScopeMode === 'service'" size="small">
                 <a-button size="small" type="link" @click="toggleSelectAllServices(true)">全选</a-button>
                 <a-button size="small" type="link" @click="toggleSelectAllServices(false)">清空</a-button>
               </a-space>
             </div>
 
-            <a-checkbox-group v-model:value="selectedServices" style="display: block; width: 100%; margin-bottom: 12px">
-              <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%">
-                <div
-                  v-for="svc in previewData.services"
-                  :key="svc.name"
-                  style="min-width: 0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 8px 10px; background: rgba(148, 163, 184, 0.06); display: flex; flex-direction: column; justify-content: flex-start"
-                >
-                  <a-checkbox :value="svc.name" style="margin-inline-start: 0">
-                    <strong>{{ svc.name }}</strong>
-                    <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
-                    <a-tag
-                      v-if="svc.mock_biz_endpoint_count > 0"
-                      color="purple"
-                      style="margin-left: 4px"
-                      :title="`其中 ${svc.mock_biz_endpoint_count} 个接口声明了 x-mock-cases 专属业务异常`"
-                    >
-                      x-mock:{{ svc.mock_biz_endpoint_count }}
-                    </a-tag>
-                  </a-checkbox>
+            <!-- 视图 A：按服务 / 接口模块同步 -->
+            <template v-if="syncScopeMode === 'service'">
+              <a-checkbox-group v-model:value="selectedServices" style="display: block; width: 100%; margin-bottom: 10px">
+                <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%">
                   <div
-                    style="display: flex; flex-wrap: wrap; gap: 2px 8px; white-space: normal; font-size: 11px; color: #94a3b8; margin-top: 4px; padding-left: 24px; line-height: 1.5"
+                    v-for="svc in previewData.services"
+                    :key="svc.name"
+                    style="min-width: 0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 8px 10px; background: rgba(148, 163, 184, 0.06); display: flex; flex-direction: column; justify-content: flex-start"
                   >
-                    <span v-for="(cnt, side) in svc.sides" :key="side" style="white-space: nowrap">{{ side }}:{{ cnt }}</span>
+                    <a-checkbox :value="svc.name" style="margin-inline-start: 0">
+                      <strong>{{ svc.name }}</strong>
+                      <a-tag style="margin-left: 4px" color="blue">{{ svc.count }}</a-tag>
+                      <a-tag
+                        v-if="svc.mock_biz_endpoint_count > 0"
+                        color="purple"
+                        style="margin-left: 4px"
+                        :title="`其中 ${svc.mock_biz_endpoint_count} 个接口声明了 x-mock-cases 专属业务异常`"
+                      >
+                        x-mock:{{ svc.mock_biz_endpoint_count }}
+                      </a-tag>
+                    </a-checkbox>
+                    <div
+                      style="display: flex; flex-wrap: wrap; gap: 2px 8px; white-space: normal; font-size: 11px; color: #94a3b8; margin-top: 4px; padding-left: 24px; line-height: 1.5"
+                    >
+                      <span v-for="(cnt, side) in svc.sides" :key="side" style="white-space: nowrap">{{ side }}:{{ cnt }}</span>
+                    </div>
+                  </div>
+                </div>
+              </a-checkbox-group>
+
+              <!-- 按业务域/接口模块细选 -->
+              <div
+                v-if="availableDomains.length > 1"
+                style="margin-bottom: 10px; padding: 8px 10px; border: 1px dashed rgba(148, 163, 184, 0.35); border-radius: 6px"
+              >
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+                  <span style="font-size: 12px; opacity: 0.85">
+                    按业务域模块细选（{{ selectedDomains.length ? `已选 ${selectedDomains.length} 个` : '不选表示同步所选服务全部模块' }}）：
+                  </span>
+                  <a-space size="small">
+                    <a-button size="small" type="link" @click="selectedDomains = availableDomains.map((d) => d.domain)">全选模块</a-button>
+                    <a-button size="small" type="link" @click="selectedDomains = []">清空</a-button>
+                  </a-space>
+                </div>
+                <a-checkbox-group v-model:value="selectedDomains" style="display: flex; flex-wrap: wrap; gap: 4px 12px">
+                  <a-checkbox
+                    v-for="d in availableDomains"
+                    :key="`${d.service}::${d.domain}`"
+                    :value="d.domain"
+                    style="margin-inline-start: 0; font-size: 12px"
+                  >
+                    <span style="color: #94a3b8">[{{ d.service }}]</span> {{ d.domain }} ({{ d.count }})
+                  </a-checkbox>
+                </a-checkbox-group>
+              </div>
+            </template>
+
+            <!-- 视图 B：按 Mock 平台需求同步 -->
+            <template v-else>
+              <div style="margin-bottom: 10px">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+                  <span style="font-size: 12px; opacity: 0.85">
+                    选择 Mock 平台需求（进行中 {{ activeRequirements.length }}）：
+                  </span>
+                  <a-button
+                    v-if="archivedRequirements.length"
+                    size="small"
+                    type="link"
+                    @click="showArchivedReqs = !showArchivedReqs"
+                  >
+                    {{ showArchivedReqs ? '收起已归档' : `查看已归档 (${archivedRequirements.length})` }}
+                  </a-button>
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px">
+                  <div
+                    v-for="req in (showArchivedReqs ? portalRequirements : activeRequirements)"
+                    :key="req.id"
+                    @click="selectRequirementCard(req)"
+                    :style="{
+                      cursor: 'pointer',
+                      borderRadius: '6px',
+                      padding: '8px 10px',
+                      border: selectedReqId === req.id ? '1.5px solid #38bdf8' : '1px solid rgba(148, 163, 184, 0.25)',
+                      background: selectedReqId === req.id ? 'rgba(56, 189, 248, 0.08)' : 'rgba(148, 163, 184, 0.05)',
+                    }"
+                  >
+                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                      <strong style="font-size: 13px">{{ req.title }}</strong>
+                      <a-tag :color="req.archived_on ? 'default' : 'cyan'" style="margin: 0">
+                        {{ req.archived_on ? '已归档' : '进行中' }}
+                      </a-tag>
+                    </div>
+                    <div style="font-size: 11.5px; color: #94a3b8; margin-top: 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+                      <span v-if="req.owner">负责人: {{ req.owner }}</span>
+                      <code v-if="req.branch" style="font-size: 11px">{{ req.branch }}</code>
+                      <a
+                        v-for="srcLink in (req.sources || [])"
+                        :key="srcLink.url"
+                        :href="srcLink.url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        @click.stop
+                      >
+                        {{ srcLink.label }} ↗
+                      </a>
+                    </div>
+                    <div style="margin-top: 6px; display: flex; gap: 4px; flex-wrap: wrap">
+                      <a-tag v-if="req.counts?.added" color="green">新增 {{ req.counts.added }}</a-tag>
+                      <a-tag v-if="req.counts?.changed" color="orange">修改 {{ req.counts.changed }}</a-tag>
+                      <a-tag v-if="req.counts?.reused" color="blue">直接复用 {{ req.counts.reused }}</a-tag>
+                      <a-tag v-if="req.counts?.removed" color="red">下线 {{ req.counts.removed }}</a-tag>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 当前选中需求的接口过滤与确认列表 -->
+                <div
+                  v-if="selectedRequirement"
+                  style="border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; padding: 8px 10px; background: rgba(148, 163, 184, 0.04)"
+                >
+                  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px">
+                    <a-checkbox-group v-model:value="selectedReqChangeTypes" style="display: flex; gap: 10px; flex-wrap: wrap">
+                      <a-checkbox value="added" style="margin-inline-start: 0">
+                        新增 ({{ selectedRequirement.counts?.added || 0 }})
+                      </a-checkbox>
+                      <a-checkbox value="changed" style="margin-inline-start: 0">
+                        修改 ({{ selectedRequirement.counts?.changed || 0 }})
+                      </a-checkbox>
+                      <a-checkbox value="reused" style="margin-inline-start: 0">
+                        直接复用 ({{ selectedRequirement.counts?.reused || 0 }})
+                      </a-checkbox>
+                    </a-checkbox-group>
+                    <span style="font-size: 12px; color: #94a3b8">
+                      命中 {{ filteredReqActiveOps.length }} 条，已勾选 {{ checkedReqOpKeys.length }} 条
+                    </span>
+                  </div>
+
+                  <a-checkbox-group v-model:value="checkedReqOpKeys" style="display: block; max-height: 210px; overflow-y: auto">
+                    <div
+                      v-for="op in filteredReqActiveOps"
+                      :key="`${op.change}:${op.operation_key}`"
+                      style="display: flex; align-items: flex-start; gap: 6px; padding: 4px 2px; border-bottom: 1px dashed rgba(148, 163, 184, 0.15); font-size: 12px"
+                    >
+                      <a-checkbox :value="op.operation_key" style="margin-inline-start: 0; margin-top: 2px" />
+                      <div style="min-width: 0; flex: 1">
+                        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                          <a-tag
+                            :color="op.change === 'added' ? 'green' : op.change === 'changed' ? 'orange' : 'blue'"
+                            style="margin: 0"
+                          >
+                            {{ op.change_label }}
+                          </a-tag>
+                          <code>{{ op.method }} {{ op.path }}</code>
+                          <span style="font-weight: 500">{{ op.title }}</span>
+                          <span v-if="op.service" style="color: #94a3b8">· {{ op.service }}/{{ op.side }}</span>
+                        </div>
+                        <div v-if="op.change_summary" style="color: #94a3b8; font-size: 11px; margin-top: 2px">
+                          {{ op.change_summary }}
+                        </div>
+                      </div>
+                    </div>
+                  </a-checkbox-group>
+                  <div v-if="!filteredReqActiveOps.length" style="font-size: 12px; color: #94a3b8; padding: 8px 0">
+                    当前变更类型与端类型过滤下暂无在用接口
                   </div>
                 </div>
               </div>
-            </a-checkbox-group>
+            </template>
 
             <a-divider style="margin: 10px 0" />
 
@@ -655,15 +948,39 @@ watch(activeTab, async (tab) => {
               </div>
               <a-checkbox-group v-if="globalMockOptions.length" v-model:value="genGlobalMockCases" :options="globalMockOptions" />
               <span v-else style="font-size: 12px; color: #94a3b8">当前 OpenAPI 规范未声明 x-mock-global-cases 通用异常</span>
-              <div style="margin-top: 6px">
-                <a-checkbox v-model:checked="genBizMockCases">
+              <div style="margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px 16px">
+                <a-checkbox v-model:checked="genBizMockCases" style="margin-inline-start: 0">
                   同时派生接口专属业务异常（x-mock-cases）
-                  <span v-if="selectedServices.length" style="font-size: 11px; margin-left: 4px; color: #94a3b8">
+                  <span v-if="syncScopeMode === 'service' && selectedServices.length" style="font-size: 11px; margin-left: 4px; color: #94a3b8">
                     {{ selectedMockBizEndpointCount > 0 ? `(所选服务含 ${selectedMockBizEndpointCount} 个接口)` : '(所选服务均无)' }}
                   </span>
                 </a-checkbox>
-                <a-checkbox v-model:checked="overwriteExisting" style="margin-left: 16px">覆盖已绑定的同名接口</a-checkbox>
+                <a-checkbox
+                  v-if="syncScopeMode === 'requirement'"
+                  v-model:checked="reqMergeSafe"
+                  style="margin-inline-start: 0"
+                >
+                  已存在接口安全合入更新（护真数与断言）
+                </a-checkbox>
+                <a-checkbox
+                  v-if="syncScopeMode === 'requirement' && selectedReqRemovedKeys.length"
+                  v-model:checked="reqMarkRemoved"
+                  style="margin-inline-start: 0"
+                >
+                  标记已下线接口为废弃（{{ selectedReqRemovedKeys.length }}）
+                </a-checkbox>
+                <a-checkbox v-model:checked="overwriteExisting" style="margin-inline-start: 0">覆盖已绑定的同名接口</a-checkbox>
               </div>
+            </div>
+
+            <div
+              v-if="lastSyncBanner"
+              style="margin-top: 10px; padding: 8px 12px; border-radius: 6px; background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.35); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap"
+            >
+              <span style="font-size: 12.5px"><CheckCircleOutlined style="color: #22c55e; margin-right: 6px" />{{ lastSyncBanner.text }}</span>
+              <a-button v-if="lastSyncBanner.requirementId" type="primary" size="small" @click="goFilterRequirementInList">
+                立即筛选该需求接口并去测试 →
+              </a-button>
             </div>
 
             <div style="margin-top: 12px; display: flex; justify-content: flex-end; align-items: center; gap: 10px">
@@ -680,6 +997,16 @@ watch(activeTab, async (tab) => {
                 点击将自动保存同步源「{{ sourceForm.name || previewData.title || 'OpenAPI 同步源' }}」并导入
               </span>
               <a-button
+                v-if="syncScopeMode === 'requirement'"
+                type="primary"
+                :loading="importing"
+                :disabled="!selectedRequirement || (!checkedReqOpKeys.length && !(reqMarkRemoved && selectedReqRemovedKeys.length))"
+                @click="handleImport"
+              >
+                按需求同步 ({{ checkedReqOpKeys.length }} 条)
+              </a-button>
+              <a-button
+                v-else
                 type="primary"
                 :loading="importing"
                 :disabled="!selectedServices.length"
