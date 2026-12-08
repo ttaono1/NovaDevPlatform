@@ -125,7 +125,7 @@ async def list_plans(
 
     reads = []
     for p in plans:
-        can_edit = True if p.plan_type == "ui" else can_write_space(current_user, p.space, p.owner_id)
+        can_edit = True if p.plan_type == "ui" else can_write_space(current_user, p.space, p.owner_id, allow_test_on_baseline=True)
         read = TestPlanRead.model_validate(p)
         read.owner_name = owner_names.get(p.owner_id)
         read.can_edit = can_edit
@@ -150,7 +150,7 @@ async def get_plan(
     read = TestPlanRead.model_validate(plan)
     owner_names = await load_owner_names(db, [plan.owner_id])
     read.owner_name = owner_names.get(plan.owner_id)
-    read.can_edit = True if plan.plan_type == "ui" else can_write_space(current_user, plan.space, plan.owner_id)
+    read.can_edit = True if plan.plan_type == "ui" else can_write_space(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
     if plan.environment_id:
         env = await db.get(Environment, plan.environment_id)
         if env:
@@ -167,7 +167,7 @@ async def create_plan(
     """创建测试计划"""
     _check_space(data.space)
     if data.plan_type != "ui":
-        require_space_write(current_user, data.space, owner_id=current_user.id)
+        require_space_write(current_user, data.space, owner_id=current_user.id, allow_test_on_baseline=True)
 
     owner_id = current_user.id if (data.space == "dev" and data.plan_type != "ui") else None
 
@@ -234,7 +234,7 @@ async def update_plan(
         raise HTTPException(status_code=404, detail="测试计划不存在")
 
     if plan.plan_type != "ui":
-        require_space_write(current_user, plan.space, plan.owner_id)
+        require_space_write(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     updates = data.model_dump(exclude_unset=True)
 
@@ -278,7 +278,7 @@ async def delete_plan(
         raise HTTPException(status_code=404, detail="测试计划不存在")
 
     if plan.plan_type != "ui":
-        require_space_write(current_user, plan.space, plan.owner_id)
+        require_space_write(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     await db.delete(plan)
     await db.flush()
@@ -313,7 +313,7 @@ async def create_plan_item(
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
     if plan.plan_type != "ui":
-        require_space_write(current_user, plan.space, plan.owner_id)
+        require_space_write(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     # 计划只能使用自己空间的数据: 单接口项看 ApiAsset.space, 场景项看 TestScenario.space
     if data.item_type == "single_api":
@@ -365,7 +365,7 @@ async def delete_plan_item(
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
     if plan.plan_type != "ui":
-        require_space_write(current_user, plan.space, plan.owner_id)
+        require_space_write(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     result = await db.execute(
         select(PlanItem).where(PlanItem.plan_id == plan_id, PlanItem.id == item_id)
@@ -396,7 +396,7 @@ async def reorder_plan_items(
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
     if plan.plan_type != "ui":
-        require_space_write(current_user, plan.space, plan.owner_id)
+        require_space_write(current_user, plan.space, plan.owner_id, allow_test_on_baseline=True)
 
     result = await db.execute(select(PlanItem).where(PlanItem.plan_id == plan_id))
     items = result.scalars().all()
@@ -445,7 +445,7 @@ async def copy_plan(
 
     target_owner = current_user.id if (target_space == "dev" and source.plan_type != "ui") else None
     if source.plan_type != "ui":
-        require_space_write(current_user, target_space, owner_id=target_owner)
+        require_space_write(current_user, target_space, owner_id=target_owner, allow_test_on_baseline=True)
 
     plan_exclude = {
         "id", "created_at", "updated_at", "created_by_id", "updated_by_id",

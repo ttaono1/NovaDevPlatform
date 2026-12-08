@@ -665,6 +665,8 @@ const authForm = ref({
 const authTesting = ref(false)
 const authSaving = ref(false)
 const authTestResult = ref<{ success: boolean; variable?: string; value?: string; error?: string } | null>(null)
+const authViewMode = ref<'form' | 'json'>('form')
+const authJsonText = ref('')
 
 function rowsToObject(rows: KVRow[]): Record<string, string> {
   const obj: Record<string, string> = {}
@@ -692,6 +694,7 @@ function openAuthConfig(env: Environment) {
     targetVariable: cfg?.target_variable || 'token',
   }
   authTestResult.value = null
+  authViewMode.value = 'form'
   authConfigVisible.value = true
 }
 
@@ -722,7 +725,49 @@ function buildAuthConfigPayload() {
   }
 }
 
+function applyAuthConfigFromObject(obj: any) {
+  const lr = obj?.login_request || {}
+  const te = obj?.token_extractor || {}
+  authForm.value = {
+    method: lr.method || 'POST',
+    url: lr.url || '',
+    headers: objectToRows(lr.headers),
+    params: objectToRows(lr.params),
+    bodyJson: lr.body ? JSON.stringify(lr.body, null, 2) : '{}',
+    preScript: lr.pre_script || '',
+    tokenSource: te.source || 'body',
+    tokenPath: te.path || '',
+    tokenExtractorType: te.extractor_type || 'jsonpath',
+    targetVariable: obj?.target_variable || 'token',
+  }
+}
+
+function onAuthViewModeChange() {
+  if (authViewMode.value === 'json') {
+    authJsonText.value = JSON.stringify(buildAuthConfigPayload(), null, 2)
+  } else {
+    try {
+      applyAuthConfigFromObject(JSON.parse(authJsonText.value))
+    } catch (e: any) {
+      message.error('认证配置 JSON 格式错误: ' + (e?.message || e))
+      authViewMode.value = 'json'
+    }
+  }
+}
+
+function syncAuthFormFromJson(): boolean {
+  if (authViewMode.value !== 'json') return true
+  try {
+    applyAuthConfigFromObject(JSON.parse(authJsonText.value))
+    return true
+  } catch (e: any) {
+    message.error('认证配置 JSON 格式错误: ' + (e?.message || e))
+    return false
+  }
+}
+
 async function testGenerateToken() {
+  if (!syncAuthFormFromJson()) return
   if (!authForm.value.url || !authForm.value.tokenPath) {
     message.warning('请填写登录接口地址和token提取路径')
     return
@@ -740,6 +785,7 @@ async function testGenerateToken() {
 }
 
 async function saveAuthConfig() {
+  if (!syncAuthFormFromJson()) return
   authSaving.value = true
   try {
     await environmentApi.update(authConfigEnvId.value, { auth_config: buildAuthConfigPayload() })
@@ -1312,7 +1358,12 @@ async function saveAuthConfig() {
         type="info" show-icon style="margin-bottom: 12px"
         message="登录接口地址/头/参数/请求体都可以引用 {{变量}}(本环境或全局公共变量)。调试/批量调试页勾选「执行前重新生成Token」时会跑一遍这里的登录请求,把提取到的值写回下面指定的环境变量。"
       />
+      <a-radio-group v-model:value="authViewMode" @change="onAuthViewModeChange" size="small" button-style="solid" style="margin-bottom: 12px">
+        <a-radio-button value="form">表单</a-radio-button>
+        <a-radio-button value="json">JSON</a-radio-button>
+      </a-radio-group>
       <a-form layout="vertical">
+        <template v-if="authViewMode === 'form'">
         <a-row :gutter="12">
           <a-col :span="6">
             <a-form-item label="方法">
@@ -1389,6 +1440,13 @@ async function saveAuthConfig() {
         <a-form-item label="写入的环境变量名">
           <a-input v-model:value="authForm.targetVariable" placeholder="token" style="font-family: monospace" />
         </a-form-item>
+        </template>
+        <template v-else>
+          <a-form-item label="认证配置 JSON">
+            <MonacoEditor v-model="authJsonText" language="json" :height="420" />
+          </a-form-item>
+          <a-alert type="info" show-icon style="margin-bottom: 12px" message="可直接粘贴从其他地方复制的认证配置 JSON;切回「表单」会自动解析回填。" />
+        </template>
 
         <a-alert
           v-if="authTestResult"

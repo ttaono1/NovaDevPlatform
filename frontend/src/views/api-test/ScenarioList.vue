@@ -42,7 +42,7 @@ const userStore = useUserStore()
 const currentUserId = computed(() => userStore.userInfo?.id)
 const isAdmin = computed(() => userStore.role === 'admin' || !!userStore.userInfo?.is_superuser)
 const isTest = computed(() => userStore.role === 'test')
-const canWriteBaseline = computed(() => isAdmin.value || !!userStore.hasPermission('api:asset:baseline:edit'))
+const canWriteBaseline = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:baseline:edit'))
 const canWriteTest = computed(() => isAdmin.value || isTest.value || !!userStore.hasPermission('api:asset:test:edit'))
 
 const spaceStore = useSpaceStore()
