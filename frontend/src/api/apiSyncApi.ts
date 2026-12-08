@@ -55,6 +55,12 @@ export interface ApiSyncSourceItem {
   pending_version_id?: string | null
   pending_change_count: number
   bound_asset_count: number
+  sync_scope?: {
+    mode?: 'requirement' | 'service' | 'mixed' | 'bound_only' | string | null
+    domains?: string[]
+    requirement_ids?: string[]
+    operation_keys?: string[]
+  }
   requirements?: PortalRequirementItem[]
   created_at: string
   updated_at: string
@@ -178,6 +184,18 @@ export const apiSyncApi = {
 
   updateSource: (sourceId: string, data: Record<string, any>) =>
     http.put<any, ApiSyncSourceItem>(`/api-sync/sources/${sourceId}`, data),
+
+  updateScope: (
+    sourceId: string,
+    data: {
+      mode?: string
+      subscribed_services?: string[]
+      subscribed_sides?: string[]
+      domains?: string[]
+      requirement_ids?: string[]
+      clear_operation_keys?: boolean
+    }
+  ) => http.put<any, ApiSyncSourceItem>(`/api-sync/sources/${sourceId}/scope`, data),
 
   deleteSource: (sourceId: string) => http.delete(`/api-sync/sources/${sourceId}`),
 
@@ -316,16 +334,63 @@ export const apiSyncApi = {
     max_heal_rounds?: number
     batch_size?: number
     model_id?: string
+    space?: string
+    scope_type?: string
+    scope_id?: string
+    scope_label?: string
   }) => http.post<any, { job_id: string; status: string }>('/api-sync/ai-auto-test/start', data, { timeout: 30000 }),
 
   getAiAutoTestStatus: (jobId: string) =>
     http.get<any, {
       job_id: string
       status: 'running' | 'completed' | 'failed'
-      progress?: { phase: string; completed: number; total: number; message: string; logs: string[] }
+      space?: string | null
+      project_id?: string | null
+      scope_type?: string | null
+      scope_id?: string | null
+      scope_label?: string | null
+      runner_id?: string | null
+      runner_name?: string | null
+      created_at?: string | null
+      progress?: { phase: string; completed: number; total: number; message: string; logs: string[]; token_usage?: any }
       report?: any
       error?: string
     }>(`/api-sync/ai-auto-test/status/${jobId}`, { timeout: 15000 }),
+
+  listAiAutoTestJobs: (params?: {
+    space?: string
+    scope_type?: string
+    scope_id?: string
+    project_id?: string
+    only_mine?: boolean
+    include_unscoped?: boolean
+    limit?: number
+  }) =>
+    http.get<any, {
+      job_id: string
+      status: 'running' | 'completed' | 'failed'
+      space?: string | null
+      project_id?: string | null
+      scope_type?: string | null
+      scope_id?: string | null
+      scope_label?: string | null
+      runner_id?: string | null
+      runner_name?: string | null
+      created_at?: string | null
+      progress?: { phase: string; completed: number; total: number; message: string; logs: string[]; token_usage?: any }
+      error?: string | null
+      summary?: {
+        environment_name?: string
+        ai_model?: string
+        total: number
+        passed_direct: number
+        passed_healed: number
+        failed: number
+        skipped: number
+        duration_ms: number
+        token_usage?: any
+      } | null
+    }[]>('/api-sync/ai-auto-test/jobs', { params, timeout: 15000 }),
 
   runAiAutoTest: (data: {
     asset_ids: string[]

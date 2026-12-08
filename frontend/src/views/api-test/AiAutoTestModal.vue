@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { message } from 'ant-design-vue'
 import {
   RobotOutlined,
@@ -8,6 +8,7 @@ import {
   SaveOutlined,
   StopOutlined,
   ThunderboltOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons-vue'
 import { apiSyncApi } from '@/api/apiSyncApi'
 import { environmentApi } from '@/api/apiTestApi'
@@ -18,6 +19,9 @@ const props = defineProps<{
   projectId?: string | null
   space: string
   defaultEnvId?: string | null
+  scopeType?: string | null
+  scopeId?: string | null
+  scopeLabel?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +43,7 @@ const maxHealRounds = ref(3)
 const batchSize = ref(15)
 const running = ref(false)
 const saving = ref(false)
+const loadingReport = ref(false)
 const report = ref<any>(null)
 const statusFilter = ref<'all' | 'passed' | 'failed' | 'blocked'>('all')
 const liveProgress = ref<{
@@ -50,8 +55,66 @@ const liveProgress = ref<{
 } | null>(null)
 
 const HISTORY_STORAGE_KEY = 'ai_testops_ai_auto_test_history'
+const ACTIVE_JOB_STORAGE_KEY = 'ai_testops_ai_auto_test_active_job'
+
+const historyScopeMode = ref<'current' | 'space'>('current')
+const historyOwnerMode = ref<'mine' | 'team'>('mine')
 const reportHistory = ref<any[]>([])
-const selectedHistoryIdx = ref<number>(0)
+const serverJobs = ref<any[]>([])
+const reportCache = ref<Record<string, any>>({})
+const selectedHistoryKey = ref<string | undefined>(undefined)
+const lastContextSig = ref('')
+
+let pollLoopToken = 0
+let isUnmounted = false
+onUnmounted(() => {
+  isUnmounted = true
+  pollLoopToken++
+})
+
+function formatShortTime(iso?: string | null) {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return iso
+    return d.toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return iso
+  }
+}
+
+function getActiveJobMeta(): {
+  job_id: string
+  space?: string
+  scope_type?: string | null
+  scope_id?: string | null
+  scope_label?: string | null
+  started_at?: string
+} | null {
+  try {
+    const raw = localStorage.getItem(ACTIVE_JOB_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed?.job_id ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function setActiveJobMeta(meta: Record<string, any> | null) {
+  try {
+    if (!meta) localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    else localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, JSON.stringify(meta))
+  } catch {
+    // ignore
+  }
+}
 
 function loadHistoryFromStorage() {
   try {
@@ -63,15 +126,41 @@ function loadHistoryFromStorage() {
   }
 }
 
-function saveReportToHistory(res: any) {
+function saveReportToHistory(res: any, meta?: {
+  jobId?: string
+  space?: string | null
+  projectId?: string | null
+  scopeType?: string | null
+  scopeId?: string | null
+  scopeLabel?: string | null
+  runnerName?: string | null
+  createdAt?: string | null
+}) {
+  const jobId = meta?.jobId || res?._jobId || `local-${Date.now()}`
   const entry = {
     ...res,
-    _runAt: new Date().toLocaleString(),
+    _key: jobId,
+    _jobId: jobId,
+    _space: meta?.space ?? props.space,
+    _projectId: meta?.projectId ?? props.projectId ?? null,
+    _scopeType: meta?.scopeType ?? props.scopeType ?? null,
+    _scopeId: meta?.scopeId ?? props.scopeId ?? null,
+    _scopeLabel: meta?.scopeLabel ?? props.scopeLabel ?? null,
+    _runnerName: meta?.runnerName ?? null,
+    _runAt: formatShortTime(meta?.createdAt) || new Date().toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
     _reviewStatus: 'pending',
   }
-  const next = [entry, ...reportHistory.value].slice(0, 10)
+  reportCache.value[jobId] = entry
+  const deduped = reportHistory.value.filter((h) => (h._jobId || h._key) !== jobId)
+  const next = [entry, ...deduped].slice(0, 15)
   reportHistory.value = next
-  selectedHistoryIdx.value = 0
+  selectedHistoryKey.value = jobId
   try {
     localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next))
   } catch {
@@ -80,7 +169,9 @@ function saveReportToHistory(res: any) {
 }
 
 function updateCurrentHistoryStatus(status: string) {
-  const cur = reportHistory.value[selectedHistoryIdx.value]
+  const key = selectedHistoryKey.value
+  if (!key) return
+  const cur = reportHistory.value.find((h) => (h._jobId || h._key) === key)
   if (cur) {
     cur._reviewStatus = status
     try {
@@ -91,23 +182,289 @@ function updateCurrentHistoryStatus(status: string) {
   }
 }
 
-function selectHistoryReport(idx: number) {
-  selectedHistoryIdx.value = idx
-  const item = reportHistory.value[idx]
-  if (item) {
-    report.value = item
+function matchesCurrentScope(item: {
+  space?: string | null
+  project_id?: string | null
+  scope_type?: string | null
+  scope_id?: string | null
+}) {
+  if (item.space && item.space !== props.space) return false
+  if (historyScopeMode.value === 'space') return true
+  const st = props.scopeType
+  const sid = props.scopeId
+  if (!st || !sid || sid === 'all') return true
+  if (item.scope_type === st && item.scope_id === sid) return true
+  if (st === 'project' && item.project_id === sid) return true
+  return false
+}
+
+const historyOptions = computed(() => {
+  const opts: { key: string; label: string; localReport?: any }[] = []
+  const seen = new Set<string>()
+
+  for (const job of serverJobs.value) {
+    if (job.status !== 'completed' || !job.summary) continue
+    if (!seen.has(job.job_id)) {
+      seen.add(job.job_id)
+      const s = job.summary
+      const passed = (s.passed_direct || 0) + (s.passed_healed || 0)
+      const scopePart = job.scope_label ? `[${job.scope_label}] ` : '[未归属上下文] '
+      const userPart = props.space === 'test' && historyOwnerMode.value === 'team' && job.runner_name
+        ? ` · ${job.runner_name}`
+        : ''
+      opts.push({
+        key: job.job_id,
+        label: `${formatShortTime(job.created_at)} · ${scopePart}${passed}/${s.total}${userPart}`,
+      })
+    }
+  }
+
+  for (const h of reportHistory.value) {
+    const k = h._jobId || h._key || h._runAt
+    if (!k || seen.has(k)) continue
+    if (!matchesCurrentScope({
+      space: h._space,
+      project_id: h._projectId,
+      scope_type: h._scopeType,
+      scope_id: h._scopeId,
+    })) {
+      continue
+    }
+    seen.add(k)
+    const passed = (h.passed_direct || 0) + (h.passed_healed || 0)
+    const scopePart = h._scopeLabel ? `[${h._scopeLabel}] ` : ''
+    opts.push({
+      key: k,
+      label: `${h._runAt} · ${scopePart}${passed}/${h.total}`,
+      localReport: h,
+    })
+  }
+
+  return opts
+})
+
+async function selectHistoryReport(key?: string) {
+  if (!key) {
+    selectedHistoryKey.value = undefined
+    report.value = null
+    return
+  }
+  selectedHistoryKey.value = key
+  const optLocal = historyOptions.value.find((o) => o.key === key)?.localReport
+  const cached =
+    reportCache.value[key] ||
+    optLocal ||
+    reportHistory.value.find((h) => (h._jobId || h._key || h._runAt) === key)
+  if (cached) {
+    report.value = cached
     statusFilter.value = 'all'
+    return
+  }
+  loadingReport.value = true
+  try {
+    const st = await apiSyncApi.getAiAutoTestStatus(key)
+    if (st?.report) {
+      reportCache.value[key] = st.report
+      report.value = st.report
+      statusFilter.value = 'all'
+    } else {
+      message.warning('该历史任务暂无完整报告')
+    }
+  } catch (e: any) {
+    message.error('加载历史报告失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    loadingReport.value = false
   }
 }
+
+async function fetchServerJobs() {
+  try {
+    const isCurrent = historyScopeMode.value === 'current'
+    serverJobs.value = await apiSyncApi.listAiAutoTestJobs({
+      space: props.space,
+      scope_type: isCurrent ? (props.scopeType || undefined) : undefined,
+      scope_id: isCurrent ? (props.scopeId || undefined) : undefined,
+      project_id: isCurrent && props.projectId ? props.projectId : undefined,
+      only_mine: props.space === 'dev' ? true : historyOwnerMode.value === 'mine',
+      include_unscoped: !isCurrent,
+      limit: 20,
+    })
+  } catch {
+    serverJobs.value = []
+  }
+}
+
+async function pollJobToCompletion(
+  jobId: string,
+  opts?: {
+    resumed?: boolean
+    meta?: {
+      space?: string | null
+      projectId?: string | null
+      scopeType?: string | null
+      scopeId?: string | null
+      scopeLabel?: string | null
+    }
+  }
+) {
+  const token = ++pollLoopToken
+  running.value = true
+  let consecutiveErrors = 0
+  try {
+    while (!isUnmounted && token === pollLoopToken) {
+      await new Promise((r) => setTimeout(r, consecutiveErrors > 0 ? Math.min(1500 * consecutiveErrors, 6000) : 1200))
+      if (isUnmounted || token !== pollLoopToken) return
+      let st: any
+      try {
+        st = await apiSyncApi.getAiAutoTestStatus(jobId)
+        consecutiveErrors = 0
+      } catch (pollErr: any) {
+        if (pollErr?.response?.status === 404) {
+          setActiveJobMeta(null)
+          throw new Error('任务记录不存在或已过期（可能服务刚清理）')
+        }
+        consecutiveErrors++
+        if (consecutiveErrors >= 5) {
+          throw new Error('轮询状态连续失败，任务仍在后台运行，稍后重开本弹窗可自动续接结果')
+        }
+        continue
+      }
+
+      if (st.progress) {
+        liveProgress.value = st.progress
+      }
+      if (st.status === 'completed') {
+        setActiveJobMeta(null)
+        const res = st.report
+        report.value = res
+        statusFilter.value = 'all'
+        saveReportToHistory(res, {
+          jobId,
+          space: st.space ?? opts?.meta?.space,
+          projectId: st.project_id ?? opts?.meta?.projectId,
+          scopeType: st.scope_type ?? opts?.meta?.scopeType,
+          scopeId: st.scope_id ?? opts?.meta?.scopeId,
+          scopeLabel: st.scope_label ?? opts?.meta?.scopeLabel,
+          runnerName: st.runner_name,
+          createdAt: st.created_at,
+        })
+        await fetchServerJobs()
+        emit('saved')
+        message.success(
+          `${opts?.resumed ? '后台 AI 自动测试已完成' : 'AI 自动测试完成'}：通过 ${res.passed_direct + res.passed_healed}（自愈 ${res.passed_healed}），失败 ${res.failed}`
+        )
+        return
+      }
+      if (st.status === 'failed') {
+        setActiveJobMeta(null)
+        throw new Error(st.error || 'AI 自动测试执行失败')
+      }
+    }
+  } catch (e: any) {
+    if (!isUnmounted && token === pollLoopToken) {
+      message.error('AI 自动测试异常: ' + (e.response?.data?.detail || e.message))
+    }
+  } finally {
+    if (token === pollLoopToken) {
+      running.value = false
+    }
+  }
+}
+
+async function resumePendingJobIfAny() {
+  const activeMeta = getActiveJobMeta()
+  let candidateId = activeMeta?.job_id
+
+  if (!candidateId) {
+    try {
+      const myRecent = await apiSyncApi.listAiAutoTestJobs({
+        space: props.space,
+        only_mine: true,
+        include_unscoped: true,
+        limit: 5,
+      })
+      const runningJob = myRecent.find((j) => j.status === 'running')
+      if (runningJob) {
+        candidateId = runningJob.job_id
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!candidateId) return false
+
+  try {
+    const st = await apiSyncApi.getAiAutoTestStatus(candidateId)
+    if (st.status === 'running') {
+      liveProgress.value = st.progress || {
+        completed: 0,
+        total: 0,
+        message: '正在恢复后台 AI 自动测试进度...',
+        logs: [],
+      }
+      void pollJobToCompletion(candidateId, {
+        resumed: true,
+        meta: {
+          space: activeMeta?.space,
+          scopeType: activeMeta?.scope_type,
+          scopeId: activeMeta?.scope_id,
+          scopeLabel: activeMeta?.scope_label,
+        },
+      })
+      return true
+    }
+    if (st.status === 'completed' && st.report) {
+      setActiveJobMeta(null)
+      report.value = st.report
+      statusFilter.value = 'all'
+      saveReportToHistory(st.report, {
+        jobId: candidateId,
+        space: st.space ?? activeMeta?.space,
+        projectId: st.project_id,
+        scopeType: st.scope_type ?? activeMeta?.scope_type,
+        scopeId: st.scope_id ?? activeMeta?.scope_id,
+        scopeLabel: st.scope_label ?? activeMeta?.scope_label,
+        runnerName: st.runner_name,
+        createdAt: st.created_at,
+      })
+      emit('saved')
+      message.success('检测到后台 AI 自动测试已完成，已为您恢复测试报告')
+      return true
+    }
+    if (st.status === 'failed') {
+      setActiveJobMeta(null)
+      message.error('上次后台 AI 自动测试失败: ' + (st.error || '未知错误'))
+    }
+  } catch (e: any) {
+    if (e?.response?.status === 404) {
+      setActiveJobMeta(null)
+    }
+  }
+  return false
+}
+
+watch(
+  () => [historyScopeMode.value, historyOwnerMode.value],
+  () => {
+    if (props.open) {
+      fetchServerJobs()
+    }
+  }
+)
 
 watch(
   () => props.open,
   async (val) => {
     if (val) {
-      loadHistoryFromStorage()
-      if (!report.value && reportHistory.value.length) {
-        selectHistoryReport(0)
+      const ctxSig = `${props.space}:${props.scopeType || ''}:${props.scopeId || ''}`
+      if (ctxSig !== lastContextSig.value) {
+        lastContextSig.value = ctxSig
+        if (!running.value) {
+          report.value = null
+          selectedHistoryKey.value = undefined
+        }
       }
+      loadHistoryFromStorage()
       try {
         const res: any = await environmentApi.list({ selectable: true, space: props.space })
         envList.value = Array.isArray(res) ? res : (res?.items || [])
@@ -118,6 +475,12 @@ watch(
         envId.value = props.defaultEnvId
       } else if (!envId.value && envList.value.length) {
         envId.value = envList.value[0].id
+      }
+
+      await fetchServerJobs()
+      const resumed = !running.value ? await resumePendingJobIfAny() : true
+      if (!resumed && !report.value && historyOptions.value.length) {
+        await selectHistoryReport(historyOptions.value[0].key)
       }
     }
   }
@@ -152,6 +515,7 @@ async function handleRun() {
   }
   running.value = true
   report.value = null
+  selectedHistoryKey.value = undefined
   statusFilter.value = 'all'
   liveProgress.value = {
     completed: 0,
@@ -168,31 +532,30 @@ async function handleRun() {
       read_only_only: readOnlyOnly.value,
       max_heal_rounds: maxHealRounds.value,
       batch_size: batchSize.value,
+      space: props.space,
+      scope_type: props.scopeType || undefined,
+      scope_id: props.scopeId || undefined,
+      scope_label: props.scopeLabel || undefined,
     })
-    let res: any = null
-    while (true) {
-      await new Promise((r) => setTimeout(r, 1200))
-      const st = await apiSyncApi.getAiAutoTestStatus(startRes.job_id)
-      if (st.progress) {
-        liveProgress.value = st.progress
-      }
-      if (st.status === 'completed') {
-        res = st.report
-        break
-      }
-      if (st.status === 'failed') {
-        throw new Error(st.error || 'AI 自动测试执行失败')
-      }
-    }
-    report.value = res
-    saveReportToHistory(res)
-    emit('saved')
-    message.success(
-      `AI 自动测试完成：通过 ${res.passed_direct + res.passed_healed}（自愈 ${res.passed_healed}），失败 ${res.failed}`
-    )
+    setActiveJobMeta({
+      job_id: startRes.job_id,
+      space: props.space,
+      scope_type: props.scopeType || null,
+      scope_id: props.scopeId || null,
+      scope_label: props.scopeLabel || null,
+      started_at: new Date().toISOString(),
+    })
+    await pollJobToCompletion(startRes.job_id, {
+      meta: {
+        space: props.space,
+        projectId: props.projectId,
+        scopeType: props.scopeType,
+        scopeId: props.scopeId,
+        scopeLabel: props.scopeLabel,
+      },
+    })
   } catch (e: any) {
-    message.error('AI 自动测试失败: ' + (e.response?.data?.detail || e.message))
-  } finally {
+    message.error('AI 自动测试启动失败: ' + (e.response?.data?.detail || e.message))
     running.value = false
   }
 }
@@ -263,13 +626,31 @@ function statusTag(st: string) {
         <span style="font-size: 12px; color: #94a3b8">每批 <a-input-number v-model:value="batchSize" size="small" :min="5" :max="30" style="width: 54px" /></span>
         <span style="font-size: 12px; color: #94a3b8">自愈轮次 <a-input-number v-model:value="maxHealRounds" size="small" :min="1" :max="5" style="width: 50px" /></span>
 
-        <div v-if="reportHistory.length" style="margin-left: auto; display: flex; align-items: center; gap: 6px">
-          <span style="font-size: 12px; color: #94a3b8">历史</span>
-          <a-select :value="selectedHistoryIdx" size="small" style="width: 210px" @change="(v: any) => selectHistoryReport(Number(v))">
-            <a-select-option v-for="(h, idx) in reportHistory" :key="idx" :value="idx">
-              {{ h._runAt }} ({{ h.passed_direct + h.passed_healed }}/{{ h.total }})
+        <div style="margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+          <a-radio-group v-model:value="historyScopeMode" size="small" button-style="solid">
+            <a-radio-button value="current">当前范围</a-radio-button>
+            <a-radio-button value="space">全部记录</a-radio-button>
+          </a-radio-group>
+          <a-radio-group v-if="space === 'test'" v-model:value="historyOwnerMode" size="small" button-style="solid">
+            <a-radio-button value="mine">我的</a-radio-button>
+            <a-radio-button value="team">团队</a-radio-button>
+          </a-radio-group>
+          <a-select
+            :value="selectedHistoryKey"
+            size="small"
+            style="width: 240px"
+            :placeholder="historyOptions.length ? '选择历史报告' : '当前范围暂无历史报告'"
+            :loading="loadingReport"
+            allow-clear
+            @change="(v: any) => selectHistoryReport(v)"
+          >
+            <a-select-option v-for="h in historyOptions" :key="h.key" :value="h.key">
+              {{ h.label }}
             </a-select-option>
           </a-select>
+          <a-button size="small" type="text" title="刷新历史与任务状态" @click="fetchServerJobs">
+            <ReloadOutlined />
+          </a-button>
         </div>
       </div>
 

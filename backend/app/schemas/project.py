@@ -40,6 +40,7 @@ class ProjectCreate(ProjectBase):
 class ProjectUpdate(BaseSchema):
     """更新项目"""
     name: str | None = Field(None, min_length=1, max_length=100)
+    code: str | None = Field(None, min_length=2, max_length=50, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$", description="项目编码")
     description: str | None = None
     status: ProjectStatus | None = None
     priority: ProjectPriority | None = None

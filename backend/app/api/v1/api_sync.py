@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 import time
 import uuid
@@ -49,6 +50,7 @@ from app.schemas.api_sync import (
     ImportFromSourceRequest,
     MockMatrixRunRequest,
     PreviewUrlRequest,
+    SyncScopeUpdateRequest,
     VersionLabelUpdate,
 )
 from app.services.api_test.env_space import load_env, resolve_env_context
@@ -71,6 +73,10 @@ from app.services.api_test.openapi_sync import (
 from app.services.api_test.space import require_space_write
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+_AI_AUTO_TEST_JOB_TTL = 86400 * 7
+_AI_AUTO_TEST_INDEX_KEY = "ai_auto_test:recent_jobs"
 
 _VAR_SUB_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -280,6 +286,50 @@ def _store_portal_requirements(src: ApiSyncSource, reqs_view: list[dict[str, Any
     src.default_generate_options = opts
 
 
+def _get_sync_scope(src: ApiSyncSource) -> dict[str, Any]:
+    """读取同步源明确的对比范围配置。"""
+    opts = src.default_generate_options or {}
+    scope = dict(opts.get("sync_scope") or {})
+    return {
+        "mode": scope.get("mode"),
+        "domains": list(scope.get("domains") or []),
+        "requirement_ids": list(scope.get("requirement_ids") or []),
+        "operation_keys": list(scope.get("operation_keys") or []),
+    }
+
+
+def _save_sync_scope(src: ApiSyncSource, scope: dict[str, Any]) -> None:
+    opts = dict(src.default_generate_options or {})
+    opts["sync_scope"] = {
+        "mode": scope.get("mode"),
+        "domains": sorted({str(x) for x in (scope.get("domains") or []) if x}),
+        "requirement_ids": list(dict.fromkeys(str(x) for x in (scope.get("requirement_ids") or []) if x)),
+        "operation_keys": sorted({str(x) for x in (scope.get("operation_keys") or []) if x}),
+    }
+    src.default_generate_options = opts
+
+
+def _compute_source_diff(
+    src: ApiSyncSource,
+    parsed: ParsedOpenAPISpec,
+    bindings_with_assets: list[tuple[Any, Any]],
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """按同步源明确的订阅范围（按需求 / 按服务 / 仅已绑定）执行三方差异计算。"""
+    scope = _get_sync_scope(src)
+    portal_reqs = (src.default_generate_options or {}).get("portal_requirements") or []
+    return compute_three_way_diff(
+        remote_endpoints=parsed.endpoints,
+        bindings_with_assets=bindings_with_assets,
+        subscribed_services=src.subscribed_services or None,
+        subscribed_sides=src.subscribed_sides or None,
+        subscribed_domains=scope.get("domains") or None,
+        subscribed_requirement_ids=scope.get("requirement_ids") or None,
+        subscribed_operation_keys=scope.get("operation_keys") or None,
+        portal_requirements=portal_reqs,
+        scope_mode=scope.get("mode"),
+    )
+
+
 async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSourceResponse:
     # 查询是否有待确认版本
     pending_ver = (
@@ -318,6 +368,7 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
 
     raw_opts = dict(src.default_generate_options or {})
     cached_reqs = raw_opts.pop("portal_requirements", None) or []
+    sync_scope = dict(raw_opts.pop("sync_scope", None) or {})
     enriched_reqs: list[dict[str, Any]] = []
     for r in cached_reqs:
         if not isinstance(r, dict) or not r.get("id"):
@@ -364,6 +415,7 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
         pending_version_id=pending_ver.id if pending_ver else None,
         pending_change_count=pending_cnt,
         bound_asset_count=int(bound_cnt),
+        sync_scope=sync_scope,
         requirements=enriched_reqs,
         created_at=src.created_at,
         updated_at=src.updated_at,
@@ -466,6 +518,96 @@ async def update_sync_source(
         if val is not None:
             setattr(src, attr, val)
     src.updated_by_id = user.id
+    await db.commit()
+    await db.refresh(src)
+    return await _serialize_source(db, src)
+
+
+@router.put("/sources/{source_id}/scope")
+async def update_sync_source_scope(
+    source_id: uuid.UUID,
+    payload: SyncScopeUpdateRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """手动调整同步源的对比/订阅范围（按需求 / 按服务 / 仅已绑定接口），并重算待确认版本差异。"""
+    src = await _get_source_or_404(db, source_id)
+    require_space_write(user, src.target_space, owner_id=user.id)
+
+    if payload.subscribed_services is not None:
+        src.subscribed_services = sorted({str(x).strip() for x in payload.subscribed_services if str(x).strip()})
+    if payload.subscribed_sides is not None:
+        src.subscribed_sides = sorted({str(x).strip() for x in payload.subscribed_sides if str(x).strip()})
+
+    scope = _get_sync_scope(src)
+    if payload.domains is not None:
+        scope["domains"] = list(payload.domains)
+    if payload.requirement_ids is not None:
+        scope["requirement_ids"] = list(payload.requirement_ids)
+    if payload.clear_operation_keys:
+        scope["operation_keys"] = []
+
+    if payload.mode in ("requirement", "service", "mixed", "bound_only"):
+        scope["mode"] = payload.mode
+        if payload.mode == "requirement" and payload.subscribed_services is None:
+            src.subscribed_services = []
+            scope["domains"] = []
+        elif payload.mode == "bound_only":
+            if payload.subscribed_services is None:
+                src.subscribed_services = []
+            scope["domains"] = []
+    else:
+        has_svc = bool(src.subscribed_services)
+        has_req = bool(scope.get("requirement_ids") or scope.get("operation_keys"))
+        if has_svc and has_req:
+            scope["mode"] = "mixed"
+        elif has_svc:
+            scope["mode"] = "service"
+        elif has_req:
+            scope["mode"] = "requirement"
+        else:
+            scope["mode"] = "bound_only"
+
+    _save_sync_scope(src, scope)
+    src.updated_by_id = user.id
+
+    # 同步刷新最新待确认版本的 diff_payload，消除旧范围遗留误报
+    pending_ver = (
+        await db.execute(
+            select(ApiSyncVersion)
+            .where(
+                ApiSyncVersion.source_id == src.id,
+                ApiSyncVersion.status.in_(["pending_review", "partially_applied"]),
+            )
+            .order_by(ApiSyncVersion.version_seq.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if pending_ver and pending_ver.raw_file_path:
+        try:
+            raw = load_compressed_spec(pending_ver.raw_file_path)
+            parsed = parse_openapi_full(raw)
+            rows = (
+                await db.execute(
+                    select(ApiAssetSyncBinding, ApiAsset)
+                    .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
+                    .where(
+                        ApiAssetSyncBinding.source_id == src.id,
+                        ApiAsset.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).all()
+            summary, diff_items = _compute_source_diff(src, parsed, rows)
+            pending_ver.diff_from_prev_summary = summary
+            pending_ver.diff_payload = diff_items
+            has_actionable = (summary["added"] + summary["modified"] + summary["deprecated"]) > 0
+            pending_ver.status = "pending_review" if has_actionable else "applied"
+            if not has_actionable:
+                pending_ver.applied_by_id = user.id
+                pending_ver.applied_at = _utc_now()
+        except Exception:
+            logger.exception("重算待确认版本差异失败 source_id=%s", source_id)
+
     await db.commit()
     await db.refresh(src)
     return await _serialize_source(db, src)
@@ -983,14 +1125,34 @@ async def _do_import_endpoints(
         )
         marked_deprecated += 1
 
-    # 更新同步源已订阅的服务集合、门户需求缓存与时间
-    imported_svc_names = {ep.service for ep in selected_eps}
-    merged_services = sorted(set(src.subscribed_services or []) | svc_set | imported_svc_names)
-    src.subscribed_services = merged_services
-    if sides:
-        src.subscribed_sides = sorted(set(src.subscribed_sides or []) | side_set)
+    # 更新同步源明确订阅范围（按需求拉取不污染 subscribed_services，按服务拉取才记录 subscribed_services）
     if portal_requirements_view is not None:
         _store_portal_requirements(src, portal_requirements_view)
+
+    is_req_import = bool(requirement_id or op_key_set) and not svc_set
+    scope = _get_sync_scope(src)
+    if is_req_import:
+        if requirement_id:
+            scope["requirement_ids"] = list(dict.fromkeys(scope.get("requirement_ids", []) + [requirement_id]))
+        imported_keys = [ep.operation_key for ep in selected_eps]
+        scope["operation_keys"] = sorted(set(scope.get("operation_keys") or []) | set(imported_keys))
+        scope["mode"] = "mixed" if (src.subscribed_services) else "requirement"
+    else:
+        had_svc_before = bool(src.subscribed_services)
+        merged_services = sorted(set(src.subscribed_services or []) | svc_set)
+        src.subscribed_services = merged_services
+        if side_set:
+            src.subscribed_sides = sorted(set(src.subscribed_sides or []) | side_set)
+        elif had_svc_before and src.subscribed_sides:
+            # 后续整服务导入未限定端类型（勾选全部端）时放开端限制
+            src.subscribed_sides = []
+        if domain_set:
+            scope["domains"] = sorted(set(scope.get("domains") or []) | domain_set)
+        else:
+            scope["domains"] = []
+        scope["mode"] = "mixed" if scope.get("requirement_ids") else "service"
+    _save_sync_scope(src, scope)
+
     src.last_synced_at = now
     src.updated_by_id = user.id
 
@@ -1005,7 +1167,8 @@ async def _do_import_endpoints(
         "imported_mock_cases": imported_mock_cases,
         "skipped": skipped,
         "requirement_id": requirement_id,
-        "subscribed_services": merged_services,
+        "subscribed_services": list(src.subscribed_services or []),
+        "sync_scope": _get_sync_scope(src),
     }
 
 
@@ -1136,12 +1299,7 @@ async def _run_check_diff(
         )
     ).all()
 
-    summary, diff_items = compute_three_way_diff(
-        remote_endpoints=parsed.endpoints,
-        bindings_with_assets=rows,
-        subscribed_services=src.subscribed_services or None,
-        subscribed_sides=src.subscribed_sides or None,
-    )
+    summary, diff_items = _compute_source_diff(src, parsed, rows)
 
     prev_ver = (
         await db.execute(
@@ -1394,14 +1552,11 @@ async def get_version_diff(
                     )
                 )
             ).all()
-            summary, diff_items = compute_three_way_diff(
-                remote_endpoints=parsed.endpoints,
-                bindings_with_assets=rows,
-                subscribed_services=src.subscribed_services or None,
-                subscribed_sides=src.subscribed_sides or None,
-            )
+            summary, diff_items = _compute_source_diff(src, parsed, rows)
             ver.diff_from_prev_summary = summary
             ver.diff_payload = diff_items
+            if (summary.get("added", 0) + summary.get("modified", 0) + summary.get("deprecated", 0)) == 0:
+                ver.status = "applied"
             await db.commit()
         except Exception:
             pass
@@ -2164,16 +2319,30 @@ async def start_ai_auto_test_job(
     payload: AiAutoTestRunRequest,
     user: User = Depends(get_current_active_user),
 ):
-    """启动后台异步 AI 自动测试任务，避免 Nginx 60s / Gunicorn 120s 超时，并支持前端实时轮询进度。"""
+    """启动后台异步 AI 自动测试任务，避免 Nginx 60s / Gunicorn 120s 超时，并支持前端实时轮询与断点续询。"""
     from app.core.database import async_session_factory
     from app.core.redis import redis_client
     from app.services.api_test.ai_auto_tester import run_ai_auto_test
 
     job_id = str(uuid.uuid4())
     redis_key = f"ai_auto_test:job:{job_id}"
-    init_state = {
+    runner_name = (
+        getattr(user, "full_name", None)
+        or getattr(user, "username", None)
+        or getattr(user, "email", None)
+        or "unknown"
+    )
+    init_state: dict[str, Any] = {
         "job_id": job_id,
         "status": "running",
+        "space": payload.space,
+        "project_id": str(payload.project_id) if payload.project_id else None,
+        "scope_type": payload.scope_type,
+        "scope_id": payload.scope_id,
+        "scope_label": payload.scope_label,
+        "runner_id": str(user.id),
+        "runner_name": runner_name,
+        "created_at": _utc_now().isoformat(),
         "progress": {
             "phase": "init",
             "completed": 0,
@@ -2185,7 +2354,9 @@ async def start_ai_auto_test_job(
         "report": None,
         "error": None,
     }
-    await redis_client.set(redis_key, json.dumps(init_state, ensure_ascii=False), ex=7200)
+    await redis_client.set(redis_key, json.dumps(init_state, ensure_ascii=False), ex=_AI_AUTO_TEST_JOB_TTL)
+    await redis_client.lpush(_AI_AUTO_TEST_INDEX_KEY, job_id)
+    await redis_client.ltrim(_AI_AUTO_TEST_INDEX_KEY, 0, 49)
 
     async def _bg_worker() -> None:
         state = dict(init_state)
@@ -2203,7 +2374,7 @@ async def start_ai_auto_test_job(
                 "logs": logs[-30:],
                 "token_usage": ev.get("token_usage") or state["progress"].get("token_usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             }
-            await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=7200)
+            await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=_AI_AUTO_TEST_JOB_TTL)
 
         try:
             async with async_session_factory() as bg_db:
@@ -2228,12 +2399,118 @@ async def start_ai_auto_test_job(
             state["progress"]["message"] = "AI 自动测试全部完成"
             state["progress"]["token_usage"] = report.get("token_usage") or state["progress"].get("token_usage")
         except Exception as exc:
+            logger.exception("AI 自动测试后台任务失败 job_id=%s", job_id)
             state["status"] = "failed"
             state["error"] = str(exc)
-        await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=7200)
+        await redis_client.set(redis_key, json.dumps(state, ensure_ascii=False), ex=_AI_AUTO_TEST_JOB_TTL)
 
     asyncio.create_task(_bg_worker())
     return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/ai-auto-test/jobs")
+async def list_ai_auto_test_jobs(
+    space: str | None = Query(None, description="按空间过滤：dev / test"),
+    scope_type: str | None = Query(None, description="按上下文类型过滤"),
+    scope_id: str | None = Query(None, description="按上下文 ID 过滤"),
+    project_id: str | None = Query(None, description="按项目 ID 过滤"),
+    only_mine: bool = Query(False, description="仅看当前用户触发的任务"),
+    include_unscoped: bool = Query(True, description="是否包含早期无上下文标签的记录"),
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(get_current_active_user),
+):
+    """列出近期 AI 自动测试任务摘要（用于断点续询恢复与按范围筛选报告历史）。"""
+    from app.core.redis import redis_client
+
+    indexed = await redis_client.lrange(_AI_AUTO_TEST_INDEX_KEY, 0, 49)
+    all_keys = await redis_client.keys("ai_auto_test:job:*")
+    seen: set[str] = set()
+    ordered_ids: list[str] = []
+    for jid in indexed:
+        if jid and jid not in seen:
+            seen.add(jid)
+            ordered_ids.append(jid)
+    for key in all_keys:
+        jid = key.rsplit(":", 1)[-1]
+        if jid and jid not in seen:
+            seen.add(jid)
+            ordered_ids.append(jid)
+
+    if not ordered_ids:
+        return []
+
+    raw_list = await redis_client.mget([f"ai_auto_test:job:{jid}" for jid in ordered_ids])
+    my_uid = str(user.id)
+    # 开发空间（个人空间）强制只返回本人记录，避免团队成员草稿彼此干扰
+    enforce_mine = only_mine or space == "dev"
+
+    items: list[dict[str, Any]] = []
+    for jid, raw in zip(ordered_ids, raw_list):
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+
+        rec_space = data.get("space")
+        rec_runner_id = data.get("runner_id")
+        rec_project_id = data.get("project_id")
+        rec_scope_type = data.get("scope_type")
+        rec_scope_id = data.get("scope_id")
+
+        if enforce_mine and rec_runner_id and rec_runner_id != my_uid:
+            continue
+        if enforce_mine and not rec_runner_id and not include_unscoped:
+            continue
+        if space and rec_space and rec_space != space:
+            continue
+        if space and not rec_space and not include_unscoped:
+            continue
+
+        if scope_type and scope_id and scope_id != "all":
+            matched = (rec_scope_type == scope_type and rec_scope_id == scope_id) or (
+                scope_type == "project" and rec_project_id == scope_id
+            )
+            if not matched:
+                if not (include_unscoped and not rec_scope_type and not rec_project_id):
+                    continue
+        elif project_id and project_id not in ("all", "none"):
+            if rec_project_id != project_id and not (
+                rec_scope_type == "project" and rec_scope_id == project_id
+            ):
+                if not (include_unscoped and not rec_scope_type and not rec_project_id):
+                    continue
+
+        rep = data.get("report") or {}
+        items.append({
+            "job_id": data.get("job_id") or jid,
+            "status": data.get("status"),
+            "space": rec_space,
+            "project_id": rec_project_id,
+            "scope_type": rec_scope_type,
+            "scope_id": rec_scope_id,
+            "scope_label": data.get("scope_label"),
+            "runner_id": rec_runner_id,
+            "runner_name": data.get("runner_name"),
+            "created_at": data.get("created_at"),
+            "progress": data.get("progress"),
+            "error": data.get("error"),
+            "summary": {
+                "environment_name": rep.get("environment_name"),
+                "ai_model": rep.get("ai_model"),
+                "total": rep.get("total", 0),
+                "passed_direct": rep.get("passed_direct", 0),
+                "passed_healed": rep.get("passed_healed", 0),
+                "failed": rep.get("failed", 0),
+                "skipped": rep.get("skipped", 0),
+                "duration_ms": rep.get("duration_ms", 0),
+                "token_usage": rep.get("token_usage"),
+            } if rep else None,
+        })
+
+    items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return items[:limit]
 
 
 @router.get("/ai-auto-test/status/{job_id}")

@@ -1274,20 +1274,55 @@ def compute_three_way_diff(
     bindings_with_assets: list[tuple[Any, Any]],
     subscribed_services: list[str] | None = None,
     subscribed_sides: list[str] | None = None,
+    subscribed_domains: list[str] | None = None,
+    subscribed_requirement_ids: list[str] | None = None,
+    subscribed_operation_keys: list[str] | None = None,
+    portal_requirements: list[dict[str, Any]] | None = None,
+    scope_mode: str | None = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
     """
     计算三方差异：Base(binding) vs Remote(parsed spec) vs Local(ApiAsset.config)。
+    明确范围规则：
+    - 「按服务」订阅：新增范围 = subscribed_services (+ domains / subscribed_sides)；
+    - 「按需求」订阅：新增范围 = subscribed_requirement_ids 对应需求内的活跃接口 + subscribed_operation_keys；
+    - 已绑定本地接口：对照全量远端规范 remote_all_map 检测变更与真实下线，不因未选某服务/端类型误判废弃。
     返回 (summary_counts, diff_items)。
     """
     svc_filter = set(subscribed_services or [])
     side_filter = set(subscribed_sides or [])
+    domain_filter = set(subscribed_domains or [])
+    req_id_set = set(subscribed_requirement_ids or [])
+    req_op_keys = set(subscribed_operation_keys or [])
 
+    if req_id_set and portal_requirements:
+        for req in portal_requirements:
+            if not isinstance(req, dict) or req.get("id") not in req_id_set:
+                continue
+            for op in req.get("operations") or []:
+                ok = op.get("operation_key")
+                if ok and op.get("change") != "removed":
+                    req_op_keys.add(ok)
+
+    remote_all_map: dict[str, ParsedEndpoint] = {}
     remote_map: dict[str, ParsedEndpoint] = {}
+    has_explicit_scope = bool(svc_filter or req_id_set or req_op_keys)
     for ep in remote_endpoints:
-        if svc_filter and ep.service not in svc_filter:
+        remote_all_map[ep.operation_key] = ep
+        if scope_mode == "bound_only":
             continue
-        if side_filter and not side_matches(ep.side, side_filter):
-            continue
+        if has_explicit_scope:
+            in_service_scope = (
+                bool(svc_filter)
+                and ep.service in svc_filter
+                and (not domain_filter or ep.domain in domain_filter)
+                and (not side_filter or side_matches(ep.side, side_filter))
+            )
+            in_req_scope = bool(req_op_keys) and (ep.operation_key in req_op_keys)
+            if not (in_service_scope or in_req_scope):
+                continue
+        else:
+            if side_filter and not side_matches(ep.side, side_filter):
+                continue
         remote_map[ep.operation_key] = ep
 
     # 仅比对正向基线资产（case_variant == "positive_200"）
@@ -1299,7 +1334,7 @@ def compute_three_way_diff(
     diff_items: list[dict[str, Any]] = []
     summary = {"added": 0, "modified": 0, "deprecated": 0, "breaking": 0, "unchanged": 0}
 
-    # 1. 新增 & 修改
+    # 1. 新增 & 修改（新增受明确订阅范围约束；已绑定资产只要仍在远端规范中即检测变更）
     for op_key, remote_ep in sorted(remote_map.items(), key=lambda kv: (kv[1].service, kv[0])):
         if op_key not in local_map:
             summary["added"] += 1
@@ -1328,7 +1363,10 @@ def compute_three_way_diff(
             })
             continue
 
-        binding, asset = local_map[op_key]
+    for op_key, (binding, asset) in sorted(local_map.items(), key=lambda kv: kv[0]):
+        remote_ep = remote_all_map.get(op_key)
+        if not remote_ep:
+            continue
         base_schema = binding.base_schema_snapshot or {}
         base_sample = binding.base_sample_snapshot or {}
         local_cfg = asset.config or {}
@@ -1416,11 +1454,9 @@ def compute_three_way_diff(
             "description": remote_ep.description,
         })
 
-    # 2. 废弃/移除（本地有绑定、远端订阅范围内已不存在）
+    # 2. 废弃/移除（本地已绑定接口，仅当远端全量规范 remote_all_map 中真的已不存在时才标废弃）
     for op_key, (binding, asset) in sorted(local_map.items(), key=lambda kv: kv[0]):
-        if svc_filter and binding.service_name not in svc_filter:
-            continue
-        if op_key not in remote_map and not binding.is_deprecated:
+        if op_key not in remote_all_map and not binding.is_deprecated:
             summary["deprecated"] += 1
             summary["breaking"] += 1
             diff_items.append({

@@ -179,6 +179,114 @@ const itemActions = ref<Record<string, string>>({})
 const fieldActions = ref<Record<string, Record<string, string>>>({})
 const expandedKeys = ref<string[]>([])
 const applyingDiff = ref(false)
+const showAppliedSnapshot = ref(false)
+
+// === 对比范围查看与调整 ===
+const scopeEditVisible = ref(false)
+const savingScope = ref(false)
+const scopeForm = ref({
+  mode: 'requirement' as 'requirement' | 'service' | 'mixed' | 'bound_only',
+  subscribed_services: [] as string[],
+  subscribed_sides: [] as string[],
+  requirement_ids: [] as string[],
+})
+
+const scopeRequirementOptions = computed(() => {
+  const map = new Map<string, string>()
+  for (const r of activeSource.value?.requirements || []) {
+    if (r.id) map.set(r.id, r.title || r.id)
+  }
+  for (const r of previewData.value?.requirements || []) {
+    if (r.id && !map.has(r.id)) map.set(r.id, r.title || r.id)
+  }
+  return Array.from(map.entries()).map(([value, label]) => ({ value, label }))
+})
+
+const scopeServiceOptions = computed(() => {
+  const set = new Set<string>(activeSource.value?.subscribed_services || [])
+  for (const s of previewData.value?.services || []) {
+    if (s.name) set.add(s.name)
+  }
+  const latestVer = versions.value?.[0]
+  if (latestVer?.service_summary) {
+    Object.keys(latestVer.service_summary).forEach((k) => set.add(k))
+  }
+  return Array.from(set).sort().map((s) => ({ value: s, label: s }))
+})
+
+const scopeSummaryTags = computed(() => {
+  const src = activeSource.value
+  if (!src) return []
+  const tags: { color: string; text: string }[] = []
+  const sc = src.sync_scope || {}
+  const mode = sc.mode || (src.subscribed_services?.length ? 'service' : 'bound_only')
+  const modeTextMap: Record<string, string> = {
+    requirement: '按需求拉取',
+    service: '按服务拉取',
+    mixed: '按需求 + 按服务',
+    bound_only: '仅已绑定接口',
+  }
+  tags.push({ color: mode === 'requirement' ? 'cyan' : 'blue', text: `模式: ${modeTextMap[mode] || mode}` })
+
+  const reqNames = (sc.requirement_ids || []).map((id) => {
+    const hit = scopeRequirementOptions.value.find((o) => o.value === id)
+    return hit ? hit.label : id
+  })
+  if (reqNames.length) {
+    tags.push({ color: 'purple', text: `需求: ${reqNames.join('、')}` })
+  }
+  if (src.subscribed_services?.length) {
+    tags.push({ color: 'geekblue', text: `服务: ${src.subscribed_services.join('、')}` })
+  }
+  if (src.subscribed_sides?.length && (mode === 'service' || mode === 'mixed')) {
+    tags.push({ color: 'default', text: `端: ${src.subscribed_sides.join('、')}` })
+  }
+  if (sc.domains?.length) {
+    tags.push({ color: 'default', text: `业务域: ${sc.domains.join('、')}` })
+  }
+  if (sc.operation_keys?.length) {
+    tags.push({ color: 'default', text: `精确绑定追踪: ${sc.operation_keys.length} 条` })
+  }
+  return tags
+})
+
+function openScopeEditor() {
+  const src = activeSource.value
+  if (!src) return
+  const sc = src.sync_scope || {}
+  const defaultMode = (sc.mode as any) || (src.subscribed_services?.length ? 'service' : 'requirement')
+  scopeForm.value = {
+    mode: defaultMode,
+    subscribed_services: [...(src.subscribed_services || [])],
+    subscribed_sides: [...(src.subscribed_sides || [])],
+    requirement_ids: [...(sc.requirement_ids || [])],
+  }
+  scopeEditVisible.value = true
+}
+
+async function handleSaveScope() {
+  if (!activeSource.value) return
+  savingScope.value = true
+  try {
+    const m = scopeForm.value.mode
+    await apiSyncApi.updateScope(activeSource.value.id, {
+      mode: m,
+      subscribed_services: m === 'requirement' || m === 'bound_only' ? [] : scopeForm.value.subscribed_services,
+      subscribed_sides: m === 'requirement' || m === 'bound_only' ? [] : scopeForm.value.subscribed_sides,
+      requirement_ids: m === 'service' || m === 'bound_only' ? [] : scopeForm.value.requirement_ids,
+    })
+    scopeEditVisible.value = false
+    message.success('对比范围已更新并重算差异')
+    await loadSources()
+    if (activeDiffVersionId.value) {
+      await loadDiffForVersion(activeDiffVersionId.value)
+    }
+  } catch (e: any) {
+    message.error('保存对比范围失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    savingScope.value = false
+  }
+}
 
 const filteredDiffItems = computed(() =>
   diffItems.value.filter((it) => {
@@ -284,13 +392,17 @@ async function handlePreviewUrl() {
   lastSyncBanner.value = null
   try {
     previewData.value = await apiSyncApi.previewUrl(url.trim(), activeSource.value?.meta_url || undefined)
-    if (activeSource.value?.subscribed_services?.length) {
+    const scMode = activeSource.value?.sync_scope?.mode
+    if (scMode !== 'requirement' && activeSource.value?.subscribed_services?.length) {
       selectedServices.value = [...activeSource.value.subscribed_services]
     } else {
       selectedServices.value = []
     }
     selectedDomains.value = []
     const reqs = previewData.value.requirements || []
+    if (scMode === 'requirement' && reqs.length) {
+      syncScopeMode.value = 'requirement'
+    }
     const firstActive = reqs.find((r) => !r.archived_on) || reqs[0]
     if (firstActive) {
       selectedReqId.value = firstActive.id
@@ -501,6 +613,7 @@ async function loadVersions() {
 async function loadDiffForVersion(versionId: string) {
   if (!versionId) return
   loadingDiff.value = true
+  showAppliedSnapshot.value = false
   try {
     const res = await apiSyncApi.getVersionDiff(versionId, true)
     diffVersionMeta.value = { seq: res.version_seq, label: res.version_label, status: res.status }
@@ -1026,6 +1139,21 @@ watch(activeTab, async (tab) => {
           <a-badge v-if="activeSource && activeSource.pending_change_count > 0" :count="activeSource.pending_change_count" :offset="[6, -2]" size="small" />
         </template>
 
+        <div
+          v-if="activeSource"
+          style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; padding: 7px 10px; border-radius: 6px; background: rgba(148, 163, 184, 0.08); border: 1px solid rgba(148, 163, 184, 0.22)"
+        >
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px">
+            <span style="color: #94a3b8">当前对比范围：</span>
+            <a-tag v-for="(t, idx) in scopeSummaryTags" :key="idx" :color="t.color" style="margin: 0">
+              {{ t.text }}
+            </a-tag>
+          </div>
+          <a-button size="small" type="link" @click="openScopeEditor" style="padding: 0 4px">
+            调整对比范围
+          </a-button>
+        </div>
+
         <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
             <a-select
@@ -1051,6 +1179,7 @@ watch(activeTab, async (tab) => {
             </a-select>
           </div>
           <a-button
+            v-if="diffVersionMeta?.status !== 'applied'"
             type="primary"
             size="small"
             :loading="applyingDiff"
@@ -1059,9 +1188,29 @@ watch(activeTab, async (tab) => {
           >
             <CheckCircleOutlined /> 确认合入所选变更
           </a-button>
+          <a-space v-else size="small">
+            <a-tag color="green" style="margin: 0"><CheckCircleOutlined /> 已全部合入</a-tag>
+            <a-button
+              v-if="diffItems.length"
+              size="small"
+              type="link"
+              style="padding: 0 4px"
+              @click="showAppliedSnapshot = !showAppliedSnapshot"
+            >
+              {{ showAppliedSnapshot ? '收起历史明细' : `查看历史合入明细 (${diffItems.length})` }}
+            </a-button>
+          </a-space>
         </div>
 
         <a-alert
+          v-if="diffVersionMeta?.status === 'applied'"
+          type="success"
+          show-icon
+          style="margin-bottom: 10px; font-size: 12px"
+          :message="`v${diffVersionMeta.seq} 的变更已全部合入本地接口资产，当前无待确认差异。${diffItems.length && !showAppliedSnapshot ? '如需追溯本次合入了哪些字段，可点击右上方「查看历史合入明细」。' : ''}`"
+        />
+        <a-alert
+          v-else
           type="info"
           show-icon
           style="margin-bottom: 10px; font-size: 12px"
@@ -1069,7 +1218,11 @@ watch(activeTab, async (tab) => {
         />
 
         <a-spin :spinning="loadingDiff">
-          <a-empty v-if="!filteredDiffItems.length" description="当前版本暂无待处理差异" />
+          <a-empty
+            v-if="diffVersionMeta?.status === 'applied' && !showAppliedSnapshot"
+            description="该版本变更已全部合入，当前无待确认差异"
+          />
+          <a-empty v-else-if="!filteredDiffItems.length" description="当前版本暂无待处理差异" />
           <div v-else style="display: flex; flex-direction: column; gap: 10px; max-height: 540px; overflow-y: auto">
             <div
               v-for="item in filteredDiffItems"
@@ -1087,7 +1240,12 @@ watch(activeTab, async (tab) => {
                   <code style="font-size: 12px; font-weight: 600">{{ item.method }} {{ item.path }}</code>
                   <span style="font-size: 12px; color: #64748b">{{ item.summary }}</span>
                 </div>
-                <a-select v-model:value="itemActions[item.operation_key]" size="small" style="width: 155px">
+                <a-select
+                  v-model:value="itemActions[item.operation_key]"
+                  size="small"
+                  style="width: 155px"
+                  :disabled="diffVersionMeta?.status === 'applied'"
+                >
                   <a-select-option v-if="item.change_type === 'added'" value="import_new">导入为新接口</a-select-option>
                   <a-select-option v-if="item.change_type === 'modified'" value="merge_safe">安全合并(护真数)</a-select-option>
                   <a-select-option v-if="item.change_type === 'modified'" value="overwrite_sample">覆盖为新示例</a-select-option>
@@ -1132,7 +1290,7 @@ watch(activeTab, async (tab) => {
                           v-model:value="fieldActions[item.operation_key][`${fd.location}:${fd.field}`]"
                           size="small"
                           style="width: 125px"
-                          :disabled="itemActions[item.operation_key] !== 'merge_safe'"
+                          :disabled="diffVersionMeta?.status === 'applied' || itemActions[item.operation_key] !== 'merge_safe'"
                         >
                           <a-select-option value="keep_local">保留本地值</a-select-option>
                           <a-select-option v-if="fd.change_type !== 'removed'" value="apply_remote">采用远端值</a-select-option>
@@ -1252,5 +1410,52 @@ watch(activeTab, async (tab) => {
         </a-spin>
       </a-tab-pane>
     </a-tabs>
+
+    <!-- 调整对比范围弹窗 -->
+    <a-modal
+      v-model:open="scopeEditVisible"
+      title="调整同步与差异对比范围"
+      :confirm-loading="savingScope"
+      @ok="handleSaveScope"
+    >
+      <a-form layout="vertical" size="small">
+        <a-form-item label="对比模式">
+          <a-radio-group v-model:value="scopeForm.mode" button-style="solid" size="small">
+            <a-radio-button value="requirement">按需求拉取</a-radio-button>
+            <a-radio-button value="service">按服务拉取</a-radio-button>
+            <a-radio-button value="mixed">需求 + 服务</a-radio-button>
+            <a-radio-button value="bound_only">仅跟踪已绑定</a-radio-button>
+          </a-radio-group>
+        </a-form-item>
+
+        <a-form-item
+          v-if="scopeForm.mode === 'requirement' || scopeForm.mode === 'mixed'"
+          label="订阅的需求（仅检测这些需求下的新增与变更，不混入整服务无关接口）"
+        >
+          <a-select
+            v-model:value="scopeForm.requirement_ids"
+            mode="multiple"
+            :options="scopeRequirementOptions"
+            placeholder="选择要追踪的需求"
+            allow-clear
+          />
+        </a-form-item>
+
+        <template v-if="scopeForm.mode === 'service' || scopeForm.mode === 'mixed'">
+          <a-form-item label="订阅的服务">
+            <a-select
+              v-model:value="scopeForm.subscribed_services"
+              mode="multiple"
+              :options="scopeServiceOptions"
+              placeholder="选择要全量对比的服务"
+              allow-clear
+            />
+          </a-form-item>
+          <a-form-item label="端类型过滤（不选表示全部端）" style="margin-bottom: 0">
+            <a-checkbox-group v-model:value="scopeForm.subscribed_sides" :options="ALL_SIDES" />
+          </a-form-item>
+        </template>
+      </a-form>
+    </a-modal>
   </a-drawer>
 </template>

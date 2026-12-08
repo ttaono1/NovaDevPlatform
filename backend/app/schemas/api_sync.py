@@ -51,6 +51,10 @@ class ApiSyncSourceResponse(BaseModel):
     pending_version_id: Optional[UUID] = None
     pending_change_count: int = 0
     bound_asset_count: int = 0
+    sync_scope: dict[str, Any] = Field(
+        default_factory=dict,
+        description="明确同步/对比范围（mode: requirement / service / mixed / bound_only，domains / requirement_ids / operation_keys）",
+    )
     requirements: list[dict[str, Any]] = Field(
         default_factory=list,
         description="从同源 Mock 门户缓存的需求清单及当前项目命中的本地资产映射",
@@ -96,6 +100,17 @@ class ImportFromSourceRequest(BaseModel):
 class CheckDiffRequest(BaseModel):
     force: bool = Field(default=False, description="即使 SHA256 未变也强制生成对比")
     version_label: Optional[str] = Field(None, max_length=120)
+
+
+class SyncScopeUpdateRequest(BaseModel):
+    mode: Optional[str] = Field(
+        None, description="对比模式：requirement / service / mixed / bound_only"
+    )
+    subscribed_services: Optional[list[str]] = None
+    subscribed_sides: Optional[list[str]] = None
+    domains: Optional[list[str]] = None
+    requirement_ids: Optional[list[str]] = None
+    clear_operation_keys: bool = False
 
 
 class VersionLabelUpdate(BaseModel):
@@ -146,6 +161,10 @@ class AiAutoTestRunRequest(BaseModel):
     max_heal_rounds: int = Field(default=3, ge=1, le=5, description="单接口最大自愈重试轮次")
     batch_size: int = Field(default=15, ge=5, le=30, description="自动分批执行时每批接口数量")
     model_id: Optional[str] = None
+    space: Optional[str] = Field(None, description="触发所在空间（dev / test）")
+    scope_type: Optional[str] = Field(None, description="触发上下文类型（project / service / module / folder / other-folder / all）")
+    scope_id: Optional[str] = Field(None, description="触发上下文 ID（项目/服务/模块/文件夹 ID 或 all/none）")
+    scope_label: Optional[str] = Field(None, description="触发上下文展示名称")
 
 
 class AiAutoTestSaveItem(BaseModel):

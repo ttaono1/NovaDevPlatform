@@ -247,7 +247,7 @@ watch(selectedEnvId, (val) => {
   else localStorage.removeItem(key)
 })
 
-interface Project { id: string; name: string; description?: string; webtmux_project_id?: string | null }
+interface Project { id: string; name: string; code?: string; description?: string; webtmux_project_id?: string | null }
 interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number; isGroup?: boolean }
 interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
 interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; owner_name?: string; children?: PersonalFolder[]; depth?: number; assets?: any[]; is_default?: boolean }
@@ -1302,8 +1302,10 @@ const isCreatingFolder = ref(true)
 const folderForm = ref({ name: '', parent_id: null as string | null })
 const selectedFolder = ref<PersonalFolder | null>(null)
 
-// === 新建项目弹窗 ===
-const  projectModalVisible = ref(false)
+// === 新建/编辑项目弹窗 ===
+const projectModalVisible = ref(false)
+const isCreatingProject = ref(true)
+const editingProject = ref<Project | null>(null)
 const projectForm = ref({
   name: '',
   code: '',
@@ -1311,7 +1313,13 @@ const projectForm = ref({
   isMockSync: false,
   specUrl: 'http://172.16.14.201:3000/openapi.yaml',
 })
+const editingSyncSource = computed(() => {
+  if (isCreatingProject.value || !editingProject.value) return null
+  return allTestSyncSources.value.find(s => s.target_project_id === editingProject.value!.id) || null
+})
 function handleCreateProject() {
+  isCreatingProject.value = true
+  editingProject.value = null
   projectForm.value = {
     name: '',
     code: '',
@@ -1321,40 +1329,133 @@ function handleCreateProject() {
   }
   projectModalVisible.value = true
 }
+function handleEditProject(p: Project) {
+  if (p.webtmux_project_id) {
+    message.info('外部同步项目请在项目管理中维护')
+    return
+  }
+  const existingSrc = allTestSyncSources.value.find(s => s.target_project_id === p.id)
+  isCreatingProject.value = false
+  editingProject.value = p
+  projectForm.value = {
+    name: p.name || '',
+    code: p.code || '',
+    description: p.description || '',
+    isMockSync: !!existingSrc,
+    specUrl: existingSrc?.spec_url || 'http://172.16.14.201:3000/openapi.yaml',
+  }
+  projectModalVisible.value = true
+}
 async function handleSaveProject() {
-  if (!projectForm.value.name.trim()) return message.warning('请输入项目名称')
-  if (!projectForm.value.code.trim()) return message.warning('请输入项目编码')
-  if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(projectForm.value.code.trim()))
+  const name = projectForm.value.name.trim()
+  const code = projectForm.value.code.trim()
+  const description = projectForm.value.description.trim()
+  if (!name) return message.warning('请输入项目名称')
+  if (!code) return message.warning('请输入项目编码')
+  if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(code))
     return message.warning('项目编码需以字母开头,仅含字母/数字/下划线/中划线')
   try {
-    const created: any = await projectApi.create({
-      name: projectForm.value.name.trim(),
-      code: projectForm.value.code.trim(),
-      description: projectForm.value.description.trim() || undefined,
-    })
-    if (space.value === 'test' && projectForm.value.isMockSync && created?.id) {
-      const specUrl = projectForm.value.specUrl.trim()
-      await apiSyncApi.createSource({
-        name: `${projectForm.value.name.trim()} Mock源`,
-        source_type: specUrl ? 'openapi_url' : 'local_yaml',
-        spec_url: specUrl || undefined,
-        target_space: 'test',
-        target_project_id: created.id,
+    if (isCreatingProject.value) {
+      const created: any = await projectApi.create({
+        name,
+        code,
+        description: description || undefined,
       })
-      await loadProjectSyncSources()
-      selectedProjectKeys.value = [created.id]
-      selectedProjectId.value = created.id
-    }
-    message.success('创建成功')
-    projectModalVisible.value = false
-    await loadProjects()
-    loadAssetCounts()   // 新项目接口数为 0,但它是本地项目不会被隐藏
-    if (space.value === 'test' && projectForm.value.isMockSync) {
+      if (space.value === 'test' && projectForm.value.isMockSync && created?.id) {
+        const specUrl = projectForm.value.specUrl.trim()
+        await apiSyncApi.createSource({
+          name: `${name} Mock源`,
+          source_type: specUrl ? 'openapi_url' : 'local_yaml',
+          spec_url: specUrl || undefined,
+          target_space: 'test',
+          target_project_id: created.id,
+        })
+        await loadProjectSyncSources()
+        selectedProjectKeys.value = [created.id]
+        selectedProjectId.value = created.id
+      }
+      message.success('创建成功')
+      projectModalVisible.value = false
+      await loadProjects()
+      loadAssetCounts()   // 新项目接口数为 0,但它是本地项目不会被隐藏
+      if (space.value === 'test' && projectForm.value.isMockSync) {
+        loadAssets()
+      }
+    } else if (editingProject.value) {
+      const projectId = editingProject.value.id
+      await projectApi.update(projectId, {
+        name,
+        code,
+        description,
+      })
+      if (space.value === 'test' && projectForm.value.isMockSync) {
+        const specUrl = projectForm.value.specUrl.trim()
+        const existingSrc = editingSyncSource.value
+        if (existingSrc) {
+          await apiSyncApi.updateSource(existingSrc.id, {
+            name: `${name} Mock源`,
+            source_type: specUrl ? 'openapi_url' : 'local_yaml',
+            spec_url: specUrl || null,
+          })
+        } else {
+          await apiSyncApi.createSource({
+            name: `${name} Mock源`,
+            source_type: specUrl ? 'openapi_url' : 'local_yaml',
+            spec_url: specUrl || undefined,
+            target_space: 'test',
+            target_project_id: projectId,
+          })
+        }
+        await loadProjectSyncSources()
+      }
+      message.success('保存成功')
+      projectModalVisible.value = false
+      await loadProjects()
+      loadAssetCounts()
       loadAssets()
     }
   } catch (e: any) {
-    message.error('创建失败: ' + (e.response?.data?.detail || e.message))
+    message.error((isCreatingProject.value ? '创建失败: ' : '保存失败: ') + (e.response?.data?.detail || e.message))
   }
+}
+function handleDeleteProject(p: Project) {
+  if (p.webtmux_project_id) {
+    message.info('外部同步项目不支持在此删除')
+    return
+  }
+  const count = assetCounts.value.by_project?.[p.id] || 0
+  Modal.confirm({
+    title: '删除项目',
+    content: `确定要删除项目「${p.name}」吗？${count > 0 ? `当前空间下该项目包含 ${count} 个接口，` : ''}删除项目将级联清除该项目关联的接口资产、模块、同步源及测试场景。`,
+    okText: '下一步',
+    okType: 'danger',
+    cancelText: '取消',
+    onOk() {
+      Modal.confirm({
+        title: '二次确认：彻底删除项目',
+        content: `请再次确认：即将永久删除项目「${p.name}」${p.code ? `（编码：${p.code}）` : ''}，删除后该项目下所有数据均无法恢复！`,
+        okText: '确认彻底删除',
+        okType: 'danger',
+        cancelText: '取消',
+        async onOk() {
+          try {
+            await projectApi.delete(p.id)
+            message.success('项目已删除')
+            if (selectedProjectId.value === p.id || selectedProjectKeys.value.includes(p.id)) {
+              selectedProjectKeys.value = ['all']
+              selectedProjectId.value = 'all'
+            }
+            await Promise.all([loadProjects(), loadProjectSyncSources()])
+            loadModulesForFilter()
+            loadAssetCounts()
+            loadAssets()
+          } catch (e: any) {
+            message.error('删除失败: ' + (e.response?.data?.detail || e.message))
+          }
+        },
+      })
+    },
+  })
 }
 
 function handleCreateFolder() {
@@ -3973,6 +4074,58 @@ function handleExtractAssertionsFromResponse() {
   applyExtractedAssertions(items)
 }
 
+const aiAutoTestContext = computed(() => {
+  if (sidebarMode.value === 'project') {
+    if (selectedProjectId.value === 'all') {
+      return { scopeType: 'all', scopeId: 'all', scopeLabel: '全部项目' }
+    }
+    if (selectedProjectId.value === 'none') {
+      return { scopeType: 'project', scopeId: 'none', scopeLabel: '未归类 (空项目)' }
+    }
+    return {
+      scopeType: 'project',
+      scopeId: selectedProjectId.value,
+      scopeLabel: `项目: ${getProjectName(selectedProjectId.value)}`,
+    }
+  }
+  if (sidebarMode.value === 'service') {
+    const sid = selectedServiceKeys.value[0] || 'service-all'
+    return {
+      scopeType: 'service',
+      scopeId: sid,
+      scopeLabel: sid === 'service-all' ? '全部服务' : `服务: ${getSelectedServiceName()}`,
+    }
+  }
+  if (sidebarMode.value === 'module') {
+    const mid = selectedModuleKeys.value[0] || 'module-all'
+    return {
+      scopeType: 'module',
+      scopeId: mid,
+      scopeLabel: mid === 'module-all' ? '全部模块' : `模块: ${getSelectedModuleName()}`,
+    }
+  }
+  if (sidebarMode.value === 'folder') {
+    const fid = selectedFolderKey.value || 'folder-all'
+    const findFolderName = (nodes: PersonalFolder[], id: string): string | null => {
+      for (const n of nodes) {
+        if (n.id === id) return n.name
+        if (n.children?.length) {
+          const hit = findFolderName(n.children, id)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+    const fname = fid === 'folder-all' ? '全部个人接口' : (findFolderName(myFolderTree.value, fid) || '我的文件夹')
+    return { scopeType: 'folder', scopeId: fid, scopeLabel: `文件夹: ${fname}` }
+  }
+  return {
+    scopeType: 'other-folder',
+    scopeId: selectedOtherFolderKey.value || 'other-all',
+    scopeLabel: '他人文件夹',
+  }
+})
+
 function openAiAutoTestModal() {
   const targetIds = selectedAssetIds.value.length ? selectedAssetIds.value : assets.value.map((a: any) => a.id)
   if (!targetIds.length) {
@@ -4300,24 +4453,34 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-menu-item v-for="p in visibleProjects" :key="p.id">
               <template #icon><FolderOutlined style="color: #52c41a" /></template>
               <span class="module-item-content">
-                <span>
-                  {{ p.name }}
+                <span class="project-name-wrap">
+                  <span class="project-name-text" :title="p.name">{{ p.name }}</span>
                   <a-tag
                     v-if="space === 'test' && syncProjectIdSet.has(p.id)"
                     color="purple"
-                    style="margin-left: 6px; font-size: 11px; line-height: 18px"
+                    style="margin-left: 6px; font-size: 11px; line-height: 18px; flex-shrink: 0"
                   >
                     Mock
                   </a-tag>
                   <a-tag
                     v-else-if="p.webtmux_project_id"
                     color="default"
-                    style="margin-left: 6px; font-size: 11px; line-height: 18px"
+                    style="margin-left: 6px; font-size: 11px; line-height: 18px; flex-shrink: 0"
                   >
                     同步
                   </a-tag>
                 </span>
-                <span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span>
+                <span class="project-row-right">
+                  <span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span>
+                  <template v-if="!p.webtmux_project_id">
+                    <a-button type="text" size="small" class="edit-icon" title="编辑项目" @click.stop="handleEditProject(p)">
+                      <template #icon><span style="font-size: 12px">✎</span></template>
+                    </a-button>
+                    <a-button type="text" size="small" danger class="delete-icon" title="删除项目" @click.stop="handleDeleteProject(p)">
+                      <DeleteOutlined />
+                    </a-button>
+                  </template>
+                </span>
               </span>
             </a-menu-item>
           </a-menu>
@@ -5346,8 +5509,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
       </a-form>
     </a-modal>
 
-    <!-- 新建项目弹窗(本地自建,webtmux_project_id 为空) -->
-    <a-modal v-model:open="projectModalVisible" title="新建项目" @ok="handleSaveProject">
+    <!-- 新建/编辑项目弹窗(本地自建,webtmux_project_id 为空) -->
+    <a-modal v-model:open="projectModalVisible" :title="isCreatingProject ? '新建项目' : '编辑项目'" @ok="handleSaveProject">
       <a-form layout="vertical">
         <a-form-item label="项目名称" required>
           <a-input v-model:value="projectForm.name" placeholder="请输入项目名称" :maxlength="100" />
@@ -5359,8 +5522,11 @@ const toolbarActions = computed<ActionItem[]>(() => {
           <a-textarea v-model:value="projectForm.description" placeholder="可选" :rows="3" />
         </a-form-item>
         <a-form-item v-if="space === 'test'" style="margin-bottom: 0">
-          <a-checkbox v-model:checked="projectForm.isMockSync">
+          <a-checkbox v-model:checked="projectForm.isMockSync" :disabled="!!editingSyncSource">
             作为 Mock 接口同步项目（启用 OpenAPI / 需求同步）
+            <span v-if="editingSyncSource" style="font-size: 12px; color: rgba(255, 255, 255, 0.45)">
+              （已关联同步源，可直接修改下方地址）
+            </span>
           </a-checkbox>
           <a-input
             v-if="projectForm.isMockSync"
@@ -5613,6 +5779,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
       :project-id="selectedProjectId === 'all' || selectedProjectId === 'none' ? undefined : selectedProjectId"
       :space="space"
       :default-env-id="selectedEnvId"
+      :scope-type="aiAutoTestContext.scopeType"
+      :scope-id="aiAutoTestContext.scopeId"
+      :scope-label="aiAutoTestContext.scopeLabel"
       @saved="loadAssets"
     />
 
@@ -7649,6 +7818,36 @@ const toolbarActions = computed<ActionItem[]>(() => {
           justify-content: space-between;
           width: 100%;
 
+          .project-name-wrap {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            overflow: hidden;
+
+            .project-name-text {
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+            }
+          }
+
+          .project-row-right {
+            flex-shrink: 0;
+            display: inline-flex;
+            align-items: center;
+
+            .edit-icon, .delete-icon {
+              display: none;
+              align-items: center;
+              justify-content: center;
+              padding: 0 3px;
+              height: 22px;
+              line-height: 22px;
+              margin-left: 2px;
+            }
+          }
+
           .asset-count {
             flex-shrink: 0;
             font-size: 11px;
@@ -7659,6 +7858,11 @@ const toolbarActions = computed<ActionItem[]>(() => {
             line-height: 18px;
             margin-left: 6px;
           }
+        }
+
+        &:hover .project-row-right .edit-icon,
+        &:hover .project-row-right .delete-icon {
+          display: inline-flex;
         }
 
         // 模块行是"名字 + 所属项目小字"两行堆叠,内容比单行项目行高,菜单项本身的固定行高
