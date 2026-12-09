@@ -927,7 +927,7 @@ async def _heal_failed_endpoint(
         f"预设脚本：{json.dumps(preset_brief, ensure_ascii=False)}\n"
         f"数据池：{json.dumps(data_pool, ensure_ascii=False)}\n\n"
         "规则：\n"
-        "1. 签名失败(611/612)填 bind_preset_script_name，并一并清理 demo-xxx 占位参数。\n"
+        "1. 签名失败(611/612)若未绑定签名脚本则填 bind_preset_script_name，并清理 demo-xxx 占位参数；若已绑定签名脚本，严禁修改 X-App-Key / X-Sign / X-Timestamp / X-Nonce / Authorization。\n"
         "2. 能匹配环境变量的字段优先填 {{变量名}}；路径/入参占位符(如 10001)优先用数据池真实值替换。\n"
         "3. 参数错(400/601/603)一次性删掉所有非必填占位字段（在 patch 中将要删除的键设为 null）。\n"
         "4. 依赖外部验证码/第三方凭证或无法修复时设 should_stop=true。\n"
@@ -1196,8 +1196,22 @@ async def run_ai_auto_test(
                     rounds_log.append(round_entry)
                     break
 
-                # 内置 401 登录态自愈：结合 60s 冷却防抖刷新 Token 并补齐 Authorization 头
-                if (attempt["http_status"] == 401 or str(attempt["biz_code"]) == "401") and not refreshed_on_401:
+                biz_c = str(attempt.get("biz_code") or "").strip()
+                biz_m = str(attempt.get("biz_message") or attempt.get("error") or "")
+                is_sign_err = biz_c in ("611", "612") or "签名" in biz_m
+
+                # 若因 611/612 签名报错且尚未绑定签名脚本，零 Token 自动绑定预设签名脚本并重试
+                if is_sign_err and not cur_pre_script and sign_preset is not None:
+                    cur_pre_script = sign_preset["content"]
+                    cur_pre_name = sign_preset["name"]
+                    cur_cfg["pre_script"] = cur_pre_script
+                    round_entry["ai_diagnosis"] = f"检测到签名校验失败 (code={biz_c or '611'})，已自动绑定「{cur_pre_name}」重试"
+                    round_entry["ai_actions"] = [f"绑定预设脚本: {cur_pre_name}"]
+                    rounds_log.append(round_entry)
+                    continue
+
+                # 内置 401 登录态自愈：仅针对真正的登录过期/未认证 401（严格排除 611/612 签名错误）
+                if not is_sign_err and (attempt["http_status"] == 401 or biz_c == "401") and not refreshed_on_401:
                     refreshed_on_401 = True
                     hdrs = dict(cur_cfg.get("headers") or {})
                     had_auth = next((v for k, v in hdrs.items() if str(k).lower() == "authorization"), None)
@@ -1270,18 +1284,49 @@ async def run_ai_auto_test(
                     cur_cfg["url"] = heal["updated_url"].strip()
                     actions.append(f"修正 URL: {cur_cfg['url']}")
 
+                def _filter_protected_headers(cand_hdrs: dict[str, Any], orig_hdrs: dict[str, Any]) -> dict[str, Any]:
+                    """保护已生效的签名头与 Authorization 不被 AI 乱改或删除（除非原头缺失或未绑定模板）。"""
+                    if not (cur_pre_script or cur_pre_name):
+                        return cand_hdrs
+                    protected = {"x-app-key", "x-sign", "x-timestamp", "x-nonce", "authorization"}
+                    preserved = {
+                        str(k).lower(): (k, v)
+                        for k, v in orig_hdrs.items()
+                        if str(k).lower() in protected and "{{" in str(v)
+                    }
+                    out_h: dict[str, Any] = {}
+                    seen_lower: set[str] = set()
+                    for hk, hv in cand_hdrs.items():
+                        hl = str(hk).lower()
+                        seen_lower.add(hl)
+                        if hl in preserved:
+                            out_h[hk] = preserved[hl][1]
+                        else:
+                            out_h[hk] = hv
+                    for pl, (pk, pv) in preserved.items():
+                        if pl not in seen_lower:
+                            out_h[pk] = pv
+                    return out_h
+
                 if isinstance(heal.get("patch_headers"), dict) and heal["patch_headers"]:
-                    merged_h = dict(cur_cfg.get("headers") or {})
+                    orig_h = dict(cur_cfg.get("headers") or {})
+                    merged_h = dict(orig_h)
                     for hk, hv in heal["patch_headers"].items():
                         if hv is None:
                             merged_h.pop(hk, None)
                         else:
                             merged_h[hk] = hv
-                    cur_cfg["headers"] = merged_h
-                    actions.append(f"增量更新请求头: {list(heal['patch_headers'].keys())}")
+                    filtered_h = _filter_protected_headers(merged_h, orig_h)
+                    changed_keys = [k for k in heal["patch_headers"].keys() if filtered_h.get(k) != orig_h.get(k)]
+                    cur_cfg["headers"] = filtered_h
+                    if changed_keys:
+                        actions.append(f"增量更新请求头: {changed_keys}")
                 elif isinstance(heal.get("updated_headers"), dict):
-                    cur_cfg["headers"] = heal["updated_headers"]
-                    actions.append("更新请求头")
+                    orig_h = dict(cur_cfg.get("headers") or {})
+                    filtered_h = _filter_protected_headers(heal["updated_headers"], orig_h)
+                    if filtered_h != orig_h:
+                        cur_cfg["headers"] = filtered_h
+                        actions.append("更新请求头")
 
                 if isinstance(heal.get("patch_params"), dict) and heal["patch_params"]:
                     merged_p = dict(cur_cfg.get("params") or {})
