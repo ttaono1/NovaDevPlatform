@@ -44,6 +44,10 @@ from app.schemas.api_sync import (
     ApiSyncSourceUpdate,
     AiAutoTestRunRequest,
     AiAutoTestSaveRequest,
+    AiAutoTestVariableApplyRequest,
+    AiAutoTestVariableDiffRequest,
+    AiAutoTestVariablePrecheckRequest,
+    AiAutoTestVariableUndoRequest,
     ApplyVersionDiffRequest,
     CheckDiffRequest,
     DeriveMockCasesRequest,
@@ -2602,3 +2606,623 @@ async def save_ai_auto_test_configs(
 
     await db.commit()
     return {"saved": saved, "message": f"已保存 {saved} 条通过的配置并记入修订历史"}
+
+
+# ===========================================================================
+# AI 自动测试：环境变量就绪度预检、执行后体检 Diff、多目标安全补充与一键撤销
+# ===========================================================================
+
+_VAR_APPLY_TTL_SECONDS = 7 * 86400
+_FORBIDDEN_STATIC_ENV_KEYS = {"xsign", "xtimestamp", "xnonce"}
+
+
+def _var_version_token(exists: bool, raw_val: str | None) -> str:
+    import hashlib
+    payload = f"{1 if exists else 0}:{'' if raw_val is None else raw_val}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+async def _load_env_fresh(db: AsyncSession, env_id: Any) -> Any:
+    """强制刷新关系的 load_env（populate_existing=True），避免同会话内缓存旧 variables 列表。"""
+    from sqlalchemy.orm import selectinload
+    from app.models.environment import Environment
+
+    if not env_id:
+        return None
+    if isinstance(env_id, str):
+        try:
+            env_id = uuid.UUID(env_id)
+        except ValueError:
+            return None
+    stmt = (
+        select(Environment)
+        .options(selectinload(Environment.variables))
+        .where(Environment.id == env_id, Environment.is_deleted == False)  # noqa: E712
+        .execution_options(populate_existing=True)
+    )
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+def _can_write_target_env(user: User, target_env: Any, source_space: str | None = None) -> bool:
+    from app.api.deps import get_user_role
+    from app.services.api_test.env_space import can_edit_env
+
+    t_space = getattr(target_env, "space", None) or "baseline"
+    if t_space == "baseline" and source_space == "test" and get_user_role(user) == "test":
+        return True
+    return can_edit_env(user, target_env)
+
+
+async def _collect_sibling_env_hints(
+    db: AsyncSession,
+    user: User,
+    current_env: Any,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, str]]]]:
+    """查询同空间其他环境（供多目标选择 + 已有变量跨环境复用候选，严格遵守加密值可见性）。"""
+    from sqlalchemy.orm import selectinload
+    from app.models.environment import Environment
+    from app.services.api_test.ai_auto_tester import _GENERIC_STEM_SYNONYMS, _is_placeholder_value, _norm_key
+    from app.services.api_test.env_space import can_view_env_secrets
+
+    space = current_env.space or "baseline"
+    stmt = (
+        select(Environment)
+        .options(selectinload(Environment.variables))
+        .where(
+            Environment.is_deleted == False,  # noqa: E712
+            Environment.space == space,
+            Environment.is_global == False,  # noqa: E712
+            Environment.id != current_env.id,
+        )
+        .order_by(Environment.created_at.asc())
+    )
+    if space == "dev":
+        stmt = stmt.where(Environment.owner_id == user.id)
+
+    rows = (await db.execute(stmt)).scalars().all()
+    sibling_envs: list[dict[str, Any]] = []
+    hints_by_norm: dict[str, list[dict[str, str]]] = {}
+
+    for s_env in rows:
+        sibling_envs.append({
+            "id": str(s_env.id),
+            "name": s_env.name,
+            "space": s_env.space or "baseline",
+            "can_edit": _can_write_target_env(user, s_env, source_space=space),
+        })
+        can_view = can_view_env_secrets(user, s_env)
+        for v in s_env.variables or []:
+            if not v.key or v.value is None or str(v.value).strip() == "":
+                continue
+            if _is_placeholder_value(v.value):
+                continue
+            if v.is_encrypted and not can_view:
+                continue
+            nk = _norm_key(v.key)
+            if not nk:
+                continue
+            is_sec_key = bool(v.is_encrypted) or any(
+                sk in nk for sk in ("pwd", "password", "secret", "token", "private", "apikey", "accesskey")
+            )
+            if is_sec_key:
+                continue
+            hint_obj = {"env_name": s_env.name, "key": v.key, "value": str(v.value)}
+            for target_nk in (nk, *_GENERIC_STEM_SYNONYMS.get(nk, ())):
+                arr = hints_by_norm.setdefault(target_nk, [])
+                if not any(x["value"] == v.value for x in arr):
+                    arr.append(hint_obj)
+
+    return sibling_envs, hints_by_norm
+
+
+@router.post("/ai-auto-test/variables/precheck")
+async def precheck_ai_auto_test_variables(
+    payload: AiAutoTestVariablePrecheckRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """执行前零 Token 变量就绪度预检：返回当前待测接口缺失的稳定配置变量与同空间可复用候选值。"""
+    from app.services.api_test.ai_auto_tester import MAX_AI_TEST_ENDPOINTS, precheck_variable_readiness
+    from app.services.api_test.env_space import can_edit_env
+
+    env = await load_env(db, payload.environment_id)
+    if not env:
+        raise HTTPException(status_code=404, detail="目标执行环境不存在")
+
+    _, merged_vars, _ = await resolve_env_context(db, env, env.space, env.owner_id)
+
+    stmt = (
+        select(ApiAsset, ApiAssetSyncBinding)
+        .outerjoin(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id)
+        .where(ApiAsset.is_deleted == False)  # noqa: E712
+    )
+    if payload.asset_ids:
+        stmt = stmt.where(ApiAsset.id.in_(payload.asset_ids[:MAX_AI_TEST_ENDPOINTS]))
+    elif payload.project_id is not None:
+        stmt = (
+            stmt.where(ApiAsset.project_id == payload.project_id)
+            .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+            .limit(MAX_AI_TEST_ENDPOINTS)
+        )
+    else:
+        return {"environment_id": str(env.id), "environment_name": env.name, "can_edit_current": can_edit_env(user, env), "gaps": []}
+
+    asset_rows = (await db.execute(stmt)).all()
+    gaps = precheck_variable_readiness(asset_rows, merged_vars)
+    _, sibling_hints = await _collect_sibling_env_hints(db, user, env)
+
+    for g in gaps:
+        nk = re.sub(r"[^a-z0-9]", "", g["key"].lower())
+        sh = sibling_hints.get(nk) or []
+        g["sibling_hints"] = sh[:4]
+        if sh and not g.get("suggested_value"):
+            g["suggested_value"] = sh[0]["value"]
+            g["value_source"] = f"sibling_env:{sh[0]['env_name']}"
+        else:
+            g["suggested_value"] = g.get("candidates", [""])[0] if g.get("candidates") else ""
+            g["value_source"] = "openapi_enum" if g.get("candidates") else "precheck_gap"
+
+    affected_union = set()
+    for g in gaps:
+        affected_union.update(g.get("impact_asset_ids") or [])
+
+    return {
+        "environment_id": str(env.id),
+        "environment_name": env.name,
+        "can_edit_current": can_edit_env(user, env),
+        "total_scanned": len(asset_rows),
+        "affected_endpoint_count": len(affected_union),
+        "gaps": gaps,
+    }
+
+
+@router.post("/ai-auto-test/variables/diff")
+async def diff_ai_auto_test_variables(
+    payload: AiAutoTestVariableDiffRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    结合目标环境的实时最新变量，对测试报告中的候选变量做 Diff 与权限脱敏，
+    同时返回可选写入目标清单（当前环境 / 本空间全局公共预设值 / 同空间其他环境 / 基线空间环境）。
+    支持对早期无 variable_suggestions 的历史报告按需实时补算。
+    """
+    from sqlalchemy.orm import selectinload
+    from app.core.redis import redis_client
+    from app.models.environment import Environment
+    from app.services.api_test.ai_auto_tester import build_variable_suggestions, find_matching_env_key
+    from app.services.api_test.env_space import (
+        GLOBAL_ENV_NAME,
+        MASK,
+        can_edit_env,
+        can_view_env_secrets,
+        get_global_env,
+    )
+    from app.services.api_test.space import can_write_space
+
+    env = await load_env(db, payload.environment_id)
+    if not env:
+        raise HTTPException(status_code=404, detail="目标环境不存在")
+
+    space = env.space or "baseline"
+    global_env = await get_global_env(db, space, env.owner_id)
+    can_view_cur = can_view_env_secrets(user, env)
+    can_view_glb = can_view_env_secrets(user, global_env) if global_env else can_write_space(user, space, env.owner_id)
+
+    cur_var_objs = {v.key: v for v in (env.variables or []) if v.key}
+    glb_var_objs = {v.key: v for v in (global_env.variables or []) if v.key} if (global_env and global_env.id != env.id) else {}
+
+    raw_suggestions = payload.suggestions
+    ext_blockers: list[dict[str, Any]] = []
+    report_results = payload.results
+    harvested_pool: dict[str, Any] = {}
+
+    if raw_suggestions is None and payload.job_id:
+        raw_job = await redis_client.get(f"ai_auto_test:job:{payload.job_id}")
+        if raw_job:
+            job_obj = json.loads(raw_job)
+            rep = job_obj.get("report") or {}
+            harvested_pool = rep.get("harvested_data_pool") or {}
+            if isinstance(rep.get("variable_suggestions"), list):
+                raw_suggestions = rep.get("variable_suggestions")
+                ext_blockers = rep.get("external_blockers") or []
+            else:
+                report_results = rep.get("results") or []
+
+    if raw_suggestions is None:
+        res_list = report_results or []
+        aid_uuids: list[uuid.UUID] = []
+        for r_it in res_list:
+            try:
+                aid_uuids.append(uuid.UUID(str(r_it.get("asset_id"))))
+            except Exception:
+                continue
+        orm_map: dict[str, tuple[Any, Any]] = {}
+        if aid_uuids:
+            b_rows = (
+                await db.execute(
+                    select(ApiAsset, ApiAssetSyncBinding)
+                    .outerjoin(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id)
+                    .where(ApiAsset.id.in_(aid_uuids))
+                )
+            ).all()
+            orm_map = {str(a.id): (a, b) for a, b in b_rows}
+        raw_suggestions, ext_blockers = build_variable_suggestions(res_list, orm_map, harvested_data_pool=harvested_pool)
+
+    sibling_envs, sibling_hints = await _collect_sibling_env_hints(db, user, env)
+
+    # 构建基线空间可选目标环境
+    from app.api.deps import get_user_role
+    can_write_baseline = can_write_space(user, "baseline", None) or (space == "test" and get_user_role(user) == "test")
+    baseline_envs: list[dict[str, Any]] = []
+    if can_write_baseline:
+        b_stmt = (
+            select(Environment)
+            .where(Environment.is_deleted == False, Environment.space == "baseline")  # noqa: E712
+            .order_by(Environment.is_global.desc(), Environment.created_at.asc())
+        )
+        for b_env in (await db.execute(b_stmt)).scalars().all():
+            if b_env.id == env.id:
+                continue
+            baseline_envs.append({
+                "id": str(b_env.id),
+                "name": f"{b_env.name}（基线全局预设）" if b_env.is_global else f"{b_env.name}（基线）",
+                "is_global": bool(b_env.is_global),
+            })
+
+    enriched: list[dict[str, Any]] = []
+    for sug in raw_suggestions or []:
+        s_copy = copy.deepcopy(sug)
+        key = str(s_copy.get("key") or "").strip()
+        if not key:
+            continue
+        nk = re.sub(r"[^a-z0-9]", "", key.lower())
+
+        # 检查当前环境与本空间全局环境的现有值（精确键 -> 归一化键 -> 通用词根同义词）
+        matched_cur_key = find_matching_env_key(key, cur_var_objs.keys())
+        matched_glb_key = find_matching_env_key(key, glb_var_objs.keys())
+
+        exists_in_cur = matched_cur_key is not None
+        cur_v_obj = cur_var_objs.get(matched_cur_key) if matched_cur_key else None
+        glb_v_obj = glb_var_objs.get(matched_glb_key) if matched_glb_key else None
+
+        eff_obj = cur_v_obj or glb_v_obj
+        eff_source = "env" if cur_v_obj is not None else ("global" if glb_v_obj is not None else None)
+        raw_cur_val = cur_v_obj.value if cur_v_obj is not None else None
+        raw_eff_val = eff_obj.value if eff_obj is not None else None
+
+        is_enc = bool(eff_obj.is_encrypted) if eff_obj is not None else False
+        can_view_eff = can_view_cur if eff_source == "env" else can_view_glb
+        display_cur_val = (MASK if (is_enc and not can_view_eff) else raw_eff_val) if eff_obj is not None else None
+
+        # 同空间其他环境现成值补充（始终放入 candidates 供手动选用，但仅当当前/全局均未配置时才自动预填 suggested_value）
+        sh = sibling_hints.get(nk) or []
+        s_copy["sibling_hints"] = sh[:4]
+        for sh_item in sh:
+            if sh_item["value"] not in (s_copy.get("candidates") or []):
+                s_copy.setdefault("candidates", []).append(sh_item["value"])
+        if eff_obj is None and not s_copy.get("suggested_value") and not s_copy.get("is_secret") and sh:
+            s_copy["suggested_value"] = sh[0]["value"]
+            s_copy["value_source"] = f"sibling_env:{sh[0]['env_name']}"
+
+        sug_val = str(s_copy.get("suggested_value") or "")
+        if eff_obj is not None and raw_eff_val is not None and str(raw_eff_val).strip() != "":
+            # 环境已有非空有效值：若无新建议值或建议值相同，视为已配置匹配，无需重复打扰用户
+            if not sug_val.strip() or str(raw_eff_val).strip() == sug_val.strip():
+                status = "already_matched"
+            else:
+                status = "value_diff"
+        else:
+            status = "new_with_value" if sug_val.strip() != "" else "missing_gap"
+
+        s_copy["existing_key"] = matched_cur_key or matched_glb_key
+        s_copy["target_key"] = matched_cur_key or key
+        s_copy["current_value"] = display_cur_val
+        s_copy["current_source"] = eff_source  # 'env' | 'global' | None
+        s_copy["current_is_encrypted"] = is_enc
+        s_copy["expected_version_token"] = _var_version_token(exists_in_cur, raw_cur_val)
+        s_copy["status"] = status
+        enriched.append(s_copy)
+
+    visible_suggestions = [x for x in enriched if x["status"] != "already_matched"]
+    impact_union = set()
+    for x in visible_suggestions:
+        if x.get("category") == "stable_config":
+            impact_union.update(x.get("impact_asset_ids") or [])
+
+    return {
+        "environment_id": str(env.id),
+        "environment_name": env.name,
+        "space": space,
+        "targets_meta": {
+            "current_env": {
+                "id": str(env.id),
+                "name": env.name,
+                "is_global": bool(env.is_global),
+                "can_edit": can_edit_env(user, env),
+            },
+            "global_env": {
+                "id": str(global_env.id) if global_env else None,
+                "name": global_env.name if global_env else GLOBAL_ENV_NAME,
+                "can_edit": can_edit_env(user, global_env) if global_env else can_write_space(user, space, env.owner_id),
+                "same_as_current": bool(global_env and global_env.id == env.id),
+            },
+            "sibling_envs": sibling_envs,
+            "can_write_baseline": can_write_baseline,
+            "baseline_envs": baseline_envs,
+        },
+        "potential_boost_count": len(impact_union),
+        "already_matched_count": sum(1 for x in enriched if x["status"] == "already_matched"),
+        "suggestions": visible_suggestions,
+        "external_blockers": ext_blockers,
+    }
+
+
+@router.post("/ai-auto-test/variables/apply")
+async def apply_ai_auto_test_variables(
+    payload: AiAutoTestVariableApplyRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    批量安全写入所选环境变量（支持当前环境 / 本空间全局公共预设值 / 同空间多环境 / 基线空间环境）：
+    - 默认补缺不覆盖（overwrite=False 时已有同名变量自动跳过）；
+    - 覆盖时校验 expected_version_token 防止并发误覆盖他人刚改的值；
+    - 生成 apply_id 落 Redis（保留 7 天），支持跨所有目标环境一键原子撤销。
+    """
+    from app.core.redis import redis_client
+    from app.models.environment import EnvironmentVariable
+    from app.services.api_test.ai_auto_tester import find_matching_env_key
+    from app.services.api_test.env_space import get_or_create_global_env
+
+    src_env = await _load_env_fresh(db, payload.environment_id)
+    if not src_env:
+        raise HTTPException(status_code=404, detail="当前基准环境不存在")
+    src_space = src_env.space or "baseline"
+
+    # 1. 解析并去重所有勾选的目标环境
+    target_envs: list[tuple[Any, str]] = []
+    seen_env_ids: set[uuid.UUID] = set()
+
+    def _push_target(e_obj: Any, label: str) -> None:
+        if e_obj is not None and e_obj.id not in seen_env_ids:
+            seen_env_ids.add(e_obj.id)
+            target_envs.append((e_obj, label))
+
+    t_cfg = payload.targets
+    if t_cfg.write_current:
+        _push_target(src_env, f"当前环境（{src_env.name}）")
+
+    if t_cfg.write_global:
+        # 先做空间写权限校验，再惰性获取/创建全局公共环境
+        require_space_write(user, src_space, owner_id=src_env.owner_id)
+        g_env = await get_or_create_global_env(db, src_space, src_env.owner_id)
+        g_env = await _load_env_fresh(db, g_env.id) if g_env else None
+        _push_target(g_env, f"本空间全局公共环境（{src_space}）")
+
+    for sib_id in t_cfg.sibling_env_ids or []:
+        sib_env = await _load_env_fresh(db, sib_id)
+        if not sib_env or (sib_env.space or "baseline") != src_space:
+            raise HTTPException(status_code=400, detail="所选同空间环境不存在或不属于当前空间")
+        _push_target(sib_env, f"同空间环境（{sib_env.name}）")
+
+    if t_cfg.write_baseline_global:
+        if not _can_write_target_env(user, type("_Tmp", (), {"space": "baseline", "owner_id": None})(), source_space=src_space):
+            raise HTTPException(status_code=403, detail="RBAC_ERROR: 您没有基线空间环境变量写入权限")
+        bg_env = await get_or_create_global_env(db, "baseline", None)
+        bg_env = await _load_env_fresh(db, bg_env.id) if bg_env else None
+        _push_target(bg_env, "基线空间 · 全局公共环境")
+
+    if t_cfg.baseline_env_id:
+        b_env = await _load_env_fresh(db, t_cfg.baseline_env_id)
+        if not b_env or (b_env.space or "baseline") != "baseline":
+            raise HTTPException(status_code=400, detail="所选基线环境不存在")
+        _push_target(b_env, f"基线环境（{b_env.name}）")
+
+    if not target_envs:
+        raise HTTPException(status_code=400, detail="请至少选择一个写入目标环境")
+
+    # 2. 前置统一校验所有目标环境写权限（任一无权限立即阻断，不做半截写入）
+    for t_env, t_label in target_envs:
+        if not _can_write_target_env(user, t_env, source_space=src_space):
+            raise HTTPException(status_code=403, detail=f"RBAC_ERROR: 您没有「{t_label}」的写入权限")
+
+    # 3. 逐环境、逐变量校验并执行安全写入，同时记录回滚快照
+    undo_changes: list[dict[str, Any]] = []
+    details: list[dict[str, Any]] = []
+    applied_count = 0
+    skipped_count = 0
+
+    for t_env, t_label in target_envs:
+        existing_map = {v.key: v for v in (t_env.variables or []) if v.key}
+        next_order = max([v.sort_order or 0 for v in (t_env.variables or [])] + [-1]) + 1
+
+        for item in payload.items:
+            k = (item.key or "").strip()
+            if not k or any(ch in k for ch in (" ", "\t", "\n", "{", "}")):
+                skipped_count += 1
+                details.append({"env_id": str(t_env.id), "env_name": t_label, "key": k, "status": "skipped_invalid", "reason": "变量名包含非法字符或空白"})
+                continue
+            if re.sub(r"[^a-z0-9]", "", k.lower()) in _FORBIDDEN_STATIC_ENV_KEYS:
+                skipped_count += 1
+                details.append({"env_id": str(t_env.id), "env_name": t_label, "key": k, "status": "skipped_forbidden", "reason": "动态签名变量由前置脚本实时计算，禁止写入静态环境变量"})
+                continue
+
+            eff_val = (
+                item.per_env_values.get(str(t_env.id))
+                if isinstance(item.per_env_values, dict) and str(t_env.id) in item.per_env_values
+                else item.value
+            )
+            eff_val_str = "" if eff_val is None else str(eff_val).strip()
+            if eff_val_str == "":
+                skipped_count += 1
+                details.append({"env_id": str(t_env.id), "env_name": t_label, "key": k, "status": "skipped_empty", "reason": "未填写变量值，已跳过"})
+                continue
+
+            desc = (item.description or "来源：AI 自动测试变量体检补充").strip()
+            matched_k = k if k in existing_map else find_matching_env_key(k, existing_map.keys())
+            if matched_k is not None:
+                ev = existing_map[matched_k]
+                if not item.overwrite:
+                    skipped_count += 1
+                    alias_hint = f"同义变量 {matched_k}" if matched_k != k else "同名变量"
+                    details.append({"env_id": str(t_env.id), "env_name": t_label, "key": matched_k, "status": "skipped_exists", "reason": f"已存在{alias_hint}（默认保护不覆盖）"})
+                    continue
+                if t_env.id == src_env.id and item.expected_version_token:
+                    actual_tok = _var_version_token(True, ev.value)
+                    if actual_tok != item.expected_version_token:
+                        skipped_count += 1
+                        details.append({"env_id": str(t_env.id), "env_name": t_label, "key": matched_k, "status": "skipped_conflict", "reason": "该变量刚刚被他人修改，已自动跳过防误覆盖"})
+                        continue
+                if ev.value == eff_val_str and bool(ev.is_encrypted) == bool(item.is_encrypted):
+                    skipped_count += 1
+                    details.append({"env_id": str(t_env.id), "env_name": t_label, "key": matched_k, "status": "skipped_unchanged", "reason": "值与现有变量一致，无需更新"})
+                    continue
+
+                undo_changes.append({
+                    "action": "restore",
+                    "env_id": str(t_env.id),
+                    "env_name": t_label,
+                    "key": matched_k,
+                    "old_value": ev.value,
+                    "old_description": ev.description,
+                    "old_is_encrypted": bool(ev.is_encrypted),
+                    "applied_value": eff_val_str,
+                })
+                ev.value = eff_val_str
+                ev.is_encrypted = bool(item.is_encrypted) or bool(ev.is_encrypted)
+                if item.description:
+                    ev.description = desc
+                applied_count += 1
+                details.append({"env_id": str(t_env.id), "env_name": t_label, "key": matched_k, "status": "updated", "reason": "已覆盖更新"})
+            else:
+                if t_env.id == src_env.id and item.expected_version_token:
+                    actual_tok = _var_version_token(False, None)
+                    if actual_tok != item.expected_version_token:
+                        skipped_count += 1
+                        details.append({"env_id": str(t_env.id), "env_name": t_label, "key": k, "status": "skipped_conflict", "reason": "目标环境刚刚新增了同名变量，已跳过防冲突"})
+                        continue
+
+                new_ev = EnvironmentVariable(
+                    environment_id=t_env.id,
+                    key=k,
+                    value=eff_val_str,
+                    description=desc,
+                    is_encrypted=bool(item.is_encrypted),
+                    sort_order=next_order,
+                )
+                next_order += 1
+                db.add(new_ev)
+                existing_map[k] = new_ev
+                undo_changes.append({
+                    "action": "delete",
+                    "env_id": str(t_env.id),
+                    "env_name": t_label,
+                    "key": k,
+                    "applied_value": eff_val_str,
+                })
+                applied_count += 1
+                details.append({"env_id": str(t_env.id), "env_name": t_label, "key": k, "status": "created", "reason": "已新增写入"})
+
+    await db.commit()
+
+    apply_id: str | None = None
+    if undo_changes:
+        apply_id = str(uuid.uuid4())
+        undo_record = {
+            "apply_id": apply_id,
+            "job_id": payload.job_id,
+            "source_space": src_space,
+            "operator_id": str(user.id),
+            "created_at": _utc_now().isoformat(),
+            "undone_at": None,
+            "changes": undo_changes,
+        }
+        await redis_client.set(
+            f"ai_auto_test:var_apply:{apply_id}",
+            json.dumps(undo_record, ensure_ascii=False),
+            ex=_VAR_APPLY_TTL_SECONDS,
+        )
+
+    return {
+        "apply_id": apply_id,
+        "applied_count": applied_count,
+        "skipped_count": skipped_count,
+        "target_count": len(target_envs),
+        "details": details,
+        "message": f"成功写入 {applied_count} 项变量变更" + (f"（跳过 {skipped_count} 项）" if skipped_count else ""),
+    }
+
+
+@router.post("/ai-auto-test/variables/undo")
+async def undo_ai_auto_test_variables(
+    payload: AiAutoTestVariableUndoRequest,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """根据 apply_id 一键撤销变量补充（仅回滚未被后续二次改动的项，防止误删人工新编辑的数据）。"""
+    from app.core.redis import redis_client
+
+    rkey = f"ai_auto_test:var_apply:{payload.apply_id}"
+    raw = await redis_client.get(rkey)
+    if not raw:
+        raise HTTPException(status_code=404, detail="撤销记录不存在或已超过 7 天有效期")
+
+    rec = json.loads(raw)
+    if rec.get("undone_at"):
+        raise HTTPException(status_code=400, detail="本次变量补充已撤销，无需重复操作")
+    if rec.get("operator_id") != str(user.id) and not bool(getattr(user, "is_superuser", False)):
+        raise HTTPException(status_code=403, detail="RBAC_ERROR: 仅本次补充的操作人本人或管理员可执行撤销")
+
+    src_space = rec.get("source_space") or "baseline"
+    changes = rec.get("changes") or []
+    env_cache: dict[str, Any] = {}
+    for ch in changes:
+        eid = ch["env_id"]
+        if eid not in env_cache:
+            e_obj = await _load_env_fresh(db, eid)
+            if e_obj and not _can_write_target_env(user, e_obj, source_space=src_space):
+                raise HTTPException(status_code=403, detail=f"RBAC_ERROR: 您当前无环境「{e_obj.name}」写权限，无法撤销")
+            env_cache[eid] = e_obj
+
+    reverted = 0
+    skipped_modified = 0
+    for ch in changes:
+        e_obj = env_cache.get(ch["env_id"])
+        if not e_obj:
+            continue
+        var_map = {v.key: v for v in (e_obj.variables or []) if v.key}
+        ev = var_map.get(ch["key"])
+        if ch["action"] == "delete":
+            if ev is None:
+                continue
+            if ev.value != ch.get("applied_value"):
+                skipped_modified += 1
+                continue
+            await db.delete(ev)
+            reverted += 1
+        elif ch["action"] == "restore":
+            if ev is None:
+                continue
+            if ev.value != ch.get("applied_value"):
+                skipped_modified += 1
+                continue
+            ev.value = ch["old_value"]
+            ev.description = ch.get("old_description")
+            ev.is_encrypted = bool(ch.get("old_is_encrypted"))
+            reverted += 1
+
+    await db.commit()
+    rec["undone_at"] = _utc_now().isoformat()
+    await redis_client.set(rkey, json.dumps(rec, ensure_ascii=False), ex=_VAR_APPLY_TTL_SECONDS)
+
+    msg = f"已成功撤销 {reverted} 项环境变量变更"
+    if skipped_modified:
+        msg += f"（另有 {skipped_modified} 项因后续被二次修改已保留最新值）"
+    return {
+        "apply_id": payload.apply_id,
+        "reverted_count": reverted,
+        "skipped_modified_count": skipped_modified,
+        "message": msg,
+    }
+

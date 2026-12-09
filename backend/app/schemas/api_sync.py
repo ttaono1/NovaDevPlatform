@@ -176,3 +176,46 @@ class AiAutoTestSaveItem(BaseModel):
 
 class AiAutoTestSaveRequest(BaseModel):
     items: list[AiAutoTestSaveItem] = Field(..., min_length=1)
+
+
+class AiAutoTestVariablePrecheckRequest(BaseModel):
+    asset_ids: list[UUID] = Field(default_factory=list)
+    project_id: Optional[UUID] = None
+    environment_id: UUID
+
+
+class AiAutoTestVariableDiffRequest(BaseModel):
+    environment_id: UUID
+    job_id: Optional[str] = Field(None, description="可选历史任务 ID，支持对历史报告按需补算建议")
+    suggestions: Optional[list[dict[str, Any]]] = None
+    results: Optional[list[dict[str, Any]]] = None
+
+
+class AiAutoTestVariableApplyTargets(BaseModel):
+    write_current: bool = Field(default=True, description="写入当前测试环境")
+    write_global: bool = Field(default=False, description="写入本空间全局公共环境（预设值）")
+    sibling_env_ids: list[UUID] = Field(default_factory=list, description="同空间其他指定环境 ID 列表")
+    baseline_env_id: Optional[UUID] = Field(None, description="可选写入的指定基线环境 ID")
+    write_baseline_global: bool = Field(default=False, description="写入基线空间全局公共环境")
+
+
+class AiAutoTestVariableApplyItem(BaseModel):
+    key: str = Field(..., min_length=1, max_length=128)
+    value: str = Field(default="")
+    description: Optional[str] = None
+    is_encrypted: bool = False
+    overwrite: bool = Field(default=False, description="目标环境已有同名变量时是否允许覆盖（默认跳过不覆盖）")
+    expected_version_token: Optional[str] = Field(None, description="当前环境的并发版本摘要，不一致则跳过覆盖")
+    per_env_values: Optional[dict[str, str]] = Field(None, description="多环境差异化填值: {env_id: value}")
+
+
+class AiAutoTestVariableApplyRequest(BaseModel):
+    environment_id: UUID
+    job_id: Optional[str] = None
+    targets: AiAutoTestVariableApplyTargets = Field(default_factory=AiAutoTestVariableApplyTargets)
+    items: list[AiAutoTestVariableApplyItem] = Field(..., min_length=1)
+
+
+class AiAutoTestVariableUndoRequest(BaseModel):
+    apply_id: str = Field(..., min_length=1)
+

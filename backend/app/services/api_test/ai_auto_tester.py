@@ -106,34 +106,154 @@ def _extract_json_block(text: str, expected_type: type | None = None) -> Any:
 
 _PLACEHOLDER_EXACT = {
     "10001", "demo-10001", "demo@example.com", "mock-token", "示例名称", "example-app",
-    "demo", "string", "test", "null", "none",
+    "demo", "string", "test", "null", "none", "13800000000", "sample",
 }
 
-_ENV_KEY_ALIASES: dict[str, tuple[str, ...]] = {
-    "uid": ("uid", "userid"),
-    "userid": ("uid", "userid"),
-    "xregion": ("xregion", "region", "country", "countrycode"),
-    "region": ("xregion", "region"),
-    "country": ("xregion", "country"),
-    "countrycode": ("xregion", "countrycode"),
-    "channel": ("paychannel", "channel"),
-    "paychannel": ("paychannel", "channel"),
-    "ossystem": ("ossystem",),
-    "businessno": ("businessno", "xinternalbusinessno"),
-    "xinternalbusinessno": ("businessno", "xinternalbusinessno"),
-    "productno": ("productno", "businessproductid"),
-    "businessproductid": ("productno", "businessproductid"),
-    "clientid": ("clientid", "oauthclientid"),
-    "xinternaltoken": ("xinternaltoken",),
-    "email": ("account", "email"),
+# 仅保留跨命名风格的通用词根同义词（零具体业务硬编码，适用于任意微服务）
+_GENERIC_STEM_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "uid": ("uid", "userid", "accountid"),
+    "userid": ("userid", "uid", "accountid"),
+    "accountid": ("accountid", "uid", "userid"),
+    "xregion": ("xregion", "region", "regioncode", "country", "countrycode"),
+    "region": ("region", "xregion", "regioncode", "countrycode"),
+    "regioncode": ("regioncode", "xregion", "region", "countrycode"),
+    "country": ("country", "xregion", "countrycode"),
+    "countrycode": ("countrycode", "xregion", "regioncode"),
+    "xlanguage": ("xlanguage", "lang", "language", "locale"),
+    "lang": ("lang", "xlanguage", "language", "locale"),
+    "language": ("language", "xlanguage", "lang", "locale"),
+    "email": ("email", "account", "useremail"),
+    "phone": ("phone", "mobile", "phonenumber"),
+    "mobile": ("mobile", "phone", "phonenumber"),
 }
+
+_URL_SKIP_SEGMENTS = {
+    "api", "v1", "v2", "v3", "v4", "mkweb", "internal", "admin", "openapi", "sdk",
+    "app", "web", "h5", "client", "public", "private", "common", "open",
+}
+_URL_ACTION_SEGMENTS = {
+    "list", "page", "detail", "info", "check", "verify", "send", "create", "add",
+    "update", "edit", "delete", "remove", "bind", "unbind", "init", "confirm",
+    "cancel", "query", "search", "status", "preview", "prepare", "apply", "submit",
+    "start", "stop", "begin", "abort", "count", "stats", "summary", "export", "import",
+}
+_GENERIC_SHORT_PARAM_NAMES = {
+    "id", "uid", "type", "code", "no", "key", "scene", "mode", "kind", "category", "status", "bizid", "businessid",
+}
+
+
+def find_matching_env_key(var_key: str, existing_keys: Any) -> str | None:
+    """统一环境变量键匹配规则（精确键 -> 归一化键 -> 通用词根同义词），确保 precheck/diff/apply 完全一致。"""
+    key_list = list(existing_keys or [])
+    if var_key in key_list:
+        return var_key
+    norm_map: dict[str, str] = {}
+    for ek in key_list:
+        nk = _norm_key(ek)
+        if nk and nk not in norm_map:
+            norm_map[nk] = ek
+    target_nk = _norm_key(var_key)
+    if not target_nk:
+        return None
+    if target_nk in norm_map:
+        return norm_map[target_nk]
+    for syn in _GENERIC_STEM_SYNONYMS.get(target_nk, ()):
+        if syn in norm_map:
+            return norm_map[syn]
+    return None
 
 
 def _norm_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
 
 
-def _is_placeholder_value(val: Any) -> bool:
+def _to_snake_case(name: str) -> str:
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"[\s\-]+", "_", s)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return re.sub(r"_+", "_", s).strip("_").lower()
+
+
+def _singularize_segment(seg: str) -> str:
+    s = seg.lower().strip()
+    if s == "children":
+        return "child"
+    if len(s) > 4 and s.endswith("ies"):
+        return s[:-3] + "y"
+    if len(s) > 3 and s.endswith("s") and not s.endswith(("ss", "us", "is", "sts", "sms", "oss")):
+        return s[:-1]
+    return s
+
+
+def _extract_url_resource_noun(url: str, before_index: int | None = None) -> str:
+    """从任意微服务 URL 动态提取业务资源名词（例如 /pay/products/{id} -> product，/storage/sts -> sts）。"""
+    path = re.sub(r"^https?://[^/]+", "", str(url or ""))
+    path = re.sub(r"^\{\{[^}]+\}\}", "", path).split("?", 1)[0]
+    raw_segs = [s for s in path.strip("/").split("/") if s]
+    if before_index is not None and 0 <= before_index <= len(raw_segs):
+        raw_segs = raw_segs[:before_index]
+    candidates: list[str] = []
+    for seg in raw_segs:
+        sl = seg.lower()
+        if sl in _URL_SKIP_SEGMENTS or sl in _URL_ACTION_SEGMENTS:
+            continue
+        if seg.startswith("{") or "{{" in seg:
+            continue
+        if re.fullmatch(r"\d+|demo-[^/]+|mock-[^/]+|[0-9a-f]{8}-[0-9a-f\-]{27}", sl):
+            continue
+        candidates.append(_singularize_segment(re.sub(r"[^a-z0-9]+", "_", sl).strip("_")))
+    return candidates[-1] if candidates else ""
+
+
+def _synthesize_contextual_var_candidates(url: str, field_name: str, seg_index: int | None = None) -> list[str]:
+    """
+    动态合成参数的候选标准变量名（零业务写死）：
+    - 若参数本身语义明确（如 client_id、redirect_uri、businessProductId、X-Tenant-Id），直接使用原参数名与归一化形式；
+    - 若参数是泛化短词（如 type / scene / id / code），自动结合 URL 资源名词合成 <resource>_<param>（如 agreement_type、sts_scene、product_id）。
+    """
+    raw = str(field_name or "").strip()
+    if not raw:
+        return []
+    nk = _norm_key(raw)
+    snake = _to_snake_case(raw)
+    res_noun = _extract_url_resource_noun(url, before_index=seg_index)
+    cands: list[str] = []
+
+    if nk in _GENERIC_SHORT_PARAM_NAMES and res_noun:
+        res_clean = res_noun.replace("-", "_")
+        if not snake.startswith(res_clean):
+            cands.append(f"{res_clean}_{snake}")
+            if nk in ("id", "accountid", "userid"):
+                cands.append(f"{res_clean}_uid")
+                cands.append(f"{res_clean}_id")
+
+    # Header 保持原大小写风格（如 X-Region / X-Tenant-Id），其余保留原名与 snake_case 候选
+    if raw.lower().startswith("x-"):
+        cands.append(raw)
+    else:
+        cands.append(raw)
+        if snake and snake != raw:
+            cands.append(snake)
+
+    # 通用后缀等价（如 *Uri <-> *Url, *AccountId <-> *Uid / *Id）
+    if snake.endswith("_uri"):
+        cands.append(snake[:-4] + "_url")
+    elif snake.endswith("_url"):
+        cands.append(snake[:-4] + "_uri")
+    if snake.endswith("_account_id"):
+        base = snake[:-11]
+        cands.extend([f"{base}_uid", f"{base}_id"])
+
+    dedup: list[str] = []
+    for c in cands:
+        if c and c not in dedup:
+            dedup.append(c)
+    return dedup
+
+
+def _is_placeholder_value(val: Any, sample_val: Any = None) -> bool:
     if val is None:
         return True
     s = str(val).strip()
@@ -144,8 +264,17 @@ def _is_placeholder_value(val: Any) -> bool:
     sl = s.lower()
     if sl in _PLACEHOLDER_EXACT:
         return True
-    if sl.startswith(("demo-", "demo_", "example-", "mock-")):
+    if sl.startswith(("demo-", "demo_", "example-", "example_", "mock-", "mock_")):
         return True
+    if "example.com" in sl or "@example." in sl:
+        return True
+    if sample_val is not None:
+        ss = str(sample_val).strip()
+        if ss and "{{" not in ss and s == ss:
+            if sl.isdigit() and len(sl) >= 4:
+                return True
+            if any(tag in sl for tag in ("demo", "mock", "sample", "example", "示例", "test")):
+                return True
     return False
 
 
@@ -165,35 +294,100 @@ def _extract_resource_group(url: str) -> str:
     return "/".join(segs[:2])
 
 
-def _auto_bind_env_vars(cfg: dict[str, Any], env_vars: dict[str, str]) -> list[str]:
-    """第 1 轮前零 Token 环境变量自动绑定：将占位值按归一化名称/别名替换为 {{env_key}}。"""
+def _auto_bind_env_vars(cfg: dict[str, Any], env_vars: dict[str, str], binding: Any = None) -> list[str]:
+    """第 1 轮前零 Token 环境变量自动绑定：将 Path/Header/Query/Body 占位值按归一化名称与上下文别名替换为 {{env_key}}。"""
     if not env_vars or not isinstance(cfg, dict):
         return []
     norm_to_env: dict[str, str] = {}
-    for k in env_vars.keys():
+    for k, v in env_vars.items():
+        if v is None or str(v).strip() == "":
+            continue
         nk = _norm_key(k)
         if nk and nk not in norm_to_env:
             norm_to_env[nk] = k
 
-    def _find_env_key(field_name: str) -> str | None:
+    if not norm_to_env:
+        return []
+
+    url_str = str(cfg.get("url") or "")
+    sample_snap = (getattr(binding, "base_sample_snapshot", None) or {}) if binding is not None else {}
+    schema_snap = (getattr(binding, "base_schema_snapshot", None) or {}) if binding is not None else {}
+    sample_headers = sample_snap.get("headers") if isinstance(sample_snap.get("headers"), dict) else {}
+    sample_params = sample_snap.get("params") if isinstance(sample_snap.get("params"), dict) else {}
+    sample_body_flat = sample_snap.get("body_flat") if isinstance(sample_snap.get("body_flat"), dict) else {}
+
+    def _find_env_key(field_name: str, seg_index: int | None = None) -> str | None:
         nk = _norm_key(field_name)
         if not nk:
             return None
+        # 1. 动态合成的资源上下文候选（例如 <resource>_<field>，零业务硬编码）
+        for cand in _synthesize_contextual_var_candidates(url_str, field_name, seg_index=seg_index):
+            cnk = _norm_key(cand)
+            if cnk in norm_to_env:
+                return norm_to_env[cnk]
+        # 2. 原字段归一化直接匹配（兼容 camelCase 与 snake_case）
         if nk in norm_to_env:
             return norm_to_env[nk]
-        for alias in _ENV_KEY_ALIASES.get(nk, ()):
-            if alias in norm_to_env:
-                return norm_to_env[alias]
+        # 3. 通用词根同义词（如 region <-> X-Region, lang <-> X-Language, uid <-> userId）
+        for syn in _GENERIC_STEM_SYNONYMS.get(nk, ()):
+            if syn in norm_to_env:
+                return norm_to_env[syn]
         return None
 
     actions: list[str] = []
+
+    # 0. URL Path 占位符绑定（优先用 OpenAPI path 模板对齐；无模板时基于前序资源名词动态合成匹配）
+    if url_str:
+        tpl_path = str(schema_snap.get("path") or "")
+        if not tpl_path and binding is not None:
+            op_key = str(getattr(binding, "operation_key", "") or "")
+            if " " in op_key:
+                tpl_path = op_key.split(" ", 1)[1].strip()
+        prefix_m = re.match(r"^(\{\{[^}]+\}\}|https?://[^/]+)", url_str)
+        prefix = prefix_m.group(1) if prefix_m else ""
+        rest = url_str[len(prefix):]
+        path_part, q_sep, q_part = rest.partition("?")
+        u_segs = [s for s in path_part.split("/") if s]
+        t_segs = [s for s in tpl_path.split("/") if s] if tpl_path else []
+        changed_path = False
+
+        if t_segs and len(t_segs) == len(u_segs):
+            for idx_s, (ts, us) in enumerate(zip(t_segs, u_segs)):
+                if ts.startswith("{") and ts.endswith("}"):
+                    pname = ts[1:-1].strip()
+                    if ("{{" not in us) and (
+                        _is_placeholder_value(us)
+                        or (us.startswith("{") and us.endswith("}"))
+                    ):
+                        ek = _find_env_key(pname, seg_index=idx_s)
+                        if ek:
+                            u_segs[idx_s] = f"{{{{{ek}}}}}"
+                            actions.append(f"Path.{pname}→{{{{{ek}}}}}")
+                            changed_path = True
+        else:
+            # 无 OpenAPI 模板时：对路径中任何占位段（如 10001、demo-xxx），动态取前序资源名词尝试 <resource>_id / _uid / _type / _code
+            for idx_s, us in enumerate(u_segs):
+                if "{{" in us or not _is_placeholder_value(us):
+                    continue
+                suffix_guesses = ("type", "code", "id", "uid") if not us.isdigit() else ("id", "uid", "no", "code")
+                for sg in suffix_guesses:
+                    ek = _find_env_key(sg, seg_index=idx_s)
+                    if ek:
+                        u_segs[idx_s] = f"{{{{{ek}}}}}"
+                        actions.append(f"Path.{sg}→{{{{{ek}}}}}")
+                        changed_path = True
+                        break
+
+        if changed_path:
+            new_path = "/" + "/".join(u_segs)
+            cfg["url"] = f"{prefix}{new_path}{q_sep}{q_part}"
 
     # 1. Headers
     headers = cfg.get("headers")
     if isinstance(headers, dict):
         new_headers = dict(headers)
         for hk, hv in list(new_headers.items()):
-            if _is_placeholder_value(hv):
+            if _is_placeholder_value(hv, sample_headers.get(hk)):
                 ek = _find_env_key(hk)
                 if ek:
                     new_headers[hk] = f"{{{{{ek}}}}}"
@@ -205,7 +399,7 @@ def _auto_bind_env_vars(cfg: dict[str, Any], env_vars: dict[str, str]) -> list[s
     if isinstance(params, dict):
         new_params = dict(params)
         for pk, pv in list(new_params.items()):
-            if _is_placeholder_value(pv):
+            if _is_placeholder_value(pv, sample_params.get(pk)):
                 ek = _find_env_key(pk)
                 if ek:
                     new_params[pk] = f"{{{{{ek}}}}}"
@@ -232,7 +426,7 @@ def _auto_bind_env_vars(cfg: dict[str, Any], env_vars: dict[str, str]) -> list[s
         for bk, bv in list(body_obj.items()):
             if isinstance(bv, (dict, list)):
                 continue
-            if _is_placeholder_value(bv):
+            if _is_placeholder_value(bv, sample_body_flat.get(bk)):
                 ek = _find_env_key(bk)
                 if ek:
                     body_obj[bk] = f"{{{{{ek}}}}}"
@@ -961,8 +1155,9 @@ async def run_ai_auto_test(
                 cur_pre_name = sign_preset["name"]
                 cur_cfg["pre_script"] = cur_pre_script
 
-        # 提速优化 2：第 1 轮前零 Token 环境变量自动绑定（将 10001 / demo-* 等占位值替换为 {{env_key}}）
-        pre_env_bindings = _auto_bind_env_vars(cur_cfg, env_vars)
+        # 提速优化 2：第 1 轮前零 Token 环境变量自动绑定（将 Path/Header/Query/Body 占位值替换为 {{env_key}}）
+        _, ep_binding = orm_asset_map.get(ep["asset_id"], (None, None))
+        pre_env_bindings = _auto_bind_env_vars(cur_cfg, env_vars, binding=ep_binding)
 
         rounds_log: list[dict[str, Any]] = []
         ep_tokens = _empty_usage()
@@ -1398,6 +1593,17 @@ async def run_ai_auto_test(
 
     await db.commit()
 
+    var_suggestions: list[dict[str, Any]] = []
+    ext_blockers: list[dict[str, Any]] = []
+    try:
+        var_suggestions, ext_blockers = build_variable_suggestions(
+            results=results,
+            orm_asset_map=orm_asset_map,
+            harvested_data_pool=data_pool,
+        )
+    except Exception:
+        var_suggestions, ext_blockers = [], []
+
     return {
         "environment_id": env_id_str,
         "environment_name": env_name_str,
@@ -1412,5 +1618,601 @@ async def run_ai_auto_test(
         "planning_token_usage": planning_token_usage,
         "healing_token_usage": healing_token_usage,
         "harvested_data_pool": data_pool,
+        "variable_suggestions": var_suggestions,
+        "external_blockers": ext_blockers,
         "results": results,
     }
+
+
+# ---------------------------------------------------------------------------
+# 通用动态环境变量解析、稳定性分类与执行前预检（纯动态 Schema + 执行结果驱动，零业务硬编码）
+# ---------------------------------------------------------------------------
+
+# 协议/分页/审计/签名等通用框架技术噪音（与具体微服务无关）
+_SYSTEM_NOISE_NORMS = {
+    "page", "pagesize", "pagenum", "pageno", "size", "current", "limit", "offset",
+    "sort", "sortby", "sortorder", "orderby", "cursor",
+    "createtime", "updatetime", "createdat", "updatedat", "deleted", "isdeleted", "version",
+    "xsign", "xnonce", "xtimestamp", "xrequestid", "xtraceid", "xforwardedfor",
+    "contenttype", "accept", "useragent", "authorization", "authtoken", "cookie",
+    "xappversion", "xosversion", "xsdkversion", "xostype", "xdevicename", "xdevicesn", "xsetupid",
+    "xpackagename", "xlogintype", "xsourcetype", "xsourcechannel",
+}
+
+# 不可伪造的一次性第三方授权/人机验证/中间态确认令牌/每次请求随机防重放与运行时交易流水字段
+_EPHEMERAL_CREDENTIAL_NORMS = {
+    "authcode", "idtoken", "thirdtoken", "appletransfertoken", "appleresultticket",
+    "authcontexttoken", "confirmationtoken", "setuptoken", "setuptokenid",
+    "pendingoauthtoken", "captchaverifyparam", "captchatoken", "sample",
+    "idempotencykey", "xidempotencykey", "xdeviceid", "deviceid",
+    "subscriptionno", "requestno", "orderno", "tradeno", "transactionno", "refundno", "serialno", "flowno",
+    "clientencdata", "encrypteddata", "iv", "signature", "nonce", "state",
+}
+
+# 纯自由文本展示属性（除非 Schema 标记必填且报错信息直接点名，否则不作为环境变量推荐）
+_FREE_TEXT_DISPLAY_NORMS = {
+    "nickname", "bio", "firstname", "lastname", "fullname", "applefullname",
+    "remark", "description", "summary", "title", "content", "avatar", "avatarurl",
+    "sample", "birth", "birthday", "birthdate", "gender", "marketingsubscribed",
+}
+
+
+def _classify_var_stability(
+    var_key: str,
+    raw_field_name: str,
+    location: str,
+    schema_meta: dict[str, Any],
+    harvested_norms: set[str],
+) -> tuple[str | None, str, bool]:
+    """
+    通用结构化稳定性分类器（返回 (category, recommended_scope, is_secret)）：
+    - None：技术噪音 / 第三方一次性凭证 / 已由前置读接口在运行时动态产出的 C 类临时数据；
+    - 'dynamic_session'（B 类）：刷新令牌、会话票据等易过期动态凭证（引导配置登录提取）；
+    - 'stable_config'（A 类）：可跨次复用的环境配置、应用/租户/商品/角色夹具标识、枚举或回调地址。
+    """
+    vnk = _norm_key(var_key)
+    fnk = _norm_key(raw_field_name)
+    if not vnk or vnk in _SYSTEM_NOISE_NORMS or fnk in _SYSTEM_NOISE_NORMS:
+        return None, "env", False
+    if vnk in _EPHEMERAL_CREDENTIAL_NORMS or fnk in _EPHEMERAL_CREDENTIAL_NORMS:
+        return None, "env", False
+
+    is_secret = any(sk in vnk for sk in ("pwd", "password", "secret", "token", "private", "apikey", "accesskey"))
+
+    # B 类：动态会话令牌（如 refreshToken / sessionToken / loginTicket）
+    if any(sk in vnk for sk in ("refreshtoken", "accesstoken", "sessiontoken", "csrftoken", "ticket")):
+        return "dynamic_session", "env", True
+
+    # C 类：本次测试前置 GET 接口已在运行时动态采集到的实体字段（如 deviceId / X-Device-Id / avatarId / taskId）
+    # 但保留跨接口复用的主体/租户/地区夹具（如 uid / region）
+    vnk_no_x = vnk[1:] if len(vnk) > 3 and vnk.startswith("x") else ""
+    fnk_no_x = fnk[1:] if len(fnk) > 3 and fnk.startswith("x") else ""
+    if (
+        vnk in harvested_norms
+        or fnk in harvested_norms
+        or (vnk_no_x and vnk_no_x in harvested_norms)
+        or (fnk_no_x and fnk_no_x in harvested_norms)
+    ) and vnk not in ("uid", "userid", "xregion", "region"):
+        return None, "env", is_secret
+
+    # 推断推荐作用域：含枚举或语言/类型/场景/分类/渠道/格式等与具体域名无关的配置推荐放「全局公共」，其余推荐放「当前环境」
+    has_enum = bool(schema_meta.get("enum"))
+    is_env_specific = is_secret or any(
+        kw in vnk
+        for kw in ("url", "uri", "host", "domain", "endpoint", "region", "country", "client", "app", "tenant", "merchant", "uid", "id", "no", "account", "email", "phone")
+    )
+    recommended_scope = "global" if (has_enum and not is_env_specific) or (
+        not is_env_specific and any(kw in vnk for kw in ("lang", "type", "scene", "category", "mode", "format", "os", "verifycode"))
+    ) else "env"
+    return "stable_config", recommended_scope, is_secret
+
+
+def _lookup_schema_field_meta(url: str, field_name: str, location: str, binding: Any) -> dict[str, Any]:
+    """直接从 OpenAPI 同步快照 base_schema_snapshot 动态读取该字段的 description / enum / required / format。"""
+    if binding is None:
+        return {}
+    snap = getattr(binding, "base_schema_snapshot", None) or {}
+    if not isinstance(snap, dict):
+        return {}
+    sec_order = (
+        ("headers", "params", "body_fields")
+        if location == "header"
+        else (("params", "body_fields", "headers") if location in ("path", "query") else ("body_fields", "params", "headers"))
+    )
+    target_norms = {_norm_key(field_name)} | {_norm_key(c) for c in _synthesize_contextual_var_candidates(url, field_name)}
+    for sec_name in sec_order:
+        sec = snap.get(sec_name)
+        if not isinstance(sec, dict):
+            continue
+        for k, meta in sec.items():
+            if not isinstance(meta, dict):
+                continue
+            leaf = str(k).split(".")[-1].replace("[]", "")
+            if _norm_key(leaf) in target_norms or _norm_key(k) in target_norms:
+                return meta
+    return {}
+
+
+def _extract_unbound_fields_from_config(
+    cfg: dict[str, Any],
+    binding: Any = None,
+) -> list[dict[str, Any]]:
+    """
+    通用请求配置解析器：从任意接口的 URL Path / Header / Query / JSON Body 中动态解析所有仍处于占位态的参数，
+    并自动关联 OpenAPI Schema 中的中文描述、必填标记与枚举候选。
+    """
+    if not isinstance(cfg, dict):
+        return []
+    url_str = str(cfg.get("url") or "")
+    schema_snap = (getattr(binding, "base_schema_snapshot", None) or {}) if binding is not None else {}
+    sample_snap = (getattr(binding, "base_sample_snapshot", None) or {}) if binding is not None else {}
+    sample_headers = sample_snap.get("headers") if isinstance(sample_snap.get("headers"), dict) else {}
+    sample_params = sample_snap.get("params") if isinstance(sample_snap.get("params"), dict) else {}
+    sample_body_flat = sample_snap.get("body_flat") if isinstance(sample_snap.get("body_flat"), dict) else {}
+
+    found: list[dict[str, Any]] = []
+
+    # 1. 解析 URL Path 占位参数（优先对齐 OpenAPI path 模板 {param}，无模板时自动识别路径中的占位段）
+    if url_str:
+        tpl_path = str(schema_snap.get("path") or "")
+        if not tpl_path and binding is not None:
+            op_key = str(getattr(binding, "operation_key", "") or "")
+            if " " in op_key:
+                tpl_path = op_key.split(" ", 1)[1].strip()
+        prefix_m = re.match(r"^(\{\{[^}]+\}\}|https?://[^/]+)", url_str)
+        rest = url_str[len(prefix_m.group(1)):] if prefix_m else url_str
+        path_part = rest.split("?", 1)[0]
+        u_segs = [s for s in path_part.split("/") if s]
+        t_segs = [s for s in tpl_path.split("/") if s] if tpl_path else []
+
+        if t_segs and len(t_segs) == len(u_segs):
+            for idx_s, (ts, us) in enumerate(zip(t_segs, u_segs)):
+                if ts.startswith("{") and ts.endswith("}") and "{{" not in us:
+                    pname = ts[1:-1].strip()
+                    if _is_placeholder_value(us) or (us.startswith("{") and us.endswith("}")):
+                        cands = _synthesize_contextual_var_candidates(url_str, pname, seg_index=idx_s)
+                        smeta = _lookup_schema_field_meta(url_str, pname, "path", binding)
+                        found.append({
+                            "var_key": cands[0] if cands else pname,
+                            "raw_field": pname,
+                            "location": "path",
+                            "raw_value": us,
+                            "required": True,
+                            "schema_meta": smeta,
+                        })
+        else:
+            for idx_s, us in enumerate(u_segs):
+                if "{{" not in us and _is_placeholder_value(us):
+                    inferred = "id" if us.isdigit() else "type"
+                    cands = _synthesize_contextual_var_candidates(url_str, inferred, seg_index=idx_s)
+                    if cands:
+                        smeta = _lookup_schema_field_meta(url_str, inferred, "path", binding)
+                        found.append({
+                            "var_key": cands[0],
+                            "raw_field": inferred,
+                            "location": "path",
+                            "raw_value": us,
+                            "required": True,
+                            "schema_meta": smeta,
+                        })
+
+    # 2. 解析 Headers
+    headers = cfg.get("headers")
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            if _is_placeholder_value(hv, sample_headers.get(hk)):
+                cands = _synthesize_contextual_var_candidates(url_str, hk)
+                smeta = _lookup_schema_field_meta(url_str, hk, "header", binding)
+                found.append({
+                    "var_key": cands[0] if cands else hk,
+                    "raw_field": hk,
+                    "location": "header",
+                    "raw_value": hv,
+                    "required": bool(smeta.get("required")),
+                    "schema_meta": smeta,
+                })
+
+    # 3. 解析 Query Params
+    params = cfg.get("params")
+    if isinstance(params, dict):
+        for pk, pv in params.items():
+            if _is_placeholder_value(pv, sample_params.get(pk)):
+                cands = _synthesize_contextual_var_candidates(url_str, pk)
+                smeta = _lookup_schema_field_meta(url_str, pk, "query", binding)
+                found.append({
+                    "var_key": cands[0] if cands else pk,
+                    "raw_field": pk,
+                    "location": "query",
+                    "raw_value": pv,
+                    "required": bool(smeta.get("required")),
+                    "schema_meta": smeta,
+                })
+
+    # 4. 解析 JSON / Form Body 顶层字段
+    body = cfg.get("body")
+    body_obj: dict[str, Any] | None = None
+    if isinstance(body, dict):
+        body_obj = body
+    elif isinstance(body, str) and body.strip().startswith("{"):
+        try:
+            parsed_b = json.loads(body)
+            if isinstance(parsed_b, dict):
+                body_obj = parsed_b
+        except Exception:
+            body_obj = None
+    if isinstance(body_obj, dict):
+        for bk, bv in body_obj.items():
+            if isinstance(bv, (dict, list)):
+                continue
+            if _is_placeholder_value(bv, sample_body_flat.get(bk)):
+                cands = _synthesize_contextual_var_candidates(url_str, bk)
+                smeta = _lookup_schema_field_meta(url_str, bk, "body", binding)
+                found.append({
+                    "var_key": cands[0] if cands else bk,
+                    "raw_field": bk,
+                    "location": "body",
+                    "raw_value": bv,
+                    "required": bool(smeta.get("required")),
+                    "schema_meta": smeta,
+                })
+
+    return found
+
+
+def _field_mentioned_in_feedback(raw_field: str, var_key: str, schema_desc: str, feedback_text: str) -> bool:
+    """判断服务端报错信息或 AI 诊断文本是否直接关联到了该参数（按字段名或 OpenAPI 中文描述词匹配）。"""
+    if not feedback_text:
+        return False
+    fl = feedback_text.lower()
+    if len(raw_field) >= 3 and raw_field.lower() in fl:
+        return True
+    if len(var_key) >= 3 and var_key.lower() in fl:
+        return True
+    # 提取 OpenAPI 字段描述中的 2~6 字中文核心名词短语与报错文本做交集
+    for zh_term in re.findall(r"[\u4e00-\u9fa5]{2,6}", str(schema_desc or "")):
+        if zh_term not in ("示例", "默认", "可选", "必填", "是否", "参数", "字段", "类型", "编号") and zh_term in feedback_text:
+            return True
+    return False
+
+
+def build_variable_suggestions(
+    results: list[dict[str, Any]],
+    orm_asset_map: dict[str, tuple[Any, Any]] | None = None,
+    harvested_data_pool: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    通用动态变量体检引擎（0 Token，适用于任意微服务，零业务变量写死）：
+    1. 从 AI 自愈通过的请求 Diff 中动态提取实测有效配置值；
+    2. 从 AI 诊断/修正动作中提取 AI 尝试引用的 {{变量}}；
+    3. 从失败接口的 OpenAPI Schema（Path 模板 / Header / Query / Body）动态解析未绑定占位字段，
+       结合 Schema 的 required/enum/description、服务端报错文本关联度与跨接口出现频次筛选高价值变量；
+    4. 按通用稳定性规则自动剔除运行时 C 类临时 ID 与框架签名噪音，绝不落盘当前环境敏感明文。
+    """
+    orm_map = orm_asset_map or {}
+    harvested_norms = {_norm_key(k) for k in (harvested_data_pool or {}).keys() if k}
+    bucket_by_norm: dict[str, dict[str, Any]] = {}
+    blocker_bucket: dict[str, dict[str, Any]] = {}
+
+    def _upsert_candidate(
+        var_key: str,
+        raw_field: str,
+        location: str,
+        schema_meta: dict[str, Any],
+        ep_item: dict[str, Any],
+        reason: str,
+        value_source: str,
+        suggested_val: str = "",
+        high_confidence: bool = False,
+    ) -> None:
+        cat, rec_scope, is_sec = _classify_var_stability(var_key, raw_field, location, schema_meta, harvested_norms)
+        if cat is None:
+            return
+        fnk = _norm_key(raw_field)
+        if not high_confidence and fnk in _FREE_TEXT_DISPLAY_NORMS:
+            return
+
+        vnk = _norm_key(var_key)
+        desc = str(schema_meta.get("description") or "").strip()
+        short_label = desc.split("（")[0].split("(")[0].split("，")[0].split(";")[0].strip()[:28] if desc else ""
+
+        entry = bucket_by_norm.get(vnk)
+        if entry is None:
+            entry = {
+                "key": var_key,
+                "label": short_label or var_key,
+                "category": cat,
+                "recommended_scope": rec_scope,
+                "placeholder_hint": (desc[:60] if desc else f"对应接口 {location} 参数 {raw_field}"),
+                "suggested_value": "",
+                "value_source": value_source,
+                "candidates": [],
+                "is_secret": is_sec,
+                "impact_count": 0,
+                "impact_asset_ids": [],
+                "impact_endpoints": [],
+                "reason": reason,
+                "guidance": (
+                    "动态会话型变量写死易过期，建议在环境「自动登录配置」提取；仅临时联调时手动填写"
+                    if cat == "dynamic_session"
+                    else ""
+                ),
+                "_high_confidence": high_confidence,
+            }
+            bucket_by_norm[vnk] = entry
+        else:
+            if high_confidence:
+                entry["_high_confidence"] = True
+            if short_label and entry["label"] == entry["key"]:
+                entry["label"] = short_label
+            if desc and entry["placeholder_hint"].startswith("对应接口"):
+                entry["placeholder_hint"] = desc[:60]
+
+        if suggested_val and not is_sec and "{{" not in suggested_val and not _is_placeholder_value(suggested_val):
+            if not entry["suggested_value"]:
+                entry["suggested_value"] = suggested_val
+                entry["value_source"] = value_source
+            if suggested_val not in entry["candidates"]:
+                entry["candidates"].insert(0, suggested_val)
+
+        enums = schema_meta.get("enum")
+        if isinstance(enums, list):
+            for ev in enums:
+                evs = str(ev).strip()
+                if evs and not _is_placeholder_value(evs) and evs not in entry["candidates"]:
+                    entry["candidates"].append(evs)
+            if entry["candidates"] and entry["value_source"] == "placeholder_unbound":
+                entry["value_source"] = "openapi_enum"
+
+        aid = str(ep_item.get("asset_id") or "")
+        if aid and aid not in entry["impact_asset_ids"]:
+            entry["impact_asset_ids"].append(aid)
+            entry["impact_count"] = len(entry["impact_asset_ids"])
+            if len(entry["impact_endpoints"]) < 6:
+                entry["impact_endpoints"].append({
+                    "asset_id": aid,
+                    "method": ep_item.get("method"),
+                    "name": ep_item.get("name"),
+                    "url": ep_item.get("url"),
+                })
+        if high_confidence and reason:
+            entry["reason"] = reason
+
+    def _add_blocker(bkey: str, title: str, desc: str, ep_item: dict[str, Any]) -> None:
+        b = blocker_bucket.get(bkey)
+        if b is None:
+            b = {"key": bkey, "title": title, "description": desc, "count": 0, "asset_ids": []}
+            blocker_bucket[bkey] = b
+        aid = str(ep_item.get("asset_id") or "")
+        if aid and aid not in b["asset_ids"]:
+            b["asset_ids"].append(aid)
+            b["count"] = len(b["asset_ids"])
+
+    for item in results or []:
+        st = item.get("status")
+        url = str(item.get("url") or "")
+        aid = str(item.get("asset_id") or "")
+        _, binding = orm_map.get(aid, (None, None))
+        orig_cfg = item.get("original_config") or {}
+        final_cfg = item.get("final_config") or orig_cfg
+
+        # 通道 1：从 AI 自愈通过接口的请求 Diff 动态提取实测有效值
+        if st == "passed_healed":
+            for sec_key, loc in (("headers", "header"), ("params", "query")):
+                o_sec = orig_cfg.get(sec_key) if isinstance(orig_cfg.get(sec_key), dict) else {}
+                f_sec = final_cfg.get(sec_key) if isinstance(final_cfg.get(sec_key), dict) else {}
+                for fk, fv in f_sec.items():
+                    fvs = str(fv).strip() if fv is not None else ""
+                    ovs = str(o_sec.get(fk, "")).strip()
+                    if not fvs or fvs == ovs or "{{" in fvs or _is_placeholder_value(fvs):
+                        continue
+                    cands = _synthesize_contextual_var_candidates(url, fk)
+                    smeta = _lookup_schema_field_meta(url, fk, loc, binding)
+                    _upsert_candidate(
+                        var_key=cands[0] if cands else fk,
+                        raw_field=fk,
+                        location=loc,
+                        schema_meta=smeta,
+                        ep_item=item,
+                        reason=f"AI 自愈实测通过值（{fk}={fvs}）",
+                        value_source="healed_value",
+                        suggested_val=fvs,
+                        high_confidence=True,
+                    )
+            continue
+
+        if st != "failed":
+            continue
+
+        rounds = item.get("rounds") or []
+        last_r = rounds[-1] if rounds else {}
+        http_st = last_r.get("http_status")
+        biz_code = str(last_r.get("biz_code") or "").strip()
+        biz_msg = str(last_r.get("biz_message") or last_r.get("error") or "")
+        ai_diag = " ".join(str(r.get("ai_diagnosis") or "") for r in rounds)
+        feedback_text = f"{biz_msg} {ai_diag}".strip()
+        body_raw = final_cfg.get("body")
+        body_str = body_raw if isinstance(body_raw, str) else json.dumps(body_raw or {}, ensure_ascii=False)
+
+        # 通道 2：通用非变量类外部前置条件归类（基于通用状态/响应语义，不绑死单一服务）
+        if http_st and int(http_st) >= 500 or biz_code == "500" or "系统繁忙" in biz_msg:
+            _add_blocker("server_5xx", "服务端 5xx / 依赖服务异常", f"后端返回异常（{biz_msg[:36] or 'HTTP 500'}），非入参变量问题", item)
+            continue
+        if any(kw in biz_msg for kw in ("当前地区不支持", "切换至", "地区限制")):
+            _add_blocker("region_restriction", "目标环境地区策略限制", biz_msg[:60], item)
+            continue
+        if any(k in body_str for k in _THIRD_PARTY_OAUTH_BODY_KEYS) or "重新授权" in biz_msg or "授权已失效" in biz_msg:
+            _add_blocker("external_oauth_grant", "依赖外部客户端真实一次性授权码", "请求包含第三方 OAuth 一次性凭证（authCode / idToken 等），无法通过静态环境变量模拟", item)
+            continue
+        if any(kw in biz_msg for kw in ("账号已存在", "已绑定其他", "将被锁定", "当前状态不支持", "不满足升级条件")):
+            _add_blocker("account_lifecycle_state", "当前测试账号业务状态冲突", f"账号所处生命周期状态不满足接口前置要求（{biz_msg[:36]}）", item)
+            continue
+
+        # 通道 3：解析 AI 在修复过程中显式写入的 {{var}} 模板引用（若当时环境缺失导致未解析通过）
+        cfg_dump = json.dumps(
+            {"url": final_cfg.get("url"), "headers": final_cfg.get("headers"), "params": final_cfg.get("params"), "body": final_cfg.get("body")},
+            ensure_ascii=False,
+        )
+        for ref_var in re.findall(r"\{\{\s*([a-zA-Z0-9_\-]+)\s*\}\}", cfg_dump):
+            if _norm_key(ref_var) in ("baseurl", "authtoken", "token", "appkey", "xsign", "xnonce", "xtimestamp"):
+                continue
+            smeta = _lookup_schema_field_meta(url, ref_var, "query", binding)
+            _upsert_candidate(
+                var_key=ref_var,
+                raw_field=ref_var,
+                location="template_ref",
+                schema_meta=smeta,
+                ep_item=item,
+                reason=f"接口或 AI 自愈引用了变量 {{{{{ref_var}}}}}（{biz_msg[:32] or f'code={biz_code}'}）",
+                value_source="ai_var_reference",
+                high_confidence=True,
+            )
+
+        # 通道 4：通用解析该失败接口所有未绑定的 Path / Header / Query / Body 占位字段（兼顾 original_config 以覆盖 AI 盲猜枚举仍失败的参数）
+        unbound_by_key: dict[str, dict[str, Any]] = {}
+        for cfg_src in (orig_cfg, final_cfg):
+            for uf in _extract_unbound_fields_from_config(cfg_src, binding=binding):
+                unbound_by_key[f"{uf['location']}:{uf['var_key']}"] = uf
+        unbound_fields = list(unbound_by_key.values())
+        for uf in unbound_fields:
+            smeta = uf["schema_meta"]
+            s_desc = str(smeta.get("description") or "")
+            mentioned = _field_mentioned_in_feedback(uf["raw_field"], uf["var_key"], s_desc, feedback_text)
+            is_high = (
+                uf["location"] in ("path", "header")
+                or bool(uf["required"])
+                or bool(smeta.get("enum"))
+                or mentioned
+            )
+            reason_parts = []
+            if mentioned and biz_msg:
+                reason_parts.append(f"报错关联（code={biz_code}: {biz_msg[:30]}）")
+            elif uf["location"] == "path":
+                reason_parts.append(f"URL 路径参数 {{{uf['raw_field']}}} 仍为占位值" + (f"（code={biz_code}: {biz_msg[:22]}）" if biz_msg else ""))
+            elif uf["required"]:
+                reason_parts.append(f"OpenAPI 必填参数 {uf['raw_field']} 仍为默认占位值" + (f"（{biz_msg[:22]}）" if biz_msg else ""))
+            else:
+                reason_parts.append(f"失败接口参数 {uf['raw_field']} 仍为占位值")
+
+            _upsert_candidate(
+                var_key=uf["var_key"],
+                raw_field=uf["raw_field"],
+                location=uf["location"],
+                schema_meta=smeta,
+                ep_item=item,
+                reason="".join(reason_parts),
+                value_source="openapi_enum" if smeta.get("enum") else ("feedback_matched" if mentioned else "schema_placeholder"),
+                high_confidence=is_high,
+            )
+
+    # 过滤低置信度的单接口非必填噪音字段：保留所有高置信度项（Path/Header/必填/枚举/报错命中/自愈通过）或跨 >=2 个失败接口共用的共享变量
+    filtered: list[dict[str, Any]] = []
+    for entry in bucket_by_norm.values():
+        is_high = bool(entry.pop("_high_confidence", False))
+        if is_high or int(entry.get("impact_count") or 0) >= 2 or bool(entry.get("suggested_value")):
+            filtered.append(entry)
+
+    suggestions_list = sorted(
+        filtered,
+        key=lambda x: (
+            0 if x["category"] == "stable_config" else 1,
+            0 if x.get("suggested_value") else 1,
+            -int(x.get("impact_count") or 0),
+            x["key"],
+        ),
+    )
+    blockers_list = sorted(blocker_bucket.values(), key=lambda x: -int(x.get("count") or 0))
+    return suggestions_list, blockers_list
+
+
+def precheck_variable_readiness(
+    asset_rows: list[tuple[Any, Any]],
+    env_vars: dict[str, str],
+) -> list[dict[str, Any]]:
+    """
+    执行前零 Token 通用变量就绪度预检（适用于任意微服务，零硬编码变量表）：
+    动态解析待测接口的 OpenAPI Schema 与占位参数，提取目标环境尚未配置的 Path / Header / 必填或跨接口共享变量。
+    """
+    configured_norms = {_norm_key(k) for k, v in (env_vars or {}).items() if v is not None and str(v).strip() != ""}
+    gaps_by_norm: dict[str, dict[str, Any]] = {}
+
+    def _is_configured(var_key: str, raw_field: str) -> bool:
+        for k in (var_key, raw_field):
+            nk = _norm_key(k)
+            if nk in configured_norms:
+                return True
+            for syn in _GENERIC_STEM_SYNONYMS.get(nk, ()):
+                if syn in configured_norms:
+                    return True
+        return False
+
+    for asset, binding in asset_rows or []:
+        cfg = asset.config or {}
+        body_raw = cfg.get("body")
+        body_str = body_raw if isinstance(body_raw, str) else json.dumps(body_raw or {}, ensure_ascii=False)
+        # 跳过纯第三方一次性授权接口，避免预检噪音
+        if any(k in body_str for k in _THIRD_PARTY_OAUTH_BODY_KEYS):
+            continue
+
+        for uf in _extract_unbound_fields_from_config(cfg, binding=binding):
+            var_key = uf["var_key"]
+            raw_field = uf["raw_field"]
+            if _is_configured(var_key, raw_field):
+                continue
+            smeta = uf["schema_meta"]
+            cat, rec_scope, is_sec = _classify_var_stability(var_key, raw_field, uf["location"], smeta, set())
+            if cat != "stable_config":
+                continue
+            if _norm_key(raw_field) in _FREE_TEXT_DISPLAY_NORMS:
+                continue
+
+            vnk = _norm_key(var_key)
+            desc = str(smeta.get("description") or "").strip()
+            short_label = desc.split("（")[0].split("(")[0].split("，")[0].split(";")[0].strip()[:28] if desc else ""
+            is_high = uf["location"] in ("path", "header") or bool(uf["required"]) or bool(smeta.get("enum"))
+
+            g = gaps_by_norm.get(vnk)
+            if g is None:
+                g = {
+                    "key": var_key,
+                    "label": short_label or var_key,
+                    "category": "stable_config",
+                    "recommended_scope": rec_scope,
+                    "placeholder_hint": (desc[:60] if desc else f"对应接口 {uf['location']} 参数 {raw_field}"),
+                    "candidates": [],
+                    "is_secret": is_sec,
+                    "impact_count": 0,
+                    "impact_asset_ids": [],
+                    "reason": (
+                        f"URL 路径参数 {{{raw_field}}} 为默认占位值"
+                        if uf["location"] == "path"
+                        else f"接口{'必填' if uf['required'] else ''}参数 {raw_field} 为默认占位值"
+                    ),
+                    "_high_confidence": is_high,
+                }
+                gaps_by_norm[vnk] = g
+            else:
+                if is_high:
+                    g["_high_confidence"] = True
+
+            enums = smeta.get("enum")
+            if isinstance(enums, list):
+                for ev in enums:
+                    evs = str(ev).strip()
+                    if evs and not _is_placeholder_value(evs) and evs not in g["candidates"]:
+                        g["candidates"].append(evs)
+
+            aid = str(asset.id)
+            if aid not in g["impact_asset_ids"]:
+                g["impact_asset_ids"].append(aid)
+                g["impact_count"] = len(g["impact_asset_ids"])
+
+    # 预检仅提示高置信度（Path/Header/多接口共用 >=2）的稳定配置缺口，避免单接口普通表单参数刷屏
+    out: list[dict[str, Any]] = []
+    for g in gaps_by_norm.values():
+        is_high = bool(g.pop("_high_confidence", False))
+        if (is_high and int(g["impact_count"]) >= 2) or int(g["impact_count"]) >= 3:
+            out.append(g)
+
+    return sorted(out, key=lambda x: (-int(x["impact_count"]), x["key"]))
+
+

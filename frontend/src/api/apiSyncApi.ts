@@ -407,4 +407,78 @@ export const apiSyncApi = {
     bound_pre_script_name?: string | null
     summary?: string
   }[]) => http.post('/api-sync/ai-auto-test/save', { items }, { timeout: 60000 }),
+
+  precheckAiTestVariables: (data: {
+    asset_ids?: string[]
+    project_id?: string
+    environment_id: string
+  }) =>
+    http.post<any, {
+      environment_id: string
+      environment_name: string
+      can_edit_current: boolean
+      total_scanned?: number
+      affected_endpoint_count?: number
+      gaps: any[]
+    }>('/api-sync/ai-auto-test/variables/precheck', data, { timeout: 20000 }),
+
+  diffAiTestVariables: (data: {
+    environment_id: string
+    job_id?: string
+    suggestions?: any[]
+    results?: any[]
+  }) =>
+    http.post<any, {
+      environment_id: string
+      environment_name: string
+      space: string
+      targets_meta: {
+        current_env: { id: string; name: string; is_global: boolean; can_edit: boolean }
+        global_env: { id: string | null; name: string; can_edit: boolean; same_as_current: boolean }
+        sibling_envs: { id: string; name: string; space: string; can_edit: boolean }[]
+        can_write_baseline: boolean
+        baseline_envs: { id: string; name: string; is_global: boolean }[]
+      }
+      potential_boost_count: number
+      already_matched_count: number
+      suggestions: any[]
+      external_blockers: { key: string; title: string; description: string; count: number; asset_ids: string[] }[]
+    }>('/api-sync/ai-auto-test/variables/diff', data, { timeout: 30000 }),
+
+  applyAiTestVariables: (data: {
+    environment_id: string
+    job_id?: string
+    targets: {
+      write_current: boolean
+      write_global: boolean
+      sibling_env_ids?: string[]
+      baseline_env_id?: string | null
+      write_baseline_global?: boolean
+    }
+    items: {
+      key: string
+      value: string
+      description?: string
+      is_encrypted?: boolean
+      overwrite?: boolean
+      expected_version_token?: string | null
+      per_env_values?: Record<string, string> | null
+    }[]
+  }) =>
+    http.post<any, {
+      apply_id: string | null
+      applied_count: number
+      skipped_count: number
+      target_count: number
+      details: { env_id: string; env_name: string; key: string; status: string; reason: string }[]
+      message: string
+    }>('/api-sync/ai-auto-test/variables/apply', data, { timeout: 30000 }),
+
+  undoAiTestVariables: (applyId: string) =>
+    http.post<any, {
+      apply_id: string
+      reverted_count: number
+      skipped_modified_count: number
+      message: string
+    }>('/api-sync/ai-auto-test/variables/undo', { apply_id: applyId }, { timeout: 30000 }),
 }
