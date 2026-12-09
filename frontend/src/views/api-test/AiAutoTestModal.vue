@@ -65,11 +65,51 @@ const reportCache = ref<Record<string, any>>({})
 const selectedHistoryKey = ref<string | undefined>(undefined)
 const lastContextSig = ref('')
 
+const runStartedAtMs = ref<number | null>(null)
+const nowMs = ref<number>(Date.now())
+let durationTimer: ReturnType<typeof setInterval> | null = null
+
+function formatDuration(ms?: number | null): string {
+  if (ms == null || ms < 0 || Number.isNaN(Number(ms))) return '0s'
+  const num = Number(ms)
+  if (num > 0 && num < 1000) return `${(num / 1000).toFixed(1)}s`
+  const totalSec = Math.floor(num / 1000)
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`
+  return `${s}s`
+}
+
+const liveElapsedText = computed(() => {
+  if (!runStartedAtMs.value) return '0s'
+  return formatDuration(Math.max(0, nowMs.value - runStartedAtMs.value))
+})
+
+function startDurationTicker(startedAtIso?: string | null) {
+  const parsed = startedAtIso ? Date.parse(startedAtIso) : NaN
+  runStartedAtMs.value = !Number.isNaN(parsed) ? parsed : Date.now()
+  nowMs.value = Date.now()
+  if (durationTimer) clearInterval(durationTimer)
+  durationTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 1000)
+}
+
+function stopDurationTicker() {
+  if (durationTimer) {
+    clearInterval(durationTimer)
+    durationTimer = null
+  }
+}
+
 let pollLoopToken = 0
 let isUnmounted = false
 onUnmounted(() => {
   isUnmounted = true
   pollLoopToken++
+  stopDurationTicker()
 })
 
 function formatShortTime(iso?: string | null) {
@@ -209,12 +249,13 @@ const historyOptions = computed(() => {
       const s = job.summary
       const passed = (s.passed_direct || 0) + (s.passed_healed || 0)
       const scopePart = job.scope_label ? `[${job.scope_label}] ` : '[未归属上下文] '
+      const durPart = s.duration_ms ? ` · ${formatDuration(s.duration_ms)}` : ''
       const userPart = props.space === 'test' && historyOwnerMode.value === 'team' && job.runner_name
         ? ` · ${job.runner_name}`
         : ''
       opts.push({
         key: job.job_id,
-        label: `${formatShortTime(job.created_at)} · ${scopePart}${passed}/${s.total}${userPart}`,
+        label: `${formatShortTime(job.created_at)} · ${scopePart}${passed}/${s.total}${durPart}${userPart}`,
       })
     }
   }
@@ -233,9 +274,10 @@ const historyOptions = computed(() => {
     seen.add(k)
     const passed = (h.passed_direct || 0) + (h.passed_healed || 0)
     const scopePart = h._scopeLabel ? `[${h._scopeLabel}] ` : ''
+    const durPart = h.duration_ms ? ` · ${formatDuration(h.duration_ms)}` : ''
     opts.push({
       key: k,
-      label: `${h._runAt} · ${scopePart}${passed}/${h.total}`,
+      label: `${h._runAt} · ${scopePart}${passed}/${h.total}${durPart}`,
       localReport: h,
     })
   }
@@ -298,6 +340,7 @@ async function pollJobToCompletion(
   jobId: string,
   opts?: {
     resumed?: boolean
+    startedAt?: string | null
     meta?: {
       space?: string | null
       projectId?: string | null
@@ -309,6 +352,7 @@ async function pollJobToCompletion(
 ) {
   const token = ++pollLoopToken
   running.value = true
+  startDurationTicker(opts?.startedAt)
   let consecutiveErrors = 0
   try {
     while (!isUnmounted && token === pollLoopToken) {
@@ -330,6 +374,12 @@ async function pollJobToCompletion(
         continue
       }
 
+      if (st.created_at) {
+        const parsedStart = Date.parse(st.created_at)
+        if (!Number.isNaN(parsedStart)) {
+          runStartedAtMs.value = parsedStart
+        }
+      }
       if (st.progress) {
         liveProgress.value = st.progress
       }
@@ -367,6 +417,7 @@ async function pollJobToCompletion(
   } finally {
     if (token === pollLoopToken) {
       running.value = false
+      stopDurationTicker()
     }
   }
 }
@@ -404,6 +455,7 @@ async function resumePendingJobIfAny() {
       }
       void pollJobToCompletion(candidateId, {
         resumed: true,
+        startedAt: st.created_at || activeMeta?.started_at,
         meta: {
           space: activeMeta?.space,
           scopeType: activeMeta?.scope_type,
@@ -514,6 +566,7 @@ async function handleRun() {
     return
   }
   running.value = true
+  startDurationTicker()
   report.value = null
   selectedHistoryKey.value = undefined
   statusFilter.value = 'all'
@@ -537,15 +590,17 @@ async function handleRun() {
       scope_id: props.scopeId || undefined,
       scope_label: props.scopeLabel || undefined,
     })
+    const startedAtIso = new Date().toISOString()
     setActiveJobMeta({
       job_id: startRes.job_id,
       space: props.space,
       scope_type: props.scopeType || null,
       scope_id: props.scopeId || null,
       scope_label: props.scopeLabel || null,
-      started_at: new Date().toISOString(),
+      started_at: startedAtIso,
     })
     await pollJobToCompletion(startRes.job_id, {
+      startedAt: startedAtIso,
       meta: {
         space: props.space,
         projectId: props.projectId,
@@ -557,6 +612,7 @@ async function handleRun() {
   } catch (e: any) {
     message.error('AI 自动测试启动失败: ' + (e.response?.data?.detail || e.message))
     running.value = false
+    stopDurationTicker()
   }
 }
 
@@ -664,6 +720,9 @@ function statusTag(st: string) {
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12.5px; gap: 8px">
         <span style="color: #38bdf8; font-weight: 500">{{ liveProgress.message }}</span>
         <div style="display: flex; align-items: center; gap: 10px; flex-shrink: 0">
+          <span style="color: #38bdf8; font-size: 12px">
+            测试时长: {{ liveElapsedText }}
+          </span>
           <span v-if="liveProgress.token_usage?.total_tokens" style="color: #fbbf24; font-size: 12px">
             累计 Token: {{ Number(liveProgress.token_usage.total_tokens).toLocaleString() }}
           </span>
@@ -691,10 +750,12 @@ function statusTag(st: string) {
           <div style="font-size: 11px; color: #94a3b8">失败</div>
           <div style="font-size: 18px; font-weight: 600; color: #f87171">{{ report.failed }}</div>
         </div>
-        <div style="padding: 8px 10px; border-radius: 6px; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.25)">
-          <div style="font-size: 11px; color: #94a3b8">跳过/拦截 · 耗时</div>
-          <div style="font-size: 15px; font-weight: 600">{{ report.skipped }} · {{ (report.duration_ms / 1000).toFixed(1) }}s</div>
-        </div>
+        <a-tooltip :title="`精确总耗时: ${(Number(report.duration_ms || 0) / 1000).toFixed(1)}s`">
+          <div style="padding: 8px 10px; border-radius: 6px; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.25); cursor: help">
+            <div style="font-size: 11px; color: #94a3b8">跳过/拦截 · 测试时长</div>
+            <div style="font-size: 15px; font-weight: 600">{{ report.skipped }} · {{ formatDuration(report.duration_ms) }}</div>
+          </div>
+        </a-tooltip>
         <a-tooltip
           :title="`输入 ${Number(report.token_usage?.prompt_tokens || 0).toLocaleString()} / 输出 ${Number(report.token_usage?.completion_tokens || 0).toLocaleString()}（编排 ${Number(report.planning_token_usage?.total_tokens || 0).toLocaleString()} · 自愈 ${Number(report.healing_token_usage?.total_tokens || 0).toLocaleString()}）`"
         >
@@ -717,7 +778,7 @@ function statusTag(st: string) {
           <a-radio-button value="failed">失败 ({{ report.failed }})</a-radio-button>
           <a-radio-button value="blocked">跳过/高危 ({{ report.skipped }})</a-radio-button>
         </a-radio-group>
-        <span style="font-size: 11.5px; color: #94a3b8">{{ report.environment_name }} · {{ report.ai_model }}</span>
+        <span style="font-size: 11.5px; color: #94a3b8">{{ report.environment_name }} · {{ report.ai_model }} · 测试时长 {{ formatDuration(report.duration_ms) }}</span>
       </div>
 
       <div style="display: flex; flex-direction: column; gap: 8px">
