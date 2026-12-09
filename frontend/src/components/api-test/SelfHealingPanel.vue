@@ -150,21 +150,35 @@ async function handleDiagnoseConfirm(payload: { modelId: string; promptContent: 
 function fillDraftConfigs() {
   for (const d of diagnoses.value) {
     const currentStep = currentSteps.value[d.step_id] || {}
-    // 草稿是 step_config/assertions/extractors 三个并列字段的整体,不再只有 step_config——
-    // update_assertion/add_extract 这两种补丁类型只有能编辑 assertions/extractors 才有意义
-    let draft = {
-      step_config: { ...(currentStep.step_config || {}) },
-      assertions: currentStep.assertions ?? [],
-      extractors: currentStep.extractors ?? [],
-    }
-    // update_assertion/add_extract 这两种补丁类型AI输出的字段(target_assertion/new_value等)
-    // 形状不固定,不强行猜测自动合并进 assertions/extractors 数组以免拼错结构,只保证
-    // 用户能在草稿里看到当前的 assertions/extractors 并自行按 AI 给出的 evidence/reason 手动改
-    const patch = d.patch
-    if (patch && patch.field === 'update_request_field' && patch.json_path) {
-      draft.step_config = applyJsonPathSet(draft.step_config, patch.json_path, patch.new_value)
+    // 优先使用后端自愈引擎生成的完整结构化草稿(含 step_config/assertions/extractors/pre_script)，
+    // 回退时再按单路径 update_request_field 应用 patch.json_path，兼容历史或仅单字段补丁。
+    let draft: Record<string, any>
+    if (d.suggested_draft && typeof d.suggested_draft === 'object') {
+      draft = {
+        step_config: d.suggested_draft.step_config
+          ? JSON.parse(JSON.stringify(d.suggested_draft.step_config))
+          : { ...(currentStep.step_config || {}) },
+        assertions: d.suggested_draft.assertions ?? currentStep.assertions ?? [],
+        extractors: d.suggested_draft.extractors ?? currentStep.extractors ?? [],
+      }
+      if (d.suggested_draft.pre_script !== undefined) {
+        draft.pre_script = d.suggested_draft.pre_script
+      }
+    } else {
+      draft = {
+        step_config: { ...(currentStep.step_config || {}) },
+        assertions: currentStep.assertions ?? [],
+        extractors: currentStep.extractors ?? [],
+      }
+      const patch = d.patch
+      if (patch && patch.field === 'update_request_field' && patch.json_path) {
+        draft.step_config = applyJsonPathSet(draft.step_config, patch.json_path, patch.new_value)
+      }
     }
     draftConfigText.value[d.step_id] = JSON.stringify(draft, null, 2)
+    if (d.verify_preview && !verifyResults.value[d.step_id]) {
+      verifyResults.value[d.step_id] = d.verify_preview
+    }
   }
 }
 
@@ -332,8 +346,8 @@ async function handleSyncAsset(stepId: string) {
         const currentStep = currentSteps.value[stepId] || {}
         const assetConfig = {
           ...(draft.step_config || {}),
-          pre_script: currentStep.pre_script,
-          post_script: currentStep.post_script,
+          pre_script: draft.pre_script ?? currentStep.pre_script,
+          post_script: draft.post_script ?? currentStep.post_script,
           assertions: draft.assertions ?? currentStep.assertions ?? [],
           extractors: draft.extractors ?? currentStep.extractors ?? [],
         }
@@ -434,6 +448,7 @@ async function handleRevalidate() {
           <b>{{ currentSteps[d.step_id]?.name || d.step_id }}</b>
           <a-space>
             <a-tag v-if="isMerged(d.step_id)" color="success">已合并</a-tag>
+            <a-tag v-if="d.auto_verified" color="cyan">沙盒已自动验证{{ d.heal_rounds && d.heal_rounds > 1 ? `(${d.heal_rounds}轮)` : '' }}</a-tag>
             <a-tag :color="failureTypeConfig[d.failure_type]?.color">{{ failureTypeConfig[d.failure_type]?.text || d.failure_type }}</a-tag>
             <a-tag :color="d.confidence === 'high' ? 'green' : 'gold'">置信度: {{ d.confidence === 'high' ? '高' : '低' }}</a-tag>
           </a-space>
@@ -443,6 +458,7 @@ async function handleRevalidate() {
         <template v-if="d.patch">
           <div style="font-size: 12px; margin-bottom: 4px">
             补丁类型: <a-tag>{{ d.patch.field }}</a-tag>
+            <a-tag v-if="d.suggested_draft?.bound_pre_script_name" color="geekblue">预设脚本: {{ d.suggested_draft.bound_pre_script_name }}</a-tag>
             <span v-if="d.patch.reason" style="color: #8c8c8c">{{ d.patch.reason }}</span>
           </div>
           <a-textarea

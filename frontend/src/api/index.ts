@@ -276,8 +276,8 @@ export const executionApi = {
         http.get(`/executions/${executionId}/records`),
 
     // Start execution (custom)
-    start: (scenarioId?: string, planId?: string, environmentId?: string, variables: any = {}) =>
-        http.post(`/executions/execute`, { scenario_id: scenarioId, plan_id: planId, environment_id: environmentId, variables }),
+    start: (scenarioId?: string, planId?: string, environmentId?: string, variables: any = {}, refreshToken = false) =>
+        http.post(`/executions/execute`, { scenario_id: scenarioId, plan_id: planId, environment_id: environmentId, variables, refresh_token: !!refreshToken }),
 
     // Stop execution
     stop: (executionId: string) =>

@@ -24,6 +24,10 @@ interface Environment {
   description?: string
   is_active: boolean
   is_global?: boolean
+  space?: string
+  has_auth_config?: boolean
+  can_edit?: boolean
+  can_refresh_token?: boolean
   variables: EnvironmentVariable[]
 }
 
@@ -40,7 +44,15 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:modelValue', id: string | undefined): void
-  (e: 'change', env: { id: string; name: string; variables: Record<string, string> } | null): void
+  (e: 'change', env: {
+    id: string
+    name: string
+    variables: Record<string, string>
+    space?: string
+    has_auth_config?: boolean
+    can_edit?: boolean
+    can_refresh_token?: boolean
+  } | null): void
 }>()
 
 const environments = ref<Environment[]>([])
@@ -102,7 +114,15 @@ function handleChange(envId: string | undefined) {
     ;(env.variables || []).forEach(v => {
       if (v.key) variables[v.key] = v.value
     })
-    emit('change', { id: env.id, name: env.name, variables })
+    emit('change', {
+      id: env.id,
+      name: env.name,
+      variables,
+      space: env.space,
+      has_auth_config: env.has_auth_config,
+      can_edit: env.can_edit,
+      can_refresh_token: env.can_refresh_token,
+    })
   }
 }
 

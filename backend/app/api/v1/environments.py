@@ -45,6 +45,7 @@ from app.services.api_test.env_space import (
     MASK,
     SPACES,
     can_edit_env,
+    can_refresh_env_token,
     can_view_env_secrets,
     check_env_usable,
     get_or_create_global_env,
@@ -501,29 +502,20 @@ async def copy_environment_variables(
     return EnvironmentCopyResult(environment=await _serialize_one(db, target, user), skipped_value_keys=skipped)
 
 
-@router.post("/{env_id}/generate-token", response_model=GenerateTokenResponse)
-async def generate_token(
-    env_id: UUID,
-    payload: Optional[GenerateTokenRequest] = None,
-    db: AsyncSession = Depends(get_async_session),
-    user: User = Depends(get_current_active_user),
-):
+async def refresh_saved_env_token(
+    db: AsyncSession,
+    env: Environment,
+    user: Optional[User] = None,
+    auth_config_override: Optional[Dict[str, Any]] = None,
+) -> tuple[str, str, bool]:
     """
-    执行环境认证配置里的登录请求,提取 token 并回写到本环境的变量里。
-
-    login_request 里的 {{变量}} 按"本空间全局环境变量 < 本环境变量"合并解析,
-    这样登录接口的 base_url/账号密码等也能引用环境变量,不同环境登录出不同的 token。
-
-    权限:有该环境写权限才回写 token,否则只在内存里返回;
-    无值可见权限者不能传自定义 auth_config(否则可以把加密变量拼进登录请求发到任意地址)。
+    执行环境认证配置里的登录请求，提取目标 Token 并按权限回写环境变量。
+    返回 (target_variable, raw_token_value, should_mask_response)。
     """
-    env = await _get_env_or_404(db, env_id)
-    can_write = can_edit_env(user, env)
-
-    auth_config = (payload.auth_config if payload and payload.auth_config else None)
-    if auth_config is not None and not can_view_env_secrets(user, env):
+    can_refresh = can_refresh_env_token(user, env)
+    if auth_config_override is not None and not can_view_env_secrets(user, env):
         raise HTTPException(status_code=403, detail="RBAC_ERROR: 无该环境值可见权限,不能使用自定义认证配置")
-    auth_config_dict = auth_config.model_dump() if auth_config else env.auth_config
+    auth_config_dict = auth_config_override if auth_config_override is not None else env.auth_config
     if not auth_config_dict:
         raise HTTPException(status_code=400, detail="该环境未配置认证信息")
 
@@ -531,13 +523,13 @@ async def generate_token(
     token_extractor: Dict[str, Any] = auth_config_dict.get("token_extractor") or {}
     target_variable: str = auth_config_dict.get("target_variable") or "token"
 
-    # 变量合并: 本空间全局环境变量 < 本环境变量,并校验加密变量使用边界
-    global_env, merged_vars, _ = await resolve_env_context(db, env)
-    check_env_usable(user, env, global_env)
+    # 变量合并: 本空间全局环境变量 < 本环境变量
+    global_env, merged_vars, encrypted_keys = await resolve_env_context(db, env)
+    if auth_config_override is not None or not can_refresh:
+        check_env_usable(user, env, global_env)
 
     context = ExecutionContext(global_vars=merged_vars)
 
-    # 登录请求自己的前置脚本(登录接口本身也需要时间戳/签名等动态头时使用)
     pre_script = login_request.pop("pre_script", None)
     if pre_script:
         variables_dict = context.variables
@@ -563,14 +555,6 @@ async def generate_token(
             vars_snapshot = script_env.get("variables")
             if isinstance(vars_snapshot, dict):
                 for k, v in vars_snapshot.items():
-                    # 真实bug复盘:target_variable(如 auth_token)如果本来就是环境里保存的
-                    # 旧变量(上一次登录成功留下的),前置脚本(在请求发出前执行,只用来算
-                    # 时间戳/签名,不会也不应该碰这个变量)不会去改它,但这个"把脚本执行后
-                    # 的完整变量字典整个搬进 extracted 作用域"的循环会把这个没被脚本动过的
-                    # 旧值也原样搬进去——后面 token_value = context.extracted_vars.get(...)
-                    # 就会捞到这个旧值，把"这次登录其实失败了(账号密码错误/被限流等)"误判成
-                    # 成功、把旧token当新的返回。target_variable 的值只能来自请求发出后
-                    # token_extractor 从真实响应里提取的结果，前置脚本阶段一律不采信。
                     if k == target_variable:
                         continue
                     context.set(k, v, scope="extracted")
@@ -594,23 +578,16 @@ async def generate_token(
             detail=f"登录请求失败: {step_result.error_message or f'HTTP {status_code}'} — {body}",
         )
 
-    # 真实bug复盘:这里原来是 token_value = context.get(target_variable) 兜底——
-    # ExecutionContext.get() 会按 data_driven→extracted→scenario→global 五层优先级查找,
-    # global_vars 里存的正是 merged_vars(环境已有的旧变量,可能包含上一次成功登录留下的
-    # 旧token)。登录真的失败时(比如账号密码错误但HTTP状态码仍是200,login_request没配
-    # 断言、runner默认"2xx视为成功"不会拦截),提取器从响应体里正确地提不出新值,
-    # 就会一路穿透到 global_vars 捞到那个旧token,把失败误判成功、把旧token当新的返回。
-    # 只应该在 context.extracted_vars 里找(script通过 context.set(scope="extracted")
-    # 显式设置的场景,兼容前置脚本手动提取的写法),不能穿透到 global_vars 兜底。
     token_value = (step_result.extracted_vars or {}).get(target_variable)
     if token_value is None:
         token_value = context.extracted_vars.get(target_variable)
     if token_value is None:
-        raise HTTPException(status_code=400, detail=f"未能从登录响应中提取到变量 {target_variable},请检查提取规则或确认登录是否成功(响应体: {(step_result.response_data or {}).get('body')})")
+        raise HTTPException(
+            status_code=400,
+            detail=f"未能从登录响应中提取到变量 {target_variable},请检查提取规则或确认登录是否成功(响应体: {(step_result.response_data or {}).get('body')})",
+        )
 
-    # 用数据库层面的原子 upsert(而不是"先查有没有、没有再插入"),避免手快连点/调试页与
-    # 场景执行同时触发生成Token 时,两个并发请求都判断"不存在"从而各自插入,
-    # 导致同一个环境里出现两条同名变量。命中 (environment_id, key) 唯一约束就地更新 value。
+    # 原子 upsert 并发安全回写；允许写权限者或有权限刷新基线 Token 的测试角色/系统后台回写目标 Token 变量
     upsert_stmt = pg_insert(EnvironmentVariable).values(
         environment_id=env.id, key=target_variable, value=str(token_value),
     )
@@ -618,12 +595,36 @@ async def generate_token(
         constraint="uq_environment_variables_env_key",
         set_={"value": upsert_stmt.excluded.value},
     )
-    # 无写权限者:只在内存里返回 token,不回写他人/他空间的环境
-    if can_write:
+    if can_refresh:
         await db.execute(upsert_stmt)
         await db.commit()
 
-    return GenerateTokenResponse(variable=target_variable, value=str(token_value))
+    should_mask = target_variable in encrypted_keys and user is not None and not can_view_env_secrets(user, env)
+    return target_variable, str(token_value), should_mask
+
+
+@router.post("/{env_id}/generate-token", response_model=GenerateTokenResponse)
+async def generate_token(
+    env_id: UUID,
+    payload: Optional[GenerateTokenRequest] = None,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    """
+    执行环境认证配置里的登录请求,提取 token 并回写到本环境的变量里。
+
+    login_request 里的 {{变量}} 按"本空间全局环境变量 < 本环境变量"合并解析,
+    这样登录接口的 base_url/账号密码等也能引用环境变量,不同环境登录出不同的 token。
+    """
+    env = await _get_env_or_404(db, env_id)
+    auth_config = payload.auth_config if payload and payload.auth_config else None
+    target_variable, token_value, should_mask = await refresh_saved_env_token(
+        db=db,
+        env=env,
+        user=user,
+        auth_config_override=auth_config.model_dump() if auth_config is not None else None,
+    )
+    return GenerateTokenResponse(variable=target_variable, value=MASK if should_mask else token_value)
 
 
 # ============== 证书变量管理（给「专项测试」E2EE 用） ==============

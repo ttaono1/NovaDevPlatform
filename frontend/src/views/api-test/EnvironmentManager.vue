@@ -27,6 +27,7 @@ import {
   EyeInvisibleOutlined,
   FolderOutlined,
   UserOutlined,
+  SyncOutlined,
 } from '@ant-design/icons-vue'
 import { environmentApi } from '@/api/apiTestApi'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
@@ -52,6 +53,7 @@ interface Environment {
   owner_name?: string | null
   can_edit?: boolean
   can_view_secrets?: boolean
+  can_refresh_token?: boolean
   variables: EnvironmentVariable[]
   auth_config?: any
 }
@@ -798,6 +800,20 @@ async function saveAuthConfig() {
     authSaving.value = false
   }
 }
+
+const refreshingTokenId = ref<string | null>(null)
+async function handleQuickRefreshToken(env: Environment) {
+  refreshingTokenId.value = env.id
+  try {
+    const res: any = await environmentApi.generateToken(env.id)
+    message.success(`已刷新「${env.name}」的 ${res?.variable || 'token'}`)
+    await fetchEnvironments()
+  } catch (e: any) {
+    message.error('刷新 Token 失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    refreshingTokenId.value = null
+  }
+}
 </script>
 
 <template>
@@ -899,6 +915,16 @@ async function saveAuthConfig() {
                       title="认证配置(登录取Token)"
                     >
                       🔑
+                    </a-button>
+                    <a-button
+                      v-else-if="env.can_refresh_token"
+                      type="text"
+                      size="small"
+                      :loading="refreshingTokenId === env.id"
+                      @click.stop="handleQuickRefreshToken(env)"
+                      title="刷新Token(执行预设登录配置)"
+                    >
+                      <SyncOutlined />
                     </a-button>
                     <a-dropdown :trigger="['click']">
                       <a-button type="text" size="small" @click.stop>
@@ -1065,6 +1091,14 @@ async function saveAuthConfig() {
 
           <template #extra>
             <a-space>
+              <a-button
+                v-if="selectedEnv.can_refresh_token && !selectedEnv.can_edit"
+                size="small"
+                :loading="refreshingTokenId === selectedEnv.id"
+                @click="handleQuickRefreshToken(selectedEnv)"
+              >
+                <SyncOutlined /> 刷新 Token
+              </a-button>
               <a-button
                 v-if="selectedEnv.can_edit"
                 size="small"

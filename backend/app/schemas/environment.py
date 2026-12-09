@@ -98,6 +98,7 @@ class EnvironmentResponse(EnvironmentBase):
     has_auth_config: bool = False
     can_edit: bool = False
     can_view_secrets: bool = False
+    can_refresh_token: bool = False
     created_at: datetime
     updated_at: datetime
 

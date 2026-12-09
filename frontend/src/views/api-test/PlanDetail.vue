@@ -16,6 +16,7 @@ import {
 import { planApi, planItemApi, scenarioApi, apiAssetApi } from '@/api/apiTestApi'
 import draggable from 'vuedraggable'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import EnvTokenControl, { type EnvTokenInfo } from '@/components/common/EnvTokenControl.vue'
 import { useUserStore } from '@/stores/user'
 
 const userStore = useUserStore()
@@ -30,7 +31,9 @@ const canEdit = computed(() => plan.value?.can_edit !== false)
 const items = ref<any[]>([])
 const loading = ref(false)
 const selectedEnvId = ref<string | undefined>(undefined)
-const envVariables = ref<Record<string, string>>({})
+const selectedEnvInfo = ref<EnvTokenInfo | null>(null)
+const refreshTokenBeforeRun = ref(false)
+const tempToken = ref('')
 
 // 弹窗状态
 const addModalVisible = ref(false)
@@ -84,8 +87,8 @@ onMounted(async () => {
   await fetchPlanDetails()
 })
 
-const handleEnvChange = (env: { id: string; name: string; variables: Record<string, string> } | null) => {
-  envVariables.value = env?.variables || {}
+const handleEnvChange = (env: EnvTokenInfo | null) => {
+  selectedEnvInfo.value = env
 }
 
 // 记住上次选的环境,切换页面再回来不用重新选(EnvironmentSelector 收到已有的
@@ -243,8 +246,10 @@ const executePlan = async () => {
     try {
         const isOtherDev = plan.value.space === 'dev' && !!plan.value.owner_id && plan.value.owner_id !== currentUserId.value
         const envId = plan.value.environment_id || (isOtherDev ? undefined : selectedEnvId.value)
-        const vars = (plan.value.environment_id || isOtherDev) ? {} : (envVariables.value || {})
-        const res: any = await planApi.execute(planId, envId, vars)
+        const trimmedTok = tempToken.value.trim()
+        const matchSelectedEnv = !isOtherDev && (!plan.value.environment_id || plan.value.environment_id === selectedEnvId.value)
+        const vars = (matchSelectedEnv && trimmedTok) ? { token: trimmedTok, auth_token: trimmedTok } : {}
+        const res: any = await planApi.execute(planId, envId, vars, refreshTokenBeforeRun.value)
         message.success(`已发起执行, execution_id: ${res.execution_id}`)
         router.push(`/api-test/executions?id=${res.execution_id}`)
     } catch (e: any) {
@@ -275,6 +280,12 @@ const executePlan = async () => {
           size="middle"
           width="200px"
           @change="handleEnvChange"
+        />
+        <EnvTokenControl
+          v-if="!(plan.space === 'dev' && plan.owner_id && plan.owner_id !== currentUserId)"
+          :env-info="selectedEnvInfo"
+          v-model:refresh-token="refreshTokenBeforeRun"
+          v-model:temp-token="tempToken"
         />
         <a-button v-if="canEdit" type="primary" ghost @click="openAddModal"><PlusOutlined /> 添加测试项</a-button>
         <a-button type="primary" @click="executePlan"><PlayCircleOutlined /> 执行计划</a-button>

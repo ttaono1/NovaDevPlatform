@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.deps import get_user_role
 from app.models.environment import Environment, EnvironmentVariable
 from app.models.user import User
 from app.services.api_test.space import can_write_space
@@ -47,6 +48,19 @@ def can_edit_env(user: User | None, env: Environment) -> bool:
 def can_view_env_secrets(user: User | None, env: Environment) -> bool:
     """加密变量「值可见」权限:管理员 + 所属空间授权写者。与写权限同口径。"""
     return can_edit_env(user, env)
+
+
+def can_refresh_env_token(user: User | None, env: Environment) -> bool:
+    """是否允许使用环境已保存的 auth_config 刷新并回写目标 Token 变量。
+
+    测试角色虽无基线环境其它变量的编辑权，但允许执行基线场景/计划（allow_test_on_baseline），
+    因此放行测试角色基于管理员已配置的 auth_config 刷新并回写目标 Token（仅更新 target_variable）。
+    """
+    if user is None:
+        return True
+    if can_edit_env(user, env):
+        return True
+    return (env.space or "baseline") == "baseline" and get_user_role(user) == "test"
 
 
 def is_env_selectable(user: User | None, env: Environment) -> bool:
@@ -265,6 +279,7 @@ def serialize_env(env: Environment, user: User | None, owner_names: dict | None 
         "has_auth_config": bool(env.auth_config),
         "can_edit": can_edit_env(user, env),
         "can_view_secrets": can_view,
+        "can_refresh_token": bool(env.auth_config) and can_refresh_env_token(user, env),
         "created_at": env.created_at,
         "updated_at": env.updated_at,
     }

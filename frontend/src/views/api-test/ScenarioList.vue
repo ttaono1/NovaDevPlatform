@@ -34,6 +34,7 @@ import {
 import { scenarioApi, environmentApi } from '@/api/apiTestApi'
 import { executionApi } from '@/api/index'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import EnvTokenControl, { type EnvTokenInfo } from '@/components/common/EnvTokenControl.vue'
 import AIScenarioGenerateModal from './AIScenarioGenerateModal.vue'
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore, type SpaceType } from '@/stores/space'
@@ -53,10 +54,12 @@ const currentSpace = computed<SpaceType>({
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
-const envVariables = ref<Record<string, string>>({})
+const selectedEnvInfo = ref<EnvTokenInfo | null>(null)
+const refreshTokenBeforeRun = ref(false)
+const tempToken = ref('')
 
-function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
-  envVariables.value = env?.variables || {}
+function handleEnvChange(env: EnvTokenInfo | null) {
+  selectedEnvInfo.value = env
 }
 
 const ENV_CACHE_PREFIX = 'scenario_list_env_cache'
@@ -369,8 +372,10 @@ async function handleRun(scenario: Scenario) {
   try {
     const isOtherDev = scenario.space === 'dev' && !!scenario.owner_id && scenario.owner_id !== currentUserId.value
     const envId = scenario.environment_id || (isOtherDev ? undefined : selectedEnvId.value)
-    const vars = (scenario.environment_id || isOtherDev) ? {} : (envVariables.value || {})
-    const res: any = await executionApi.start(scenario.id, undefined, envId, vars)
+    const trimmedTok = tempToken.value.trim()
+    const matchSelectedEnv = !isOtherDev && (!scenario.environment_id || scenario.environment_id === selectedEnvId.value)
+    const vars = (matchSelectedEnv && trimmedTok) ? { token: trimmedTok, auth_token: trimmedTok } : {}
+    const res: any = await executionApi.start(scenario.id, undefined, envId, vars, refreshTokenBeforeRun.value)
     message.success(`已发起执行, execution_id: ${res.execution_id}`)
   } catch (e: any) {
     message.error('执行失败: ' + (e.response?.data?.detail || e.message))
@@ -436,6 +441,11 @@ const onResizeStart = (e: MouseEvent, column: any) => {
           size="middle"
           width="200px"
           @change="handleEnvChange"
+        />
+        <EnvTokenControl
+          :env-info="selectedEnvInfo"
+          v-model:refresh-token="refreshTokenBeforeRun"
+          v-model:temp-token="tempToken"
         />
         <a-button
           v-if="currentSpace === 'dev' || (currentSpace === 'test' && canWriteTest) || (currentSpace === 'baseline' && canWriteBaseline)"
