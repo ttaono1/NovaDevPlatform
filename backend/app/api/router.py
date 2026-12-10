@@ -54,9 +54,10 @@ api_v1_router.include_router(versions.router, prefix="/versions", tags=["Version
 api_v1_router.include_router(dashboard.router, prefix="/dashboard", tags=["Dashboard"])
 
 # 测试资产
-from app.api.v1 import api_asset, api_preset_scripts
+from app.api.v1 import api_asset, api_preset_scripts, api_sync
 api_v1_router.include_router(api_asset.router, prefix="/api-assets", tags=["API Assets"])
 api_v1_router.include_router(api_preset_scripts.router, prefix="/api-preset-scripts", tags=["API Preset Scripts"])
+api_v1_router.include_router(api_sync.router, prefix="/api-sync", tags=["API Sync"])
 api_v1_router.include_router(test_cases.router, prefix="/test-cases", tags=["Test Cases"])
 api_v1_router.include_router(test_suites.router, prefix="/test-suites", tags=["Test Suites"])
 api_v1_router.include_router(test_scenarios.router, prefix="/test-scenarios", tags=["Test Scenarios"])

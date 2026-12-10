@@ -211,8 +211,29 @@ async def update_project(
             detail="项目不存在",
         )
     
-    # 更新字段
     update_data = project_update.model_dump(exclude_unset=True)
+
+    # 校验项目名和编码唯一性，避免触发数据库 IntegrityError
+    if "name" in update_data and update_data["name"] is not None and update_data["name"] != db_project.name:
+        dup_name = await db.execute(
+            select(Project).where(Project.name == update_data["name"], Project.id != project_id)
+        )
+        if dup_name.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="项目名已存在",
+            )
+    if "code" in update_data and update_data["code"] is not None and update_data["code"] != db_project.code:
+        dup_code = await db.execute(
+            select(Project).where(Project.code == update_data["code"], Project.id != project_id)
+        )
+        if dup_code.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="项目编码已存在",
+            )
+
+    # 更新字段
     for field, value in update_data.items():
         if field not in ["project_manager_ids", "product_owner_ids", "dev_lead_ids", "test_lead_ids"]:
             setattr(db_project, field, value)
@@ -234,8 +255,20 @@ async def update_project(
     db_project.updated_by_id = current_user.id
     
     await db.commit()
-    await db.refresh(db_project)
-    return db_project
+    stmt = (
+        select(Project)
+        .options(
+            selectinload(Project.created_by),
+            selectinload(Project.updated_by),
+            selectinload(Project.project_managers),
+            selectinload(Project.product_owners),
+            selectinload(Project.dev_leads),
+            selectinload(Project.test_leads),
+        )
+        .where(Project.id == project_id)
+    )
+    refreshed = await db.execute(stmt)
+    return refreshed.scalars().first()
 
 
 @router.delete("/{project_id}")

@@ -76,12 +76,14 @@ class ExecuteRequest(BaseModel):
     plan_id: Optional[str] = None
     environment_id: Optional[str] = None
     variables: Dict[str, Any] = Field(default_factory=dict)
+    refresh_token: bool = False
 
 
 class PlanExecuteRequest(BaseModel):
     """测试计划执行请求"""
     environment_id: Optional[str] = None
     variables: Dict[str, Any] = Field(default_factory=dict)
+    refresh_token: bool = False
 
 
 class ExecuteResponse(BaseModel):
@@ -511,6 +513,7 @@ async def run_scenario_async(
     execution_id: str,
     variables: Dict[str, Any],
     environment_id: str | None = None,
+    refresh_token: bool = False,
 ):
     """
     异步执行场景 (已重构：使用统一引擎 + 4层数据持久化)
@@ -680,7 +683,7 @@ async def run_scenario_async(
             # 优先级(从低到高): 全局公共环境变量 < 指定环境变量 < 调用方传入 variables
             # 全局环境按 (space, owner_id) 精确匹配:有指定环境取该环境所在空间的全局环境,
             # 没指定环境取场景自身空间(dev 为场景归属人)的全局环境。
-            from app.services.api_test.env_space import load_env, resolve_env_context, mask_snapshot
+            from app.services.api_test.env_space import MASK, load_env, resolve_env_context, mask_snapshot
             sc_row = await session.get(TestScenario, uuid.UUID(str(scenario_id)))
             spec_env = await load_env(session, environment_id)
             _g_env, merged_vars, encrypted_keys = await resolve_env_context(
@@ -690,9 +693,16 @@ async def run_scenario_async(
             )
             merged_vars = dict(merged_vars)
 
-            # (3) 调用方传入变量（最高优先级）
-            if variables:
-                merged_vars.update(variables)
+            # (3) 合并调用方传入变量(忽略未改动的 **** 占位符) + 过期/缺失/按需自动刷新 Token
+            await _merge_frontend_vars_and_auto_token(
+                session=session,
+                env=spec_env,
+                merged_vars=merged_vars,
+                frontend_vars=variables,
+                mask=MASK,
+                force_refresh=refresh_token,
+                log_callback=log_callback,
+            )
 
             # 更新 variables 为最终合并结果，并同步快照(快照里的加密变量打码,防历史执行详情泄露明文)
             variables = merged_vars
@@ -866,42 +876,109 @@ def _get_runner(step_type: str):
 
 # ============== REST API ==============
 
+def _is_jwt_expired(token_val: Any) -> bool:
+    if not (isinstance(token_val, str) and token_val.count(".") == 2):
+        return False
+    try:
+        seg = token_val.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        jwt_payload = json.loads(base64.urlsafe_b64decode(seg))
+        exp_ts = jwt_payload.get("exp")
+        return isinstance(exp_ts, (int, float)) and exp_ts <= time.time() + 10
+    except Exception:
+        return False
+
+
+def _ensure_token_aliases(vars_map: Dict[str, Any], preferred_var: str | None = None) -> None:
+    """兼容 {{token}} 与 {{auth_token}} 两种常见命名互为别名兜底。"""
+    if preferred_var and preferred_var in vars_map:
+        val = vars_map[preferred_var]
+        if preferred_var == "auth_token" and not vars_map.get("token"):
+            vars_map["token"] = val
+        elif preferred_var == "token" and not vars_map.get("auth_token"):
+            vars_map["auth_token"] = val
+    if vars_map.get("auth_token") and not vars_map.get("token"):
+        vars_map["token"] = vars_map["auth_token"]
+    elif vars_map.get("token") and not vars_map.get("auth_token"):
+        vars_map["auth_token"] = vars_map["token"]
+
+
 async def _auto_refresh_expired_jwt(
     db: AsyncSession,
     env: Any,
-    user: User,
+    user: User | None,
     merged_env_vars: Dict[str, Any],
     frontend_vars: Optional[Dict[str, Any]],
     mask: str,
+    force: bool = False,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """若环境配置了自动登录且环境内 JWT Token 已过期（未被前端手动替换为其他值），自动刷新返回 (var_name, new_token, log_msg)。"""
+    """
+    若环境配置了自动登录，且符合以下任一条件，自动执行登录取 Token 并回写：
+    1. 显式指定 force=True（例如勾选执行前刷新 Token）
+    2. 环境内目标 Token 为空/占位符，或 JWT 已过期（未被前端手动替换为其他有效新值）
+    """
     if env is None or not getattr(env, "auth_config", None):
         return None, None, None
     target_var = (env.auth_config or {}).get("target_variable") or "token"
     env_tok = merged_env_vars.get(target_var)
-    cur_tok = (frontend_vars or {}).get(target_var) if frontend_vars else env_tok
-    if not (isinstance(env_tok, str) and env_tok.count(".") == 2):
-        return None, None, None
-    is_expired_jwt = False
+    cur_tok = (frontend_vars or {}).get(target_var) if frontend_vars else None
+
+    if not force:
+        # 若调用方显式传入了与环境原值不同且未过期的 Token（例如人工填入临时 Token），尊重该覆盖
+        if cur_tok and cur_tok not in (env_tok, mask) and not _is_jwt_expired(cur_tok):
+            return None, None, None
+        needs_refresh = (not env_tok or env_tok == mask or _is_jwt_expired(env_tok))
+        if not needs_refresh:
+            return None, None, None
+
     try:
-        seg = env_tok.split(".")[1]
-        seg += "=" * (-len(seg) % 4)
-        jwt_payload = json.loads(base64.urlsafe_b64decode(seg))
-        exp_ts = jwt_payload.get("exp")
-        if isinstance(exp_ts, (int, float)) and exp_ts <= time.time() + 10:
-            is_expired_jwt = True
-    except Exception:
-        return None, None, None
-    if not is_expired_jwt or cur_tok not in (env_tok, mask, None, ""):
-        return None, None, None
-    try:
-        from app.api.v1.environments import generate_token as _gen_env_token
-        tok_res = await _gen_env_token(env_id=env.id, payload=None, db=db, user=user)
-        if tok_res and getattr(tok_res, "value", None):
-            return target_var, tok_res.value, f"[auto-token] 检测到环境 {target_var} 已过期，已自动刷新本次调试 Token"
+        from app.api.v1.environments import refresh_saved_env_token
+        tok_var, new_tok, _ = await refresh_saved_env_token(db=db, env=env, user=user)
+        if tok_var and new_tok:
+            action = "按需刷新" if force else "检测到环境 Token 缺失或已过期，已自动刷新"
+            return tok_var, new_tok, f"[auto-token] {action} ({tok_var})"
     except Exception as tok_exc:
-        return target_var, None, f"[auto-token] 自动刷新过期 {target_var} 失败: {getattr(tok_exc, 'detail', None) or tok_exc}"
+        return target_var, None, f"[auto-token] 自动刷新 {target_var} 失败: {getattr(tok_exc, 'detail', None) or tok_exc}"
     return None, None, None
+
+
+async def _merge_frontend_vars_and_auto_token(
+    session: AsyncSession,
+    env: Any,
+    merged_vars: Dict[str, Any],
+    frontend_vars: Optional[Dict[str, Any]],
+    mask: str,
+    force_refresh: bool = False,
+    log_callback=None,
+) -> None:
+    """合并调用方传入变量(跳过 **** 打码)、按需/自动刷新过期 Token，并同步 token/auth_token 别名。"""
+    if frontend_vars:
+        for k, v in frontend_vars.items():
+            if v == mask and k in merged_vars:
+                continue
+            merged_vars[k] = v
+
+    tok_var, new_tok, tok_log = await _auto_refresh_expired_jwt(
+        db=session,
+        env=env,
+        user=None,
+        merged_env_vars=merged_vars,
+        frontend_vars=frontend_vars,
+        mask=mask,
+        force=force_refresh,
+    )
+    if tok_var and new_tok:
+        merged_vars[tok_var] = new_tok
+        if tok_var == "auth_token":
+            merged_vars["token"] = new_tok
+        elif tok_var == "token":
+            merged_vars["auth_token"] = new_tok
+    if tok_log and log_callback:
+        try:
+            await log_callback("info" if new_tok else "warning", tok_log)
+        except Exception:
+            pass
+    _ensure_token_aliases(merged_vars, tok_var)
 
 
 @router.post("/debugger/execute", response_model=DebuggerResponse)
@@ -963,6 +1040,11 @@ async def debug_execute(
 
     for k, v in merged_env_vars.items():
         context.set(k, v, scope="global")
+    # 兼容 {{token}} 与 {{auth_token}} 两种常用环境变量命名
+    if "auth_token" in merged_env_vars and "token" not in merged_env_vars:
+        context.set("token", merged_env_vars["auth_token"], scope="global")
+    elif "token" in merged_env_vars and "auth_token" not in merged_env_vars:
+        context.set("auth_token", merged_env_vars["token"], scope="global")
 
     # 注入前端传入变量(忽略未改动的打码占位符避免覆盖服务端真实值)
     if request_data.variables:
@@ -970,15 +1052,6 @@ async def debug_execute(
             if v == MASK and k in merged_env_vars:
                 continue
             context.set(k, v, scope="global")
-
-    _tok_var, _new_tok, _tok_log = await _auto_refresh_expired_jwt(
-        db=db, env=env, user=user, merged_env_vars=merged_env_vars,
-        frontend_vars=request_data.variables, mask=MASK,
-    )
-    if _tok_var and _new_tok:
-        context.set(_tok_var, _new_tok, scope="global")
-    if _tok_log:
-        script_logs.append(_tok_log)
 
     _tok_var, _new_tok, _tok_log = await _auto_refresh_expired_jwt(
         db=db, env=env, user=user, merged_env_vars=merged_env_vars,
@@ -1024,9 +1097,21 @@ async def debug_execute(
 
     def _build_substituted_request_preview() -> Dict[str, Any]:
         cfg = dict(request_data.config or {})
+        resolved_url = context.substitute(cfg.get("url", ""))
+        if isinstance(resolved_url, str) and resolved_url.startswith("/"):
+            base_url = (
+                context.get("base_url")
+                or context.get("BASE_URL")
+                or context.get("domain")
+                or context.get("host")
+                or context.get("api_base_url")
+                or ""
+            )
+            if isinstance(base_url, str) and base_url.strip():
+                resolved_url = base_url.strip().rstrip("/") + resolved_url
         preview: Dict[str, Any] = {
             "method": str(cfg.get("method", "GET")).upper(),
-            "url": context.substitute(cfg.get("url", "")),
+            "url": resolved_url,
             "headers": context.substitute_dict(cfg.get("headers") or {}) if isinstance(cfg.get("headers"), dict) else {},
             "params": context.substitute_dict(cfg.get("params") or {}) if isinstance(cfg.get("params"), dict) else {},
             "body_type": cfg.get("body_type", "json"),
@@ -2097,7 +2182,8 @@ async def execute_scenario(
             scenario_id=request.scenario_id,
             execution_id=str(exc_id),
             variables=variables,
-            environment_id=environment_id
+            environment_id=environment_id,
+            refresh_token=request.refresh_token,
         )
     elif request.plan_id:
         background_tasks.add_task(
@@ -2105,7 +2191,8 @@ async def execute_scenario(
             plan_id=request.plan_id,
             execution_id=str(exc_id),
             variables=variables,
-            environment_id=environment_id
+            environment_id=environment_id,
+            refresh_token=request.refresh_token,
         )
     
     # 3. 立即返回
@@ -2926,6 +3013,7 @@ async def _diagnose_core(
     120s超时(尤其推理模型的思维链会拉长耗时)——调用方必须走后台任务,不能在请求-响应
     周期里同步等这个函数跑完(参照 generate_ai_report_async 的既有教训)。
     """
+    execution = await db.get(TestExecution, uuid.UUID(execution_id))
     scenario = await _load_scenario_with_steps(db, scenario_id)
     scenario_steps = [_step_to_engine_dict(s) for s in sorted(scenario.steps, key=lambda x: x.order_index)]
 
@@ -2947,6 +3035,7 @@ async def _diagnose_core(
         raise HTTPException(status_code=400, detail="没有找到失败的步骤,无法诊断")
 
     # 同一 step_id 在DDT/压测多轮里可能失败多次,按 step_id 去重,只取第一条代表性证据
+    step_type_by_id = {str(s.id): s.step_type for s in scenario.steps}
     seen_step_ids: set[str] = set()
     failures: list[dict[str, Any]] = []
     for r in failed_rows:
@@ -2957,13 +3046,77 @@ async def _diagnose_core(
         failures.append({
             "step_id": sid,
             "step_name": r.step_name,
+            "step_type": step_type_by_id.get(sid),
             "error_message": r.error_message,
             "request_data": r.request_data,
             "response_data": r.response_data,
             "failed_assertions": [a for a in (r.assertions_result or []) if not a.get("passed", True)],
         })
 
-    diagnoses = await self_healing.diagnose_and_propose_patches(failures, scenario_steps, model_id, prompt_content)
+    runtime_vars: dict[str, Any] | None = None
+    preset_scripts: list[dict[str, Any]] | None = None
+    data_pool: dict[str, Any] | None = None
+
+    if scenario.category != "ui":
+        if execution:
+            from app.services.api_test.env_space import unmask_snapshot
+            runtime_vars = await unmask_snapshot(
+                db, execution.environment_snapshot, execution.environment_id,
+                space=scenario.space, owner_id=scenario.owner_id, user=None,
+            )
+        from app.models.api_preset_script import ApiPresetScript
+        from app.services.api_test.ai_auto_tester import _harvest_data_pool
+
+        preset_rows = (
+            await db.execute(
+                select(ApiPresetScript).where(
+                    ApiPresetScript.space == scenario.space,
+                    ApiPresetScript.script_type == "pre",
+                    ApiPresetScript.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalars().all()
+        preset_scripts = [
+            {
+                "id": str(p.id),
+                "name": p.name,
+                "description": p.description,
+                "content": p.content or "",
+            }
+            for p in preset_rows
+            if scenario.space != "dev" or not scenario.owner_id or p.owner_id in (scenario.owner_id, None)
+        ]
+
+        # 收集同一次执行里已通过步骤的响应字段作为真实数据池，辅助 AI 做下游参数/提取器自愈
+        passed_rows = (
+            await db.execute(
+                select(StepExecution)
+                .join(IterationExecution, StepExecution.iteration_execution_id == IterationExecution.id)
+                .join(ScenarioExecution, IterationExecution.scenario_execution_id == ScenarioExecution.id)
+                .where(
+                    ScenarioExecution.execution_id == uuid.UUID(execution_id),
+                    ScenarioExecution.scenario_id == scenario.id,
+                    StepExecution.status == "passed",
+                )
+                .limit(100)
+            )
+        ).scalars().all()
+        harvested_pool: dict[str, Any] = {}
+        for pr in passed_rows:
+            if isinstance(pr.response_data, dict):
+                _harvest_data_pool(pr.response_data.get("body"), harvested_pool)
+        data_pool = harvested_pool or None
+
+    diagnoses = await self_healing.diagnose_and_propose_patches(
+        failures,
+        scenario_steps,
+        model_id,
+        prompt_content,
+        env_vars=runtime_vars,
+        preset_scripts=preset_scripts,
+        data_pool=data_pool,
+        global_vars_for_sandbox=runtime_vars,
+    )
 
     patch_keys = {
         d["step_id"]: self_healing.make_patch_key(d["step_id"], d.get("patch"))
@@ -2974,6 +3127,8 @@ async def _diagnose_core(
         sid = d["step_id"]
         if sid in patch_keys and patch_keys[sid] in rejected_keys:
             d["patch"] = None
+            d["suggested_draft"] = None
+            d["auto_verified"] = False
             d["evidence"] = (d.get("evidence") or "") + "（此补丁此前已被人工拒绝过,本轮不再建议）"
 
     distinct_types = {d["failure_type"] for d in diagnoses}
@@ -3438,6 +3593,22 @@ async def get_self_healing_diff(
     }
 
 
+async def _resolve_attempt_scenario(
+    db: AsyncSession,
+    attempt: SelfHealingAttempt,
+    execution: TestExecution | None,
+) -> TestScenario:
+    """解析自愈尝试所属的场景；兼容 TestPlan 级联执行时 execution.scenario_id 为空的情况。"""
+    target_scenario_id = str(execution.scenario_id) if execution and execution.scenario_id else None
+    if not target_scenario_id and attempt.target_step_ids:
+        first_step = await db.get(TestStep, uuid.UUID(attempt.target_step_ids[0]))
+        if first_step:
+            target_scenario_id = str(first_step.scenario_id)
+    if not target_scenario_id:
+        raise HTTPException(status_code=400, detail="找不到对应场景")
+    return await _load_scenario_with_steps(db, target_scenario_id)
+
+
 @router.post("/self-healing/attempts/{attempt_id}/verify")
 async def verify_self_healing_patch(
     attempt_id: str,
@@ -3454,9 +3625,9 @@ async def verify_self_healing_patch(
         raise HTTPException(status_code=404, detail="自愈尝试记录不存在")
 
     execution = await db.get(TestExecution, attempt.execution_id)
-    if not execution or not execution.scenario_id:
-        raise HTTPException(status_code=400, detail="找不到对应场景")
-    scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    if not execution:
+        raise HTTPException(status_code=400, detail="找不到对应执行记录")
+    scenario = await _resolve_attempt_scenario(db, attempt, execution)
     if scenario.category != "ui":
         from app.services.api_test.space import require_space_write
         require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
@@ -3620,8 +3791,11 @@ async def reject_self_healing_patch(
         raise HTTPException(status_code=400, detail="部分步骤已经单独合并过,不能整体拒绝(已合并的步骤对场景的修改不会被撤销)")
 
     execution = await db.get(TestExecution, attempt.execution_id)
-    if execution and execution.scenario_id:
-        scenario = await db.get(TestScenario, execution.scenario_id)
+    if execution:
+        try:
+            scenario = await _resolve_attempt_scenario(db, attempt, execution)
+        except HTTPException:
+            scenario = None
         if scenario and scenario.category != "ui":
             from app.services.api_test.space import require_space_write
             require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
@@ -3999,9 +4173,9 @@ async def revalidate_self_healing_patch(
         raise HTTPException(status_code=400, detail="补丁尚未合并,无法局部重跑验证")
 
     execution = await db.get(TestExecution, attempt.execution_id)
-    if not execution or not execution.scenario_id:
-        raise HTTPException(status_code=400, detail="找不到对应场景")
-    scenario = await _load_scenario_with_steps(db, str(execution.scenario_id))
+    if not execution:
+        raise HTTPException(status_code=400, detail="找不到对应执行记录")
+    scenario = await _resolve_attempt_scenario(db, attempt, execution)
     if scenario.category != "ui":
         from app.services.api_test.space import require_space_write
         require_space_write(user, scenario.space, scenario.owner_id, allow_test_on_baseline=True)
@@ -4257,7 +4431,8 @@ async def execute_plan(
         plan_id=plan_id,
         execution_id=str(exc_id),
         variables=variables,
-        environment_id=environment_id
+        environment_id=environment_id,
+        refresh_token=bool(request and request.refresh_token),
     )
 
     return ExecuteResponse(
@@ -4370,6 +4545,7 @@ async def run_plan_async(
     execution_id: str,
     variables: Dict[str, Any],
     environment_id: str | None = None,
+    refresh_token: bool = False,
 ):
     """
     后台执行测试计划
@@ -4552,7 +4728,7 @@ async def run_plan_async(
             # 2.5 加载环境变量汇总
             # 优先级(从低到高): 全局公共变量 < 基础环境变量 < 计划级覆盖 < 执行传入变量
             # 全局环境按 (space, owner_id) 精确匹配(有基础环境取其空间,否则取计划自身空间)
-            from app.services.api_test.env_space import load_env, resolve_env_context, mask_snapshot
+            from app.services.api_test.env_space import MASK, load_env, resolve_env_context, mask_snapshot
 
             # 优先使用传入的 environment_id，否则使用 plan 原生的 environment_id
             target_env_id = environment_id or plan.environment_id
@@ -4572,9 +4748,16 @@ async def run_plan_async(
             if plan.env_overrides:
                 final_vars.update(plan.env_overrides)
 
-            # D. 执行传入变量 (最高优先级)
-            if variables:
-                final_vars.update(variables)
+            # D. 执行传入变量(忽略未改动的 **** 占位符) + 过期/缺失/按需自动刷新 Token
+            await _merge_frontend_vars_and_auto_token(
+                session=session,
+                env=env,
+                merged_vars=final_vars,
+                frontend_vars=variables,
+                mask=MASK,
+                force_refresh=refresh_token,
+                log_callback=log_callback,
+            )
 
             # 更新执行快照和环境 ID 追踪(快照里的加密变量打码)
             await session.execute(

@@ -25,6 +25,7 @@ from app.services.api_test.space import (
 )
 from app.core.database import get_async_session
 from app.models.api_asset import ApiAsset, ApiAssetDebugResult, ApiModule, ApiPersonalFolder, ApiService, ProtocolType
+from app.models.api_sync import ApiAssetRevision, ApiAssetSyncBinding
 from app.models.user import User
 from app.schemas.api_asset import (
     ApiAssetBatchDeleteRequest,
@@ -1241,13 +1242,43 @@ async def update_asset(
         if folder.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能移动到本人的文件夹")
 
+    old_config = copy.deepcopy(asset.config or {}) if "config" in update_data else None
+
     for field, value in update_data.items():
         setattr(asset, field, value)
     asset.updated_by_id = user.id
 
     db.add(asset)
+
+    # 若该资产绑定了外部同步源且 config 发生变更，自动追加修订记录 r(n)，支持演进追溯与任意版本回滚
+    if "config" in update_data and update_data["config"] != old_config:
+        binding = (
+            await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
+        ).scalar_one_or_none()
+        if binding:
+            max_rev = (
+                await db.execute(
+                    select(func.coalesce(func.max(ApiAssetRevision.revision_no), 0)).where(
+                        ApiAssetRevision.asset_id == asset.id
+                    )
+                )
+            ).scalar_one()
+            db.add(
+                ApiAssetRevision(
+                    asset_id=asset.id,
+                    sync_version_seq=binding.synced_version_seq,
+                    revision_no=int(max_rev) + 1,
+                    change_type="manual_edited",
+                    change_summary="手工编辑并保存接口配置",
+                    field_diffs=[],
+                    config_snapshot=copy.deepcopy(asset.config or {}),
+                    operator_id=user.id,
+                )
+            )
+
     await db.commit()
     await db.refresh(asset)
+    await _attach_revision_counts(db, [asset])
     return asset
 
 
@@ -2008,6 +2039,36 @@ async def _get_ordered_sub_folder_ids(db: AsyncSession, root_folder_id: uuid.UUI
     return ordered
 
 
+async def _attach_revision_counts(db: AsyncSession, assets: list[ApiAsset]) -> list[ApiAsset]:
+    """批量统计单接口演进修订记录数及综合废弃状态，供前端按需展示演进历史与废弃提醒。"""
+    if not assets:
+        return assets
+    asset_ids = [a.id for a in assets]
+    rows = (
+        await db.execute(
+            select(ApiAssetRevision.asset_id, func.count(ApiAssetRevision.id))
+            .where(ApiAssetRevision.asset_id.in_(asset_ids))
+            .group_by(ApiAssetRevision.asset_id)
+        )
+    ).all()
+    count_map = {aid: int(cnt) for aid, cnt in rows}
+
+    dep_rows = (
+        await db.execute(
+            select(ApiAssetSyncBinding.asset_id, ApiAssetSyncBinding.is_deprecated).where(
+                ApiAssetSyncBinding.asset_id.in_(asset_ids),
+                ApiAssetSyncBinding.is_deprecated == True,  # noqa: E712
+            )
+        )
+    ).all()
+    dep_ids = {aid for aid, _ in dep_rows}
+
+    for a in assets:
+        setattr(a, "revision_count", count_map.get(a.id, 0))
+        setattr(a, "is_deprecated", (a.id in dep_ids) or ("deprecated" in (a.tags or [])))
+    return assets
+
+
 @router.get("/assets", response_model=list[ApiAssetResponse])
 async def list_assets(
     project_id: str | None = Query(None, description="所属项目 ID, 支持 'all'/'none' 或 UUID"),
@@ -2151,7 +2212,7 @@ async def list_assets(
         query = query.order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
         result = await db.execute(query)
         assets = result.scalars().all()
-    return list(assets)
+    return await _attach_revision_counts(db, list(assets))
 
 
 @router.get("/assets/{asset_id}", response_model=ApiAssetResponse)
@@ -2166,6 +2227,7 @@ async def get_asset(
     asset = await db.get(ApiAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
+    await _attach_revision_counts(db, [asset])
     return asset
 
 

@@ -27,6 +27,7 @@ import {
 import { scenarioApi, stepApi, apiAssetApi, testFileApi, environmentApi } from '@/api/apiTestApi'
 import { projectApi, settingsApi } from '@/api'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import EnvTokenControl, { type EnvTokenInfo } from '@/components/common/EnvTokenControl.vue'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
 import { useUserStore } from '@/stores/user'
 
@@ -83,7 +84,9 @@ async function handleUploadBodyFile(row: { key: string; fileId?: string; filenam
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
-const envVariables = ref<Record<string, string>>({})
+const selectedEnvInfo = ref<EnvTokenInfo | null>(null)
+const refreshTokenBeforeRun = ref(false)
+const tempToken = ref('')
 
 // 场景自配执行环境用的候选列表
 const environments = ref<any[]>([])
@@ -94,8 +97,8 @@ async function fetchEnvironments() {
   } catch {}
 }
 
-function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
-  envVariables.value = env?.variables || {}
+function handleEnvChange(env: EnvTokenInfo | null) {
+  selectedEnvInfo.value = env
 }
 
 // 记住上次选的环境,切换页面再回来不用重新选(EnvironmentSelector 收到已有的
@@ -1272,8 +1275,10 @@ async function handleRun() {
     // 场景自配环境 > 顶部选择的环境(他人 dev 场景不传本人顶部环境) > 后端激活环境兜底
     const isOtherDev = settingsForm.value.space === 'dev' && !!scenarioOwnerId.value && scenarioOwnerId.value !== currentUserId.value
     const envId = scenarioEnvironmentId.value || (isOtherDev ? undefined : selectedEnvId.value)
-    const vars = (scenarioEnvironmentId.value || isOtherDev) ? {} : (envVariables.value || {})
-    const res: any = await scenarioApi.execute(scenarioId.value, envId, vars)
+    const trimmedTok = tempToken.value.trim()
+    const matchSelectedEnv = !isOtherDev && (!scenarioEnvironmentId.value || scenarioEnvironmentId.value === selectedEnvId.value)
+    const vars = (matchSelectedEnv && trimmedTok) ? { token: trimmedTok, auth_token: trimmedTok } : {}
+    const res: any = await scenarioApi.execute(scenarioId.value, envId, vars, refreshTokenBeforeRun.value)
     executionLogs.value.push(`✅ 执行已启动，execution_id: ${res.execution_id || res.id || ''}`)
     executionStatus.value = 'success'
     message.success('执行已启动')
@@ -1324,6 +1329,12 @@ const methodColors: Record<string, string> = {
           size="middle"
           width="200px"
           @change="handleEnvChange"
+        />
+        <EnvTokenControl
+          v-if="!(settingsForm.space === 'dev' && scenarioOwnerId && scenarioOwnerId !== currentUserId)"
+          :env-info="selectedEnvInfo"
+          v-model:refresh-token="refreshTokenBeforeRun"
+          v-model:temp-token="tempToken"
         />
         <a-button @click="handleOpenSettings" style="color:#faad14; border-color:#faad14">
           <SettingOutlined /> {{ canEdit ? '场景设置' : '查看设置' }}

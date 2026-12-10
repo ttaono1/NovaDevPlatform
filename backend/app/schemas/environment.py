@@ -62,6 +62,10 @@ class EnvironmentBase(BaseModel):
     description: Optional[str] = Field(None, description="环境描述")
     is_active: bool = Field(default=False, description="是否为当前激活环境")
     is_global: bool = Field(default=False, description="是否为全局环境")
+    env_tier: str = Field(
+        default="shared_test",
+        description="环境等级: mock/isolated/shared_test/staging/prod",
+    )
 
 
 class EnvironmentCreate(EnvironmentBase):
@@ -77,6 +81,7 @@ class EnvironmentUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = None
     is_active: Optional[bool] = None
+    env_tier: Optional[str] = None
     variables: Optional[List[VariableCreate]] = None
     auth_config: Optional[EnvironmentAuthConfig] = Field(None, description="认证配置")
 
@@ -93,6 +98,7 @@ class EnvironmentResponse(EnvironmentBase):
     has_auth_config: bool = False
     can_edit: bool = False
     can_view_secrets: bool = False
+    can_refresh_token: bool = False
     created_at: datetime
     updated_at: datetime
 

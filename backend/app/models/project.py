@@ -261,12 +261,14 @@ class Project(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         "CaseStatusConfig",
         back_populates="project",
         cascade="all, delete-orphan",
+        lazy="selectin",
     )
     
     case_module_configs: Mapped[list["CaseModuleConfig"]] = relationship(
         "CaseModuleConfig",
         back_populates="project",
         cascade="all, delete-orphan",
+        lazy="selectin",
     )
     
     # 项目下的测试计划

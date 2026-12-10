@@ -14,6 +14,7 @@ import { message, Modal } from 'ant-design-vue'
 import dayjs from 'dayjs'
 import {
   PlusOutlined,
+  RobotOutlined,
   MenuUnfoldOutlined,
   ProjectOutlined,
   GlobalOutlined,
@@ -55,6 +56,7 @@ import {
   ClearOutlined,
   TagOutlined,
   CodeOutlined,
+  HistoryOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 
@@ -67,7 +69,23 @@ import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import ResponsiveActions, { type ActionItem } from '@/components/common/ResponsiveActions.vue'
 import LogViewer from '@/components/console/LogViewer.vue'
 import PresetScriptManagerDrawer from './PresetScriptManagerDrawer.vue'
+import ApiSyncCenterDrawer from './ApiSyncCenterDrawer.vue'
+import AssetRevisionDrawer from './AssetRevisionDrawer.vue'
+import MockMatrixModal from './MockMatrixModal.vue'
+import AiAutoTestModal from './AiAutoTestModal.vue'
+import {
+  apiSyncApi,
+  type ApiSyncSourceItem,
+  type AssetSyncBindingInfo,
+  type PortalRequirementItem,
+} from '@/api/apiSyncApi'
 import { mergePresetScripts } from '@/utils/presetScriptMerge'
+import {
+  extractAssertionsFromResponse,
+  diffAssertionsWithExisting,
+  applyAssertionsMerge,
+  type DraftAssertionItem,
+} from '@/utils/mockAssertionHelper'
 
 // 断言持久化的规范形态是 {assertion_type, path, operator, expected}(ScenarioEditor.vue 保存
 // 步骤时就是这么落库的),不是这里表单原来假设的 {field, type}——两种key后端执行引擎都认
@@ -229,7 +247,7 @@ watch(selectedEnvId, (val) => {
   else localStorage.removeItem(key)
 })
 
-interface Project { id: string; name: string; description?: string; webtmux_project_id?: string | null }
+interface Project { id: string; name: string; code?: string; description?: string; webtmux_project_id?: string | null }
 interface Module { id: string; name: string; parent_id: string | null; project_id: string | null; children?: Module[]; depth?: number; isGroup?: boolean }
 interface Service { id: string; name: string; parent_id: string | null; children?: Service[]; depth?: number }
 interface PersonalFolder { id: string; name: string; parent_id: string | null; owner_id: string; owner_name?: string; children?: PersonalFolder[]; depth?: number; assets?: any[]; is_default?: boolean }
@@ -723,19 +741,58 @@ const searchText = ref('')
 const urlSearchText = ref('')
 const tagFilter = ref<string[]>([])
 const caseTypeFilter = ref<string | undefined>(undefined)
+const requirementFilterId = ref<string | undefined>(undefined)
+const requirementChangeScope = ref<'all' | 'changes'>('all')
+const refreshingRequirements = ref(false)
 
 // 原始资产列表缓存(用于实时用例类型统计和秒级客户端过滤)
 const rawAssets = ref<any[]>([])
 
+const availablePortalRequirements = computed<PortalRequirementItem[]>(() => {
+  const byId = new Map<string, PortalRequirementItem>()
+  for (const src of projectSyncSources.value) {
+    for (const r of src.requirements || []) {
+      if (!r?.id) continue
+      if (!r.archived_on || r.id === requirementFilterId.value) {
+        if (!byId.has(r.id)) byId.set(r.id, r)
+      }
+    }
+  }
+  return Array.from(byId.values())
+})
+
+const activeRequirementItem = computed(() =>
+  availablePortalRequirements.value.find((r) => r.id === requirementFilterId.value) || null
+)
+
+const activeRequirementAssetSet = computed<Set<string> | null>(() => {
+  if (!requirementFilterId.value || !activeRequirementItem.value) return null
+  const ids =
+    requirementChangeScope.value === 'changes'
+      ? activeRequirementItem.value.matched_changed_asset_ids || []
+      : activeRequirementItem.value.matched_asset_ids || []
+  return new Set(ids)
+})
+
+const activeRequirementChangeMap = computed<Record<string, string>>(
+  () => activeRequirementItem.value?.asset_change_map || {}
+)
+
+const requirementFilteredAssets = computed(() => {
+  const set = activeRequirementAssetSet.value
+  if (!set) return rawAssets.value
+  return rawAssets.value.filter((a: any) => set.has(a.id))
+})
+
 const caseTypeCounts = computed(() => {
   const counts: Record<string, number> = {
-    all: rawAssets.value.length,
+    all: requirementFilteredAssets.value.length,
     positive: 0,
     negative: 0,
     boundary: 0,
     exception: 0,
   }
-  for (const item of rawAssets.value) {
+  for (const item of requirementFilteredAssets.value) {
     if (item.case_type && counts[item.case_type] !== undefined) {
       counts[item.case_type]++
     }
@@ -751,15 +808,17 @@ const hasActiveFilters = computed(() => {
     urlSearchText.value ||
     (tagFilter.value && tagFilter.value.length > 0) ||
     versionFilter.value ||
-    caseTypeFilter.value
+    caseTypeFilter.value ||
+    requirementFilterId.value
   )
 })
 
 function applyClientFilters() {
+  const base = requirementFilteredAssets.value
   if (caseTypeFilter.value) {
-    assets.value = rawAssets.value.filter((a: any) => a.case_type === caseTypeFilter.value)
+    assets.value = base.filter((a: any) => a.case_type === caseTypeFilter.value)
   } else {
-    assets.value = rawAssets.value
+    assets.value = base
   }
 }
 
@@ -782,6 +841,8 @@ function resetFilters() {
   tagFilter.value = []
   versionFilter.value = undefined
   caseTypeFilter.value = undefined
+  requirementFilterId.value = undefined
+  requirementChangeScope.value = 'all'
   assetPagination.current = 1
   loadAssets()
 }
@@ -790,6 +851,37 @@ function resetFilters() {
 // 编辑态用同一个 draft 数组暂存,失焦/回车再提交保存,避免逐字符触发接口更新
 const editingTagsRowId = ref<string | null>(null)
 const editingTagsDraft = ref<string[]>([])
+function getAssetTagColor(tag: string) {
+  if (tag === 'deprecated') return 'error'
+  if (tag === 'side:客户端') return 'blue'
+  if (tag === 'side:管理端') return 'volcano'
+  if (tag === 'side:内部接口') return 'orange'
+  if (tag.startsWith('side:')) return 'cyan'
+  return 'purple'
+}
+
+function isAssetDeprecated(record: any): boolean {
+  return Boolean(record?.is_deprecated) || (Array.isArray(record?.tags) && record.tags.includes('deprecated'))
+}
+
+function confirmIfContainsDeprecated(targetIds: string[], actionLabel: string, onProceed: () => void) {
+  const idSet = new Set(targetIds)
+  const pool = rawAssets.value.length ? rawAssets.value : assets.value
+  const deprecatedItems = pool.filter((a: any) => idSet.has(a.id) && isAssetDeprecated(a))
+  if (!deprecatedItems.length) {
+    onProceed()
+    return
+  }
+  const preview = deprecatedItems.slice(0, 3).map((a: any) => a.name).join('、')
+  Modal.confirm({
+    title: `包含 ${deprecatedItems.length} 个已废弃接口`,
+    content: `即将${actionLabel}的接口中包含已废弃/下线接口：${preview}${deprecatedItems.length > 3 ? ' 等' : ''}。确认仍要继续执行吗？`,
+    okText: '仍要执行',
+    cancelText: '取消',
+    onOk: () => onProceed(),
+  })
+}
+
 function startEditTags(record: any) {
   if (!canEditRow(record)) return
   editingTagsRowId.value = record.id
@@ -1210,31 +1302,160 @@ const isCreatingFolder = ref(true)
 const folderForm = ref({ name: '', parent_id: null as string | null })
 const selectedFolder = ref<PersonalFolder | null>(null)
 
-// === 新建项目弹窗 ===
-const  projectModalVisible = ref(false)
-const projectForm = ref({ name: '', code: '', description: '' })
+// === 新建/编辑项目弹窗 ===
+const projectModalVisible = ref(false)
+const isCreatingProject = ref(true)
+const editingProject = ref<Project | null>(null)
+const projectForm = ref({
+  name: '',
+  code: '',
+  description: '',
+  isMockSync: false,
+  specUrl: 'http://172.16.14.201:3000/openapi.yaml',
+})
+const editingSyncSource = computed(() => {
+  if (isCreatingProject.value || !editingProject.value) return null
+  return allTestSyncSources.value.find(s => s.target_project_id === editingProject.value!.id) || null
+})
 function handleCreateProject() {
-  projectForm.value = { name: '', code: '', description: '' }
+  isCreatingProject.value = true
+  editingProject.value = null
+  projectForm.value = {
+    name: '',
+    code: '',
+    description: '',
+    isMockSync: false,
+    specUrl: 'http://172.16.14.201:3000/openapi.yaml',
+  }
+  projectModalVisible.value = true
+}
+function handleEditProject(p: Project) {
+  if (p.webtmux_project_id) {
+    message.info('外部同步项目请在项目管理中维护')
+    return
+  }
+  const existingSrc = allTestSyncSources.value.find(s => s.target_project_id === p.id)
+  isCreatingProject.value = false
+  editingProject.value = p
+  projectForm.value = {
+    name: p.name || '',
+    code: p.code || '',
+    description: p.description || '',
+    isMockSync: !!existingSrc,
+    specUrl: existingSrc?.spec_url || 'http://172.16.14.201:3000/openapi.yaml',
+  }
   projectModalVisible.value = true
 }
 async function handleSaveProject() {
-  if (!projectForm.value.name.trim()) return message.warning('请输入项目名称')
-  if (!projectForm.value.code.trim()) return message.warning('请输入项目编码')
-  if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(projectForm.value.code.trim()))
+  const name = projectForm.value.name.trim()
+  const code = projectForm.value.code.trim()
+  const description = projectForm.value.description.trim()
+  if (!name) return message.warning('请输入项目名称')
+  if (!code) return message.warning('请输入项目编码')
+  if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(code))
     return message.warning('项目编码需以字母开头,仅含字母/数字/下划线/中划线')
   try {
-    await projectApi.create({
-      name: projectForm.value.name.trim(),
-      code: projectForm.value.code.trim(),
-      description: projectForm.value.description.trim() || undefined,
-    })
-    message.success('创建成功')
-    projectModalVisible.value = false
-    loadProjects()
-    loadAssetCounts()   // 新项目接口数为 0,但它是本地项目不会被隐藏
+    if (isCreatingProject.value) {
+      const created: any = await projectApi.create({
+        name,
+        code,
+        description: description || undefined,
+      })
+      if (space.value === 'test' && projectForm.value.isMockSync && created?.id) {
+        const specUrl = projectForm.value.specUrl.trim()
+        await apiSyncApi.createSource({
+          name: `${name} Mock源`,
+          source_type: specUrl ? 'openapi_url' : 'local_yaml',
+          spec_url: specUrl || undefined,
+          target_space: 'test',
+          target_project_id: created.id,
+        })
+        await loadProjectSyncSources()
+        selectedProjectKeys.value = [created.id]
+        selectedProjectId.value = created.id
+      }
+      message.success('创建成功')
+      projectModalVisible.value = false
+      await loadProjects()
+      loadAssetCounts()   // 新项目接口数为 0,但它是本地项目不会被隐藏
+      if (space.value === 'test' && projectForm.value.isMockSync) {
+        loadAssets()
+      }
+    } else if (editingProject.value) {
+      const projectId = editingProject.value.id
+      await projectApi.update(projectId, {
+        name,
+        code,
+        description,
+      })
+      if (space.value === 'test' && projectForm.value.isMockSync) {
+        const specUrl = projectForm.value.specUrl.trim()
+        const existingSrc = editingSyncSource.value
+        if (existingSrc) {
+          await apiSyncApi.updateSource(existingSrc.id, {
+            name: `${name} Mock源`,
+            source_type: specUrl ? 'openapi_url' : 'local_yaml',
+            spec_url: specUrl || null,
+          })
+        } else {
+          await apiSyncApi.createSource({
+            name: `${name} Mock源`,
+            source_type: specUrl ? 'openapi_url' : 'local_yaml',
+            spec_url: specUrl || undefined,
+            target_space: 'test',
+            target_project_id: projectId,
+          })
+        }
+        await loadProjectSyncSources()
+      }
+      message.success('保存成功')
+      projectModalVisible.value = false
+      await loadProjects()
+      loadAssetCounts()
+      loadAssets()
+    }
   } catch (e: any) {
-    message.error('创建失败: ' + (e.response?.data?.detail || e.message))
+    message.error((isCreatingProject.value ? '创建失败: ' : '保存失败: ') + (e.response?.data?.detail || e.message))
   }
+}
+function handleDeleteProject(p: Project) {
+  if (p.webtmux_project_id) {
+    message.info('外部同步项目不支持在此删除')
+    return
+  }
+  const count = assetCounts.value.by_project?.[p.id] || 0
+  Modal.confirm({
+    title: '删除项目',
+    content: `确定要删除项目「${p.name}」吗？${count > 0 ? `当前空间下该项目包含 ${count} 个接口，` : ''}删除项目将级联清除该项目关联的接口资产、模块、同步源及测试场景。`,
+    okText: '下一步',
+    okType: 'danger',
+    cancelText: '取消',
+    onOk() {
+      Modal.confirm({
+        title: '二次确认：彻底删除项目',
+        content: `请再次确认：即将永久删除项目「${p.name}」${p.code ? `（编码：${p.code}）` : ''}，删除后该项目下所有数据均无法恢复！`,
+        okText: '确认彻底删除',
+        okType: 'danger',
+        cancelText: '取消',
+        async onOk() {
+          try {
+            await projectApi.delete(p.id)
+            message.success('项目已删除')
+            if (selectedProjectId.value === p.id || selectedProjectKeys.value.includes(p.id)) {
+              selectedProjectKeys.value = ['all']
+              selectedProjectId.value = 'all'
+            }
+            await Promise.all([loadProjects(), loadProjectSyncSources()])
+            loadModulesForFilter()
+            loadAssetCounts()
+            loadAssets()
+          } catch (e: any) {
+            message.error('删除失败: ' + (e.response?.data?.detail || e.message))
+          }
+        },
+      })
+    },
+  })
 }
 
 function handleCreateFolder() {
@@ -1335,7 +1556,7 @@ async function loadAssetCounts() {
 // 「按项目」侧栏:影子同步项目(webtmux_project_id 非空)若接口数为 0 则默认隐藏;
 // 本地自建项目(webtmux_project_id 为空)即使接口数为 0 也显示。
 const visibleProjects = computed(() => projects.value.filter(p => {
-  if (!p.webtmux_project_id) return true
+  if (!p.webtmux_project_id || syncProjectIdSet.value.has(p.id)) return true
   return (assetCounts.value.by_project[p.id] || 0) > 0
 }))
 
@@ -2342,6 +2563,7 @@ async function handleEditAsset(asset: any) {
   }
   editingAsset.value = target
   showDevMetaEdit.value = false
+  loadEditingAssetSyncBinding(target.id)
   const cfg = target.config || {}
   assetForm.value = {
     name: target.name || '',
@@ -2412,7 +2634,10 @@ async function handleSaveAsset() {
 
   try {
     if (editingAsset.value) {
-      await apiAssetApi.updateAsset(editingAsset.value.id, payload)
+      const updated: any = await apiAssetApi.updateAsset(editingAsset.value.id, payload)
+      if (updated?.revision_count !== undefined) {
+        editingAsset.value.revision_count = updated.revision_count
+      }
       message.success('保存成功')
     } else {
       // 这里的逻辑可以根据你的后端 API 调整
@@ -2701,6 +2926,7 @@ const debugResponse = reactive({
   status: 0,
   statusText: '',
   time: 0,
+  source: '' as string,
   headers: [] as { key: string; value: string }[],
   body: '',
   assertionResults: [] as any[],
@@ -2864,7 +3090,16 @@ async function handleDebugAsset(record: any) {
 }
 
 async function handleSendDebug() {
-  if (!(await ensureFreshToken())) return
+  const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
+  const isMockRun = !isMqtt && debugTargetMode.value === 'mock'
+  if (isMockRun && !mockDebugUrl.value.trim()) {
+    message.warning('请填写 Mock 服务地址')
+    return
+  }
+  if (!isMockRun && !(await ensureFreshToken())) return
+  if (isAssetDeprecated(debugAsset.value || editingAsset.value)) {
+    message.warning('当前接口已标记「已废弃 / 下线」，请注意核对接口状态')
+  }
   // 点「发送」自动切回「本次调试」视图(历史结果非本次,避免误读)
   resultViewMode.value = 'current'
   selectedHistoryId.value = null
@@ -2872,7 +3107,6 @@ async function handleSendDebug() {
   activeHistoryMeta.value = null
   debugSending.value = true
   try {
-    const isMqtt = debugAsset.value?.protocol_type === 'mqtt'
     let execPayload: any
 
     if (isMqtt) {
@@ -2961,6 +3195,23 @@ async function handleSendDebug() {
         extractors: debugConfig.extractors.filter((e: any) => e.enabled && e.name).map((e: any) => ({
           name: e.name, source: e.source, expression: e.expression, type: e.type,
         })),
+      }
+      // Mock 模式仅在本次发送快照中切换目标域名与 X-Mock-Case，不改动已保存资产配置
+      if (isMockRun) {
+        const mockBase = mockDebugUrl.value.trim().replace(/\/+$/, '')
+        execPayload.variables.base_url = mockBase
+        execPayload.variables.BASE_URL = mockBase
+        if (/^https?:\/\//i.test(execPayload.config.url || '')) {
+          execPayload.config.url = execPayload.config.url.replace(/^https?:\/\/[^/]+/i, mockBase)
+        }
+        const cleanedHeaders: Record<string, any> = {}
+        Object.entries(execPayload.config.headers || {}).forEach(([k, v]) => {
+          if (k.toLowerCase() !== 'x-mock-case') cleanedHeaders[k] = v
+        })
+        if (selectedMockScene.value) {
+          cleanedHeaders['X-Mock-Case'] = selectedMockScene.value
+        }
+        execPayload.config.headers = cleanedHeaders
       }
     }
 
@@ -3110,6 +3361,7 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
       debugResponse.statusText = isMqtt ? 'FAILED' : (resp.status_code ? 'Error' : 'Execution Failed')
     }
     debugResponse.time = data.duration_ms
+    debugResponse.source = isMockRun ? 'mock' : ''
     const respHeaders = resp.headers || {}
     debugResponse.headers = Object.keys(respHeaders).map(k => ({ key: k, value: respHeaders[k] }))
     let bodyText = resp.text || ''
@@ -3139,7 +3391,8 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     } catch {}
 
     const allAssertionsPassed = debugResponse.assertionResults.every((r: any) => r.passed !== false)
-    if (debugAsset.value?.id) {
+    // Mock 调试结果仅用于实时查看与提取断言，不覆盖真实环境的通过/失败状态与历史快照
+    if (debugAsset.value?.id && !isMockRun) {
       const debugResult: { status: 'success' | 'failed'; error: string | null; result?: Record<string, any> } = {
         status: (success && allAssertionsPassed) ? 'success' : 'failed',
         error: data.error || null,
@@ -3220,7 +3473,7 @@ async function handleSaveDebugConfig() {
   }
 
   try {
-    await apiAssetApi.updateAsset(debugAsset.value.id, {
+    const updated: any = await apiAssetApi.updateAsset(debugAsset.value.id, {
       name: debugAsset.value.name,
       module_id: debugAsset.value.module_id,
       service_id: debugAsset.value.service_id,
@@ -3230,6 +3483,12 @@ async function handleSaveDebugConfig() {
     message.success('调试配置已保存')
     loadAssets()
     debugAsset.value.config = config
+    if (updated?.revision_count !== undefined) {
+      debugAsset.value.revision_count = updated.revision_count
+      if (editingAsset.value?.id === debugAsset.value.id) {
+        editingAsset.value.revision_count = updated.revision_count
+      }
+    }
   } catch (e: any) {
     message.error('保存失败: ' + (e.response?.data?.detail || e.message))
   } finally {
@@ -3264,6 +3523,11 @@ const rowSelection = computed(() => ({
     selectedAssetIds.value = selectedKeys.map(String)
   },
 }))
+
+function clearSpaceSelection() {
+  selectedAssetIds.value = []
+  message.info('已取消当前空间全部勾选')
+}
 
 // 导入接口资产用的隐藏文件选择框
 const importFileInput = ref<HTMLInputElement>()
@@ -3378,37 +3642,39 @@ async function handleBatchDebug() {
     message.warning('请先勾选要调试的接口')
     return
   }
-  if (!(await ensureFreshToken())) return
-  batchDebugging.value = true
-  try {
-    const res: any = await debugApi.batchDebug({
-      asset_ids: selectedAssetIds.value,
-      env_id: selectedEnvId.value,
-      space: space.value,
-      variables: envVariables.value,
-    })
-    const data = res.data ?? res
-    batchResult.value = data
-    batchResultVisible.value = true
-    ;(data.results || []).forEach((r: any) => {
-      if (r.asset_id) {
-        const st = r.status === 'success' ? 'success' : 'failed'
-        assetDebugStatus.value[r.asset_id] = { status: st, error: r.error }
-        apiAssetApi.saveDebugResult(r.asset_id, { status: st, error: r.error || null }).catch(() => {})
+  confirmIfContainsDeprecated(selectedAssetIds.value, '批量调试', async () => {
+    if (!(await ensureFreshToken())) return
+    batchDebugging.value = true
+    try {
+      const res: any = await debugApi.batchDebug({
+        asset_ids: selectedAssetIds.value,
+        env_id: selectedEnvId.value,
+        space: space.value,
+        variables: envVariables.value,
+      })
+      const data = res.data ?? res
+      batchResult.value = data
+      batchResultVisible.value = true
+      ;(data.results || []).forEach((r: any) => {
+        if (r.asset_id) {
+          const st = r.status === 'success' ? 'success' : 'failed'
+          assetDebugStatus.value[r.asset_id] = { status: st, error: r.error }
+          apiAssetApi.saveDebugResult(r.asset_id, { status: st, error: r.error || null }).catch(() => {})
+        }
+      })
+      const passed = data.passed ?? 0
+      const failed = data.failed ?? 0
+      if (failed === 0) {
+        message.success(`批量调试完成: 全部通过 (${passed}/${data.total})`)
+      } else {
+        message.warning(`批量调试完成: ${passed} 通过, ${failed} 失败`)
       }
-    })
-    const passed = data.passed ?? 0
-    const failed = data.failed ?? 0
-    if (failed === 0) {
-      message.success(`批量调试完成: 全部通过 (${passed}/${data.total})`)
-    } else {
-      message.warning(`批量调试完成: ${passed} 通过, ${failed} 失败`)
+    } catch (e: any) {
+      message.error('批量调试失败: ' + e.message)
+    } finally {
+      batchDebugging.value = false
     }
-  } catch (e: any) {
-    message.error('批量调试失败: ' + e.message)
-  } finally {
-    batchDebugging.value = false
-  }
+  })
 }
 
 // ============ 批量维护标签 ============
@@ -3626,6 +3892,282 @@ function openPresetScriptsDrawer() {
   presetScriptsDrawerVisible.value = true
 }
 
+// ============ 外部 OpenAPI / Mock 平台接口同步、演进历史与 Mock 矩阵 ============
+const syncCenterDrawerVisible = ref(false)
+const revisionDrawerVisible = ref(false)
+const mockMatrixVisible = ref(false)
+const aiAutoTestVisible = ref(false)
+const allTestSyncSources = ref<ApiSyncSourceItem[]>([])
+const syncProjectIdSet = computed(() => {
+  const s = new Set<string>()
+  for (const src of allTestSyncSources.value) {
+    if (src.target_project_id) s.add(src.target_project_id)
+  }
+  return s
+})
+const projectSyncSources = computed(() => {
+  if (space.value !== 'test' || !selectedProjectId.value || ['all', 'none'].includes(selectedProjectId.value)) {
+    return []
+  }
+  return allTestSyncSources.value.filter((s) => s.target_project_id === selectedProjectId.value)
+})
+const isSelectedSyncProject = computed(() => projectSyncSources.value.length > 0)
+const editingAssetBinding = ref<AssetSyncBindingInfo | null>(null)
+const selectedMockScene = ref<string | undefined>(undefined)
+const debugTargetMode = ref<'real' | 'mock'>('real')
+const mockDebugUrl = ref('http://172.16.14.201:3000')
+const mockMatrixSingleAssetId = ref<string | null>(null)
+
+const DEFAULT_MOCK_GLOBAL_CASES = [
+  { key: '401', label: '登录已过期' },
+  { key: '403', label: '无访问权限' },
+  { key: '601', label: '缺少必填参数' },
+  { key: '602', label: '参数格式错误' },
+  { key: '500', label: '系统繁忙' },
+  { key: 'slow', label: '慢响应 (3s)' },
+]
+const availableGlobalMockCases = computed(() =>
+  editingAssetBinding.value?.global_mock_cases?.length
+    ? editingAssetBinding.value.global_mock_cases
+    : DEFAULT_MOCK_GLOBAL_CASES
+)
+
+const currentSyncProjectName = computed(() => {
+  const pid = selectedProjectId.value
+  if (!pid || pid === 'all' || pid === 'none') return ''
+  return projects.value.find(p => p.id === pid)?.name || ''
+})
+
+const syncToolbarBadgeText = computed(() => {
+  const primary = projectSyncSources.value[0]
+  if (!primary) return '接口同步'
+  const v = primary.current_version_seq ? ` v${primary.current_version_seq}` : ''
+  const pending = primary.pending_change_count > 0 ? ` · ${primary.pending_change_count}变更` : ''
+  return `接口同步${v}${pending}`
+})
+
+async function loadProjectSyncSources() {
+  if (space.value !== 'test') {
+    allTestSyncSources.value = []
+    return
+  }
+  try {
+    allTestSyncSources.value = await apiSyncApi.listSources({ space: 'test' })
+  } catch {
+    allTestSyncSources.value = []
+  }
+}
+
+watch(space, () => {
+  loadProjectSyncSources()
+}, { immediate: true })
+
+watch([space, selectedProjectId], () => {
+  requirementFilterId.value = undefined
+  requirementChangeScope.value = 'all'
+})
+
+async function handleRefreshRequirementsFilter() {
+  const src = projectSyncSources.value[0]
+  if (!src) return
+  refreshingRequirements.value = true
+  try {
+    const updated = await apiSyncApi.refreshRequirements(src.id)
+    allTestSyncSources.value = allTestSyncSources.value.map((s) => (s.id === updated.id ? updated : s))
+    const activeCnt = (updated.requirements || []).filter((r) => !r.archived_on).length
+    message.success(`已刷新需求清单（${activeCnt} 个进行中）`)
+    applyClientFilters()
+  } catch (e: any) {
+    message.error('刷新需求清单失败: ' + (e.response?.data?.detail || e.message))
+  } finally {
+    refreshingRequirements.value = false
+  }
+}
+
+async function loadEditingAssetSyncBinding(assetId: string) {
+  selectedMockScene.value = undefined
+  debugTargetMode.value = 'real'
+  editingAssetBinding.value = null
+  try {
+    editingAssetBinding.value = await apiSyncApi.getAssetBinding(assetId)
+    if (editingAssetBinding.value?.mock_base_url) {
+      mockDebugUrl.value = editingAssetBinding.value.mock_base_url
+    }
+  } catch {
+    editingAssetBinding.value = null
+  }
+}
+
+function openSyncCenterDrawer() {
+  if (['all', 'none'].includes(selectedProjectId.value)) {
+    message.warning('请先在左侧选择一个具体的测试项目作为同步承载项目')
+    return
+  }
+  syncCenterDrawerVisible.value = true
+}
+
+function openMockMatrixModal() {
+  if (!selectedAssetIds.value.length) {
+    message.warning('请先勾选至少一个接口')
+    return
+  }
+  confirmIfContainsDeprecated(selectedAssetIds.value, 'Mock 矩阵验证', () => {
+    mockMatrixSingleAssetId.value = null
+    mockMatrixVisible.value = true
+  })
+}
+
+function openSingleEndpointMockMatrix() {
+  if (!editingAsset.value?.id) return
+  mockMatrixSingleAssetId.value = editingAsset.value.id
+  mockMatrixVisible.value = true
+}
+
+function applyExtractedAssertions(incoming: DraftAssertionItem[]) {
+  const current = (assetForm.value.assertions || []).map((a: any) => ({
+    field: String(a.field || ''),
+    operator: String(a.operator || 'eq'),
+    expected: String(a.expected ?? ''),
+    enabled: a.enabled !== false,
+  }))
+  const { conflicts, toAdd } = diffAssertionsWithExisting(current, incoming)
+
+  const commitMerge = (overwriteConflicts: boolean) => {
+    const { merged, added, updated } = applyAssertionsMerge(current, incoming, overwriteConflicts)
+    if (!added && !updated) {
+      message.info('当前响应中的关键断言均已存在且一致，无需变更')
+      return
+    }
+    assetForm.value.assertions = merged
+    debugConfig.assertions = merged.map((a) => ({ ...a }))
+    const parts: string[] = []
+    if (updated) parts.push(`更新 ${updated} 条`)
+    if (added) parts.push(`新增 ${added} 条`)
+    message.success(`断言已${parts.join('、')}（记得点击保存生效）`)
+  }
+
+  if (!conflicts.length) {
+    commitMerge(false)
+    return
+  }
+
+  const preview = conflicts
+    .slice(0, 3)
+    .map((c) => `${c.field}（原: ${c.oldExpected || '空'} → 新: ${c.newExpected || '空'}）`)
+    .join('；')
+  const extraHint = toAdd.length ? `，并将新增 ${toAdd.length} 条新字段断言` : ''
+  Modal.confirm({
+    title: '已有断言与当前响应存在期望值差异',
+    content: `检测到 ${conflicts.length} 条期望值不同：${preview}${conflicts.length > 3 ? ' 等' : ''}${extraHint}。是否用当前响应值覆盖冲突断言？`,
+    okText: '覆盖冲突并追加',
+    cancelText: '仅保留原断言',
+    onOk: () => commitMerge(true),
+  })
+}
+
+function handleExtractAssertionsFromResponse() {
+  const items = extractAssertionsFromResponse(displayResponse.value?.status, displayResponse.value?.body)
+  if (!items.length) {
+    message.warning('当前响应暂无可提取的 JSON/状态码断言')
+    return
+  }
+  applyExtractedAssertions(items)
+}
+
+const aiAutoTestContext = computed(() => {
+  if (sidebarMode.value === 'project') {
+    if (selectedProjectId.value === 'all') {
+      return { scopeType: 'all', scopeId: 'all', scopeLabel: '全部项目' }
+    }
+    if (selectedProjectId.value === 'none') {
+      return { scopeType: 'project', scopeId: 'none', scopeLabel: '未归类 (空项目)' }
+    }
+    return {
+      scopeType: 'project',
+      scopeId: selectedProjectId.value,
+      scopeLabel: `项目: ${getProjectName(selectedProjectId.value)}`,
+    }
+  }
+  if (sidebarMode.value === 'service') {
+    const sid = selectedServiceKeys.value[0] || 'service-all'
+    return {
+      scopeType: 'service',
+      scopeId: sid,
+      scopeLabel: sid === 'service-all' ? '全部服务' : `服务: ${getSelectedServiceName()}`,
+    }
+  }
+  if (sidebarMode.value === 'module') {
+    const mid = selectedModuleKeys.value[0] || 'module-all'
+    return {
+      scopeType: 'module',
+      scopeId: mid,
+      scopeLabel: mid === 'module-all' ? '全部模块' : `模块: ${getSelectedModuleName()}`,
+    }
+  }
+  if (sidebarMode.value === 'folder') {
+    const fid = selectedFolderKey.value || 'folder-all'
+    const findFolderName = (nodes: PersonalFolder[], id: string): string | null => {
+      for (const n of nodes) {
+        if (n.id === id) return n.name
+        if (n.children?.length) {
+          const hit = findFolderName(n.children, id)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+    const fname = fid === 'folder-all' ? '全部个人接口' : (findFolderName(myFolderTree.value, fid) || '我的文件夹')
+    return { scopeType: 'folder', scopeId: fid, scopeLabel: `文件夹: ${fname}` }
+  }
+  return {
+    scopeType: 'other-folder',
+    scopeId: selectedOtherFolderKey.value || 'other-all',
+    scopeLabel: '他人文件夹',
+  }
+})
+
+function openAiAutoTestModal() {
+  const targetIds = selectedAssetIds.value.length ? selectedAssetIds.value : assets.value.map((a: any) => a.id)
+  if (!targetIds.length) {
+    message.warning('当前列表暂无可测试的接口')
+    return
+  }
+  confirmIfContainsDeprecated(targetIds, 'AI 自动测试', () => {
+    aiAutoTestVisible.value = true
+  })
+}
+
+function openAssetRevisionDrawer(record: any) {
+  editingAsset.value = record
+  revisionDrawerVisible.value = true
+}
+
+async function handleAfterSyncCompleted(payload?: {
+  requirementId?: string
+  requirementTitle?: string
+  goFilter?: boolean
+}) {
+  await Promise.all([loadProjectSyncSources(), loadModulesForFilter()])
+  await loadAssets()
+  if (payload?.goFilter && payload.requirementId) {
+    requirementFilterId.value = payload.requirementId
+    requirementChangeScope.value = 'all'
+    assetPagination.current = 1
+    applyClientFilters()
+    message.success(`已切换为需求「${payload.requirementTitle || payload.requirementId}」筛选视图`)
+  }
+}
+
+async function handleAfterAssetRolledBack() {
+  await loadAssets()
+  if (editingAsset.value?.id) {
+    const fresh: any = await apiAssetApi.getAsset(editingAsset.value.id)
+    if (fresh) {
+      handleEditAsset(fresh)
+    }
+  }
+}
+
 watch(batchInjectScriptType, () => {
   batchInjectSelectedPresetIds.value = []
   batchInjectDraftDirty.value = false
@@ -3780,6 +4322,36 @@ const toolbarActions = computed<ActionItem[]>(() => {
       show: space.value !== 'baseline',
       onClick: openPresetScriptsDrawer,
     },
+    // 10.6 外部 OpenAPI / Mock 平台接口同步（仅勾选启用 Mock 同步的项目展示）
+    {
+      key: 'api-sync-center',
+      label: syncToolbarBadgeText.value,
+      icon: SyncOutlined,
+      show: space.value === 'test' && canWriteSpace.value && isSelectedSyncProject.value,
+      onClick: openSyncCenterDrawer,
+    },
+    // 10.7 一键 Mock 契约异常矩阵验证（支持 200/401/403/601/602/500/slow + 业务异常）
+    {
+      key: 'mock-matrix',
+      label: `Mock 矩阵${hasSelected ? ` (${count})` : ''}`,
+      icon: ThunderboltOutlined,
+      disabled: !hasSelected,
+      show:
+        space.value === 'test' &&
+        (isSelectedSyncProject.value ||
+          (sidebarMode.value !== 'project' && allTestSyncSources.value.length > 0) ||
+          (['all', 'none'].includes(selectedProjectId.value) && allTestSyncSources.value.length > 0)),
+      onClick: openMockMatrixModal,
+    },
+    // 10.8 AI 自动编排与自愈测试（阶段 3）
+    {
+      key: 'ai-auto-test',
+      label: `AI 自动测试${hasSelected ? ` (${count})` : ''}`,
+      icon: RobotOutlined,
+      disabled: !assets.value.length,
+      show: space.value !== 'baseline',
+      onClick: openAiAutoTestModal,
+    },
     // 11. 批量删除（危险动作，排在末位）
     {
       key: 'batch-delete',
@@ -3880,7 +4452,36 @@ const toolbarActions = computed<ActionItem[]>(() => {
             </div>
             <a-menu-item v-for="p in visibleProjects" :key="p.id">
               <template #icon><FolderOutlined style="color: #52c41a" /></template>
-              <span class="module-item-content"><span>{{ p.name }}<a-tag v-if="p.webtmux_project_id" color="default" style="margin-left: 6px; font-size: 11px; line-height: 18px">同步</a-tag></span><span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span></span>
+              <span class="module-item-content">
+                <span class="project-name-wrap">
+                  <span class="project-name-text" :title="p.name">{{ p.name }}</span>
+                  <a-tag
+                    v-if="space === 'test' && syncProjectIdSet.has(p.id)"
+                    color="purple"
+                    style="margin-left: 6px; font-size: 11px; line-height: 18px; flex-shrink: 0"
+                  >
+                    Mock
+                  </a-tag>
+                  <a-tag
+                    v-else-if="p.webtmux_project_id"
+                    color="default"
+                    style="margin-left: 6px; font-size: 11px; line-height: 18px; flex-shrink: 0"
+                  >
+                    同步
+                  </a-tag>
+                </span>
+                <span class="project-row-right">
+                  <span class="asset-count">{{ assetCounts.by_project[p.id] || 0 }}</span>
+                  <template v-if="!p.webtmux_project_id">
+                    <a-button type="text" size="small" class="edit-icon" title="编辑项目" @click.stop="handleEditProject(p)">
+                      <template #icon><span style="font-size: 12px">✎</span></template>
+                    </a-button>
+                    <a-button type="text" size="small" danger class="delete-icon" title="删除项目" @click.stop="handleDeleteProject(p)">
+                      <DeleteOutlined />
+                    </a-button>
+                  </template>
+                </span>
+              </span>
             </a-menu-item>
           </a-menu>
         </template>
@@ -4393,6 +4994,39 @@ const toolbarActions = computed<ActionItem[]>(() => {
               @pressEnter="handleSearch"
               @clear="handleSearch"
             />
+
+            <!-- 按同步源进行中需求筛选（同步项目常驻展示，方便无缓存时直接点右侧刷新） -->
+            <div
+              v-if="space === 'test' && isSelectedSyncProject"
+              style="display: inline-flex; align-items: center; gap: 4px"
+            >
+              <a-select
+                v-model:value="requirementFilterId"
+                :placeholder="availablePortalRequirements.length ? '按需求筛选...' : '暂无进行中需求(点右侧刷新)'"
+                :disabled="!availablePortalRequirements.length"
+                allow-clear
+                style="width: 210px"
+                @change="() => { assetPagination.current = 1; applyClientFilters() }"
+              >
+                <a-select-option v-for="req in availablePortalRequirements" :key="req.id" :value="req.id">
+                  {{ req.title }} ({{ req.matched_count || 0 }})
+                </a-select-option>
+              </a-select>
+              <a-select
+                v-if="requirementFilterId"
+                v-model:value="requirementChangeScope"
+                style="width: 112px"
+                @change="() => { assetPagination.current = 1; applyClientFilters() }"
+              >
+                <a-select-option value="all">全部关联</a-select-option>
+                <a-select-option value="changes">仅新增/修改</a-select-option>
+              </a-select>
+              <a-tooltip title="从 Mock 平台刷新进行中需求清单">
+                <a-button size="small" :loading="refreshingRequirements" @click="handleRefreshRequirementsFilter">
+                  <SyncOutlined />
+                </a-button>
+              </a-tooltip>
+            </div>
           </div>
 
           <!-- 操作按钮组 -->
@@ -4472,8 +5106,22 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </a-tooltip>
             </div>
 
-            <!-- 右侧：列设置 Popover -->
-            <div class="table-toolbar-right">
+            <!-- 右侧：当前空间一键取消勾选 + 列设置 Popover -->
+            <div class="table-toolbar-right" style="display: flex; align-items: center; gap: 10px">
+              <div
+                v-if="selectedAssetIds.length > 0"
+                style="display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3); font-size: 12px"
+              >
+                <span style="color: #38bdf8; font-weight: 500">当前空间已勾选 {{ selectedAssetIds.length }} 项</span>
+                <a-button
+                  type="link"
+                  size="small"
+                  style="padding: 0 2px; height: auto; font-size: 12px"
+                  @click="clearSpaceSelection"
+                >
+                  取消全部勾选
+                </a-button>
+              </div>
               <a-popover title="自定义显示列" trigger="click" placement="bottomRight" overlayClassName="column-config-popover">
                 <template #content>
                   <div class="column-picker-container">
@@ -4552,13 +5200,51 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </template>
               <template v-if="column.key === 'name'">
                 <div style="display: flex; flex-direction: column; min-width: 0; justify-content: center;">
-                  <a
-                    style="font-weight: 500; color: #38bdf8; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-block;"
-                    :title="'点击进入编辑/调试: ' + record.name"
-                    @click.stop="handleEditAsset(record)"
-                  >
-                    {{ record.name }}
-                  </a>
+                  <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+                    <a
+                      :style="{
+                        fontWeight: 500,
+                        color: isAssetDeprecated(record) ? '#94a3b8' : '#38bdf8',
+                        textDecoration: isAssetDeprecated(record) ? 'line-through' : 'none',
+                        cursor: 'pointer',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        flex: 1,
+                        minWidth: 0,
+                      }"
+                      :title="(isAssetDeprecated(record) ? '[已废弃/下线] ' : '') + '点击进入编辑/调试: ' + record.name"
+                      @click.stop="handleEditAsset(record)"
+                    >
+                      {{ record.name }}
+                    </a>
+                    <a-tag
+                      v-if="isAssetDeprecated(record)"
+                      color="error"
+                      style="margin: 0; flex-shrink: 0; font-size: 11px; line-height: 18px"
+                    >
+                      已废弃
+                    </a-tag>
+                    <a-tag
+                      v-if="requirementFilterId && activeRequirementChangeMap[record.id]"
+                      :color="
+                        activeRequirementChangeMap[record.id] === 'added'
+                          ? 'green'
+                          : activeRequirementChangeMap[record.id] === 'changed'
+                            ? 'orange'
+                            : 'blue'
+                      "
+                      style="margin: 0; flex-shrink: 0; font-size: 11px; line-height: 18px"
+                    >
+                      {{
+                        activeRequirementChangeMap[record.id] === 'added'
+                          ? '新增'
+                          : activeRequirementChangeMap[record.id] === 'changed'
+                            ? '修改'
+                            : '复用'
+                      }}
+                    </a-tag>
+                  </div>
                   <div
                     v-if="space === 'dev' && (sidebarMode === 'service' || sidebarMode === 'other-folder')"
                     style="font-size: 11px; color: #8c8c8c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; margin-top: 2px;"
@@ -4707,7 +5393,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   @keydown.enter="saveInlineTags(record)"
                 />
                 <div v-else style="cursor: pointer; min-height: 22px" @click="startEditTags(record)">
-                  <a-tag v-for="t in (record.tags || [])" :key="t" color="purple">{{ t }}</a-tag>
+                  <a-tag v-for="t in (record.tags || [])" :key="t" :color="getAssetTagColor(t)">{{ t }}</a-tag>
                   <span v-if="!record.tags?.length" style="color: #8c8c8c">点击添加标签</span>
                 </div>
               </template>
@@ -4738,6 +5424,12 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   </a-tooltip>
                   <a-tooltip title="复制到我的开发文件夹 / 测试空间">
                     <a-button type="link" size="small" class="action-icon-btn" @click="openCopySpace(record)"><SendOutlined /></a-button>
+                  </a-tooltip>
+                  <a-tooltip
+                    :title="`演进历史 / 版本回滚 (${record.revision_count} 条)`"
+                    v-if="space !== 'dev' && (record.revision_count || 0) > 0"
+                  >
+                    <a-button type="link" size="small" class="action-icon-btn" @click="openAssetRevisionDrawer(record)"><HistoryOutlined /></a-button>
                   </a-tooltip>
                   <a-tooltip title="同步接口" v-if="space !== 'dev'">
                     <a-button type="link" size="small" class="action-icon-btn" @click="handleManualSync(record)"><SyncOutlined /></a-button>
@@ -4817,8 +5509,8 @@ const toolbarActions = computed<ActionItem[]>(() => {
       </a-form>
     </a-modal>
 
-    <!-- 新建项目弹窗(本地自建,webtmux_project_id 为空) -->
-    <a-modal v-model:open="projectModalVisible" title="新建项目" @ok="handleSaveProject">
+    <!-- 新建/编辑项目弹窗(本地自建,webtmux_project_id 为空) -->
+    <a-modal v-model:open="projectModalVisible" :title="isCreatingProject ? '新建项目' : '编辑项目'" @ok="handleSaveProject">
       <a-form layout="vertical">
         <a-form-item label="项目名称" required>
           <a-input v-model:value="projectForm.name" placeholder="请输入项目名称" :maxlength="100" />
@@ -4828,6 +5520,20 @@ const toolbarActions = computed<ActionItem[]>(() => {
         </a-form-item>
         <a-form-item label="项目描述">
           <a-textarea v-model:value="projectForm.description" placeholder="可选" :rows="3" />
+        </a-form-item>
+        <a-form-item v-if="space === 'test'" style="margin-bottom: 0">
+          <a-checkbox v-model:checked="projectForm.isMockSync" :disabled="!!editingSyncSource">
+            作为 Mock 接口同步项目（启用 OpenAPI / 需求同步）
+            <span v-if="editingSyncSource" style="font-size: 12px; color: rgba(255, 255, 255, 0.45)">
+              （已关联同步源，可直接修改下方地址）
+            </span>
+          </a-checkbox>
+          <a-input
+            v-if="projectForm.isMockSync"
+            v-model:value="projectForm.specUrl"
+            placeholder="OpenAPI YAML 地址，如 http://172.16.14.201:3000/openapi.yaml"
+            style="margin-top: 8px"
+          />
         </a-form-item>
       </a-form>
     </a-modal>
@@ -5038,6 +5744,47 @@ const toolbarActions = computed<ActionItem[]>(() => {
       @changed="loadInjectPresetScripts"
     />
 
+    <!-- 外部 OpenAPI / Mock 平台接口同步中心抽屉 -->
+    <ApiSyncCenterDrawer
+      v-model:open="syncCenterDrawerVisible"
+      :project-id="['all', 'none'].includes(selectedProjectId) ? undefined : selectedProjectId"
+      :project-name="currentSyncProjectName"
+      :space="space"
+      @synced="handleAfterSyncCompleted"
+    />
+
+    <!-- 单接口演进历史与一键回滚抽屉 -->
+    <AssetRevisionDrawer
+      v-model:open="revisionDrawerVisible"
+      :asset-id="editingAsset?.id"
+      :asset-name="editingAsset?.name"
+      @rolled-back="handleAfterAssetRolledBack"
+    />
+
+    <!-- 一键 Mock 契约异常矩阵验证弹窗 -->
+    <MockMatrixModal
+      :open="mockMatrixVisible"
+      @update:open="(v: boolean) => { mockMatrixVisible = v; if (!v) mockMatrixSingleAssetId = null }"
+      :asset-ids="mockMatrixSingleAssetId ? [mockMatrixSingleAssetId] : selectedAssetIds"
+      :environment-id="selectedEnvId"
+      :default-base-url="mockDebugUrl"
+      :can-apply-assertions="Boolean(mockMatrixSingleAssetId)"
+      @apply-assertions="applyExtractedAssertions"
+    />
+
+    <!-- AI 自动编排与自愈测试弹窗（阶段 3） -->
+    <AiAutoTestModal
+      v-model:open="aiAutoTestVisible"
+      :asset-ids="selectedAssetIds.length ? selectedAssetIds : assets.map((a: any) => a.id)"
+      :project-id="selectedProjectId === 'all' || selectedProjectId === 'none' ? undefined : selectedProjectId"
+      :space="space"
+      :default-env-id="selectedEnvId"
+      :scope-type="aiAutoTestContext.scopeType"
+      :scope-id="aiAutoTestContext.scopeId"
+      :scope-label="aiAutoTestContext.scopeLabel"
+      @saved="loadAssets"
+    />
+
     <!-- 批量维护(版本/项目/服务/模块) -->
     <a-modal
       v-model:open="batchMaintainVisible"
@@ -5148,6 +5895,14 @@ const toolbarActions = computed<ActionItem[]>(() => {
       <div style="display: flex; gap: 16px; height: 100%; overflow: hidden">
       <!-- 左侧：编辑表单 -->
       <div style="flex: 1; min-width: 0; overflow-y: auto; padding-right: 8px">
+      <a-alert
+        v-if="editingAsset && isAssetDeprecated(editingAsset)"
+        type="warning"
+        show-icon
+        banner
+        message="该接口已标记为「已废弃 / 下线」（同步绑定或标签记录），请注意核对是否仍需调试或从场景中移除。"
+        style="margin-bottom: 10px"
+      />
       <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px">
         <a-radio-group v-model:value="editViewMode" @change="onEditViewModeChange" size="small" button-style="solid">
           <a-radio-button value="form">表单</a-radio-button>
@@ -5206,7 +5961,7 @@ const toolbarActions = computed<ActionItem[]>(() => {
                       <div class="meta-item full" v-if="assetForm.tags?.length">
                         <span class="meta-k">标签:</span>
                         <span class="meta-v">
-                          <a-tag v-for="t in assetForm.tags" :key="t" color="purple" size="small">{{ t }}</a-tag>
+                          <a-tag v-for="t in assetForm.tags" :key="t" :color="getAssetTagColor(t)" size="small">{{ t }}</a-tag>
                         </span>
                       </div>
                     </div>
@@ -5220,6 +5975,16 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <span>元数据提示</span>
                 </span>
               </a-popover>
+
+              <a-button
+                v-if="editingAsset && (editingAsset.revision_count || 0) > 0"
+                type="link"
+                size="small"
+                style="padding: 0 4px"
+                @click="revisionDrawerVisible = true"
+              >
+                <HistoryOutlined /> 演进历史 ({{ editingAsset.revision_count }})
+              </a-button>
 
               <a-button
                 v-if="!editingAsset || canEditRow(editingAsset)"
@@ -5806,14 +6571,29 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <ThunderboltOutlined style="color: #38bdf8" />
               <span>调试响应</span>
             </span>
-            <span class="panel-sub-hint">使用当前表单实时发送</span>
+            <a-radio-group
+              v-if="assetForm.protocol_type === 'http'"
+              v-model:value="debugTargetMode"
+              size="small"
+              button-style="solid"
+              style="margin-left: 6px"
+            >
+              <a-radio-button value="real">真实环境</a-radio-button>
+              <a-radio-button value="mock">Mock</a-radio-button>
+            </a-radio-group>
+            <span v-else class="panel-sub-hint">使用当前表单实时发送</span>
           </div>
           <div class="panel-header-actions">
-            <a-checkbox v-model:checked="regenerateTokenBeforeRun" class="token-checkbox" title="调试前调用环境预置规则重新生成并注入 Token">
+            <a-checkbox
+              v-if="debugTargetMode === 'real'"
+              v-model:checked="regenerateTokenBeforeRun"
+              class="token-checkbox"
+              title="调试前调用环境预置规则重新生成并注入 Token"
+            >
               重新生成 Token
             </a-checkbox>
             <a-button type="primary" size="small" :loading="debugSending" @click="handleEditDrawerSendDebug" class="quick-send-btn">
-              <SendOutlined /> {{ (editingAsset?.protocol_type === 'mqtt' || assetForm.protocol_type === 'mqtt') ? '执行' : '发送' }}
+              <SendOutlined /> {{ (editingAsset?.protocol_type === 'mqtt' || assetForm.protocol_type === 'mqtt') ? '执行' : (debugTargetMode === 'mock' ? 'Mock 发送' : '发送') }}
             </a-button>
           </div>
         </div>
@@ -5832,6 +6612,48 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-select-option value="mqtt_subscribe">📥 仅订阅</a-select-option>
             <a-select-option value="mqtt_pub_sub">🔄 发布+订阅</a-select-option>
           </a-select>
+        </div>
+
+        <!-- Mock 调试控制条（仅切换到 Mock 模式时展开，零打扰真实调试） -->
+        <div
+          v-if="assetForm.protocol_type === 'http' && debugTargetMode === 'mock'"
+          style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(6, 182, 212, 0.08); border: 1px solid rgba(6, 182, 212, 0.28)"
+        >
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="font-size: 11.5px; color: #22d3ee; white-space: nowrap">Mock 地址</span>
+            <a-input v-model:value="mockDebugUrl" size="small" style="flex: 1" placeholder="http://172.16.14.201:3000" />
+            <a-button
+              v-if="editingAsset?.id"
+              type="link"
+              size="small"
+              style="padding: 0 4px; height: auto"
+              @click="openSingleEndpointMockMatrix"
+            >
+              全场景矩阵
+            </a-button>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="font-size: 11.5px; color: #94a3b8; white-space: nowrap">模拟场景</span>
+            <a-select
+              v-model:value="selectedMockScene"
+              size="small"
+              allow-clear
+              show-search
+              placeholder="正常 200（默认示例，不传 X-Mock-Case）"
+              style="flex: 1"
+            >
+              <a-select-opt-group label="通用契约异常 (X-Mock-Case)">
+                <a-select-option v-for="gc in availableGlobalMockCases" :key="gc.key" :value="gc.key">
+                  {{ gc.key }} · {{ gc.label }}
+                </a-select-option>
+              </a-select-opt-group>
+              <a-select-opt-group v-if="editingAssetBinding?.mock_cases?.length" label="专属业务异常 (x-mock-cases)">
+                <a-select-option v-for="mc in editingAssetBinding.mock_cases" :key="mc.case" :value="mc.case">
+                  {{ mc.code }} · {{ mc.message || mc.case }}
+                </a-select-option>
+              </a-select-opt-group>
+            </a-select>
+          </div>
         </div>
 
         <!-- 结果视图切换 (本次调试 vs 历史结果) -->
@@ -5871,6 +6693,9 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <a-tag :color="item.status === 'success' ? 'success' : 'error'" style="font-size: 11px">
                   {{ item.status === 'success' ? '成功' : '失败' }}
                 </a-tag>
+                <a-tag v-if="typeof item.error === 'string' && item.error.startsWith('[AI]')" color="purple" style="font-size: 10px; line-height: 16px; padding: 0 4px">
+                  AI
+                </a-tag>
                 <span class="history-item-time">{{ formatHistoryTime(item.created_at) }}</span>
                 <span v-if="i === 0" class="history-latest-pill">最新</span>
               </div>
@@ -5889,9 +6714,25 @@ const toolbarActions = computed<ActionItem[]>(() => {
               <a-tag :color="displayResponse.status < 300 ? 'success' : displayResponse.status < 400 ? 'warning' : 'error'">
                 {{ displayResponse.status }} {{ displayResponse.statusText }}
               </a-tag>
+              <a-tag v-if="displayResponse.source === 'mock'" color="cyan" style="font-size: 11px">
+                Mock
+              </a-tag>
+              <a-tag v-if="displayResponse.source === 'ai_auto_test'" color="purple" style="font-size: 11px">
+                AI 自动测试
+              </a-tag>
               <span style="font-size: 12px; color: #8c8c8c">⏱️ {{ displayResponse.time }}ms</span>
             </div>
             <div class="meta-actions">
+              <a-button
+                v-if="resultViewMode === 'current' && displayResponse.body"
+                type="link"
+                size="small"
+                class="meta-action-btn"
+                @click="handleExtractAssertionsFromResponse"
+                title="自动从当前响应提取状态码与核心字段断言到左侧断言栏"
+              >
+                <ThunderboltOutlined /> 提取断言
+              </a-button>
               <a-button type="link" size="small" class="meta-action-btn" @click="handleCopyResponseBody" title="复制 Body 到剪贴板">
                 <CopyOutlined /> 复制 Body
               </a-button>
@@ -6977,6 +7818,36 @@ const toolbarActions = computed<ActionItem[]>(() => {
           justify-content: space-between;
           width: 100%;
 
+          .project-name-wrap {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            overflow: hidden;
+
+            .project-name-text {
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+            }
+          }
+
+          .project-row-right {
+            flex-shrink: 0;
+            display: inline-flex;
+            align-items: center;
+
+            .edit-icon, .delete-icon {
+              display: none;
+              align-items: center;
+              justify-content: center;
+              padding: 0 3px;
+              height: 22px;
+              line-height: 22px;
+              margin-left: 2px;
+            }
+          }
+
           .asset-count {
             flex-shrink: 0;
             font-size: 11px;
@@ -6987,6 +7858,11 @@ const toolbarActions = computed<ActionItem[]>(() => {
             line-height: 18px;
             margin-left: 6px;
           }
+        }
+
+        &:hover .project-row-right .edit-icon,
+        &:hover .project-row-right .delete-icon {
+          display: inline-flex;
         }
 
         // 模块行是"名字 + 所属项目小字"两行堆叠,内容比单行项目行高,菜单项本身的固定行高

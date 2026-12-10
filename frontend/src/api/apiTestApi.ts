@@ -17,8 +17,8 @@ export const scenarioApi = {
     copy: (id: string, data?: { target_space?: string; name?: string }) =>
         http.post(`/test-scenarios/${id}/copy`, data || {}),
     mergeToBaseline: (id: string) => http.post(`/test-scenarios/${id}/merge-to-baseline`),
-    execute: (id: string, environment_id?: string, variables?: any) =>
-        http.post(`/executions/execute`, { scenario_id: id, environment_id, variables: variables || {} }),
+    execute: (id: string, environment_id?: string, variables?: any, refresh_token?: boolean) =>
+        http.post(`/executions/execute`, { scenario_id: id, environment_id, variables: variables || {}, refresh_token: !!refresh_token }),
 }
 
 // ============== AI 快速新建场景 ==============
@@ -59,8 +59,8 @@ export const planApi = {
     copy: (id: string, data?: { target_space?: string; name?: string }) =>
         http.post(`/test-plans/${id}/copy`, data || {}),
     mergeToBaseline: (id: string) => http.post(`/test-plans/${id}/merge-to-baseline`),
-    execute: (planId: string, environment_id?: string, variables?: any) =>
-        http.post(`/executions/plan/${planId}/execute`, { environment_id, variables: variables || {} }),
+    execute: (planId: string, environment_id?: string, variables?: any, refresh_token?: boolean) =>
+        http.post(`/executions/plan/${planId}/execute`, { environment_id, variables: variables || {}, refresh_token: !!refresh_token }),
 }
 
 // ============== 计划项 (PlanItem) ==============

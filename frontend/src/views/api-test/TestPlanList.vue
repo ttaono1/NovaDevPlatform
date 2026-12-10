@@ -32,6 +32,7 @@ import {
 } from '@ant-design/icons-vue'
 import { planApi, environmentApi } from '@/api/apiTestApi'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
+import EnvTokenControl, { type EnvTokenInfo } from '@/components/common/EnvTokenControl.vue'
 import { useUserStore } from '@/stores/user'
 import { useSpaceStore, type SpaceType } from '@/stores/space'
 
@@ -51,10 +52,12 @@ const currentSpace = computed<SpaceType>({
 
 // ============ 环境变量 ============
 const selectedEnvId = ref<string | undefined>(undefined)
-const envVariables = ref<Record<string, string>>({})
+const selectedEnvInfo = ref<EnvTokenInfo | null>(null)
+const refreshTokenBeforeRun = ref(false)
+const tempToken = ref('')
 
-function handleEnvChange(env: { id: string; name: string; variables: Record<string, string> } | null) {
-  envVariables.value = env?.variables || {}
+function handleEnvChange(env: EnvTokenInfo | null) {
+  selectedEnvInfo.value = env
 }
 
 const ENV_CACHE_PREFIX = 'test_plan_list_env_cache'
@@ -354,8 +357,10 @@ async function handleExecute(plan: Plan) {
   try {
     const isOtherDev = plan.space === 'dev' && !!plan.owner_id && plan.owner_id !== currentUserId.value
     const envId = plan.environment_id || (isOtherDev ? undefined : selectedEnvId.value)
-    const vars = (plan.environment_id || isOtherDev) ? {} : (envVariables.value || {})
-    const res: any = await planApi.execute(plan.id, envId, vars)
+    const trimmedTok = tempToken.value.trim()
+    const matchSelectedEnv = !isOtherDev && (!plan.environment_id || plan.environment_id === selectedEnvId.value)
+    const vars = (matchSelectedEnv && trimmedTok) ? { token: trimmedTok, auth_token: trimmedTok } : {}
+    const res: any = await planApi.execute(plan.id, envId, vars, refreshTokenBeforeRun.value)
     message.success(`已发起执行, execution_id: ${res.execution_id}`)
   } catch (e: any) {
     message.error('执行失败: ' + (e.response?.data?.detail || e.message))
@@ -421,6 +426,11 @@ const onResizeStart = (e: MouseEvent, column: any) => {
           size="middle"
           width="200px"
           @change="handleEnvChange"
+        />
+        <EnvTokenControl
+          :env-info="selectedEnvInfo"
+          v-model:refresh-token="refreshTokenBeforeRun"
+          v-model:temp-token="tempToken"
         />
         <a-button
           v-if="currentSpace === 'dev' || (currentSpace === 'test' && canWriteTest) || (currentSpace === 'baseline' && canWriteBaseline)"
