@@ -743,22 +743,121 @@ const tagFilter = ref<string[]>([])
 const caseTypeFilter = ref<string | undefined>(undefined)
 const requirementFilterId = ref<string | undefined>(undefined)
 const requirementChangeScope = ref<'all' | 'changes'>('all')
+const showArchivedRequirements = ref(false)
 const refreshingRequirements = ref(false)
 
 // 原始资产列表缓存(用于实时用例类型统计和秒级客户端过滤)
 const rawAssets = ref<any[]>([])
+const spaceAssetRequirements = ref<{ id: string; title: string; count: number; changed_count: number; archived: boolean; source: string }[]>([])
+
+async function loadSpaceRequirements() {
+  try {
+    const data: any = await apiAssetApi.getRequirements(space.value, showArchivedRequirements.value)
+    spaceAssetRequirements.value = Array.isArray(data) ? data : []
+  } catch {
+    spaceAssetRequirements.value = []
+  }
+}
+
+watch(showArchivedRequirements, () => {
+  loadSpaceRequirements()
+})
+
+const presetRequirementOptions = computed(() => {
+  const seen = new Set<string>()
+  const opts: { value: string; label: string }[] = []
+  for (const r of spaceAssetRequirements.value) {
+    if (r.title && !seen.has(r.title)) {
+      seen.add(r.title)
+      opts.push({ value: r.title, label: r.title })
+    }
+  }
+  for (const r of availablePortalRequirements.value) {
+    if (r.title && !seen.has(r.title)) {
+      seen.add(r.title)
+      opts.push({ value: r.title, label: r.title })
+    }
+  }
+  return opts
+})
 
 const availablePortalRequirements = computed<PortalRequirementItem[]>(() => {
   const byId = new Map<string, PortalRequirementItem>()
-  for (const src of projectSyncSources.value) {
-    for (const r of src.requirements || []) {
-      if (!r?.id) continue
-      if (!r.archived_on || r.id === requirementFilterId.value) {
-        if (!byId.has(r.id)) byId.set(r.id, r)
+  // 1. 优先汇聚全空间接口资产持久化字段 requirement_refs 中的需求（基线/测试/开发 & 按服务/按项目通用）
+  for (const r of spaceAssetRequirements.value) {
+    if (!r?.id) continue
+    if (showArchivedRequirements.value || !r.archived || r.id === requirementFilterId.value) {
+      byId.set(r.id, {
+        id: r.id,
+        title: r.title,
+        matched_count: r.count,
+        matched_asset_ids: [],
+        matched_changed_asset_ids: [],
+        asset_change_map: {},
+        archived_on: r.archived ? 'archived' : null,
+      } as any)
+    }
+  }
+  // 2. 测试空间补充合并同步源门户需求（支持尚未回填或刚拉取的新需求）
+  if (space.value === 'test') {
+    const sourcesToScan = projectSyncSources.value.length ? projectSyncSources.value : allTestSyncSources.value
+    for (const src of sourcesToScan) {
+      for (const r of src.requirements || []) {
+        if (!r?.id) continue
+        if (showArchivedRequirements.value || !r.archived_on || r.id === requirementFilterId.value) {
+          const prev = byId.get(r.id)
+          if (!prev) {
+            byId.set(r.id, {
+              ...r,
+              matched_asset_ids: [...(r.matched_asset_ids || [])],
+              matched_changed_asset_ids: [...(r.matched_changed_asset_ids || [])],
+              asset_change_map: { ...(r.asset_change_map || {}) },
+            })
+          } else {
+            const mergedIds = Array.from(new Set([...(prev.matched_asset_ids || []), ...(r.matched_asset_ids || [])]))
+            const mergedChanged = Array.from(new Set([...(prev.matched_changed_asset_ids || []), ...(r.matched_changed_asset_ids || [])]))
+            byId.set(r.id, {
+              ...prev,
+              title: r.title || prev.title,
+              matched_count: Math.max(prev.matched_count || 0, mergedIds.length),
+              matched_asset_ids: mergedIds,
+              matched_changed_asset_ids: mergedChanged,
+              asset_change_map: { ...(prev.asset_change_map || {}), ...(r.asset_change_map || {}) },
+            })
+          }
+        }
       }
     }
   }
-  return Array.from(byId.values())
+
+  // 3. 若当前选中了某个具体服务或具体项目（非“全部”视图），基于当前加载范围 rawAssets 动态重算命中数并隐藏 0 命中无关需求
+  const isScopedView =
+    (sidebarMode.value === 'service' && selectedServiceKeys.value[0] && selectedServiceKeys.value[0] !== 'service-all') ||
+    (sidebarMode.value === 'project' && selectedProjectId.value && !['all', 'none'].includes(selectedProjectId.value))
+  if (isScopedView) {
+    const scopedCounts = new Map<string, number>()
+    for (const a of rawAssets.value) {
+      for (const ref of (a.requirement_refs || [])) {
+        if (ref?.id) scopedCounts.set(ref.id, (scopedCounts.get(ref.id) || 0) + 1)
+      }
+    }
+    const rawIdSet = new Set(rawAssets.value.map((a: any) => a.id))
+    const scopedList: PortalRequirementItem[] = []
+    for (const item of byId.values()) {
+      let cnt = scopedCounts.get(item.id) || 0
+      if (cnt === 0 && item.matched_asset_ids?.length) {
+        cnt = item.matched_asset_ids.filter((id) => rawIdSet.has(id)).length
+      }
+      if (cnt > 0 || item.id === requirementFilterId.value) {
+        scopedList.push({ ...item, matched_count: cnt })
+      }
+    }
+    return scopedList
+  }
+
+  return Array.from(byId.values()).filter(
+    (item) => (item.matched_count || 0) > 0 || item.id === requirementFilterId.value
+  )
 })
 
 const activeRequirementItem = computed(() =>
@@ -774,14 +873,35 @@ const activeRequirementAssetSet = computed<Set<string> | null>(() => {
   return new Set(ids)
 })
 
-const activeRequirementChangeMap = computed<Record<string, string>>(
-  () => activeRequirementItem.value?.asset_change_map || {}
-)
+const activeRequirementChangeMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = { ...(activeRequirementItem.value?.asset_change_map || {}) }
+  if (requirementFilterId.value) {
+    for (const a of rawAssets.value) {
+      const ref = (a.requirement_refs || []).find((r: any) => r?.id === requirementFilterId.value)
+      if (ref && !map[a.id]) {
+        map[a.id] = ref.change_type === 'add' ? 'added' : ref.change_type === 'modify' ? 'changed' : 'ref'
+      }
+    }
+  }
+  return map
+})
 
 const requirementFilteredAssets = computed(() => {
-  const set = activeRequirementAssetSet.value
-  if (!set) return rawAssets.value
-  return rawAssets.value.filter((a: any) => set.has(a.id))
+  if (!requirementFilterId.value) return rawAssets.value
+  const reqId = requirementFilterId.value
+  const scope = requirementChangeScope.value
+  const fallbackSet = activeRequirementAssetSet.value
+  return rawAssets.value.filter((a: any) => {
+    const refs: any[] = Array.isArray(a.requirement_refs) ? a.requirement_refs : []
+    const hitRef = refs.find((r) => r?.id === reqId)
+    if (hitRef) {
+      if (scope === 'changes') {
+        return hitRef.change_type === 'add' || hitRef.change_type === 'modify'
+      }
+      return true
+    }
+    return !!(fallbackSet && fallbackSet.has(a.id))
+  })
 })
 
 const caseTypeCounts = computed(() => {
@@ -1851,7 +1971,7 @@ async function consumeDebugHandoff() {
 let tableResizeObserver: ResizeObserver | null = null
 
 onMounted(async () => {
-  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadAllServices(), loadCertificates(), loadAssetCounts(), loadPresetTags()])
+  await Promise.all([loadProjects(), loadModulesForFilter(), loadAllModules(), loadAllServices(), loadCertificates(), loadAssetCounts(), loadPresetTags(), loadSpaceRequirements()])
   if (space.value === 'dev') {
     // 刷新直接进入 dev 空间时(space 从 localStorage 读、watch 不触发),补一次文件夹加载
     loadMyFolders()
@@ -1992,7 +2112,11 @@ async function handleDeleteAsset(asset: any) {
 
 async function handleCopyAsset(asset: any) {
   try {
-    await apiAssetApi.copy(asset.id)
+    const currentPid =
+      sidebarMode.value === 'project' && selectedProjectId.value && !['all', 'none'].includes(selectedProjectId.value)
+        ? selectedProjectId.value
+        : filterProjectId.value || null
+    await apiAssetApi.copy(asset.id, currentPid)
     message.success('复制成功')
     loadAssets()
     if (space.value === 'dev') loadMyFolders()
@@ -2365,6 +2489,7 @@ const assetForm = ref({
   version: '',
   remark: '',
   project_id: null as string | null,
+  project_ids: [] as string[],
   module_id: null as string | null,
   service_id: null as string | null,
   folder_id: null as string | null,
@@ -2400,6 +2525,7 @@ const assetForm = ref({
   assertions: [] as any[],
   extractors: [] as any[],
   tags: [] as string[],
+  requirement_titles: [] as string[],
 })
 const editViewMode = ref<'form' | 'json'>('form')
 const jsonText = ref('')
@@ -2573,11 +2699,20 @@ async function handleEditAsset(asset: any) {
     remark: target.remark || '',
     case_description: target.description || '',
     project_id: target.project_id || null,
+    project_ids: Array.from(
+      new Set([
+        ...(Array.isArray(target.project_ids) ? target.project_ids : []),
+        ...(target.project_id ? [target.project_id] : []),
+      ].filter(Boolean))
+    ),
     module_id: target.module_id || null,
     service_id: target.service_id || null,
     folder_id: target.folder_id || null,
     protocol_type: target.protocol_type || 'http',
     tags: Array.isArray(target.tags) ? [...target.tags] : [],
+    requirement_titles: Array.isArray(target.requirement_refs)
+      ? target.requirement_refs.map((r: any) => r?.title || r?.id).filter(Boolean)
+      : [],
     method: 'GET', url: '', headers: [], params: [], body: '', body_type: 'none',
     body_form: [], body_files: [{ key: 'file' }], verify_ssl: true,
     mqtt_broker: '', mqtt_client_id: '', mqtt_username: '', mqtt_password: '',
@@ -2608,6 +2743,30 @@ async function handleSaveAsset() {
   const f = assetForm.value
   const config = buildConfigFromForm(f)
 
+  const existingRefsByTitle = new Map<string, any>()
+  for (const r of (editingAsset.value?.requirement_refs || [])) {
+    if (r?.title) existingRefsByTitle.set(r.title, r)
+  }
+  for (const r of spaceAssetRequirements.value) {
+    if (r?.title && !existingRefsByTitle.has(r.title)) {
+      existingRefsByTitle.set(r.title, {
+        id: r.id,
+        title: r.title,
+        change_type: 'ref',
+        source: r.source || 'manual',
+        archived: !!r.archived,
+      })
+    }
+  }
+  const builtRequirementRefs = (f.requirement_titles || [])
+    .map((t: string) => t.trim())
+    .filter(Boolean)
+    .map((title: string) => {
+      const hit = existingRefsByTitle.get(title)
+      return hit ? { ...hit } : { title, change_type: 'ref', source: 'manual', archived: false }
+    })
+
+  const cleanProjectIds = Array.from(new Set((f.project_ids || []).filter(Boolean)))
   const payload: any = {
     name: f.name.trim(),
     case_name: f.case_name.trim() || null,
@@ -2615,12 +2774,14 @@ async function handleSaveAsset() {
     version: f.version.trim() || null,
     remark: f.remark.trim() || null,
     description: f.case_description.trim() || null,
-    project_id: f.project_id,
+    project_id: cleanProjectIds.length ? cleanProjectIds[0] : null,
+    project_ids: cleanProjectIds,
     module_id: f.module_id,
     service_id: f.service_id,
     protocol_type: f.protocol_type,
     config,
     tags: f.tags.map((t: string) => t.trim()).filter(Boolean),
+    requirement_refs: builtRequirementRefs,
     folder_id: f.folder_id || null,
   }
   if (!editingAsset.value) {
@@ -2647,6 +2808,7 @@ async function handleSaveAsset() {
     editDrawerVisible.value = false
     loadAssets()
     loadPresetTags()
+    loadSpaceRequirements()
     if (space.value === 'dev') loadMyFolders()
 
     // 保存成功后，检查使用情况
@@ -2678,6 +2840,7 @@ function handleCreateAsset() {
     version: '',
     remark: '',
     project_id: defaultProjectId,
+    project_ids: defaultProjectId ? [defaultProjectId] : [],
     module_id: null,
     service_id: null,
     folder_id: defaultFolderId,
@@ -2710,6 +2873,7 @@ function handleCreateAsset() {
     assertions: [],
     extractors: [],
     tags: [],
+    requirement_titles: [],
   }
   editAssetSnapshot.value = JSON.stringify(assetForm.value)
   editViewMode.value = 'form'
@@ -3965,17 +4129,25 @@ watch(space, () => {
 watch([space, selectedProjectId], () => {
   requirementFilterId.value = undefined
   requirementChangeScope.value = 'all'
+  loadSpaceRequirements()
 })
 
 async function handleRefreshRequirementsFilter() {
-  const src = projectSyncSources.value[0]
-  if (!src) return
+  const targets = projectSyncSources.value.length ? [projectSyncSources.value[0]] : allTestSyncSources.value
+  if (!targets.length) {
+    await loadSpaceRequirements()
+    return
+  }
   refreshingRequirements.value = true
   try {
-    const updated = await apiSyncApi.refreshRequirements(src.id)
-    allTestSyncSources.value = allTestSyncSources.value.map((s) => (s.id === updated.id ? updated : s))
-    const activeCnt = (updated.requirements || []).filter((r) => !r.archived_on).length
-    message.success(`已刷新需求清单（${activeCnt} 个进行中）`)
+    let totalActive = 0
+    for (const src of targets) {
+      const updated = await apiSyncApi.refreshRequirements(src.id)
+      allTestSyncSources.value = allTestSyncSources.value.map((s) => (s.id === updated.id ? updated : s))
+      totalActive += (updated.requirements || []).filter((r) => !r.archived_on).length
+    }
+    await Promise.all([loadSpaceRequirements(), loadAssets()])
+    message.success(`已刷新需求清单并同步关联关系（${totalActive} 个进行中）`)
     applyClientFilters()
   } catch (e: any) {
     message.error('刷新需求清单失败: ' + (e.response?.data?.detail || e.message))
@@ -4995,21 +5167,29 @@ const toolbarActions = computed<ActionItem[]>(() => {
               @clear="handleSearch"
             />
 
-            <!-- 按同步源进行中需求筛选（同步项目常驻展示，方便无缓存时直接点右侧刷新） -->
+            <!-- 全空间/全视图通用：按关联需求筛选（按服务、按项目、基线/测试/开发空间均可用） -->
             <div
-              v-if="space === 'test' && isSelectedSyncProject"
-              style="display: inline-flex; align-items: center; gap: 4px"
+              v-if="availablePortalRequirements.length > 0 || showArchivedRequirements || (space === 'test' && allTestSyncSources.length > 0)"
+              style="display: inline-flex; align-items: center; gap: 6px"
             >
               <a-select
                 v-model:value="requirementFilterId"
-                :placeholder="availablePortalRequirements.length ? '按需求筛选...' : '暂无进行中需求(点右侧刷新)'"
+                :placeholder="availablePortalRequirements.length ? '按需求筛选...' : '暂无进行中需求'"
                 :disabled="!availablePortalRequirements.length"
                 allow-clear
+                show-search
+                option-filter-prop="label"
                 style="width: 210px"
                 @change="() => { assetPagination.current = 1; applyClientFilters() }"
               >
-                <a-select-option v-for="req in availablePortalRequirements" :key="req.id" :value="req.id">
-                  {{ req.title }} ({{ req.matched_count || 0 }})
+                <a-select-option
+                  v-for="req in availablePortalRequirements"
+                  :key="req.id"
+                  :value="req.id"
+                  :label="req.title"
+                >
+                  <span>{{ req.title }} ({{ req.matched_count || 0 }})</span>
+                  <a-tag v-if="req.archived_on" color="default" style="margin-left: 4px; font-size: 10px; line-height: 15px">已归档</a-tag>
                 </a-select-option>
               </a-select>
               <a-select
@@ -5021,7 +5201,12 @@ const toolbarActions = computed<ActionItem[]>(() => {
                 <a-select-option value="all">全部关联</a-select-option>
                 <a-select-option value="changes">仅新增/修改</a-select-option>
               </a-select>
-              <a-tooltip title="从 Mock 平台刷新进行中需求清单">
+              <a-tooltip title="勾选后可回查已过期/已归档的历史需求">
+                <a-checkbox v-model:checked="showArchivedRequirements" style="font-size: 12px; white-space: nowrap">
+                  含已归档
+                </a-checkbox>
+              </a-tooltip>
+              <a-tooltip v-if="space === 'test' && allTestSyncSources.length > 0" title="从 Mock 平台刷新需求并同步接口关联">
                 <a-button size="small" :loading="refreshingRequirements" @click="handleRefreshRequirementsFilter">
                   <SyncOutlined />
                 </a-button>
@@ -5225,6 +5410,17 @@ const toolbarActions = computed<ActionItem[]>(() => {
                     >
                       已废弃
                     </a-tag>
+                    <a-tooltip
+                      v-if="!requirementFilterId && record.requirement_refs?.length"
+                      :title="record.requirement_refs.map((r: any) => r.title || r.id).join('、')"
+                    >
+                      <a-tag
+                        color="geekblue"
+                        style="margin: 0; flex-shrink: 0; font-size: 11px; line-height: 18px; max-width: 140px; overflow: hidden; text-overflow: ellipsis"
+                      >
+                        {{ record.requirement_refs[0].title || record.requirement_refs[0].id }}{{ record.requirement_refs.length > 1 ? ` +${record.requirement_refs.length - 1}` : '' }}
+                      </a-tag>
+                    </a-tooltip>
                     <a-tag
                       v-if="requirementFilterId && activeRequirementChangeMap[record.id]"
                       :color="
@@ -5951,7 +6147,15 @@ const toolbarActions = computed<ActionItem[]>(() => {
                     </div>
                     <div class="dev-meta-detail-grid">
                       <div class="meta-item"><span class="meta-k">版本:</span><span class="meta-v">{{ assetForm.version || '未设置' }}</span></div>
-                      <div class="meta-item"><span class="meta-k">所属项目:</span><span class="meta-v">{{ getProjectName(assetForm.project_id) || '全局接口' }}</span></div>
+                      <div class="meta-item">
+                        <span class="meta-k">所属项目:</span>
+                        <span class="meta-v">
+                          <template v-if="assetForm.project_ids?.length">
+                            <a-tag v-for="pid in assetForm.project_ids" :key="pid" color="blue" size="small">{{ getProjectName(pid) || pid }}</a-tag>
+                          </template>
+                          <template v-else>全局接口</template>
+                        </span>
+                      </div>
                       <div class="meta-item"><span class="meta-k">所属模块:</span><span class="meta-v">{{ getModuleNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
                       <div class="meta-item"><span class="meta-k">所属服务:</span><span class="meta-v">{{ getServiceNameByAsset(editingAsset || assetForm) || '未归类' }}</span></div>
                       <div class="meta-item" v-if="space === 'dev'"><span class="meta-k">所属文件夹:</span><span class="meta-v">{{ getFolderPath(assetForm.folder_id) }}</span></div>
@@ -5962,6 +6166,12 @@ const toolbarActions = computed<ActionItem[]>(() => {
                         <span class="meta-k">标签:</span>
                         <span class="meta-v">
                           <a-tag v-for="t in assetForm.tags" :key="t" :color="getAssetTagColor(t)" size="small">{{ t }}</a-tag>
+                        </span>
+                      </div>
+                      <div class="meta-item full" v-if="assetForm.requirement_titles?.length">
+                        <span class="meta-k">关联需求:</span>
+                        <span class="meta-v">
+                          <a-tag v-for="rt in assetForm.requirement_titles" :key="rt" color="geekblue" size="small">{{ rt }}</a-tag>
                         </span>
                       </div>
                     </div>
@@ -6022,7 +6232,17 @@ const toolbarActions = computed<ActionItem[]>(() => {
               </a-col>
               <a-col :span="8">
                 <a-form-item label="所属项目" size="small">
-                  <a-select v-model:value="assetForm.project_id" :options="projectOptions" show-search option-filter-prop="label" placeholder="全局接口" allow-clear size="small" />
+                  <a-select
+                    v-model:value="assetForm.project_ids"
+                    mode="multiple"
+                    max-tag-count="responsive"
+                    :options="projectOptions"
+                    show-search
+                    option-filter-prop="label"
+                    placeholder="全局接口(支持多选)"
+                    allow-clear
+                    size="small"
+                  />
                 </a-form-item>
               </a-col>
               <a-col :span="8">
@@ -6064,6 +6284,11 @@ const toolbarActions = computed<ActionItem[]>(() => {
                   <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入标签" size="small" style="width: 100%" />
                 </a-form-item>
               </a-col>
+              <a-col :span="24">
+                <a-form-item label="关联需求" size="small">
+                  <a-select v-model:value="assetForm.requirement_titles" mode="tags" :options="presetRequirementOptions" show-search placeholder="选择已有需求或输入需求名称回车" size="small" style="width: 100%" />
+                </a-form-item>
+              </a-col>
             </a-row>
           </div>
         </div>
@@ -6084,11 +6309,13 @@ const toolbarActions = computed<ActionItem[]>(() => {
             <a-col :span="8">
               <a-form-item label="所属项目">
                 <a-select
-                  v-model:value="assetForm.project_id"
+                  v-model:value="assetForm.project_ids"
+                  mode="multiple"
+                  max-tag-count="responsive"
                   :options="projectOptions"
                   show-search
                   option-filter-prop="label"
-                  placeholder="不选则为全局接口"
+                  placeholder="不选则为全局接口(支持多选)"
                   allow-clear
                 />
               </a-form-item>
@@ -6163,6 +6390,10 @@ const toolbarActions = computed<ActionItem[]>(() => {
 
           <a-form-item label="标签" help="自定义标签,如“猫眼用例”“回归用例”,用于筛选和场景编排/自愈/压测按标签批量选目标">
             <a-select v-model:value="assetForm.tags" mode="tags" :options="presetTagOptions" show-search placeholder="选择或输入后回车添加标签" style="width: 100%" />
+          </a-form-item>
+
+          <a-form-item label="关联需求" help="可关联多个需求（Mock 同步会自动写入，也可手动补充；合入基线时自动保留历史并集）">
+            <a-select v-model:value="assetForm.requirement_titles" mode="tags" :options="presetRequirementOptions" show-search placeholder="选择已有需求或输入新需求名回车" style="width: 100%" />
           </a-form-item>
         </template>
 

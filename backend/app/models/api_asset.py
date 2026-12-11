@@ -184,6 +184,26 @@ class ApiAsset(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="描述说明")
     remark: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="备注说明(依赖关系、调试注意事项等)")
     tags: Mapped[Optional[list[str]]] = mapped_column(JSONB, nullable=True, default=[], comment="标签数组")
+    operation_key: Mapped[Optional[str]] = mapped_column(
+        String(300),
+        nullable=True,
+        index=True,
+        comment="原始标准接口指纹(如 POST /api/v1/orders/{orderId})，不随 config.url 替换实际值改变",
+    )
+    requirement_refs: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=list,
+        server_default="[]",
+        comment="关联需求数组 [{id, title, change_type, source, archived}]",
+    )
+    project_ids: Mapped[Optional[list[str]]] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=list,
+        server_default="[]",
+        comment="关联的多个项目ID列表(允许同一接口在不同项目视图下展示同一份数据)",
+    )
     source_generation_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("api_generated_cases.id", ondelete="SET NULL"),

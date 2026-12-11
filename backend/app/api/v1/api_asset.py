@@ -19,6 +19,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user, get_user_role
+from app.services.api_test.asset_identity import (
+    merge_project_ids,
+    merge_requirement_refs,
+    normalize_operation_key_from_config,
+    normalize_requirement_refs,
+    operation_key_matches_config,
+)
 from app.services.api_test.space import (
     get_or_create_default_folder,
     require_space_write as _require_space_write,
@@ -589,18 +596,33 @@ async def get_asset_counts(
     统一归到 "none" 这个 key 下,和 list_assets 里 project_id='none'/module_id='none'
     的筛选语义对上。所有计数都只看 space 指定的那一个空间。
     """
-    from sqlalchemy import func
+    from sqlalchemy import func, text
 
     total = (await db.execute(
         select(func.count()).select_from(ApiAsset).where(ApiAsset.space == space)
     )).scalar_one()
 
-    project_rows = (await db.execute(
-        select(ApiAsset.project_id, func.count())
-        .where(ApiAsset.space == space)
-        .group_by(ApiAsset.project_id)
-    )).all()
-    by_project = {(str(pid) if pid else "none"): c for pid, c in project_rows}
+    # 统计每个项目下的接口数：兼容主 project_id 与多项目 project_ids（同一接口归属多项目时在各项目下各计1次，total仍只计1次）
+    project_rows = (await db.execute(text(
+        "WITH proj_links AS ("
+        "  SELECT id, project_id::text AS pid FROM api_assets "
+        "  WHERE is_deleted = false AND space = :space AND project_id IS NOT NULL "
+        "  UNION "
+        "  SELECT a.id, pid_elem AS pid FROM api_assets a, "
+        "    jsonb_array_elements_text(COALESCE(a.project_ids, '[]'::jsonb)) AS pid_elem "
+        "  WHERE a.is_deleted = false AND a.space = :space AND pid_elem IS NOT NULL AND pid_elem <> ''"
+        ") "
+        "SELECT pid, COUNT(DISTINCT id) AS cnt FROM proj_links GROUP BY pid"
+    ), {"space": space})).all()
+    by_project = {str(r.pid): int(r.cnt) for r in project_rows}
+    none_project_cnt = (await db.execute(text(
+        "SELECT COUNT(*) FROM api_assets "
+        "WHERE is_deleted = false AND space = :space "
+        "  AND project_id IS NULL "
+        "  AND jsonb_array_length(COALESCE(project_ids, '[]'::jsonb)) = 0"
+    ), {"space": space})).scalar_one()
+    if none_project_cnt:
+        by_project["none"] = int(none_project_cnt)
 
     module_rows = (await db.execute(
         select(ApiAsset.module_id, func.count())
@@ -657,6 +679,50 @@ async def get_asset_tags(
         "WHERE tags IS NOT NULL AND space = :space GROUP BY tag ORDER BY cnt DESC"
     ), {"space": space})).all()
     return [{"name": r.tag, "count": r.cnt} for r in rows]
+
+
+@router.get("/assets/requirements")
+async def get_asset_requirements(
+    space: str = Query("baseline", description="统计哪个空间:baseline/dev/test"),
+    include_archived: bool = Query(False, description="是否包含已归档需求"),
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+) -> Any:
+    """
+    聚合当前空间下接口资产关联过的需求清单(去重+命中接口数/变更数),
+    支持基线/测试/开发全空间及「按服务 / 按项目」全视图按需求筛选。
+    """
+    from sqlalchemy import text
+
+    rows = (await db.execute(text(
+        "SELECT "
+        "  elem->>'id' AS req_id, "
+        "  MAX(elem->>'title') AS title, "
+        "  BOOL_OR(COALESCE((elem->>'archived')::boolean, false)) AS archived, "
+        "  MAX(elem->>'source') AS source, "
+        "  COUNT(DISTINCT api_assets.id) AS total_cnt, "
+        "  COUNT(DISTINCT CASE WHEN elem->>'change_type' IN ('add', 'modify') THEN api_assets.id END) AS changed_cnt "
+        "FROM api_assets, jsonb_array_elements(COALESCE(api_assets.requirement_refs, '[]'::jsonb)) AS elem "
+        "WHERE api_assets.is_deleted = false "
+        "  AND api_assets.space = :space "
+        "  AND elem->>'id' IS NOT NULL "
+        "GROUP BY elem->>'id' "
+        "ORDER BY BOOL_OR(COALESCE((elem->>'archived')::boolean, false)) ASC, COUNT(DISTINCT api_assets.id) DESC, MAX(elem->>'title') ASC"
+    ), {"space": space})).all()
+
+    result = []
+    for r in rows:
+        if r.archived and not include_archived:
+            continue
+        result.append({
+            "id": r.req_id,
+            "title": r.title or r.req_id,
+            "count": int(r.total_cnt or 0),
+            "changed_count": int(r.changed_cnt or 0),
+            "archived": bool(r.archived),
+            "source": r.source or "manual",
+        })
+    return result
 
 
 @router.post("/assets/export")
@@ -1196,7 +1262,14 @@ async def create_asset(
         if not folder or folder.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能挂到本人的文件夹")
 
-    asset = ApiAsset(**asset_in.model_dump(), created_by_id=user.id)
+    payload_data = asset_in.model_dump()
+    payload_data["requirement_refs"] = normalize_requirement_refs(payload_data.get("requirement_refs"))
+    payload_data["project_ids"] = merge_project_ids(payload_data.get("project_ids"), asset_in.project_id)
+    if not payload_data.get("operation_key"):
+        payload_data["operation_key"] = normalize_operation_key_from_config(
+            asset_in.protocol_type, asset_in.config
+        )
+    asset = ApiAsset(**payload_data, created_by_id=user.id)
     if space == "dev":
         asset.owner_id = user.id
     db.add(asset)
@@ -1242,39 +1315,82 @@ async def update_asset(
         if folder.owner_id != user.id:
             raise HTTPException(status_code=403, detail="只能移动到本人的文件夹")
 
+    if "requirement_refs" in update_data:
+        update_data["requirement_refs"] = normalize_requirement_refs(update_data["requirement_refs"])
+    if "project_ids" in update_data:
+        cleaned_pids = merge_project_ids(update_data["project_ids"])
+        if "project_id" not in update_data:
+            update_data["project_id"] = uuid.UUID(cleaned_pids[0]) if cleaned_pids else None
+            update_data["project_ids"] = cleaned_pids
+        elif update_data["project_id"] is None and not cleaned_pids:
+            update_data["project_ids"] = []
+        else:
+            update_data["project_ids"] = merge_project_ids(cleaned_pids, update_data["project_id"])
+    elif "project_id" in update_data:
+        if update_data["project_id"] is None:
+            update_data["project_ids"] = []
+        else:
+            update_data["project_ids"] = merge_project_ids(asset.project_ids, update_data["project_id"])
+    # operation_key 默认不接受前端直接篡改，由同步绑定或 config(method+url) 自动维护
+    update_data.pop("operation_key", None)
+
     old_config = copy.deepcopy(asset.config or {}) if "config" in update_data else None
+    config_changed = "config" in update_data and update_data["config"] != old_config
 
     for field, value in update_data.items():
         setattr(asset, field, value)
+
+    binding: ApiAssetSyncBinding | None = None
+    if config_changed or not asset.operation_key:
+        binding = (
+            await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
+        ).scalar_one_or_none()
+
+    if binding and binding.operation_key:
+        # 已绑定外部同步源的资产：始终锁定为 OpenAPI 原始模板 operation_key
+        asset.operation_key = binding.operation_key
+    elif asset.config:
+        # 未绑定外部同步源的资产（手工新建 / 手工复制副本 / 独立基线）：
+        # - 仅把 {orderId} 换成真实值 998877 或 {{order_id}}（静态路径段仍匹配）-> 保留原模板 operation_key；
+        # - 修改了请求方法或静态路径段（如复制旧接口当模板改成另一个新接口 URL）-> 自动重算为新接口 operation_key。
+        if not asset.operation_key or (
+            config_changed
+            and not operation_key_matches_config(asset.operation_key, asset.protocol_type, asset.config)
+        ):
+            new_op_key = normalize_operation_key_from_config(asset.protocol_type, asset.config)
+            if new_op_key and new_op_key != asset.operation_key:
+                asset.operation_key = new_op_key
+                if "requirement_refs" not in update_data and asset.requirement_refs:
+                    asset.requirement_refs = [
+                        r for r in asset.requirement_refs
+                        if isinstance(r, dict) and r.get("source") != "sync"
+                    ]
+
     asset.updated_by_id = user.id
 
     db.add(asset)
 
     # 若该资产绑定了外部同步源且 config 发生变更，自动追加修订记录 r(n)，支持演进追溯与任意版本回滚
-    if "config" in update_data and update_data["config"] != old_config:
-        binding = (
-            await db.execute(select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id == asset.id))
-        ).scalar_one_or_none()
-        if binding:
-            max_rev = (
-                await db.execute(
-                    select(func.coalesce(func.max(ApiAssetRevision.revision_no), 0)).where(
-                        ApiAssetRevision.asset_id == asset.id
-                    )
-                )
-            ).scalar_one()
-            db.add(
-                ApiAssetRevision(
-                    asset_id=asset.id,
-                    sync_version_seq=binding.synced_version_seq,
-                    revision_no=int(max_rev) + 1,
-                    change_type="manual_edited",
-                    change_summary="手工编辑并保存接口配置",
-                    field_diffs=[],
-                    config_snapshot=copy.deepcopy(asset.config or {}),
-                    operator_id=user.id,
+    if config_changed and binding:
+        max_rev = (
+            await db.execute(
+                select(func.coalesce(func.max(ApiAssetRevision.revision_no), 0)).where(
+                    ApiAssetRevision.asset_id == asset.id
                 )
             )
+        ).scalar_one()
+        db.add(
+            ApiAssetRevision(
+                asset_id=asset.id,
+                sync_version_seq=binding.synced_version_seq,
+                revision_no=int(max_rev) + 1,
+                change_type="manual_edited",
+                change_summary="手工编辑并保存接口配置",
+                field_diffs=[],
+                config_snapshot=copy.deepcopy(asset.config or {}),
+                operator_id=user.id,
+            )
+        )
 
     await db.commit()
     await db.refresh(asset)
@@ -1287,6 +1403,7 @@ async def copy_asset(
     *,
     db: AsyncSession = Depends(get_async_session),
     asset_id: uuid.UUID,
+    project_id: uuid.UUID | None = Query(None, description="当前所在项目ID（仅归属当前项目，不继承原多项目共享）"),
     user: User = Depends(get_current_active_user),
 ) -> Any:
     """
@@ -1311,6 +1428,12 @@ async def copy_asset(
     fields = {c.name for c in ApiAsset.__table__.columns if c.name not in exclude}
     new_asset = ApiAsset(**{f: getattr(asset, f) for f in fields}, created_by_id=user.id, updated_by_id=user.id)
     new_asset.name = f"{asset.name} (副本)"
+    # 手动复制的副本只归属当前操作项目（或单主项目），不继承原接口的多项目共享 project_ids
+    if project_id is not None:
+        new_asset.project_id = project_id
+        new_asset.project_ids = [str(project_id)]
+    else:
+        new_asset.project_ids = [str(asset.project_id)] if asset.project_id else []
     if asset.space == "dev":
         new_asset.owner_id = user.id
         if asset.folder_id:
@@ -1446,7 +1569,13 @@ async def copy_assets_across_space(
             description=src.description,
             remark=src.remark,
             tags=src.tags,
+            operation_key=src.operation_key or normalize_operation_key_from_config(src.protocol_type, src.config),
+            requirement_refs=copy.deepcopy(src.requirement_refs or []),
             project_id=request.project_id if request.project_id is not None else src.project_id,
+            project_ids=merge_project_ids(
+                src.project_ids,
+                request.project_id if request.project_id is not None else src.project_id,
+            ),
             module_id=request.module_id if request.module_id is not None else src.module_id,
             service_id=request.service_id if request.service_id is not None else src.service_id,
             space=target_space,
@@ -1502,8 +1631,116 @@ async def merge_assets_to_baseline(
     if get_user_role(user) != "test":
         _require_space_write(user, "baseline")
 
+    # 预加载测试空间与基线空间存活资产及同步绑定关系，支持三级精准匹配且彻底防止手工副本误覆盖原主接口：
+    # 1) source_asset_id 显式溯源：最高优先级一对一精准更新（不依赖任何名称）；
+    # 2) 主正向接口防重对齐：仅「绑定同步源的主契约资产(case_variant=positive_200)」或「测试空间该接口唯一/首条主正向资产」
+    #    允许按 operation_key / normalized_url 自动对齐基线主正向接口（不依赖接口名称 name 或用例名称 case_name，改名也不产生重复）；
+    # 3) 手工复制副本保护：手动点「复制」生成的副本无同步绑定且非首条主资产，且已被其他存活测试资产通过 source_asset_id 占用的基线禁止被副本抢占；
+    #    副本首次合入一律走 create 新建独立基线并回写自己的 source_asset_id，后续再合入通过 source_asset_id 只更新自身基线。
+    test_rows = (
+        await db.execute(
+            select(ApiAsset)
+            .where(
+                ApiAsset.space == "test",
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+            .order_by(ApiAsset.created_at.asc())
+        )
+    ).scalars().all()
+    test_asset_ids = [ta.id for ta in test_rows]
+    test_bindings: dict[uuid.UUID, ApiAssetSyncBinding] = {}
+    if test_asset_ids:
+        b_rows = (
+            await db.execute(
+                select(ApiAssetSyncBinding).where(ApiAssetSyncBinding.asset_id.in_(test_asset_ids))
+            )
+        ).scalars().all()
+        test_bindings = {b.asset_id: b for b in b_rows}
+
+    baseline_rows = (
+        await db.execute(
+            select(ApiAsset)
+            .where(
+                ApiAsset.space == "baseline",
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+            .order_by(ApiAsset.created_at.asc())
+        )
+    ).scalars().all()
+    active_baseline_by_id: dict[uuid.UUID, ApiAsset] = {ba.id: ba for ba in baseline_rows}
+
+    claimed_baseline_owners: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for ta in test_rows:
+        if ta.source_asset_id and ta.source_asset_id in active_baseline_by_id:
+            claimed_baseline_owners.setdefault(ta.source_asset_id, set()).add(ta.id)
+
+    def _pos_rank(ta: ApiAsset) -> tuple[int, int]:
+        b = test_bindings.get(ta.id)
+        is_sync_pos = 0 if (b and b.case_variant == "positive_200") else 1
+        has_valid_src = 0 if (ta.source_asset_id and ta.source_asset_id in active_baseline_by_id) else 1
+        return (is_sync_pos, has_valid_src)
+
+    primary_pos_test_id_by_opkey: dict[str, uuid.UUID] = {}
+    primary_pos_rank_by_opkey: dict[str, tuple[int, int]] = {}
+    primary_nonpos_test_id_by_key: dict[tuple[str, str, str], uuid.UUID] = {}
+    for ta in test_rows:
+        ta_op = ta.operation_key or normalize_operation_key_from_config(ta.protocol_type, ta.config)
+        if not ta_op:
+            continue
+        ta_ct = (ta.case_type or "positive").strip().lower()
+        if ta_ct == "positive":
+            rk = _pos_rank(ta)
+            if ta_op not in primary_pos_test_id_by_opkey or rk < primary_pos_rank_by_opkey[ta_op]:
+                primary_pos_test_id_by_opkey[ta_op] = ta.id
+                primary_pos_rank_by_opkey[ta_op] = rk
+        else:
+            b = test_bindings.get(ta.id)
+            variant_k = (b.case_variant if b else None) or (ta.case_name or "").strip()
+            k3 = (ta_op, ta_ct, variant_k)
+            if k3 not in primary_nonpos_test_id_by_key or (
+                b is not None and test_bindings.get(primary_nonpos_test_id_by_key[k3]) is None
+            ):
+                primary_nonpos_test_id_by_key[k3] = ta.id
+
+    sorted_pos_baselines = sorted(
+        (ba for ba in baseline_rows if (ba.case_type or "positive").strip().lower() == "positive"),
+        key=lambda ba: (0 if (ba.case_name or "").strip() in ("", "正向 200") else 1),
+    )
+    unclaimed_pos_by_opkey: dict[str, ApiAsset] = {}
+    unclaimed_pos_by_norm_url: dict[str, ApiAsset] = {}
+    any_pos_by_opkey: dict[str, ApiAsset] = {}
+    any_pos_by_norm_url: dict[str, ApiAsset] = {}
+    for ba in sorted_pos_baselines:
+        norm_k = normalize_operation_key_from_config(ba.protocol_type, ba.config)
+        if ba.operation_key:
+            any_pos_by_opkey.setdefault(ba.operation_key, ba)
+        if norm_k:
+            any_pos_by_norm_url.setdefault(norm_k, ba)
+        if ba.id not in claimed_baseline_owners:
+            if ba.operation_key:
+                unclaimed_pos_by_opkey.setdefault(ba.operation_key, ba)
+            if norm_k:
+                unclaimed_pos_by_norm_url.setdefault(norm_k, ba)
+
+    unclaimed_nonpos_by_opkey: dict[tuple[str, str, str], ApiAsset] = {}
+    unclaimed_nonpos_by_norm_url: dict[tuple[str, str, str], ApiAsset] = {}
+    for ba in baseline_rows:
+        if ba.id in claimed_baseline_owners:
+            continue
+        ba_ct = (ba.case_type or "positive").strip().lower()
+        if ba_ct == "positive":
+            continue
+        ba_cn = (ba.case_name or "").strip()
+        if ba.operation_key:
+            unclaimed_nonpos_by_opkey.setdefault((ba.operation_key, ba_ct, ba_cn), ba)
+        norm_k = normalize_operation_key_from_config(ba.protocol_type, ba.config)
+        if norm_k:
+            unclaimed_nonpos_by_norm_url.setdefault((norm_k, ba_ct, ba_cn), ba)
+
     items: list[ApiAssetMergeItem] = []
-    to_merge: list[tuple[ApiAsset, ApiAsset | None]] = []
+    to_merge: list[tuple[ApiAsset, ApiAsset | None, bool]] = []
+    batch_claimed_targets: dict[uuid.UUID, bool] = {}
+
     for asset_id in dict.fromkeys(request.asset_ids):  # 去重保序
         src = await db.get(ApiAsset, asset_id)
         if not src:
@@ -1511,11 +1748,60 @@ async def merge_assets_to_baseline(
         if src.space != "test":
             raise HTTPException(status_code=400, detail=f"只有测试空间资产可合入基线: {src.name}")
 
+        src_binding = test_bindings.get(src.id)
+        src_ct = (src.case_type or "positive").strip().lower()
+        src_op = src.operation_key or normalize_operation_key_from_config(src.protocol_type, src.config)
+        is_sync_primary = bool(src_ct == "positive" and src_binding and src_binding.case_variant == "positive_200")
+
         target: ApiAsset | None = None
-        if src.source_asset_id:
-            t = await db.get(ApiAsset, src.source_asset_id)
-            if t and t.space == "baseline":
-                target = t
+        match_reason: str | None = None
+        if src.source_asset_id and src.source_asset_id in active_baseline_by_id:
+            target = active_baseline_by_id[src.source_asset_id]
+            match_reason = "source_asset_id"
+
+        if target is None and src_op:
+            if src_ct == "positive":
+                is_space_primary = primary_pos_test_id_by_opkey.get(src_op) == src.id
+                if is_sync_primary:
+                    cand = (
+                        unclaimed_pos_by_opkey.get(src_op)
+                        or any_pos_by_opkey.get(src_op)
+                    )
+                    cand_reason = "operation_key"
+                    if cand is None:
+                        cand = unclaimed_pos_by_norm_url.get(src_op) or any_pos_by_norm_url.get(src_op)
+                        cand_reason = "normalized_url"
+                    if cand is not None:
+                        target = cand
+                        match_reason = cand_reason
+                        batch_claimed_targets[cand.id] = True
+                elif is_space_primary:
+                    cand = unclaimed_pos_by_opkey.get(src_op)
+                    cand_reason = "operation_key"
+                    if cand is None:
+                        cand = unclaimed_pos_by_norm_url.get(src_op)
+                        cand_reason = "normalized_url"
+                    if cand is not None and cand.id not in batch_claimed_targets:
+                        target = cand
+                        match_reason = cand_reason
+                        batch_claimed_targets[cand.id] = False
+            else:
+                src_cn = (src.case_name or "").strip()
+                variant_k = (src_binding.case_variant if src_binding else None) or src_cn
+                is_case_primary = (src_binding is not None) or (
+                    primary_nonpos_test_id_by_key.get((src_op, src_ct, variant_k)) == src.id
+                )
+                if is_case_primary:
+                    cand = unclaimed_nonpos_by_opkey.get((src_op, src_ct, src_cn))
+                    cand_reason = "operation_key"
+                    if cand is None:
+                        cand = unclaimed_nonpos_by_norm_url.get((src_op, src_ct, src_cn))
+                        cand_reason = "normalized_url"
+                    if cand is not None and cand.id not in batch_claimed_targets:
+                        target = cand
+                        match_reason = cand_reason
+                        batch_claimed_targets[cand.id] = False
+
         action = "update" if target else "create"
         items.append(ApiAssetMergeItem(
             asset_id=src.id,
@@ -1523,14 +1809,19 @@ async def merge_assets_to_baseline(
             action=action,
             target_asset_id=target.id if target else None,
             baseline_name=target.name if target else None,
+            match_reason=match_reason,
         ))
-        to_merge.append((src, target))
+        to_merge.append((src, target, is_sync_primary))
 
     if dry_run:
         return ApiAssetMergeResponse(items=items, merged=0)
 
     new_baselines: list[tuple[ApiAsset, ApiAsset]] = []
-    for src, target in to_merge:
+    created_sync_primary_in_batch: dict[str, ApiAsset] = {}
+    for src, target, is_sync_primary in to_merge:
+        src_op_key = src.operation_key or normalize_operation_key_from_config(src.protocol_type, src.config)
+        if target is None and is_sync_primary and src_op_key and src_op_key in created_sync_primary_in_batch:
+            target = created_sync_primary_in_batch[src_op_key]
         if target:
             target.name = src.name
             target.case_name = src.case_name
@@ -1541,10 +1832,16 @@ async def merge_assets_to_baseline(
             target.description = src.description
             target.remark = src.remark
             target.tags = src.tags
-            target.project_id = src.project_id
-            target.module_id = src.module_id
-            target.service_id = src.service_id
+            if not target.operation_key and src_op_key:
+                target.operation_key = src_op_key
+            target.requirement_refs = merge_requirement_refs(target.requirement_refs, src.requirement_refs)
+            target.project_ids = merge_project_ids(target.project_ids, target.project_id, src.project_ids, src.project_id)
+            target.project_id = target.project_id or src.project_id
+            target.module_id = src.module_id or target.module_id
+            target.service_id = src.service_id or target.service_id
             target.updated_by_id = user.id
+            if src.source_asset_id != target.id:
+                src.source_asset_id = target.id
         else:
             nb = ApiAsset(
                 name=src.name,
@@ -1556,7 +1853,10 @@ async def merge_assets_to_baseline(
                 description=src.description,
                 remark=src.remark,
                 tags=src.tags,
+                operation_key=src_op_key,
+                requirement_refs=normalize_requirement_refs(src.requirement_refs),
                 project_id=src.project_id,
+                project_ids=merge_project_ids(src.project_ids, src.project_id),
                 module_id=src.module_id,
                 service_id=src.service_id,
                 space="baseline",
@@ -1564,6 +1864,8 @@ async def merge_assets_to_baseline(
             )
             db.add(nb)
             new_baselines.append((src, nb))
+            if is_sync_primary and src_op_key:
+                created_sync_primary_in_batch[src_op_key] = nb
 
     await db.flush()  # 先分配新基线 id,再回写溯源
     for src, nb in new_baselines:
@@ -1573,10 +1875,10 @@ async def merge_assets_to_baseline(
     # 重排为基线末尾的连续块;基线其余资产保持原有相对顺序(1..K 重编号),合入块排其后。
     merged_pairs: list[tuple[ApiAsset, ApiAsset]] = [
         *new_baselines,  # (src, nb) 新建
-        *((src, target) for src, target in to_merge if target is not None),  # (src, target) 更新
+        *((src, target) for src, target, _ in to_merge if target is not None),  # (src, target) 更新
     ]
     merged_pairs.sort(key=lambda p: (p[0].sort_key is None, p[0].sort_key))
-    merged_ids = [asset.id for _, asset in merged_pairs]
+    merged_ids = list(dict.fromkeys(asset.id for _, asset in merged_pairs))
 
     all_ids = list((await db.execute(
         select(ApiAsset.id)
@@ -2079,6 +2381,8 @@ async def list_assets(
     tags: str | None = Query(None, description="按标签过滤,多个标签逗号分隔,取交集(资产需包含全部标签)"),
     case_type: str | None = Query(None, description="按用例类型过滤,支持 positive/negative/boundary/exception"),
     version: str | None = Query(None, description="按版本号模糊搜索"),
+    requirement_id: str | None = Query(None, description="按关联需求 ID 过滤"),
+    requirement_scope: str | None = Query(None, description="all / changes (仅 add/modify)"),
     space: str = Query("baseline", description="空间: baseline/dev/test"),
     folder_id: uuid.UUID | None = Query(None, description="按个人文件夹过滤(仅开发空间)"),
     db: AsyncSession = Depends(get_async_session),
@@ -2117,13 +2421,22 @@ async def list_assets(
         # 不限制 project_id
         pass
     elif project_id == "none":
-        # 仅展示全局/无项目资产 (project_id IS NULL)
-        query = query.where(ApiAsset.project_id.is_(None))
+        # 仅展示全局/无项目资产 (project_id IS NULL 且 project_ids 为空)
+        from sqlalchemy import text
+        query = query.where(
+            ApiAsset.project_id.is_(None),
+            text("jsonb_array_length(COALESCE(api_assets.project_ids, '[]'::jsonb)) = 0"),
+        )
     else:
-        # 尝试解析为 UUID 并按具体项目过滤
+        # 尝试解析为 UUID 并按具体项目过滤（支持主 project_id 与多项目 project_ids）
         try:
             project_uuid = uuid.UUID(project_id)
-            query = query.where(ApiAsset.project_id == project_uuid)
+            query = query.where(
+                or_(
+                    ApiAsset.project_id == project_uuid,
+                    ApiAsset.project_ids.contains([str(project_uuid)]),
+                )
+            )
         except ValueError:
             pass
         
@@ -2162,6 +2475,23 @@ async def list_assets(
         # 用 config ->> 'url' 的 ILIKE 字面匹配，斜杠等字符是普通字符、非通配符；
         # 无 url 字段的资产(如 MQTT)取到 NULL，自然被排除。
         query = query.where(ApiAsset.config["url"].astext.ilike(f"%{url_keyword}%"))
+
+    if requirement_id:
+        from sqlalchemy import text
+        if requirement_scope == "changes":
+            query = query.where(
+                text(
+                    "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(api_assets.requirement_refs, '[]'::jsonb)) AS req_elem "
+                    "WHERE req_elem->>'id' = :req_id AND req_elem->>'change_type' IN ('add', 'modify'))"
+                ).bindparams(req_id=requirement_id)
+            )
+        else:
+            query = query.where(
+                text(
+                    "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(api_assets.requirement_refs, '[]'::jsonb)) AS req_elem "
+                    "WHERE req_elem->>'id' = :req_id)"
+                ).bindparams(req_id=requirement_id)
+            )
 
     if tags:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()]
