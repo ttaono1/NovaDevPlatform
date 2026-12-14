@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user
@@ -56,6 +56,11 @@ from app.schemas.api_sync import (
     PreviewUrlRequest,
     SyncScopeUpdateRequest,
     VersionLabelUpdate,
+)
+from app.services.api_test.asset_identity import (
+    build_opkey_to_requirement_refs,
+    merge_project_ids,
+    merge_requirement_refs,
 )
 from app.services.api_test.env_space import load_env, resolve_env_context
 from app.services.api_test.openapi_sync import (
@@ -290,6 +295,136 @@ def _store_portal_requirements(src: ApiSyncSource, reqs_view: list[dict[str, Any
     src.default_generate_options = opts
 
 
+def _source_bound_filter(src: ApiSyncSource):
+    """匹配直接绑定到当前同步源，或跨项目共享挂载到当前同步源目标项目(project_ids)的同空间资产。"""
+    if src.target_project_id:
+        pid_str = str(src.target_project_id)
+        return or_(
+            ApiAssetSyncBinding.source_id == src.id,
+            and_(
+                ApiAsset.space == src.target_space,
+                or_(
+                    ApiAsset.project_id == src.target_project_id,
+                    ApiAsset.project_ids.contains([pid_str]),
+                ),
+            ),
+        )
+    return ApiAssetSyncBinding.source_id == src.id
+
+
+async def _find_existing_space_asset(
+    db: AsyncSession,
+    space: str,
+    operation_key: str,
+    case_type: str = "positive",
+) -> ApiAsset | None:
+    """在目标空间按原始接口指纹 operation_key 查找已存在的主资产，优先命中已绑定同步源的主契约资产，避免误命中手工复制副本。"""
+    if not operation_key:
+        return None
+    row = (
+        await db.execute(
+            select(ApiAsset)
+            .outerjoin(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id)
+            .where(
+                ApiAsset.space == space,
+                ApiAsset.operation_key == operation_key,
+                ApiAsset.case_type == case_type,
+                ApiAsset.is_deleted == False,  # noqa: E712
+            )
+            .order_by(
+                case((ApiAssetSyncBinding.case_variant == "positive_200", 0), else_=1).asc(),
+                ApiAssetSyncBinding.id.is_(None).asc(),
+                ApiAsset.created_at.asc(),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row
+
+
+async def _sync_requirement_refs_to_assets(
+    db: AsyncSession,
+    space: str,
+    reqs_view: list[dict[str, Any]] | None,
+    *,
+    mark_missing_archived: bool = False,
+    source_id: uuid.UUID | None = None,
+) -> int:
+    """
+    将门户需求清单按 operation_key 幂等回填/合并到同空间接口资产的 requirement_refs 字段中。
+    当 mark_missing_archived=True 时，若之前由同步写入(source='sync')的需求已从门户进行中清单消失，
+    则自动标为 archived=True（保留历史记录不删除，不影响 source='manual' 人工项）。
+    """
+    if reqs_view is None:
+        return 0
+    op_to_reqs = build_opkey_to_requirement_refs(reqs_view)
+    active_sync_ids = {
+        str(r.get("id")).strip()
+        for r in reqs_view
+        if isinstance(r, dict) and r.get("id") and not r.get("archived_on")
+    }
+    updated = 0
+    touched_ids: set[uuid.UUID] = set()
+
+    if op_to_reqs:
+        assets = (
+            await db.execute(
+                select(ApiAsset).where(
+                    ApiAsset.space == space,
+                    ApiAsset.operation_key.in_(list(op_to_reqs.keys())),
+                    ApiAsset.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalars().all()
+        for asset in assets:
+            inc = op_to_reqs.get(asset.operation_key or "")
+            if not inc:
+                continue
+            merged = merge_requirement_refs(asset.requirement_refs, inc)
+            if merged != (asset.requirement_refs or []):
+                asset.requirement_refs = merged
+                updated += 1
+            touched_ids.add(asset.id)
+
+    if mark_missing_archived:
+        stmt = select(ApiAsset).where(
+            ApiAsset.space == space,
+            ApiAsset.is_deleted == False,  # noqa: E712
+            ApiAsset.requirement_refs.isnot(None),
+        )
+        if source_id is not None:
+            src_obj = await db.get(ApiSyncSource, source_id)
+            if src_obj is not None:
+                stmt = stmt.join(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id).where(
+                    _source_bound_filter(src_obj)
+                )
+            else:
+                stmt = stmt.join(ApiAssetSyncBinding, ApiAssetSyncBinding.asset_id == ApiAsset.id).where(
+                    ApiAssetSyncBinding.source_id == source_id
+                )
+        space_assets = (await db.execute(stmt)).scalars().all()
+        for asset in space_assets:
+            refs = asset.requirement_refs or []
+            if not isinstance(refs, list) or not refs:
+                continue
+            changed = False
+            new_refs: list[dict[str, Any]] = []
+            for r in refs:
+                if not isinstance(r, dict):
+                    continue
+                item = dict(r)
+                if item.get("source") == "sync" and str(item.get("id") or "") not in active_sync_ids:
+                    if not item.get("archived"):
+                        item["archived"] = True
+                        changed = True
+                new_refs.append(item)
+            if changed:
+                asset.requirement_refs = new_refs
+                if asset.id not in touched_ids:
+                    updated += 1
+    return updated
+
+
 def _get_sync_scope(src: ApiSyncSource) -> dict[str, Any]:
     """读取同步源明确的对比范围配置。"""
     opts = src.default_generate_options or {}
@@ -358,7 +493,7 @@ async def _serialize_source(db: AsyncSession, src: ApiSyncSource) -> ApiSyncSour
             select(ApiAssetSyncBinding.operation_key, ApiAssetSyncBinding.case_variant, ApiAssetSyncBinding.asset_id)
             .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
             .where(
-                ApiAssetSyncBinding.source_id == src.id,
+                _source_bound_filter(src),
                 ApiAsset.is_deleted == False,  # noqa: E712
             )
         )
@@ -596,7 +731,7 @@ async def update_sync_source_scope(
                     select(ApiAssetSyncBinding, ApiAsset)
                     .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
                     .where(
-                        ApiAssetSyncBinding.source_id == src.id,
+                        _source_bound_filter(src),
                         ApiAsset.is_deleted == False,  # noqa: E712
                     )
                 )
@@ -782,13 +917,13 @@ async def _do_import_endpoints(
         src.current_version_seq = next_seq
         src.last_spec_hash = parsed.spec_hash
 
-    # 查询已有绑定，避免重复导入
+    # 查询已有绑定（含跨项目共享挂载到当前目标项目的资产），避免重复导入
     existing_rows = (
         await db.execute(
             select(ApiAssetSyncBinding, ApiAsset)
             .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
             .where(
-                ApiAssetSyncBinding.source_id == src.id,
+                _source_bound_filter(src),
                 ApiAsset.is_deleted == False,  # noqa: E712
             )
         )
@@ -884,7 +1019,9 @@ async def _do_import_endpoints(
                     )
                     a.config = new_cfg
                     a.version = ver_tag
-                    a.module_id = mod_id
+                    if a.project_id == src.target_project_id or a.module_id is None:
+                        a.module_id = mod_id
+                    a.project_ids = merge_project_ids(a.project_ids, a.project_id, src.target_project_id)
                     if svc_id:
                         a.service_id = svc_id
                     a.tags = _merge_synced_tags(a.tags, pos_tags)
@@ -925,62 +1062,108 @@ async def _do_import_endpoints(
             else:
                 skipped += 1
         else:
-            sort_cursor += Decimal(1)
-            asset = ApiAsset(
-                name=ep.summary,
-                case_name="正向 200",
-                case_type="positive",
-                version=ver_tag,
-                protocol_type=ProtocolType.HTTP,
-                project_id=src.target_project_id,
-                module_id=mod_id,
-                service_id=svc_id,
-                config=ep.config,
-                description=ep.description or None,
-                tags=pos_tags,
-                space=src.target_space,
-                sort_key=sort_cursor,
-                created_by_id=user.id,
-                updated_by_id=user.id,
+            # 防多项目重复同步：同空间若已存在相同 operation_key 的正向主资产，直接复用不新建重复条目
+            existing_space_asset = await _find_existing_space_asset(
+                db, src.target_space, ep.operation_key, case_type="positive"
             )
-            db.add(asset)
-            await db.flush()
-
-            binding = ApiAssetSyncBinding(
-                asset_id=asset.id,
-                source_id=src.id,
-                operation_key=ep.operation_key,
-                operation_id=ep.operation_id,
-                case_variant="positive_200",
-                service_name=ep.service,
-                side=ep.side,
-                domain=ep.domain,
-                auth_mode=ep.auth_mode,
-                sign_mode=ep.sign_mode,
-                safety_tier=ep.safety_tier,
-                synced_version_seq=sync_ver.version_seq,
-                base_schema_snapshot=ep.schema_snapshot,
-                base_sample_snapshot=ep.sample_snapshot,
-                mock_cases=ep.mock_cases,
-                is_deprecated=ep.deprecated,
-                last_synced_at=now,
-            )
-            db.add(binding)
-            db.add(
-                ApiAssetRevision(
-                    asset_id=asset.id,
-                    sync_version_id=sync_ver.id,
-                    sync_version_seq=sync_ver.version_seq,
-                    revision_no=1,
-                    change_type="imported",
-                    change_summary=f"{req_prefix}首次导入 ({ver_tag})" if req_prefix else f"从「{src.name}」首次导入 ({ver_tag})",
-                    field_diffs=[],
-                    config_snapshot=copy.deepcopy(ep.config),
-                    operator_id=user.id,
+            if existing_space_asset is not None:
+                if existing_space_asset.service_id is None and svc_id is not None:
+                    existing_space_asset.service_id = svc_id
+                existing_space_asset.project_ids = merge_project_ids(
+                    existing_space_asset.project_ids,
+                    existing_space_asset.project_id,
+                    src.target_project_id,
                 )
-            )
-            existing_map[pos_key] = (binding, asset)
-            imported_positive += 1
+                existing_space_asset.updated_by_id = user.id
+                has_binding = (
+                    await db.execute(
+                        select(ApiAssetSyncBinding.id).where(
+                            ApiAssetSyncBinding.asset_id == existing_space_asset.id
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if not has_binding:
+                    db.add(
+                        ApiAssetSyncBinding(
+                            asset_id=existing_space_asset.id,
+                            source_id=src.id,
+                            operation_key=ep.operation_key,
+                            operation_id=ep.operation_id,
+                            case_variant="positive_200",
+                            service_name=ep.service,
+                            side=ep.side,
+                            domain=ep.domain,
+                            auth_mode=ep.auth_mode,
+                            sign_mode=ep.sign_mode,
+                            safety_tier=ep.safety_tier,
+                            synced_version_seq=sync_ver.version_seq,
+                            base_schema_snapshot=ep.schema_snapshot,
+                            base_sample_snapshot=ep.sample_snapshot,
+                            mock_cases=ep.mock_cases,
+                            is_deprecated=ep.deprecated,
+                            last_synced_at=now,
+                        )
+                    )
+                merged_existing += 1
+            else:
+                sort_cursor += Decimal(1)
+                asset = ApiAsset(
+                    name=ep.summary,
+                    case_name="正向 200",
+                    case_type="positive",
+                    version=ver_tag,
+                    protocol_type=ProtocolType.HTTP,
+                    project_id=src.target_project_id,
+                    project_ids=merge_project_ids([], src.target_project_id),
+                    module_id=mod_id,
+                    service_id=svc_id,
+                    config=ep.config,
+                    description=ep.description or None,
+                    tags=pos_tags,
+                    operation_key=ep.operation_key,
+                    space=src.target_space,
+                    sort_key=sort_cursor,
+                    created_by_id=user.id,
+                    updated_by_id=user.id,
+                )
+                db.add(asset)
+                await db.flush()
+
+                binding = ApiAssetSyncBinding(
+                    asset_id=asset.id,
+                    source_id=src.id,
+                    operation_key=ep.operation_key,
+                    operation_id=ep.operation_id,
+                    case_variant="positive_200",
+                    service_name=ep.service,
+                    side=ep.side,
+                    domain=ep.domain,
+                    auth_mode=ep.auth_mode,
+                    sign_mode=ep.sign_mode,
+                    safety_tier=ep.safety_tier,
+                    synced_version_seq=sync_ver.version_seq,
+                    base_schema_snapshot=ep.schema_snapshot,
+                    base_sample_snapshot=ep.sample_snapshot,
+                    mock_cases=ep.mock_cases,
+                    is_deprecated=ep.deprecated,
+                    last_synced_at=now,
+                )
+                db.add(binding)
+                db.add(
+                    ApiAssetRevision(
+                        asset_id=asset.id,
+                        sync_version_id=sync_ver.id,
+                        sync_version_seq=sync_ver.version_seq,
+                        revision_no=1,
+                        change_type="imported",
+                        change_summary=f"{req_prefix}首次导入 ({ver_tag})" if req_prefix else f"从「{src.name}」首次导入 ({ver_tag})",
+                        field_diffs=[],
+                        config_snapshot=copy.deepcopy(ep.config),
+                        operator_id=user.id,
+                    )
+                )
+                existing_map[pos_key] = (binding, asset)
+                imported_positive += 1
 
         # 可选派生通用 Mock 异常资产
         for g_key in generate_global_mock_cases or []:
@@ -1009,6 +1192,7 @@ async def _do_import_endpoints(
                 config=m_cfg,
                 description=f"Mock 通用异常场景：{gc.get('message', '')}",
                 tags=["mock-case", f"side:{ep.side}", f"mock:{g_key}", f"service:{ep.service}"],
+                operation_key=ep.operation_key,
                 space=src.target_space,
                 sort_key=sort_cursor,
                 created_by_id=user.id,
@@ -1062,11 +1246,13 @@ async def _do_import_endpoints(
                     version=ver_tag,
                     protocol_type=ProtocolType.HTTP,
                     project_id=src.target_project_id,
+                    project_ids=merge_project_ids([], src.target_project_id),
                     module_id=mod_id,
                     service_id=svc_id,
                     config=m_cfg,
                     description=f"专属业务异常({ck}): {mc.get('message', '')}",
                     tags=["mock-case", f"side:{ep.side}", "mock:biz", f"service:{ep.service}"],
+                    operation_key=ep.operation_key,
                     space=src.target_space,
                     sort_key=sort_cursor,
                     created_by_id=user.id,
@@ -1132,6 +1318,9 @@ async def _do_import_endpoints(
     # 更新同步源明确订阅范围（按需求拉取不污染 subscribed_services，按服务拉取才记录 subscribed_services）
     if portal_requirements_view is not None:
         _store_portal_requirements(src, portal_requirements_view)
+        await _sync_requirement_refs_to_assets(
+            db, src.target_space, portal_requirements_view, mark_missing_archived=True, source_id=src.id
+        )
 
     is_req_import = bool(requirement_id or op_key_set) and not svc_set
     scope = _get_sync_scope(src)
@@ -1291,13 +1480,13 @@ async def _run_check_diff(
             "current_version_seq": src.current_version_seq,
         }
 
-    # 读取当前已绑定的正向资产
+    # 读取当前已绑定的正向资产（含跨项目共享挂载到当前项目的同空间资产）
     rows = (
         await db.execute(
             select(ApiAssetSyncBinding, ApiAsset)
             .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
             .where(
-                ApiAssetSyncBinding.source_id == src.id,
+                _source_bound_filter(src),
                 ApiAsset.is_deleted == False,  # noqa: E712
             )
         )
@@ -1384,6 +1573,9 @@ async def refresh_source_requirements(
         raise HTTPException(status_code=502, detail=f"拉取门户需求失败: {exc}") from exc
     reqs_view = build_portal_requirements_view(portal_data, parsed)
     _store_portal_requirements(src, reqs_view)
+    await _sync_requirement_refs_to_assets(
+        db, src.target_space, reqs_view, mark_missing_archived=True, source_id=src.id
+    )
     src.updated_by_id = user.id
     await db.commit()
     await db.refresh(src)
@@ -1404,7 +1596,7 @@ async def backfill_source_services(
             select(ApiAssetSyncBinding, ApiAsset)
             .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
             .where(
-                ApiAssetSyncBinding.source_id == src.id,
+                _source_bound_filter(src),
                 ApiAsset.is_deleted == False,  # noqa: E712
             )
         )
@@ -1447,7 +1639,11 @@ async def check_source_diff(
         raise HTTPException(status_code=400, detail=f"OpenAPI 解析失败: {exc}") from exc
 
     if portal_data.get("requirements"):
-        _store_portal_requirements(src, build_portal_requirements_view(portal_data, parsed))
+        reqs_view = build_portal_requirements_view(portal_data, parsed)
+        _store_portal_requirements(src, reqs_view)
+        await _sync_requirement_refs_to_assets(
+            db, src.target_space, reqs_view, mark_missing_archived=True, source_id=src.id
+        )
 
     return await _run_check_diff(db, src, user, raw, parsed, payload.force, payload.version_label, meta)
 
@@ -1551,7 +1747,7 @@ async def get_version_diff(
                     select(ApiAssetSyncBinding, ApiAsset)
                     .join(ApiAsset, ApiAsset.id == ApiAssetSyncBinding.asset_id)
                     .where(
-                        ApiAssetSyncBinding.source_id == src.id,
+                        _source_bound_filter(src),
                         ApiAsset.is_deleted == False,  # noqa: E712
                     )
                 )
@@ -1610,6 +1806,20 @@ async def apply_version_diff(
                 db, service_cache, item["service"], item.get("operation_id")
             )
             rcfg = item.get("remote_config") or {}
+            existing_space_asset = await _find_existing_space_asset(
+                db, src.target_space, item["operation_key"], case_type="positive"
+            )
+            if existing_space_asset is not None:
+                if existing_space_asset.service_id is None and svc_id is not None:
+                    existing_space_asset.service_id = svc_id
+                existing_space_asset.project_ids = merge_project_ids(
+                    existing_space_asset.project_ids,
+                    existing_space_asset.project_id,
+                    src.target_project_id,
+                )
+                existing_space_asset.updated_by_id = user.id
+                counts["merged"] += 1
+                continue
             asset = ApiAsset(
                 name=item["summary"],
                 case_name="正向 200",
@@ -1617,6 +1827,7 @@ async def apply_version_diff(
                 version=ver_tag,
                 protocol_type=ProtocolType.HTTP,
                 project_id=src.target_project_id,
+                project_ids=merge_project_ids([], src.target_project_id),
                 module_id=mod_id,
                 service_id=svc_id,
                 config=rcfg,
@@ -1627,6 +1838,7 @@ async def apply_version_diff(
                     safety_tier=item.get("safety_tier", "isolated_only"),
                     auth_mode=item.get("remote_auth_mode", "required"),
                 ),
+                operation_key=item["operation_key"],
                 space=src.target_space,
                 created_by_id=user.id,
                 updated_by_id=user.id,
@@ -1795,6 +2007,10 @@ async def apply_version_diff(
         ver.status = "partially_applied"
     ver.applied_by_id = user.id
     ver.applied_at = now
+
+    cached_reqs = (src.default_generate_options or {}).get("portal_requirements")
+    if cached_reqs:
+        await _sync_requirement_refs_to_assets(db, src.target_space, cached_reqs)
 
     await db.commit()
     return {"status": ver.status, "counts": counts}
@@ -2061,6 +2277,7 @@ async def derive_mock_cases_for_assets(
                 config=m_cfg,
                 description=desc or None,
                 tags=["mock-case", f"mock:{header_val}"],
+                operation_key=op_key,
                 space=asset.space,
                 created_by_id=user.id,
                 updated_by_id=user.id,
@@ -2740,7 +2957,13 @@ async def precheck_ai_auto_test_variables(
         stmt = stmt.where(ApiAsset.id.in_(payload.asset_ids[:MAX_AI_TEST_ENDPOINTS]))
     elif payload.project_id is not None:
         stmt = (
-            stmt.where(ApiAsset.project_id == payload.project_id)
+            stmt.where(
+                ApiAsset.space == env.space,
+                or_(
+                    ApiAsset.project_id == payload.project_id,
+                    ApiAsset.project_ids.contains([str(payload.project_id)]),
+                ),
+            )
             .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
             .limit(MAX_AI_TEST_ENDPOINTS)
         )

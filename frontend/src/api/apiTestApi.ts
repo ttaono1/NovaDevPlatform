@@ -214,6 +214,12 @@ export const apiAssetApi = {
     getCounts: (space?: string) => http.get<{ total: number; by_project: Record<string, number>; by_module: Record<string, number>; by_service: Record<string, number> }>('/api-assets/assets/counts', { params: { space } }),
     /** 聚合现有接口资产已用过的标签(去重+按使用频率降序),用于标签下拉的预设候选 */
     getTags: (space?: string) => http.get<{ name: string; count: number }[]>('/api-assets/assets/tags', { params: { space } }),
+    /** 聚合当前空间下接口资产关联的需求清单(支持全空间及按服务/按项目视图按需求筛选) */
+    getRequirements: (space?: string, includeArchived = false) =>
+        http.get<{ id: string; title: string; count: number; changed_count: number; archived: boolean; source: string }[]>(
+            '/api-assets/assets/requirements',
+            { params: { space, include_archived: includeArchived } }
+        ),
     createModule: (data: any) => http.post('/api-assets/modules', data),
     updateModule: (id: string, data: any) => http.put(`/api-assets/modules/${id}`, data),
     deleteModule: (id: string) => http.delete(`/api-assets/modules/${id}`),
@@ -238,7 +244,8 @@ export const apiAssetApi = {
     getAssetUsage: (id: string) => http.get<any[]>(`/api-assets/assets/${id}/usage`),
     syncAssetSteps: (id: string, stepIds: string[], options: any) => http.post<any>(`/api-assets/assets/${id}/sync`, { step_ids: stepIds, options }),
     createAsset: (data: any) => http.post('/api-assets/assets', data),
-    copy: (id: string) => http.post(`/api-assets/assets/${id}/copy`),
+    copy: (id: string, projectId?: string | null) =>
+        http.post(`/api-assets/assets/${id}/copy`, null, { params: projectId ? { project_id: projectId } : undefined }),
     move: (id: string, data: any) => http.post(`/api-assets/assets/${id}/move`, data),
     updateAsset: (id: string, data: any) => http.put(`/api-assets/assets/${id}`, data),
     deleteAsset: (id: string) => http.delete(`/api-assets/assets/${id}`),

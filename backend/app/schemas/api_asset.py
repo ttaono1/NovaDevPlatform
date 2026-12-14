@@ -140,6 +140,9 @@ class ApiAssetBase(BaseModel):
     description: Optional[str] = Field(None, description="用例描述")
     remark: Optional[str] = Field(None, description="备注说明(依赖关系、调试注意事项等)")
     tags: Optional[list[str]] = Field(default_factory=list, description="标签列表")
+    operation_key: Optional[str] = Field(None, max_length=300, description="原始标准接口指纹(如 POST /api/v1/orders/{id})")
+    requirement_refs: Optional[list[dict[str, Any]]] = Field(default_factory=list, description="关联需求列表")
+    project_ids: Optional[list[str]] = Field(default_factory=list, description="关联的多个项目ID列表")
 
 class ApiAssetCreate(ApiAssetBase):
     pass
@@ -158,6 +161,8 @@ class ApiAssetUpdate(BaseModel):
     description: Optional[str] = Field(None)
     remark: Optional[str] = Field(None)
     tags: Optional[list[str]] = Field(None)
+    requirement_refs: Optional[list[dict[str, Any]]] = Field(None)
+    project_ids: Optional[list[str]] = Field(None)
 
 class ApiAssetResponse(ApiAssetBase, UserTrackingReadMixin):
     id: uuid.UUID
@@ -274,6 +279,7 @@ class ApiAssetMergeItem(BaseModel):
     action: str = Field(..., description="create / update")
     target_asset_id: Optional[uuid.UUID] = Field(None, description="要更新的基线资产 ID(create 时为 None)")
     baseline_name: Optional[str] = Field(None, description="目标基线资产名称(update 时)")
+    match_reason: Optional[str] = Field(None, description="匹配方式: source_asset_id / operation_key / normalized_url")
 
 
 class ApiAssetMergeResponse(BaseModel):

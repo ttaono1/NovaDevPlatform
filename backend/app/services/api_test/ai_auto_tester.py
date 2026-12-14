@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func as sa_func, select
+from sqlalchemy import func as sa_func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.executor.context import ExecutionContext, ScriptRequest
@@ -1080,7 +1080,17 @@ async def run_ai_auto_test(
     if asset_ids:
         stmt = stmt.where(ApiAsset.id.in_(asset_ids[:MAX_AI_TEST_ENDPOINTS]))
     elif project_id is not None:
-        stmt = stmt.where(ApiAsset.project_id == project_id).order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc()).limit(MAX_AI_TEST_ENDPOINTS)
+        stmt = (
+            stmt.where(
+                ApiAsset.space == env.space,
+                or_(
+                    ApiAsset.project_id == project_id,
+                    ApiAsset.project_ids.contains([str(project_id)]),
+                ),
+            )
+            .order_by(ApiAsset.sort_key.asc().nulls_last(), ApiAsset.created_at.asc())
+            .limit(MAX_AI_TEST_ENDPOINTS)
+        )
     else:
         raise ValueError("请指定要测试的接口或项目")
 
