@@ -1,6 +1,6 @@
 # ui-worker
 
-AI-TestOps 的 UI 自动化测试执行端。基于 [Midscene.js](https://midscenejs.com) 驱动 Playwright (Web) / adb (Android) / WebDriverAgent (iOS) 执行 UI 自动化测试任务，并将结果与截图回调至后端。
+NovaDev 的 UI 自动化测试执行端。基于 [Midscene.js](https://midscenejs.com) 驱动 Playwright (Web) / adb (Android) / WebDriverAgent (iOS) 执行 UI 自动化测试任务，并将结果与截图回调至后端。
 
 ---
 

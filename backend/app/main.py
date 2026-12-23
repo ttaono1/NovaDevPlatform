@@ -1,5 +1,5 @@
 """
-AI-TestOps Backend Application
+NovaDev Backend Application
 
 FastAPI 应用入口文件
 """
@@ -12,13 +12,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_v1_router
 from app.core.config import settings
+from app.core.crypto import install_log_redaction
+from app.modules.ai_platform.router import gateway_protocol_router
 import logging
 
-# Configure logging
+# Configure logging & install sensitive credential redaction filter
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+install_log_redaction()
 logger = logging.getLogger(__name__)
 
 from fastapi.exceptions import RequestValidationError
@@ -47,8 +50,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await init_db()
         async with async_session_factory() as db:
             await init_data(db)
-        # 启动定时任务调度器
-        await scheduler_service.start()
+        # 仅在单节点(all)或后台守护(worker)角色下启动调度器，防止多 API Worker 重复触发
+        if settings.ai_worker_role in ("all", "worker"):
+            await scheduler_service.start()
         print("✅ DB and Scheduler initialized.")
     except Exception as e:
         print(f"⚠️ Startup error (Database/Scheduler): {e}")
@@ -77,7 +81,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title=settings.app_name,
-        description="AI-TestOps: 企业级测试管理与自动化执行平台",
+        description="NovaDev: AI 原生研发工程与质量效能平台",
         version=settings.app_version,
         docs_url="/docs" if settings.debug else None,
         openapi_url="/openapi.json" if settings.debug else None,
@@ -93,8 +97,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     
-    # 注册路由
+    # 宿主业务域向 AI 中台注册默认适配器（IoC 依赖反转，不写死在 ai_platform 核心）
+    from app.domains.ai_adapters import register_novadev_ai_domains
+
+    register_novadev_ai_domains()
+
+    # 注册路由（含统一 LLM 网关协议入口 /gw/v1/*）
     app.include_router(api_v1_router)
+    app.include_router(gateway_protocol_router, prefix="/gw")
     
     # 静态文件服务 (用于 UI 测试截图和视频)
     from fastapi.staticfiles import StaticFiles

@@ -7,8 +7,8 @@ import type { UiTask } from "./consumer.js";
 
 // npm start 起来的进程在 ps/top 里默认只显示成 "node"/"tsx"，同一台机器上跑别的
 // Node 服务时根本分不清谁是谁。带上 AGENT_NAME 设置 process.title，之后
-// `ps aux | grep ai-testops-ui-worker` 就能直接、唯一地定位到这个进程。
-process.title = `ai-testops-ui-worker:${config.agentName}`;
+// `ps aux | grep novadev-ui-worker` 就能直接、唯一地定位到这个进程。
+process.title = `novadev-ui-worker:${config.agentName}`;
 
 async function runOneTask(messageId: string, task: UiTask): Promise<void> {
   console.log(`[ui-worker] 收到任务 ui_task_id=${task.ui_task_id}`);

@@ -16,6 +16,12 @@
         <a-tag :color="getStateColor(defect.status)" class="status-tag">{{ defect.status }}</a-tag>
         <a-tag :color="getSeverityColor(defect.severity)">{{ defect.severity }}</a-tag>
         <a-space>
+          <a-button type="primary" ghost @click="aiPanelOpen = true"><RobotOutlined /> AI 分析</a-button>
+          <DispatchToClaudeButton
+            :entity-type="'defect'"
+            :entity-ids="[defect.id]"
+            :entity-title="defect.title"
+          />
           <a-button @click="editDrawerVisible = true"><EditOutlined /> 编辑</a-button>
           <a-popconfirm 
             v-if="userStore.userInfo?.is_superuser || (defect.reporter_id && defect.reporter_id === userStore.userInfo?.id) || (defect.reporter?.id && defect.reporter?.id === userStore.userInfo?.id)"
@@ -419,6 +425,23 @@
         ></video>
       </div>
     </a-modal>
+
+    <a-drawer
+      v-model:open="aiPanelOpen"
+      title="缺陷 AI 分析助手"
+      :width="540"
+      destroy-on-close
+    >
+      <EntityAiPanel
+        v-if="aiPanelOpen && defect"
+        entity-type="defect"
+        :entity-id="defect.id"
+        :entity-title="defect.title"
+        :project-id="defect.project_id"
+        @draft-executed="fetchDefect"
+        @close-requested="aiPanelOpen = false"
+      />
+    </a-drawer>
   </div>
 
   <div v-else-if="loading" class="loading-state">
@@ -445,16 +468,20 @@ import {
   UndoOutlined,
   FullscreenOutlined,
   FullscreenExitOutlined,
-  SendOutlined
+  SendOutlined,
+  RobotOutlined
 } from '@ant-design/icons-vue'
 import { defectApi, defectConfigApi, type Defect, type DefectState, type DefectSeverity, type DefectWorkflowRule, type DefectComment, type DefectFieldConfig } from '@/api/defectApi'
 import { useUserStore } from '@/stores/user'
 import MentionEditor from '@/components/MentionEditor.vue'
 import type { MentionUser } from '@/components/MentionEditor.vue'
 import DefectForm from './components/DefectForm.vue'
+import EntityAiPanel from '@/components/ai/EntityAiPanel.vue'
+import DispatchToClaudeButton from '@/components/ai/DispatchToClaudeButton.vue'
 import { marked } from 'marked'
 import { projectApi, userApi } from '@/api'
 
+const aiPanelOpen = ref(false)
 const projects = ref<any[]>([])
 const users = ref<any[]>([])
 
@@ -877,7 +904,7 @@ async function fetchDefect() {
   try {
     const res = await defectApi.get(id)
     defect.value = res as any as Defect
-    document.title = `${defect.value.defect_num || ''} ${defect.value.title} - AI-TestOps`
+    document.title = `${defect.value.defect_num || ''} ${defect.value.title} - ${import.meta.env.VITE_APP_NAME || 'NovaDev'}`
     await fetchComments(defect.value.id)
   } finally {
     loading.value = false

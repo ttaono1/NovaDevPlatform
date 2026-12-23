@@ -5,6 +5,7 @@ import { message } from 'ant-design-vue'
 import { authApi } from '@/api'
 import { UserOutlined, LockOutlined, WarningOutlined } from '@ant-design/icons-vue'
 
+const appBrandName = import.meta.env.VITE_APP_NAME || 'NovaDev'
 const router = useRouter()
 const loading = ref(false)
 const remember = ref(false)
@@ -99,7 +100,7 @@ async function handleLogin() {
     <div class="login-card">
       <div class="logo">
         <img src="@/assets/logo.svg" alt="Logo" />
-        <h1>AI-TestOps</h1>
+        <h1>{{ appBrandName }}</h1>
       </div>
       
       <!-- 登录错误提示 -->

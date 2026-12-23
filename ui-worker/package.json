@@ -2,7 +2,7 @@
   "name": "ui-worker",
   "version": "0.1.0",
   "private": true,
-  "description": "AI-TestOps UI 自动化多端测试 Worker：消费后端派发的 ui_action 任务，用 Midscene.js 驱动 Playwright(Web)/adb(Android)/WebDriverAgent(iOS) 执行，结果回调后端。",
+  "description": "NovaDev UI 自动化多端测试 Worker：消费后端派发的 ui_action 任务，用 Midscene.js 驱动 Playwright(Web)/adb(Android)/WebDriverAgent(iOS) 执行，结果回调后端。",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"

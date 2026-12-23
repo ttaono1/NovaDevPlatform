@@ -67,6 +67,62 @@ const routes: RouteRecordRaw[] = [
                 meta: { title: '评审记录', permission: 'ai:review_records:view' }
             },
 
+            // ==================== 1.5 AI 工作台（7 大核心入口） ====================
+            {
+                path: 'ai/terminal',
+                name: 'AITerminalWorkbench',
+                component: () => import('@/views/ai/TerminalWorkbench.vue'),
+                meta: { title: '终端' }
+            },
+            {
+                path: 'ai/my-servers',
+                name: 'AIMyServersWorkbench',
+                component: () => import('@/views/ai/MyServersWorkbench.vue'),
+                meta: { title: '我的服务器' }
+            },
+            {
+                path: 'ai/files',
+                name: 'AIFileManagerWorkbench',
+                component: () => import('@/views/ai/FileManagerWorkbench.vue'),
+                meta: { title: '文件' }
+            },
+            {
+                path: 'ai/usage',
+                name: 'AIUsageAndKeys',
+                component: () => import('@/views/ai/UsageAndKeys.vue'),
+                meta: { title: 'Token 用量' }
+            },
+            {
+                path: 'ai/assistant',
+                name: 'AIAssistantWorkbench',
+                component: () => import('@/views/ai/AssistantWorkbench.vue'),
+                meta: { title: '智能助手' }
+            },
+            {
+                path: 'ai/claude',
+                name: 'AIClaudeWorkbench',
+                component: () => import('@/views/ai/ClaudeWorkbench.vue'),
+                meta: { title: 'Claude 会话台' }
+            },
+            {
+                path: 'ai/batch',
+                name: 'AIBatchDispatchWorkbench',
+                component: () => import('@/views/ai/BatchDispatchWorkbench.vue'),
+                meta: { title: '批量执行' }
+            },
+            {
+                path: 'ai/approvals',
+                name: 'AIApprovalsAndBatch',
+                component: () => import('@/views/ai/ApprovalsAndBatch.vue'),
+                meta: { title: '草稿箱与审批' }
+            },
+            {
+                path: 'ai/audit-reports',
+                name: 'AIAuditReports',
+                component: () => import('@/views/settings/AIAuditAndReports.vue'),
+                meta: { title: 'AI 审计与报表', permission: 'config:ai:view' }
+            },
+
             // ==================== 2. 测试用例库 ====================
             {
                 path: 'cases',
@@ -275,6 +331,34 @@ const routes: RouteRecordRaw[] = [
                 meta: { title: '通知管理', permission: 'config:notify:view' }
             },
             {
+                path: 'settings/ai-gateway',
+                name: 'SettingsAIGateway',
+                component: () => import('@/views/settings/AIGatewayAdmin.vue'),
+                meta: { title: 'LLM 网关管理', permission: 'config:ai:view' }
+            },
+            {
+                path: 'settings/ai-skills',
+                name: 'SettingsAISkills',
+                component: () => import('@/views/settings/AISkillsAndAgents.vue'),
+                meta: { title: 'Skill 与 Agent 配置', permission: 'config:ai:view' }
+            },
+            {
+                path: 'settings/ai-servers',
+                name: 'SettingsAIServers',
+                component: () => import('@/views/settings/AIHostAndUsers.vue'),
+                meta: { title: '执行服务器与审计', permission: 'config:ai:view' }
+            },
+            {
+                path: 'settings/ai-audit-reports',
+                redirect: '/ai/audit-reports'
+            },
+            {
+                path: 'settings/feishu-bot',
+                name: 'SettingsFeishuBot',
+                component: () => import('@/views/settings/FeishuBotConfig.vue'),
+                meta: { title: '飞书自建应用', permission: 'config:notify:view' }
+            },
+            {
                 path: 'sys/users',
                 name: 'UserManagement',
                 component: () => import('@/views/sys/UserList.vue'),
@@ -327,6 +411,20 @@ const routes: RouteRecordRaw[] = [
                 meta: { title: '缺陷度量', permission: 'defect:metrics:view' }
             },
         ]
+    },
+
+    // 个人文件外链公开访问页（免登录持链即可预览/下载）
+    {
+        path: '/embed/ai/:mode',
+        name: 'AIEmbedShell',
+        component: () => import('@/views/ai/EmbedShell.vue'),
+        meta: { title: 'NovaDev AI 嵌入中台' }
+    },
+    {
+        path: '/share/:token',
+        name: 'SharedFileView',
+        component: () => import('@/views/ai/SharedFileView.vue'),
+        meta: { title: '文件分享' }
     },
 
     // 登录
@@ -385,14 +483,22 @@ const ORDERED_PERMISSION_ROUTES = [
 // 路由守卫
 router.beforeEach(async (to, _from, next) => {
     // 设置页面标题
-    document.title = to.meta.title ? `${to.meta.title} - AI-TestOps` : 'AI-TestOps'
+    const brand = import.meta.env.VITE_APP_NAME || 'NovaDev'
+    document.title = to.meta.title ? `${to.meta.title} - ${brand}` : brand
 
     const token = localStorage.getItem('token')
     const { useUserStore } = await import('@/stores/user')
     const userStore = useUserStore()
 
     // 1. 公共页面直接访问
-    if (to.path === '/login' || to.path === '/403' || to.path === '/404' || to.path === '/no-permission') {
+    if (
+        to.path === '/login' ||
+        to.path === '/403' ||
+        to.path === '/404' ||
+        to.path === '/no-permission' ||
+        to.path.startsWith('/share/') ||
+        to.path.startsWith('/embed/')
+    ) {
         return next()
     }
 

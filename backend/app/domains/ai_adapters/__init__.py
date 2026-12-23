@@ -1,0 +1,64 @@
+"""
+NovaDev 宿主业务域 AI 适配器统一注册入口（IoC 依赖反转）
+
+依赖方向：NovaDev 业务宿主 ──register()──▶ ai_platform.adapters.registry（纯中台空注册表）
+- AI 平台核心本身不写死任何「缺陷 / 需求 / 测试计划 / 项目」业务名词；
+- NovaDev 启动时调用 `register_novadev_ai_domains()` 自动把本平台默认业务域注册进去；
+- 未来新增项目计划、Wiki 文档等模块，或换其他宿主系统复用 ai_platform 时，只需在各自宿主侧注册，AI 中台核心零改动。
+"""
+
+from __future__ import annotations
+
+from app.domains.ai_adapters.defect_adapter import DEFECT_PROVIDER
+from app.domains.ai_adapters.kb_providers import ALL_NOVADEV_KB_PROVIDERS
+from app.domains.ai_adapters.project_adapter import PROJECT_PROVIDER
+from app.domains.ai_adapters.requirement_adapter import REQUIREMENT_PROVIDER
+from app.domains.ai_adapters.test_plan_adapter import (
+    EXECUTION_PROVIDER,
+    SUITE_PROVIDER,
+    TEST_PLAN_PROVIDER,
+)
+from app.modules.ai_platform.adapters.registry import DraftResourceHandler, domain_registry
+from app.modules.ai_platform.adapters.testops_tools import execute_confirmed_intent, update_pending_intent
+
+_REGISTERED = False
+
+
+def register_novadev_ai_domains() -> None:
+    global _REGISTERED
+    if _REGISTERED:
+        return
+
+    for provider in (
+        DEFECT_PROVIDER,
+        PROJECT_PROVIDER,
+        TEST_PLAN_PROVIDER,
+        EXECUTION_PROVIDER,
+        SUITE_PROVIDER,
+        REQUIREMENT_PROVIDER,
+    ):
+        domain_registry.register_entity_provider(provider)
+
+    for intent_type, label in (
+        ("create_defect", "新建缺陷"),
+        ("transition_defect", "缺陷状态流转"),
+        ("trigger_test_plan", "触发测试计划"),
+        ("dispatch_claude_batch", "派发 Claude 批量执行"),
+        ("propose_scope_memory", "新增项目记忆"),
+    ):
+        domain_registry.register_draft_handler(
+            DraftResourceHandler(
+                intent_type=intent_type,
+                display_label=label,
+                validate_and_merge=update_pending_intent,
+                execute_confirm=execute_confirmed_intent,
+            )
+        )
+
+    for kb_provider in ALL_NOVADEV_KB_PROVIDERS:
+        domain_registry.register_kb_provider(kb_provider)
+
+    _REGISTERED = True
+
+
+__all__ = ["register_novadev_ai_domains"]

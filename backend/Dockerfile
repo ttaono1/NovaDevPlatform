@@ -1,6 +1,6 @@
 FROM python:3.12-slim-bookworm
 
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 ARG INSTALL_PLAYWRIGHT=false
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -19,6 +19,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        git \
         gcc \
         python3-dev \
         libglib2.0-0 \
@@ -44,4 +45,4 @@ RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
 EXPOSE 8986
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
-CMD ["sh", "-c", "exec gunicorn app.main:app -w ${GUNICORN_WORKERS:-4} -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8986 --timeout 120"]
+CMD ["sh", "-c", "exec gunicorn app.novadev:app --name novadev-api -w ${GUNICORN_WORKERS:-4} -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8986 --timeout 120"]

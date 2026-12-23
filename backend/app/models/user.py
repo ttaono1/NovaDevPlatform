@@ -95,6 +95,13 @@ class User(BaseModel, SoftDeleteMixin):
         nullable=True,
         comment="头像 URL",
     )
+
+    mobile: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+        comment="手机号码（用于飞书/IM 独立通讯录自动匹配）",
+    )
     
     # ============== 状态标志 ==============
     is_active: Mapped[bool] = mapped_column(

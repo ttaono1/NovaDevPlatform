@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     )
     
     # ============== 应用基础配置 ==============
-    app_name: str = "AI-TestOps"
+    app_name: str = "NovaDev"
     app_version: str = "0.1.0"
     debug: bool = False
     environment: Literal["development", "testing", "staging", "production"] = "development"
@@ -161,6 +161,31 @@ class Settings(BaseSettings):
                      "Redis 实例的人都能看到，补这个专用密钥单独加密这一条传输链路，"
                      "不复用范围更大的 secret_key/证书加密密钥，减小泄露后的影响面。"
                      "留空则不加密（明文兜底，仅方便本地联调，生产环境必须配置）"
+    )
+
+    # ============== AI Platform（独立 AI 平台模块、统一网关、Host Agent 与飞书闭环） ==============
+    ai_master_encryption_key: str = Field(
+        default="",
+        description="AI 平台静态凭据主加密密钥（AES-256-GCM，32 字节：64 位 hex 或 44 位 base64）。"
+                     "用于加密上游模型 API Key、飞书 app_secret、用户飞书 OAuth Token、Git 凭据等。"
+                     "生产环境必须显式配置；开发/测试环境留空时将从 secret_key 派生开发密钥并打印告警。"
+    )
+    ai_master_encryption_keys_fallback: str = Field(
+        default="",
+        description="历史轮换旧主密钥列表（逗号分隔），仅用于解密旧版本密文以支持平滑密钥轮换。"
+    )
+    ai_worker_role: Literal["all", "api", "worker"] = Field(
+        default="all",
+        description="进程角色拆分：all=单进程全量（本地开发默认）；api=无状态 HTTP/SSE/WS/Gateway 容器；"
+                     "worker=单实例后台守护进程（承载飞书 WS 长连接、Claude Batch Watcher、定时提醒等）。"
+    )
+    public_base_url: str = Field(
+        default="http://localhost:8986",
+        description="后端对外/对执行机可达基准地址（用于向 Host Agent / Claude CLI 下发网关 /gw 与 MCP /api/v1/mcp 地址）"
+    )
+    ai_embed_allowed_origins: str = Field(
+        default="",
+        description="允许通过 /embed/ai/* 嵌入 NovaDev AI 中台的外部宿主 Origin 白名单（逗号分隔，如 https://ops.example.com,https://pm.example.com）"
     )
 
 

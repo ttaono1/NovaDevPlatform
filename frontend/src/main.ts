@@ -14,6 +14,10 @@ import 'ant-design-vue/dist/reset.css'
 // 全局样式
 import './styles/global.less'
 
+// 宿主业务域向纯 AI 中台注册默认适配器（IoC 依赖反转）
+import { registerNovadevAi } from './bootstrap/registerNovadevAi'
+registerNovadevAi()
+
 const app = createApp(App)
 
 // 状态管理

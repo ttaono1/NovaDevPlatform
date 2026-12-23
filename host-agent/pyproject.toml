@@ -1,0 +1,16 @@
+[project]
+name = "novadev-host-agent"
+version = "1.0.0"
+description = "NovaDev 独立 Linux 执行机 Host Agent（setuid 隔离、Web 终端 PTY、Claude Code Stream-JSON 执行器、Run Journal）"
+requires-python = ">=3.10"
+dependencies = [
+    "websockets>=12.0",
+]
+
+[project.scripts]
+novadev-host-agent = "host_agent.main:run_cli"
+testops-host-agent = "host_agent.main:run_cli"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"

@@ -3,8 +3,8 @@
 # update_code.sh - 专属代码拉取与更新脚本（适用于 160 macOS 部署环境）
 # 
 # 用法:
-#   ./update_code.sh           # 默认更新当前主工程 (ai-testops)
-#   ./update_code.sh testops   # 仅更新 ai-testops
+#   ./update_code.sh           # 默认更新当前主工程 (NovaDev)
+#   ./update_code.sh novadev   # 仅更新 NovaDev（兼容别名 testops）
 #   ./update_code.sh testing   # 仅更新 ai-work-testing
 #   ./update_code.sh work      # 仅更新 ai-work-testing 下的 aiworkmain (ai-work)
 #   ./update_code.sh all       # 一键更新全部三个代码仓
@@ -19,11 +19,11 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-TARGET="${1:-testops}"
+TARGET="${1:-novadev}"
 
 # 基础目录定位
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-AI_TESTOPS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+NOVADEV_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 AI_WORK_TESTING_DIR="/Users/ugee/Documents/Project/GitProject/ai-work-testing/ai-work-testing"
 AI_WORK_DIR="${AI_WORK_TESTING_DIR}/ai-work-main/ai-work"
 
@@ -74,8 +74,8 @@ pull_repo() {
 }
 
 case "${TARGET}" in
-    testops)
-        pull_repo "AI-testops (主工程)" "${AI_TESTOPS_DIR}" "tongtao"
+    novadev|testops)
+        pull_repo "NovaDev (主工程)" "${NOVADEV_DIR}" "tongtao"
         ;;
     testing)
         pull_repo "ai-work-testing" "${AI_WORK_TESTING_DIR}" "tongtao"
@@ -84,13 +84,13 @@ case "${TARGET}" in
         pull_repo "ai-work (aiworkmain)" "${AI_WORK_DIR}" "test-TT"
         ;;
     all)
-        pull_repo "AI-testops (主工程)" "${AI_TESTOPS_DIR}" "tongtao"
+        pull_repo "NovaDev (主工程)" "${NOVADEV_DIR}" "tongtao"
         pull_repo "ai-work-testing" "${AI_WORK_TESTING_DIR}" "tongtao"
         pull_repo "ai-work (aiworkmain)" "${AI_WORK_DIR}" "test-TT"
         ;;
     *)
         echo -e "${RED}未知目标: ${TARGET}${NC}"
-        echo "支持的参数: testops | testing | work | all"
+        echo "支持的参数: novadev | testing | work | all"
         exit 1
         ;;
 esac

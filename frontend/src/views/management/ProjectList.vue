@@ -5,10 +5,18 @@
 import { ref, onMounted, onActivated, computed } from 'vue'
 import { useProjectStore } from '@/stores/project'
 import { useUserStore } from '@/stores/user'
-import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined } from '@ant-design/icons-vue'
+import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RobotOutlined } from '@ant-design/icons-vue'
 import { message, Modal } from 'ant-design-vue'
 import { ProjectStatus, ProjectPriority } from '@/types'
+import EntityAiPanel from '@/components/ai/EntityAiPanel.vue'
 import dayjs from 'dayjs'
+
+const aiProject = ref<any>(null)
+const aiProjectDrawerOpen = ref(false)
+function openProjectAi(record: any) {
+  aiProject.value = record
+  aiProjectDrawerOpen.value = true
+}
 
 const projectStore = useProjectStore()
 const userStore = useUserStore()
@@ -482,6 +490,9 @@ const qaUsers = computed(() => {
             </template>
             <template v-if="column.key === 'action'">
               <a-space>
+                <a-button type="link" size="small" @click="openProjectAi(record)">
+                  <RobotOutlined /> AI 助手
+                </a-button>
                 <a-button type="link" size="small" @click="handleEdit(record)" v-if="userStore.hasPermission('mgmt:project:edit')">
                   <EditOutlined /> 编辑
                 </a-button>
@@ -493,6 +504,23 @@ const qaUsers = computed(() => {
           </template>
         </a-table>
     </a-card>
+
+    <a-drawer
+      v-model:open="aiProjectDrawerOpen"
+      :title="`项目 AI 助手 · ${aiProject?.name || ''}`"
+      :width="560"
+      destroy-on-close
+    >
+      <EntityAiPanel
+        v-if="aiProjectDrawerOpen && aiProject?.id"
+        entity-type="project"
+        :entity-id="aiProject.id"
+        :entity-title="aiProject.name"
+        :project-id="aiProject.id"
+        @draft-executed="projectStore.fetchProjects()"
+        @close-requested="aiProjectDrawerOpen = false"
+      />
+    </a-drawer>
 
     <!-- Create/Edit Modal -->
     <a-modal

@@ -29,9 +29,9 @@ eval "$(/opt/homebrew/bin/brew shellenv)"
 
 # 基础目录定位
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-AI_TESTOPS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-FRONTEND_DIR="${AI_TESTOPS_DIR}/frontend"
-BACKEND_DIR="${AI_TESTOPS_DIR}/backend"
+NOVADEV_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+FRONTEND_DIR="${NOVADEV_DIR}/frontend"
+BACKEND_DIR="${NOVADEV_DIR}/backend"
 VENV_PYTHON="${BACKEND_DIR}/venv_mac/bin/python"
 VENV_ALEMBIC="${BACKEND_DIR}/venv_mac/bin/alembic"
 VENV_PIP="${BACKEND_DIR}/venv_mac/bin/pip"
@@ -56,7 +56,7 @@ for arg in "$@"; do
 done
 
 echo -e "${BLUE}====================================================${NC}"
-echo -e "${BLUE}   AI-TestOps 重新编译打包与部署脚本 (160 专属)   ${NC}"
+echo -e "${BLUE}   NovaDev 重新编译打包与部署脚本 (160 专属)      ${NC}"
 echo -e "${BLUE}====================================================${NC}"
 
 # 1. 检查基础命令
@@ -123,7 +123,7 @@ brew services list | grep "redis" | grep -q "started" || {
 # 重启 Backend Gunicorn 进程 (LaunchAgent 管理)
 echo -e "正在重启后端服务 (Gunicorn 端口 8986)..."
 launchctl unload "${LAUNCH_AGENT_PLIST}" 2>/dev/null || true
-pkill -f "gunicorn app.main:app" 2>/dev/null || true
+pkill -f "gunicorn app\.(novadev|main):app" 2>/dev/null || true
 sleep 1
 launchctl load "${LAUNCH_AGENT_PLIST}"
 

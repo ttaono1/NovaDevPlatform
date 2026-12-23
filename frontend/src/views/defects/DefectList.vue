@@ -291,6 +291,12 @@
             </a-button>
           </div>
           <a-space>
+            <DispatchToClaudeButton
+              v-if="selectedDefectIds.length > 0"
+              entity-type="defect"
+              :entity-ids="selectedDefectIds"
+              @dispatched="selectedDefectIds = []"
+            />
             <a-button @click="goToMetrics" v-if="userStore.hasPermission('defect:metrics:view')">
               <BarChartOutlined /> 度量报告
             </a-button>
@@ -496,6 +502,7 @@
             :data-source="defects"
             :loading="loading"
             row-key="id"
+            :row-selection="defectRowSelection"
             :pagination="false"
             :scroll="{ x: tableScrollX, y: tableScrollY }"
             :style="{ tableLayout: 'fixed' }"
@@ -1073,6 +1080,15 @@ import {
   InfoCircleOutlined
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
+import DispatchToClaudeButton from '@/components/ai/DispatchToClaudeButton.vue'
+
+const selectedDefectIds = ref<string[]>([])
+const defectRowSelection = computed(() => ({
+  selectedRowKeys: selectedDefectIds.value,
+  onChange: (keys: (string | number)[]) => {
+    selectedDefectIds.value = keys.map((k) => String(k))
+  },
+}))
 import { defectApi, defectConfigApi, type Defect, type DefectState, type DefectSeverity, type DefectFieldConfig, type DefectModule, type UserDefectView, type UserDefectPreference } from '@/api/defectApi'
 import { projectApi, userApi, versionApi } from '@/api'
 import type { Project, User, Version } from '@/types'

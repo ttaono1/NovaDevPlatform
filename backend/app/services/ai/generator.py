@@ -1026,6 +1026,71 @@ class CcrProxyLLM(BaseLLM):
         raise NotImplementedError("ccr-proxy 直连暂不支持流式生成")
 
 
+class GatewayFacadeLLM(BaseLLM):
+    """
+    统一 AI 平台模块透明收口适配器（绞杀者模式 Step 1）
+    将既有业务（用例生成、接口自动测试、自愈、UI 自动化、报告摘要）统一委派至 `ai_platform.facade.ai_service`，
+    无需改动 18 处旧业务代码即可享受多 Provider 熔断降级、缓存统计、多桶配额与统一账单。
+    """
+
+    def __init__(
+        self,
+        model: str = "default",
+        source: str = "legacy_generator",
+        user_id: Any = None,
+        tenant_id: Any = None,
+    ):
+        self.model = model or "default"
+        self.source = source
+        self.user_id = user_id
+        self.tenant_id = tenant_id
+
+    async def generate(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> LLMResponse:
+        from app.modules.ai_platform.facade import ai_service
+
+        res = await ai_service.complete(
+            messages=messages,
+            model=self.model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            user_id=self.user_id,
+            tenant_id=self.tenant_id,
+            source=self.source,
+        )
+        return LLMResponse(
+            content=res.content,
+            model=res.model,
+            usage=res.usage,
+        )
+
+    async def stream_generate(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ):
+        from app.modules.ai_platform.facade import ai_service
+
+        async for chunk in ai_service.stream_text(
+            messages=messages,
+            model=self.model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            user_id=self.user_id,
+            tenant_id=self.tenant_id,
+            source=self.source,
+        ):
+            yield chunk
+
+    # 兼容别名
+    generate_stream = stream_generate
+
+
 def get_llm_service() -> BaseLLM:
     """获取 LLM 服务实例"""
     provider = ai_settings.llm_provider
@@ -1072,8 +1137,36 @@ class TestCaseGenerator:
     ):
         self._llm = llm # May be None if we want to dynamic load per request
         self._retriever = retriever
+
     async def _get_llm(self, model_id: str | None = None) -> BaseLLM:
-        """Get LLM instance, optionally by model_id from settings"""
+        """优先通过统一 AI 平台网关调度，未配置新网关 Provider 时平滑回落旧逻辑"""
+        if self._llm is not None:
+            return self._llm, None
+
+        try:
+            from sqlalchemy import func, select
+            from app.core.database import async_session_factory
+            from app.modules.ai_platform.models.gateway import AIGatewayProvider
+
+            async with async_session_factory() as db:
+                gw_cnt = (
+                    await db.execute(
+                        select(func.count(AIGatewayProvider.id)).where(AIGatewayProvider.enabled.is_(True))
+                    )
+                ).scalar_one()
+                if gw_cnt and gw_cnt > 0:
+                    target_alias = "default"
+                    cfg_meta = None
+                    if model_id:
+                        from app.api.v1.settings_api import get_ai_model
+                        cfg_meta = await get_ai_model(model_id)
+                        if cfg_meta and cfg_meta.get("model"):
+                            target_alias = cfg_meta["model"]
+                    return GatewayFacadeLLM(model=target_alias, source="legacy_generator"), cfg_meta
+        except Exception:
+            # 数据库尚未执行 v68 迁移或处于无库单元测试时，静默回落旧路径
+            pass
+
         from app.api.v1.settings_api import get_ai_model, get_default_global_ai_model
 
         model_config = None

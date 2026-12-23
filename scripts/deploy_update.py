@@ -59,9 +59,9 @@ def detect_deploy_mode(compose_cmd):
         running = {line.strip() for line in res.stdout.splitlines() if line.strip()}
         if running & {"backend", "frontend"}:
             return "docker"
-    # 兜底：即使容器名未通过 compose filter 匹配，也检查 ai-testops-backend/frontend 容器是否存在
+    # 兜底：即使容器名未通过 compose filter 匹配，也检查 backend/frontend 容器是否存在
     ps_res = subprocess.run(
-        "docker ps --format '{{.Names}}' | grep -E 'ai-testops-(backend|frontend)'",
+        "docker ps --format '{{.Names}}' | grep -E '(novadev|ai-testops)-(backend|frontend)'",
         shell=True,
         capture_output=True,
         text=True,
@@ -92,12 +92,12 @@ def wait_health(port, name, timeout_sec=40):
 
 
 def update_docker(compose_cmd):
-    print("\n=== STEP 2 (Docker): 重建并重启 backend / frontend 容器 ===")
+    print("\n=== STEP 2 (Docker): 重建并重启 backend / ai-worker / frontend 容器 ===")
     # 使用 --no-deps 仅重建更新应用容器，不会误拉起跳过部署的内置 db 容器（防止抢占宿主机 5432 端口）
     # backend 容器入口 docker-entrypoint.sh 会自动等待 DB 并执行幂等 alembic upgrade head
     must_run(
         "Docker 镜像构建与容器重启",
-        f"{compose_cmd} up -d --build --no-deps backend frontend",
+        f"{compose_cmd} up -d --build --no-deps backend ai-worker frontend",
         cwd=PROJECT_DIR,
     )
     run_cmd(f"{compose_cmd} ps", cwd=PROJECT_DIR)
@@ -118,23 +118,28 @@ def update_host():
     must_run("后端依赖/迁移", backend_update_cmd, cwd=f"{PROJECT_DIR}/backend")
 
     print("\n=== STEP 3 (Host): 重启后端服务 ===")
-    has_systemd_service = (
-        subprocess.run(
-            "sudo systemctl is-active ai-testops-backend.service",
-            shell=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-    )
-    if has_systemd_service:
-        print("检测到 systemd 托管服务 (ai-testops-backend.service)，使用 systemctl 重启...")
-        must_run("重启后端服务", "sudo systemctl restart ai-testops-backend.service")
+    svc_name = None
+    for cand in ("novadev-backend.service", "ai-testops-backend.service"):
+        if (
+            subprocess.run(
+                f"sudo systemctl is-active {cand}",
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+            svc_name = cand
+            break
+    if svc_name:
+        print(f"检测到 systemd 托管服务 ({svc_name})，使用 systemctl 重启...")
+        must_run("重启后端服务", f"sudo systemctl restart {svc_name}")
     else:
-        run_cmd("pkill -f 'gunicorn app.main:app' || true")
+        run_cmd("pkill -f 'gunicorn app\\.(novadev|main):app' || true")
         time.sleep(2)
         restart_cmd = (
             "source venv/bin/activate && "
-            "nohup gunicorn app.main:app "
+            "nohup gunicorn app.novadev:app --name novadev-api "
             "-w 4 -k uvicorn.workers.UvicornWorker "
             f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
             "> backend_output.log 2>&1 &"
@@ -156,7 +161,7 @@ def update_host():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AI-TestOps 本机一键更新部署脚本（兼容 Docker 与宿主机模式）")
+    parser = argparse.ArgumentParser(description="NovaDev 本机一键更新部署脚本（兼容 Docker 与宿主机模式）")
     parser.add_argument(
         "--mode",
         choices=["auto", "docker", "host"],

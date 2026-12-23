@@ -100,7 +100,7 @@
               <li>请下载并使用我们的<strong>标准 Excel 模板</strong>进行填写。</li>
               <li><strong>用户名、姓名、邮箱</strong>为必填项。</li>
               <li><strong>职能团队</strong>请填写团队全称，多个用逗号分隔（如：开发组, 测试组）。</li>
-              <li>初始密码不填则默认为 <code>AI-TestOps@2026</code>。</li>
+              <li>初始密码不填则默认为 <code>NovaDev@2026</code>。</li>
             </ul>
           </template>
         </a-alert>

@@ -2,7 +2,7 @@
 eval "$(/opt/homebrew/bin/brew shellenv)"
 echo "Restarting Backend..."
 launchctl unload ~/Library/LaunchAgents/com.ai-testops.backend.plist 2>/dev/null || true
-pkill -f "gunicorn app.main:app" 2>/dev/null || true
+pkill -f "gunicorn app\.(novadev|main):app" 2>/dev/null || true
 sleep 1
 launchctl load ~/Library/LaunchAgents/com.ai-testops.backend.plist
 

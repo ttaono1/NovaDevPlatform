@@ -377,7 +377,7 @@ async function handleSendHttp() {
 
       // 同时也在浏览器开发者工具 Console 打印结构化数据
       try {
-        console.groupCollapsed(`[API TestOps Debug] ${config.method} ${config.url}`)
+        console.groupCollapsed(`[NovaDev API Debug] ${config.method} ${config.url}`)
         console.log('Request Config:', config)
         console.log('Backend Payload:', payload)
         console.log('Execution Result Data:', data)
@@ -409,7 +409,7 @@ async function handleSendHttp() {
       httpResponse.scriptLogs = buildDetailedConsoleLogs(config, payload, data, data.error)
 
       try {
-        console.groupCollapsed(`[API TestOps Debug Error] ${config.method} ${config.url}`)
+        console.groupCollapsed(`[NovaDev API Debug Error] ${config.method} ${config.url}`)
         console.error('Error Detail:', data.error)
         console.log('Backend Data:', data)
         console.groupEnd()

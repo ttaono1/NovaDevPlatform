@@ -5,7 +5,7 @@ Token 输入 —— 支持字面量手填 / {{变量名}} 引用环境变量 / �
 generate-token），跟 EnvironmentManager.vue 里"测试登录"按钮走的是同一个后端接口。
 -->
 <template>
-  <a-form-item label="Token（被压测目标接口的鉴权，非 AI-TestOps 登录态）">
+  <a-form-item label="Token（被压测目标接口的鉴权，非 NovaDev 登录态）">
     <a-input-password v-model:value="tokenValue" placeholder="字面量 token，或 {{变量名}} 引用环境变量" />
     <a-space style="margin-top: 6px">
       <a-select

@@ -110,6 +110,11 @@ api_v1_router.include_router(ui_comparison.router, prefix="/ui-comparison", tags
 from app.modules.ui_automation import api as ui_automation
 api_v1_router.include_router(ui_automation.router, prefix="/ui-automation", tags=["UI Automation"])
 
+# 独立 AI 平台统一模块（统一 LLM 网关管理、MCP、助手、Claude 会话台、Skill、Host Agent、终端、飞书私聊闭环）
+from app.modules.ai_platform.router import ai_platform_api_router, mcp_rpc_router
+api_v1_router.include_router(ai_platform_api_router, prefix="/ai-platform")
+api_v1_router.include_router(mcp_rpc_router)
+
 # 配置中心
 api_v1_router.include_router(sys_admin.router, prefix="/sys", tags=["System Admin"])
 api_v1_router.include_router(settings_api.router, prefix="/settings_api", tags=["Settings"])

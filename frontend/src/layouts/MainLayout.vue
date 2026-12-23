@@ -6,6 +6,8 @@
  */
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+
+const appBrandName = import.meta.env.VITE_APP_NAME || 'NovaDev'
 import {
   DashboardOutlined,
   FileTextOutlined,
@@ -18,6 +20,7 @@ import {
   MenuUnfoldOutlined,
   ApiOutlined,
   DesktopOutlined,
+  CloudServerOutlined,
   MobileOutlined,
   ThunderboltOutlined,
   AuditOutlined,
@@ -70,7 +73,7 @@ const getStoredOpenKeys = () => {
 }
 
 // 默认展开所有或根据路由计算
-const defaultOpenKeys = ['management', 'defects', 'ai', 'cases', 'api-test', 'ui-test', 'tools', 'settings']
+const defaultOpenKeys = ['management', 'defects', 'ai-platform', 'ai', 'cases', 'api-test', 'ui-test', 'tools', 'settings']
 const savedOpenKeys = ref<string[]>(getStoredOpenKeys() || defaultOpenKeys)
 const openKeys = ref<string[]>([])
 
@@ -79,6 +82,21 @@ function getOpenKeyFromRoute() {
   const path = route.path
   if (path.startsWith('/management')) return 'management'
   if (path.startsWith('/defects')) return 'defects'
+  if (
+    [
+      '/ai/assistant',
+      '/ai/claude',
+      '/ai/terminal',
+      '/ai/my-servers',
+      '/ai/files',
+      '/ai/batch',
+      '/ai/approvals',
+      '/ai/usage',
+      '/ai/audit-reports',
+    ].some((p) => path.startsWith(p))
+  ) {
+    return 'ai-platform'
+  }
   if (path.startsWith('/ai')) return 'ai'
   if (path.startsWith('/cases')) return 'cases'
   if (path.startsWith('/api-test')) return 'api-test'
@@ -129,6 +147,15 @@ watch(collapsed, (isCollapsed) => {
 const selectedKeys = computed(() => {
   const path = route.path
   if (path === '/dashboard') return ['dashboard']
+  if (path === '/ai/terminal') return ['ai-terminal']
+  if (path === '/ai/my-servers') return ['ai-my-servers']
+  if (path === '/ai/files') return ['ai-files']
+  if (path === '/ai/usage') return ['ai-usage']
+  if (path === '/ai/assistant') return ['ai-assistant']
+  if (path === '/ai/claude') return ['ai-claude']
+  if (path === '/ai/batch') return ['ai-batch']
+  if (path === '/ai/approvals') return ['ai-approvals']
+  if (path === '/ai/audit-reports') return ['ai-audit-reports']
   // AI 测试用例生成
   if (path === '/ai/documents') return ['ai-documents']
   if (path === '/ai/generate') return ['ai-generate']
@@ -165,6 +192,10 @@ const selectedKeys = computed(() => {
   if (path === '/tools/scripts') return ['tools-scripts']
   // 统一配置中心
   if (path === '/settings/ai-models') return ['settings-ai']
+  if (path === '/settings/ai-gateway') return ['settings-ai-gateway']
+  if (path === '/settings/ai-skills') return ['settings-ai-skills']
+  if (path === '/settings/ai-servers') return ['settings-ai-servers']
+  if (path === '/settings/feishu-bot') return ['settings-feishu-bot']
   if (path === '/settings/prompts') return ['settings-prompts']
   if (path === '/settings/notifications') return ['settings-notifications']
   // 项目管理
@@ -183,6 +214,16 @@ const selectedKeys = computed(() => {
 function handleMenuClick({ key }: { key: string }) {
   const routes: Record<string, string> = {
     'dashboard': '/dashboard',
+    // AI 工作台（7 大核心入口）
+    'ai-terminal': '/ai/terminal',
+    'ai-my-servers': '/ai/my-servers',
+    'ai-files': '/ai/files',
+    'ai-usage': '/ai/usage',
+    'ai-assistant': '/ai/assistant',
+    'ai-claude': '/ai/claude',
+    'ai-batch': '/ai/batch',
+    'ai-approvals': '/ai/approvals',
+    'ai-audit-reports': '/ai/audit-reports',
     // AI
     'ai-documents': '/ai/documents',
     'ai-generate': '/ai/generate',
@@ -220,6 +261,10 @@ function handleMenuClick({ key }: { key: string }) {
     'tools-scripts': '/tools/scripts',
     // 配置
     'settings-ai': '/settings/ai-models',
+    'settings-ai-gateway': '/settings/ai-gateway',
+    'settings-ai-skills': '/settings/ai-skills',
+    'settings-ai-servers': '/settings/ai-servers',
+    'settings-feishu-bot': '/settings/feishu-bot',
     'settings-prompts': '/settings/prompts',
     'settings-notifications': '/settings/notifications',
     // 项目管理
@@ -244,8 +289,11 @@ import { userApi } from '@/api'
 import { useNotificationStore } from '@/stores/notification'
 import NotificationBell from '@/components/NotificationBell.vue'
 import NotificationToast from '@/components/NotificationToast.vue'
+import AiChatDrawer from '@/components/ai/AiChatDrawer.vue'
+import { globalAiDrawerOpen, openGlobalAiDrawer } from '@/stores/aiUiState'
 
 const notifStore = useNotificationStore()
+const aiDrawerOpen = globalAiDrawerOpen
 
 onMounted(() => {
   if (userStore.isLoggedIn) notifStore.init()
@@ -318,7 +366,7 @@ const handleUpdatePwd = async () => {
         <div class="logo-icon">
           <BugOutlined />
         </div>
-        <span v-if="!collapsed" class="logo-text">AI-TestOps</span>
+        <span v-if="!collapsed" class="logo-text">{{ appBrandName }}</span>
       </div>
       
       <!-- 菜单 -->
@@ -368,6 +416,48 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
         
+        <!-- AI 工作台（7 大核心入口） -->
+        <a-sub-menu key="ai-platform">
+          <template #icon><RobotOutlined /></template>
+          <template #title>AI 工作台</template>
+          <a-menu-item key="ai-terminal">
+            <DesktopOutlined />
+            <span>终端</span>
+          </a-menu-item>
+          <a-menu-item key="ai-files">
+            <FolderOpenOutlined />
+            <span>文件</span>
+          </a-menu-item>
+          <a-menu-item key="ai-usage">
+            <BarChartOutlined />
+            <span>Token 用量</span>
+          </a-menu-item>
+          <a-menu-item key="ai-assistant">
+            <RobotOutlined />
+            <span>智能助手</span>
+          </a-menu-item>
+          <a-menu-item key="ai-claude">
+            <CodeOutlined />
+            <span>Claude 会话台</span>
+          </a-menu-item>
+          <a-menu-item key="ai-batch">
+            <ThunderboltOutlined />
+            <span>批量执行</span>
+          </a-menu-item>
+          <a-menu-item key="ai-approvals">
+            <AuditOutlined />
+            <span>草稿箱与审批</span>
+          </a-menu-item>
+          <a-menu-item key="ai-audit-reports" v-if="userStore.hasPermission('config:ai:view')">
+            <BarChartOutlined />
+            <span>AI 审计与报表</span>
+          </a-menu-item>
+          <a-menu-item key="ai-my-servers">
+            <CloudServerOutlined />
+            <span>我的服务器</span>
+          </a-menu-item>
+        </a-sub-menu>
+
         <a-sub-menu key="ai" v-if="userStore.hasPermission('ai:docs:view') || userStore.hasPermission('ai:generate:view') || userStore.hasPermission('ai:records:view') || userStore.hasPermission('ai:review:view')">
           <template #icon><RobotOutlined /></template>
           <template #title>AI测试用例生成</template>
@@ -521,6 +611,22 @@ const handleUpdatePwd = async () => {
             <RobotOutlined />
             <span>AI模型配置</span>
           </a-menu-item>
+          <a-menu-item key="settings-ai-gateway" v-if="userStore.hasPermission('config:ai:view')">
+            <ApiOutlined />
+            <span>LLM 网关管理</span>
+          </a-menu-item>
+          <a-menu-item key="settings-ai-skills" v-if="userStore.hasPermission('config:ai:view')">
+            <ExperimentOutlined />
+            <span>Skill与Agent配置</span>
+          </a-menu-item>
+          <a-menu-item key="settings-ai-servers" v-if="userStore.hasPermission('config:ai:view')">
+            <DesktopOutlined />
+            <span>执行服务器与审计</span>
+          </a-menu-item>
+          <a-menu-item key="settings-feishu-bot" v-if="userStore.hasPermission('config:notify:view')">
+            <BellOutlined />
+            <span>飞书自建应用</span>
+          </a-menu-item>
           <a-menu-item key="settings-prompts" v-if="userStore.hasPermission('config:prompt:view')">
             <FileTextOutlined />
             <span>提示词管理</span>
@@ -564,6 +670,10 @@ const handleUpdatePwd = async () => {
         </div>
         
         <div class="header-right">
+          <!-- 快速唤起悬浮 AI 助手抽屉 -->
+          <a-button type="primary" ghost size="small" @click="openGlobalAiDrawer" style="margin-right: 8px">
+            <RobotOutlined /> AI 助手
+          </a-button>
           <!-- 站内通知铃铛 -->
           <NotificationBell />
           <!-- 用户菜单 -->
@@ -597,6 +707,8 @@ const handleUpdatePwd = async () => {
 
       <!-- 全局 Toast 弹窗 -->
       <NotificationToast />
+      <!-- 上下文感知悬浮 AI 助手抽屉 -->
+      <AiChatDrawer v-model:open="aiDrawerOpen" />
       
       <!-- 修改密码弹窗 -->
       <a-modal

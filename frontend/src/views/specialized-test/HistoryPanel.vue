@@ -202,7 +202,7 @@ async function copyShareLink(run: any) {
   }
   const ok = await copyText(reportHtmlUrl(run.id))
   if (ok) {
-    message.success('分享链接已复制，不需要登录 AI-TestOps 即可直接打开')
+    message.success('分享链接已复制，不需要登录 NovaDev 即可直接打开')
   } else {
     message.error('复制失败，请手动复制：' + reportHtmlUrl(run.id))
   }

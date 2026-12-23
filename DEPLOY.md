@@ -1,6 +1,6 @@
-# AI-TestOps 部署向导
+# NovaDev 部署向导
 
-本文档描述 AI-TestOps 在全新 Linux 服务器上的完整部署流程。内容对照实际线上部署方式核实过（截至 2026-07），跟"看起来合理但没人验证过"的文档不一样。
+本文档描述 NovaDev（原 AI-TestOps）在全新 Linux 服务器上的完整部署流程。内容对照实际线上部署方式核实过，跟"看起来合理但没人验证过"的文档不一样。
 
 ---
 
@@ -81,7 +81,7 @@ docker compose ps   # 确认 db / redis / minio / emqx 四个容器都是 Up
 | EMQX | ai-testops-emqx | 1883 / 18083 | MQTT 消息网关 |
 | MinIO | ai-testops-minio | 9090→9000 / 9091→9001 | 对象存储；端口已做偏移，规避跟其他服务冲突，不是 MinIO 默认的 9000/9001 |
 
-**关于端口冲突**：如果这台服务器只跑 AI-TestOps 一个项目，5432/6379/1883/18083 这些默认端口通常没问题；但如果服务器上还部署了别的应用（尤其是别的项目也用 Postgres/Redis），**5432 是最容易撞车的**——它是 Postgres 的标准知名端口，很多项目都不改就直接用。建议部署前先查一下：
+**关于端口冲突**：如果这台服务器只跑 NovaDev 一个项目，5432/6379/1883/18083 这些默认端口通常没问题；但如果服务器上还部署了别的应用（尤其是别的项目也用 Postgres/Redis），**5432 是最容易撞车的**——它是 Postgres 的标准知名端口，很多项目都不改就直接用。建议部署前先查一下：
 ```bash
 sudo ss -tlnp | grep -E '5432|6379|1883|18083'
 ```
@@ -174,7 +174,7 @@ python setup_admin.py
 ### 5.4 启动后端（Gunicorn + Uvicorn Worker）
 
 ```bash
-nohup /path/to/AI-TestOps/backend/venv/bin/gunicorn app.main:app \
+nohup /path/to/NovaDev/backend/venv/bin/gunicorn app.novadev:app --name novadev-api \
   -w 4 -k uvicorn.workers.UvicornWorker \
   -b 127.0.0.1:8986 --timeout 120 \
   > backend_output.log 2>&1 &
@@ -189,7 +189,7 @@ curl http://127.0.0.1:8986/api/v1/health
 ```
 返回 `{"status":"healthy",...}` 说明后端启动成功。
 
-> 重启时先 `pkill -f 'gunicorn app.main:app'`，等进程完全退出（`ps aux | grep gunicorn` 确认没有残留）再重新执行上面的启动命令。
+> 重启时先 `pkill -f 'gunicorn app\.(novadev|main):app'`，等进程完全退出（`ps aux | grep gunicorn` 确认没有残留）再重新执行上面的启动命令。
 
 ---
 
@@ -329,22 +329,22 @@ source venv/bin/activate
 pip install -r requirements.txt            # 依赖有变化才需要，没变化跑一遍也无害
 alembic upgrade head                       # 有新迁移就应用，没有新迁移是空操作
 
-pkill -f 'gunicorn app.main:app'
+pkill -f 'gunicorn app\.(novadev|main):app'
 sleep 1
 ps aux | grep gunicorn                     # 确认旧进程已经完全退出，没有残留再往下走
 
-nohup /path/to/AI-TestOps/backend/venv/bin/gunicorn app.main:app \
+nohup /path/to/NovaDev/backend/venv/bin/gunicorn app.novadev:app --name novadev-api \
   -w 4 -k uvicorn.workers.UvicornWorker \
   -b 127.0.0.1:8986 --timeout 120 \
   > backend_output.log 2>&1 &
 
-nohup gunicorn app.main:app \
+nohup gunicorn app.novadev:app --name novadev-api \
   -w 4 -k uvicorn.workers.UvicornWorker \
   -b 127.0.0.1:8986 --timeout 120 \
   > backend_output.log 2>&1 &
 
 
-nohup gunicorn app.main:app \
+nohup gunicorn app.novadev:app --name novadev-api \
   -w 4 -k uvicorn.workers.UvicornWorker \
   -b 0.0.0.0:8986 --timeout 120 \
   > backend_output.log 2>&1 &
@@ -383,7 +383,7 @@ CI 节点用（跟网页登录用的账号密码/JWT 是完全两套东西，互
 
 **只需要一个东西：`CICD_API_KEY`**（第 5.2 节里配置的那个环境变量，生产环境要换成
 `openssl rand -hex 32` 生成的随机值，不要用示例里的弱字符串）。CI 节点不需要
-AI-TestOps 的登录账号，也不需要用户名密码。
+NovaDev 的登录账号，也不需要用户名密码。
 
 这个密钥是**全局共享的一把钥匙**（不是每条流水线单独一个身份），所有 CI 集成都用同一个
 值。要撤销/轮换：改 `.env` 里的 `CICD_API_KEY`，重启后端进程即可，旧密钥立即失效。

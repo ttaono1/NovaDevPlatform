@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =====================================================================
-# AI-TestOps 本地一键启动脚本 start_local.sh
+# NovaDev 本地一键启动脚本 start_local.sh
 # =====================================================================
 
 # 颜色控制
@@ -12,7 +12,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # 无颜色
 
 echo -e "${BLUE}=====================================================${NC}"
-echo -e "${BLUE}          AI-TestOps 正在启动本地环境...             ${NC}"
+echo -e "${BLUE}          NovaDev 正在启动本地环境...                ${NC}"
 echo -e "${BLUE}=====================================================${NC}"
 
 # 获取脚本所在绝对路径
@@ -51,7 +51,7 @@ else
     
     # 运行 Gunicorn 并重定向输出
     source venv/bin/activate
-    venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:8986 --timeout 120 --daemon --error-logfile backend_error.log --access-logfile backend_access.log
+    venv/bin/gunicorn app.novadev:app --name novadev-api -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:8986 --timeout 120 --daemon --error-logfile backend_error.log --access-logfile backend_access.log
     
     # 等待服务完全启动并检验
     sleep 3

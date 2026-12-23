@@ -5,7 +5,7 @@ brew services list | grep -E "postgresql@16|redis|nginx"
 
 echo ""
 echo "=== 2. Backend Gunicorn Process ==="
-ps aux | grep -E "gunicorn app.main:app" | grep -v grep || echo "Backend not running!"
+ps aux | grep -E "gunicorn app\.(novadev|main):app|novadev-api" | grep -v grep || echo "Backend not running!"
 
 echo ""
 echo "=== 3. Open Ports Check ==="

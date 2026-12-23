@@ -1,0 +1,18 @@
+[Unit]
+Description=NovaDev Standalone Python Host Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/novadev-host-agent
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=/etc/novadev-host-agent/agent.env
+ExecStart=/opt/novadev-host-agent/.venv/bin/python -m host_agent.main
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

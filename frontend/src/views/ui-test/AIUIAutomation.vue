@@ -200,7 +200,7 @@ const activeStepIndex = ref(0)
           <ThunderboltOutlined class="icon" />
           <a-textarea 
             v-model:value="prompt" 
-            placeholder="输入自然语言指令，例如：'打开百度，搜索 AI-TestOps，并点击第一个搜索结果'" 
+            placeholder="输入自然语言指令，例如：'打开百度，搜索 NovaDev，并点击第一个搜索结果'" 
             :auto-size="{ minRows: 1, maxRows: 3 }"
             variant="borderless"
             @pressEnter.prevent="handleStart"

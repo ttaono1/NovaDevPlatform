@@ -105,7 +105,7 @@ const activeKeys = ref(['config'])
 const envName = ref('')
 
 const variableTip = '专项测试需要从选中环境的变量里读取 3 个值：请求地址(base_url)、签名用的 app_key、'
-  + '签名用的 secret_key（这是被测接口网关做 HMAC 签名要用的密钥，不是 AI-TestOps 自己的账号）。'
+  + '签名用的 secret_key（这是被测接口网关做 HMAC 签名要用的密钥，不是 NovaDev 自己的账号）。'
   + '选好环境后，请分别指定这三个角色对应你环境里的哪个变量。E2EE 证书变量现在直接在'
   + '「接口测试 → 环境变量」页面右侧为该环境配置。'
 

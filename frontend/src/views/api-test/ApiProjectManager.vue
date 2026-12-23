@@ -3548,7 +3548,7 @@ function buildDetailedConsoleLogs(config: any, _payload: any, data: any, errMess
     debugResponse.scriptLogs = buildDetailedConsoleLogs(execPayload.config, execPayload, data, data.error)
 
     try {
-      console.groupCollapsed(`[API TestOps Asset Debug] ${execPayload.config?.method || 'POST'} ${execPayload.config?.url || ''}`)
+      console.groupCollapsed(`[NovaDev API Asset Debug] ${execPayload.config?.method || 'POST'} ${execPayload.config?.url || ''}`)
       console.log('Request Payload:', execPayload)
       console.log('Execution Result Data:', data)
       console.groupEnd()

@@ -77,7 +77,7 @@ def detect_remote_mode(client, compose_cmd):
     check_running = (
         f"cd {REMOTE_DIR} && test -f docker-compose.yml && "
         f"({compose_cmd} ps --services --filter status=running 2>/dev/null | grep -Eq '^(backend|frontend)$' || "
-        "docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq 'ai-testops-(backend|frontend)')"
+        "docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '(novadev|ai-testops)-(backend|frontend)')"
     )
     return "docker" if run_cmd(client, check_running) == 0 else "host"
 
@@ -96,11 +96,11 @@ def wait_remote_health(client, port, name, timeout_sec=40):
 
 
 def update_docker(client, compose_cmd):
-    print("\n=== STEP 2 (Docker): 重建并重启远端 backend / frontend 容器 ===")
+    print("\n=== STEP 2 (Docker): 重建并重启远端 backend / ai-worker / frontend 容器 ===")
     must_run(
         client,
         "Docker 镜像构建与容器重启",
-        f"cd {REMOTE_DIR} && {compose_cmd} up -d --build --no-deps backend frontend",
+        f"cd {REMOTE_DIR} && {compose_cmd} up -d --build --no-deps backend ai-worker frontend",
     )
     run_cmd(client, f"cd {REMOTE_DIR} && {compose_cmd} ps")
     wait_remote_health(client, BACKEND_PORT, "后端 API")
@@ -120,17 +120,21 @@ def update_host(client, password):
     must_run(client, "后端依赖/迁移", backend_update_cmd)
 
     print("\n=== STEP 3 (Host): 重启后端服务 ===")
-    has_systemd = run_cmd(client, "sudo -S -p '' systemctl is-active ai-testops-backend.service >/dev/null 2>&1", password=password) == 0
-    if has_systemd:
-        print("检测到远端 systemd 托管服务 (ai-testops-backend.service)，使用 systemctl 重启...")
-        must_run(client, "重启后端服务", "sudo -S -p '' systemctl restart ai-testops-backend.service", password=password)
+    svc_name = None
+    for cand in ("novadev-backend.service", "ai-testops-backend.service"):
+        if run_cmd(client, f"sudo -S -p '' systemctl is-active {cand} >/dev/null 2>&1", password=password) == 0:
+            svc_name = cand
+            break
+    if svc_name:
+        print(f"检测到远端 systemd 托管服务 ({svc_name})，使用 systemctl 重启...")
+        must_run(client, "重启后端服务", f"sudo -S -p '' systemctl restart {svc_name}", password=password)
     else:
-        run_cmd(client, "pkill -f 'gunicorn app.main:app' || true")
+        run_cmd(client, "pkill -f 'gunicorn app\\.(novadev|main):app' || true")
         time.sleep(2)
         restart_cmd = (
             f"cd {REMOTE_DIR}/backend && "
             "source venv/bin/activate && "
-            "nohup gunicorn app.main:app "
+            "nohup gunicorn app.novadev:app --name novadev-api "
             "-w 4 -k uvicorn.workers.UvicornWorker "
             f"-b 0.0.0.0:{BACKEND_PORT} --timeout 120 "
             "> backend_output.log 2>&1 &"
@@ -158,7 +162,7 @@ def update_host(client, password):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AI-TestOps 远程 SSH 一键更新部署脚本（兼容 Docker 与宿主机模式）")
+    parser = argparse.ArgumentParser(description="NovaDev 远程 SSH 一键更新部署脚本（兼容 Docker 与宿主机模式）")
     parser.add_argument(
         "--mode",
         choices=["auto", "docker", "host"],

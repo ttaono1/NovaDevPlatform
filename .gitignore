@@ -4,12 +4,15 @@
 .vscode/
 *.swp
 *.swo
+.DS_Store
+**/.DS_Store
 
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
 backend/venv/
+backend/venv_mac/
 venv/
 .pytest_cache/
 
@@ -26,6 +29,7 @@ ui-worker/midscene_run/
 
 # Application Storage & Logs
 backend/storage/
+backend/logs/
 backend/backend_output.log
 *.log
 

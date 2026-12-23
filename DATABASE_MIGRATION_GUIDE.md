@@ -1,7 +1,7 @@
-# AI-TestOps 数据库备份与跨服务器迁移操作手册
+# NovaDev 数据库备份与跨服务器迁移操作手册
 
-> **文档适用场景**：AI-TestOps 业务服务已停机状态下的数据库全量冷备份、完整性校验、跨服务器迁移与恢复。  
-> **涉及核心组件**：PostgreSQL 16 + `pgvector` 扩展插件（容器名：`ai-testops-db`，库名：`ai_testops`）。
+> **文档适用场景**：NovaDev 业务服务已停机状态下的数据库全量冷备份、完整性校验、跨服务器迁移与恢复。  
+> **涉及核心组件**：PostgreSQL 16 + `pgvector` 扩展插件（容器名：`ai-testops-db`，默认兼容库名：`ai_testops`）。
 
 ---
 

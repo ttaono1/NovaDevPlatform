@@ -1,4 +1,4 @@
-# AI-TestOps 全容器化（Docker Compose）运维部署指南
+# NovaDev 全容器化（Docker Compose）运维部署指南
 
 本指南面向服务端运维人员，覆盖 **前端（Nginx）+ 后端（FastAPI/Gunicorn）+ 数据库/中间件（PostgreSQL+pgvector / Redis / EMQX / MinIO）** 的全套容器化部署，以及与 **`ai-work-testing` 容器** 的跨容器通信配置。
 
@@ -58,7 +58,7 @@ sudo systemctl stop ai-testops-backend.service 2>/dev/null || true
 sudo systemctl disable ai-testops-backend.service 2>/dev/null || true
 systemctl --user stop ai-testops-backend.service 2>/dev/null || true
 systemctl --user disable ai-testops-backend.service 2>/dev/null || true
-pkill -f 'gunicorn app.main:app' || true
+pkill -f 'gunicorn app\.(novadev|main):app' || true
 
 # 若宿主机 Nginx 曾监听 9096，移除对应站点配置并平滑 reload（不影响其他业务站点）
 sudo rm -f /etc/nginx/sites-enabled/ai-testops /etc/nginx/conf.d/ai-testops.conf
@@ -69,6 +69,7 @@ sudo nginx -t && sudo systemctl reload nginx || true
 确保项目目录下存在 `backend/.env`（若无，可从模板复制：`cp backend/.env.production.example backend/.env`），重点核对以下配置：
 
 ```env
+APP_NAME=NovaDev
 DEBUG=false
 ENVIRONMENT=production
 
@@ -169,3 +170,65 @@ curl -i http://127.0.0.1:8986/api/v1/auth/me \
   -H "X-Webtmux-Full-Name: Admin" \
   -H "X-Webtmux-Role: admin"
 ```
+
+---
+
+## 7. 执行服务器 Host Agent 与 AI CLI（Claude Code）预置安装与运维建议
+
+如需启用 **AI 工作台 → 终端 / 文件 / Claude 会话台 / 我的服务器**，需在 Linux 执行机上以 `root` 运行独立 Python `host-agent`（通过反向 WebSocket 主动连接平台，**无需暴露目标机 SSH 端口或向平台提供 SSH 密码**）。
+
+### 7.1 三种接入方式（前端内置下载，无需拉取代码仓）
+
+在平台 **「统一配置中心 → 执行服务器管理」**（管理员注册全局共享机或指定归属人的个人机）或 **「AI 工作台 → 我的服务器」**（成员自助添加个人专属机）注册服务器获取一次性令牌 `tpagent_...` 后，支持 3 种方式安装：
+
+1. **方式一：在线单行一键安装（最推荐）**
+   直接复制平台弹窗生成的一键命令在目标 Linux 机器执行，脚本会自动从本平台拉取 `testops-host-agent.tar.gz`、安装依赖、写入 `/etc/testops-host-agent/agent.env` 并拉起 `testops-host-agent.service`。
+2. **方式二：下载一键安装脚本（`.sh`）执行**
+   在平台页面下载 `install_testops_host_agent.sh` 上传到目标机后执行：
+   ```bash
+   sudo PLATFORM_URL="http://<平台地址>:9096" AGENT_TOKEN="tpagent_你的令牌" bash install_testops_host_agent.sh
+   ```
+3. **方式三：离线安装包（`.tar.gz`）安装（适合隔离内网）**
+   在平台页面同时下载 `install_testops_host_agent.sh` 与 `testops-host-agent.tar.gz` 放到目标机同一目录，执行：
+   ```bash
+   sudo LOCAL_PACKAGE="./testops-host-agent.tar.gz" MASTER_WS_URL="ws://<平台地址>:9096/api/v1/ai-platform/host/connect" AGENT_TOKEN="tpagent_你的令牌" bash install_testops_host_agent.sh
+   ```
+
+> **免官方 Claude 账号说明**：为平台用户自动开通个人隔离环境时，`host-agent` 会自动在 `~/.claude/settings.json` 写入 `ANTHROPIC_BASE_URL`（指向本平台统一 LLM 网关 `/gw`）、个人网关 Key（`tpgw_...`）、`DISABLE_AUTOUPDATER=1` 与默认模型路由，并在 `~/.claude.json` 挂载平台 MCP 服务；用户在终端直接执行 `claude` 即可通过平台统一网关调用已配置的任意大模型（Gemini / Qwen / DeepSeek / Claude 等）。
+
+---
+
+### 7.2 运维预置环境建议与多用户目录隔离规范
+
+执行服务器采用 **「共享系统只读底座 + 个人 `0700` 目录完全隔离」** 的架构：
+
+* **目录与权限隔离机制**：
+  * 每位用户（含全局共享服务器用户，以及个人服务器**授权协作成员**）在首次访问在线服务器时，由 `host-agent` 自动创建独立的非 root Linux 账号（`ai_<username>`）与 `0700` 个人主目录（默认 `/archive/home/ai_<username>`），**无需运维手动建号**。
+  * 终端与 Claude 会话台内的所有进程均以用户自身 UID 降权运行：无法查看/修改他人的 `/archive/home/ai_*` 目录，也无法修改系统 `/usr`、`/etc`、`/opt`。
+* **宿主机推荐预装的公共只读底座（建议运维初始化机器时一次性装好）**：
+  ```bash
+  # Ubuntu / Debian 示例（CentOS/Rocky 对应 dnf）
+  sudo apt-get update && sudo apt-get install -y \
+    python3 python3-venv python3-pip git tmux curl jq ripgrep openssh-client sshpass android-tools-adb
+
+  # 建议安装 Node.js 20+ 并全局预置 Claude Code CLI（国内镜像）
+  npm install -g @anthropic-ai/claude-code --registry=https://registry.npmmirror.com
+
+  # 可选：全局预装 uv（极速 Python 多版本与虚拟环境管理器，用户无需 root 即可按需拉取任意 Python 版本）
+  curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR="/usr/local/bin" sh
+  ```
+* **业务依赖安装规范（重要）**：
+  * **严禁**多人共用或提权往系统全局 `pip` / `npm` 安装项目业务依赖，避免版本冲突污染整机环境。
+  * 所有用户的 Python/Node 业务依赖统一在个人目录或项目目录下自建虚拟环境隔离维护（`python3 -m venv .venv` / `uv venv` / `miniconda` 安装在 `~/` 下）。
+* **磁盘与资源运维建议**：
+  * 建议将 `/archive/home` 挂载至**独立大容量数据盘**（避免个人代码、构建产物、虚拟环境占满系统根目录 `/`）。
+  * 全局共享服务器默认通过 `systemd-run` 启用 cgroup 资源限制防单人打满整机；个人专属服务器默认豁免共享限流。
+  * 常用运维排障命令：
+    ```bash
+    systemctl status testops-host-agent     # 查看 Agent 运行状态
+    journalctl -u testops-host-agent -f     # 实时查看连接与执行日志
+    cat /etc/testops-host-agent/agent.env   # 检查平台 WS 地址与令牌
+    systemctl restart testops-host-agent    # 重启服务
+    ```
+
+

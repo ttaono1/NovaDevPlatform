@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AI-TestOps 自动化部署脚本
+NovaDev 自动化部署脚本
 支持两种部署场景：
   1. [默认推荐] 服务器本机一键完整部署 (代码已 git clone 到服务器上，直接在服务器终端运行)
   2. 远程 SSH 自动化部署 (从开发机通过 SSH 远程部署到目标虚拟机)
@@ -204,7 +204,7 @@ def generate_nginx_config_content():
 # ----------------------------------------------------
 def deploy_local(skip_env=True):
     print("\n" + "=" * 65)
-    print("         AI-TestOps 服务器本机完整自动化部署 (Local Mode)")
+    print("         NovaDev 服务器本机完整自动化部署 (Local Mode)")
     print("=" * 65)
     project_dir = CURRENT_DIR
     current_user = getpass.getuser()
@@ -314,13 +314,13 @@ def deploy_local(skip_env=True):
     has_systemd = shutil.which("systemctl") is not None
     if has_systemd:
         service_content = f"""[Unit]
-Description=AI-TestOps Backend Service
+Description=NovaDev Backend Service
 After=network.target
 
 [Service]
 User={current_user}
 WorkingDirectory={backend_dir}
-ExecStart={venv_dir}/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
+ExecStart={venv_dir}/bin/gunicorn app.novadev:app --name novadev-api -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
 Restart=always
 
 [Install]
@@ -331,7 +331,7 @@ WantedBy=multi-user.target
             f.write(service_content)
 
         systemd_cmd = (
-            "sudo pkill -f '[g]unicorn app.main:app' || true; "
+            "sudo pkill -f '[g]unicorn app\\.(novadev|main):app' || true; "
             f"sudo cp {service_temp} /etc/systemd/system/ai-testops-backend.service && "
             "sudo systemctl daemon-reload && "
             "sudo systemctl enable ai-testops-backend.service && "
@@ -340,11 +340,11 @@ WantedBy=multi-user.target
         must_run_local("配置并启动 systemd 后端服务", systemd_cmd, cwd=project_dir)
     else:
         # 非 systemd 系统（如 macOS 开发环境），使用 nohup 运行
-        run_cmd_local("pkill -f '[g]unicorn app.main:app' || true")
+        run_cmd_local("pkill -f '[g]unicorn app\\.(novadev|main):app' || true")
         time.sleep(1)
         nohup_cmd = (
             f"source {venv_dir}/bin/activate && "
-            f"nohup gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:{BACKEND_PORT} --timeout 120 > backend_output.log 2>&1 &"
+            f"nohup gunicorn app.novadev:app --name novadev-api -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:{BACKEND_PORT} --timeout 120 > backend_output.log 2>&1 &"
         )
         must_run_local("以 nohup 方式启动后端服务", nohup_cmd, cwd=backend_dir)
 
@@ -388,7 +388,7 @@ WantedBy=multi-user.target
     run_cmd_local(f"curl -s http://127.0.0.1:{BACKEND_PORT}/api/v1/health")
 
     print("\n" + "=" * 65)
-    print("🎉 AI-TestOps 服务器本机完整自动化部署已全部成功完成！")
+    print("🎉 NovaDev 服务器本机完整自动化部署已全部成功完成！")
     print(f"👉 前端访问地址:    http://<服务器IP>:{NGINX_PORT}")
     print(f"👉 后端 API 接口:  http://<服务器IP>:{NGINX_PORT}/api/v1/health")
     print("👉 默认管理员账号:  admin")
@@ -401,7 +401,7 @@ WantedBy=multi-user.target
 # ----------------------------------------------------
 def deploy_remote(skip_env=True):
     print("\n" + "=" * 65)
-    print("         AI-TestOps 远程 SSH 自动化部署 (Remote Mode)")
+    print("         NovaDev 远程 SSH 自动化部署 (Remote Mode)")
     print("=" * 65)
 
     ip = os.environ.get("DEPLOY_IP") or input(f"请输入目标服务器 IP [默认: {DEFAULT_REMOTE_IP}]: ").strip() or DEFAULT_REMOTE_IP
@@ -505,13 +505,13 @@ def deploy_remote(skip_env=True):
     # 6. 配置 systemd 服务
     print("\n=== STEP 6: 配置后端 systemd 服务 ===")
     service_content = f"""[Unit]
-Description=AI-TestOps Backend Service
+Description=NovaDev Backend Service
 After=network.target
 
 [Service]
 User={user}
 WorkingDirectory={remote_dir}/backend
-ExecStart={remote_dir}/backend/venv/bin/gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
+ExecStart={remote_dir}/backend/venv/bin/gunicorn app.novadev:app --name novadev-api -w 4 -k uvicorn.workers.UvicornWorker -b 127.0.0.1:{BACKEND_PORT} --timeout 120
 Restart=always
 
 [Install]
@@ -580,7 +580,7 @@ WantedBy=multi-user.target
 
     client.close()
     print("\n" + "=" * 65)
-    print("🎉 AI-TestOps 远程自动化部署已全部成功完成！")
+    print("🎉 NovaDev 远程自动化部署已全部成功完成！")
     print(f"👉 前端访问地址:   http://{ip}:{NGINX_PORT}")
     print(f"👉 默认管理员账号: admin")
     print(f"👉 默认管理员密码: admin123")
@@ -591,7 +591,7 @@ WantedBy=multi-user.target
 # 5. 主程序入口与模式选择
 # ----------------------------------------------------
 def main():
-    parser = argparse.ArgumentParser(description="AI-TestOps 一键全自动部署脚本")
+    parser = argparse.ArgumentParser(description="NovaDev 一键全自动部署脚本")
     parser.add_argument("--local", action="store_true", help="指定为服务器本机部署模式（默认推荐）")
     parser.add_argument("--remote", action="store_true", help="指定为远程 SSH 部署模式")
     parser.add_argument("--skip-env", action="store_true", default=None, help="跳过系统底层依赖安装(默认推荐，防破坏现有服务)")
@@ -615,7 +615,7 @@ def main():
 
     # 未带模式参数时，展示友好交互向导
     print("\n" + "=" * 55)
-    print("         AI-TestOps 部署向导")
+    print("         NovaDev 部署向导")
     print("=" * 55)
     print("步骤 1: 请选择部署模式")
     print("  [1] 服务器本机一键完整部署 (代码已在当前服务器上) [默认]")

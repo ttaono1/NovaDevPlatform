@@ -482,11 +482,17 @@ async def create_defect(
     res = await db.execute(stmt)
     obj = res.scalars().first()
 
-    # 触发新缺陷创建通知
+    # 触发新缺陷创建通知（群广播保留兼容 + 独立飞书 1v1 责任人私聊交互卡）
     try:
         await notification_service.trigger_defect_notification(obj, "defect_created", db)
     except Exception as e:
         print(f"Failed to trigger defect creation notification: {e}")
+
+    try:
+        from app.modules.ai_platform.facade import ai_service
+        await ai_service.notify_defect_assigned(db, obj, actor=current_user)
+    except Exception as e:
+        print(f"Failed to trigger 1v1 private feishu defect card: {e}")
 
     # 【站内通知】责任人指派通知
     try:
@@ -796,12 +802,18 @@ async def update_defect(
 
     await db.commit()
     
-    # 如果责任人发生变更，手动触发一次通知
+    # 如果责任人发生变更，手动触发一次通知（含独立飞书 1v1 责任人私聊交互卡）
     if assignee_changed:
         try:
             await notification_service.trigger_defect_notification(obj, "manual_notify", db)
         except Exception as e:
             print(f"Failed to trigger assignee change notification: {e}")
+
+        try:
+            from app.modules.ai_platform.facade import ai_service
+            await ai_service.notify_defect_assigned(db, obj, actor=current_user)
+        except Exception as e:
+            print(f"Failed to trigger 1v1 private feishu assignee card: {e}")
 
         # 【站内通知】责任人变更通知
         try:

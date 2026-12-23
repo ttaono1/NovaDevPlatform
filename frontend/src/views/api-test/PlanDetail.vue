@@ -11,13 +11,18 @@ import {
   PlusOutlined, 
   MenuOutlined,
   PlayCircleOutlined,
-  LockOutlined
+  LockOutlined,
+  RobotOutlined
 } from '@ant-design/icons-vue'
 import { planApi, planItemApi, scenarioApi, apiAssetApi } from '@/api/apiTestApi'
 import draggable from 'vuedraggable'
 import EnvironmentSelector from '@/components/common/EnvironmentSelector.vue'
 import EnvTokenControl, { type EnvTokenInfo } from '@/components/common/EnvTokenControl.vue'
+import EntityAiPanel from '@/components/ai/EntityAiPanel.vue'
+import DispatchToClaudeButton from '@/components/ai/DispatchToClaudeButton.vue'
 import { useUserStore } from '@/stores/user'
+
+const aiPanelOpen = ref(false)
 
 const userStore = useUserStore()
 const currentUserId = computed(() => userStore.userInfo?.id)
@@ -287,6 +292,13 @@ const executePlan = async () => {
           v-model:refresh-token="refreshTokenBeforeRun"
           v-model:temp-token="tempToken"
         />
+        <a-button type="primary" ghost @click="aiPanelOpen = true"><RobotOutlined /> AI 分析</a-button>
+        <DispatchToClaudeButton
+          v-if="planId"
+          entity-type="test_plan"
+          :entity-ids="[planId]"
+          :entity-title="plan.name"
+        />
         <a-button v-if="canEdit" type="primary" ghost @click="openAddModal"><PlusOutlined /> 添加测试项</a-button>
         <a-button type="primary" @click="executePlan"><PlayCircleOutlined /> 执行计划</a-button>
       </a-space>
@@ -346,6 +358,22 @@ const executePlan = async () => {
         </div>
       </div>
     </a-card>
+
+    <a-drawer
+      v-model:open="aiPanelOpen"
+      title="测试计划 AI 分析助手"
+      :width="540"
+      destroy-on-close
+    >
+      <EntityAiPanel
+        v-if="aiPanelOpen && planId"
+        entity-type="test_plan"
+        :entity-id="planId"
+        :entity-title="plan.name"
+        @draft-executed="fetchPlanDetails"
+        @close-requested="aiPanelOpen = false"
+      />
+    </a-drawer>
 
     <!-- 添加计划项弹窗 -->
     <a-modal v-model:open="addModalVisible" title="选择关联项" width="600px" @ok="handleAddItems">

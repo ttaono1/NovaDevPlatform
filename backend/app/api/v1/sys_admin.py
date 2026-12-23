@@ -155,7 +155,7 @@ async def download_import_template(
     df = pd.DataFrame(columns=["用户名*", "姓名*", "邮箱*", "初始密码", "职能团队"])
     # 添加示例数据
     example_data = [
-        ["zhangsan", "张三", "zhangsan@example.com", "AI-TestOps@2026", "开发组, 测试组"],
+        ["zhangsan", "张三", "zhangsan@example.com", "NovaDev@2026", "开发组, 测试组"],
         ["lisi", "李四", "lisi@example.com", "", "产品组"]
     ]
     df = pd.concat([df, pd.DataFrame(example_data, columns=df.columns)], ignore_index=True)
@@ -211,7 +211,7 @@ async def import_users(
             # 密码处理：如果是空则用默认
             raw_pwd = row.get("初始密码")
             if pd.isna(raw_pwd) or str(raw_pwd).strip() == "":
-                password = "AI-TestOps@2026"
+                password = "NovaDev@2026"
             else:
                 password = str(raw_pwd).strip()
                 

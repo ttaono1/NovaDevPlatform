@@ -3165,6 +3165,11 @@ async def _run_diagnosis(
     db.add(attempt)
     await db.commit()
     await db.refresh(attempt)
+    try:
+        from app.modules.ai_platform.facade import ai_service
+        await ai_service.notify_self_healing_ready(db, attempt)
+    except Exception as notify_err:
+        print(f"自愈私聊审批卡片推送跳过: {notify_err}")
     return attempt
 
 
@@ -3196,6 +3201,12 @@ async def _finish_diagnosis(
         attempt.status = "failed"
         attempt.patch_json = {"error": str(e)}
     await db.commit()
+    if attempt.status in ("pending", "verified"):
+        try:
+            from app.modules.ai_platform.facade import ai_service
+            await ai_service.notify_self_healing_ready(db, attempt)
+        except Exception as notify_err:
+            print(f"自愈私聊审批卡片推送跳过: {notify_err}")
 
 
 async def run_self_healing_diagnosis_async(

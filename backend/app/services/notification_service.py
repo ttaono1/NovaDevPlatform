@@ -140,43 +140,70 @@ class NotificationService:
                 return None
 
     @classmethod
-    def _sanitize_card_at_tags(cls, data: Any) -> Any:
+    def _sanitize_card_at_tags(cls, data: Any, *, force_downgrade: bool = False) -> Any:
         """
         处理飞书卡片中的 at 标签。
-        为了支持在线上环境下点击 @ 弹出人员名片，对真实的邮箱地址予以保留 `<at email="..."></at>`，
-        而对于测试邮箱（例如以 .local, @example.com 等结尾或格式不符的占位邮箱），
-        为了避免飞书因为通讯录查无此人报错 ErrCode: 11246 导致整条卡片发送失败，则优雅降级替换为 **@name**。
+        - 默认保留所有合法企业邮箱的 `<at email="..."></at>`，以支持在飞书群内真正 @ 到责任人；
+        - 若设置了环境变量 `FEISHU_AT_EMAIL_DOMAINS`（逗号分隔白名单域名），则仅放行白名单域名；
+        - 对明显的测试/占位邮箱（`.local`、`localhost`、`example.com`、`test.com` 等）或 `force_downgrade=True` 时，
+          优雅降级替换为 `**@name**`，避免因通讯录查无此人（如 ErrCode: 11246）导致整条卡片发送失败。
         """
         if isinstance(data, dict):
-            return {k: cls._sanitize_card_at_tags(v) for k, v in data.items()}
+            return {k: cls._sanitize_card_at_tags(v, force_downgrade=force_downgrade) for k, v in data.items()}
         elif isinstance(data, list):
-            return [cls._sanitize_card_at_tags(item) for item in data]
+            return [cls._sanitize_card_at_tags(item, force_downgrade=force_downgrade) for item in data]
         elif isinstance(data, str):
+            import os
             import re
+
+            raw_domains = os.getenv("FEISHU_AT_EMAIL_DOMAINS", "").strip()
+            allowed_domains = [
+                d.strip().lower().lstrip("@")
+                for d in raw_domains.split(",")
+                if d.strip()
+            ]
+            placeholder_domains = {
+                "example.com",
+                "example.org",
+                "example.net",
+                "test.com",
+                "localhost",
+                "invalid",
+            }
+
             def replace_match(match):
                 email = match.group(1).lower().strip()
                 name = match.group(2)
-                # 定义测试邮箱或无效邮箱的特征匹配：只有 @dreame.tech 后缀的邮箱才是企业飞书通讯录里的真实邮箱，
-                # 其它所有后缀（如 gmail.com, 163.com, example.com 等）皆视为测试用户，降级为 **@name** 以防飞书卡片报错拒收
-                if (
-                    not email.endswith("dreame.tech")
-                    or email.endswith(".local") 
-                    or "example.com" in email 
-                    or "testops" in email
-                    or "@test" in email
-                    or not email 
-                    or "@" not in email
-                ):
-                    # 降级为安全加粗文本
+                if force_downgrade or not email or "@" not in email:
                     return f"**@{name}**"
-                else:
-                    # 线上真实邮箱，完美保留飞书官方的 at 标签以弹出人员名片
-                    return f'<at email="{email}" name="{name}"></at>'
-                    
+
+                local_part, _, domain = email.partition("@")
+                is_invalid_domain = (
+                    not local_part
+                    or not domain
+                    or "." not in domain
+                    or domain.endswith(".local")
+                    or domain.endswith(".localhost")
+                    or domain.endswith(".invalid")
+                    or domain in placeholder_domains
+                    or "example.com" in domain
+                    or domain.startswith("test.")
+                    or "testops" in domain
+                )
+                if is_invalid_domain:
+                    return f"**@{name}**"
+
+                if allowed_domains and not any(
+                    domain == d or domain.endswith(f".{d}") for d in allowed_domains
+                ):
+                    return f"**@{name}**"
+
+                return f'<at email="{email}" name="{name}"></at>'
+
             return re.sub(
                 r'<at email="([^"]+)" name="([^"]+)"></at>',
                 replace_match,
-                data
+                data,
             )
         return data
 
@@ -188,31 +215,41 @@ class NotificationService:
         secret: Optional[str] = None
     ):
         """
-        发送飞书交互式卡片消息 (推荐方案，外观最精美)
+        发送飞书交互式卡片消息 (推荐方案，外观最精美)。
+        若因通讯录查无某邮箱触发飞书错误码 11246，自动降级为纯文本 **@name** 重试一次，确保 100% 送达。
         """
         if not webhook_url:
             return None
 
-        # 过滤并净化卡片内容中的 at 标签，确保 100% 送达成功
+        async def _post_card(card_obj: Dict[str, Any]):
+            payload: Dict[str, Any] = {
+                "msg_type": "interactive",
+                "card": card_obj,
+            }
+            if secret:
+                timestamp = int(time.time())
+                payload["timestamp"] = str(timestamp)
+                payload["sign"] = cls._gen_sign(secret, timestamp)
+            print(f"DEBUG: Sending Feishu Card to {webhook_url}, Payload: {json.dumps(payload, ensure_ascii=False)}")
+            resp = await client.post(webhook_url, json=payload, timeout=10.0)
+            print(f"DEBUG: Feishu Response: {resp.status_code} - {resp.text}")
+            resp.raise_for_status()
+            return resp.json()
+
         sanitized_card = cls._sanitize_card_at_tags(card_content)
-
-        payload = {
-            "msg_type": "interactive",
-            "card": sanitized_card
-        }
-
-        if secret:
-            timestamp = int(time.time())
-            payload["timestamp"] = str(timestamp)
-            payload["sign"] = cls._gen_sign(secret, timestamp)
 
         async with httpx.AsyncClient() as client:
             try:
-                print(f"DEBUG: Sending Feishu Card to {webhook_url}, Payload: {json.dumps(payload, ensure_ascii=False)}")
-                resp = await client.post(webhook_url, json=payload, timeout=10.0)
-                print(f"DEBUG: Feishu Response: {resp.status_code} - {resp.text}")
-                resp.raise_for_status()
-                return resp.json()
+                res_json = await _post_card(sanitized_card)
+                # 若飞书返回 ErrCode 11246（卡片中 <at email=...> 查无此人），自动降级为 **@name** 重试一次
+                err_code = res_json.get("code") if isinstance(res_json, dict) else None
+                if err_code is None and isinstance(res_json, dict):
+                    err_code = res_json.get("StatusCode")
+                if err_code == 11246:
+                    print("WARN: Feishu card rejected with code 11246 (unmatched @email), retrying with downgraded @name")
+                    fallback_card = cls._sanitize_card_at_tags(card_content, force_downgrade=True)
+                    return await _post_card(fallback_card)
+                return res_json
             except Exception as e:
                 print(f"Failed to send Feishu card: {e}")
                 return None

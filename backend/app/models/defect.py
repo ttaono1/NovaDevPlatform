@@ -299,6 +299,13 @@ class Defect(BaseModel):
         comment="修复完成时间（用于统计折线图）",
     )
 
+    due_date: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+        comment="截止时间（用于临近到期与逾期 1v1 飞书私聊提醒）",
+    )
+
     # 自定义字段数据容器
     custom_data: Mapped[dict] = mapped_column(
         JSONB, default=dict, nullable=False, comment="自定义字段数据（如 {'重现概率': '必现'}）"

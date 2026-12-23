@@ -79,6 +79,63 @@ from app.models.defect import (
 from app.models.notification import InAppNotification, UserNotificationSetting
 from app.models.specialized_test import SpecializedTestRun
 from app.modules.ui_automation.models import UIAgentInstance, UIModelFamilyRule, UIDevice
+from app.modules.ai_platform.models.gateway import (
+    AIGatewayProvider,
+    AIGatewayModelRoute,
+    AIGatewaySourceRule,
+    AIModelPricing,
+    AIGatewayTenantQuotaDefault,
+    AIUserProfile,
+    AIGatewayQuotaAdjustment,
+    AIGatewayKey,
+    AIUsageRecord,
+)
+from app.modules.ai_platform.models.im import (
+    AIUserImBinding,
+    AIImEvent,
+    AIFeishuUserToken,
+    AINotificationDelivery,
+)
+from app.modules.ai_platform.models.assistant import (
+    AIPlatformSetting,
+    AIAgentSpec,
+    AISkill,
+    AISkillVersion,
+    AIConversation,
+    AIMessage,
+    AIConversationDigest,
+    AIJob,
+    AIJobEvent,
+    AIIntent,
+    AIScopeMemory,
+    AIMcpToken,
+)
+from app.modules.ai_platform.models.host import (
+    AIServer,
+    AIUserHostMapping,
+    AIUserGitCredential,
+    AITerminalSession,
+)
+from app.modules.ai_platform.models.claude import (
+    AIClaudeSession,
+    AIClaudeRun,
+    AIClaudeRunEvent,
+    AIClaudeApproval,
+    AIClaudeQueueItem,
+    AIClaudeSessionShare,
+    AIClaudeSessionConfigItem,
+    AIClaudeProjectPolicy,
+    AIClaudeFeishuBinding,
+    AIClaudeFeishuApprovalCard,
+    AIClaudeBatchTask,
+    AIClaudeBatchItem,
+)
+from app.modules.ai_platform.models.governance import (
+    AIUserPolicy,
+    AIApprovalRecord,
+    AIAuditLog,
+)
+from app.modules.ai_platform.models.code_repo import AICodeRepo
 from app.models.ui_design_comparison import (
     UIFigmaConfig,
     UIDesignSource,

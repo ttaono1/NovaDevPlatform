@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""cicd_runner.py — AI-TestOps 平台级 CI/CD 触发与等待助手。
+"""cicd_runner.py — NovaDev 平台级 CI/CD 触发与等待助手。
 
-纯 HTTP 客户端，不碰数据库、不需要本地项目配置——通过 AI-TestOps 平台的 CI/CD
+纯 HTTP 客户端，不碰数据库、不需要本地项目配置——通过 NovaDev 平台的 CI/CD
 专用接口（X-API-Key 鉴权，不需要登录态）远程拉起一个已经在平台上配置好的
 "测试计划"，然后轮询直到它跑完，把平台侧的通过/失败结果转换成本地进程的退出码，
 让 Jenkins/GitLab Runner 等 CI 系统能直接拿这个退出码判断门禁。
@@ -12,7 +12,7 @@
 
 用法:
     python3 scripts/cicd_runner.py \\
-        --host http://ai-testops.internal.company:9096 \\
+        --host http://novadev.internal.company:9096 \\
         --api-key "$CICD_API_KEY" \\
         --plan-id 8af0d3df-8186-42d7-9eb5-8e8e604f5e04 \\
         --env-id b1a134bf-4786-4cf8-8e99-4d2c88f11d04 \\
@@ -36,8 +36,8 @@ TERMINAL_SUCCESS_STATUS = "passed"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AI-TestOps 平台级 CI/CD 触发与等待助手")
-    parser.add_argument("--host", required=True, help="AI-TestOps 平台地址（如 http://192.168.1.100:9096）")
+    parser = argparse.ArgumentParser(description="NovaDev 平台级 CI/CD 触发与等待助手")
+    parser.add_argument("--host", required=True, help="NovaDev 平台地址（如 http://192.168.1.100:9096）")
     parser.add_argument("--api-key", required=True, help="CI/CD 专属 API Key（对应服务端 CICD_API_KEY）")
     parser.add_argument("--plan-id", required=True, help="要执行的测试计划 ID（UUID）")
     parser.add_argument("--env-id", help="执行环境 ID（UUID，可选）")
