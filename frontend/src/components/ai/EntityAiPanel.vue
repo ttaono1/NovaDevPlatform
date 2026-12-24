@@ -26,6 +26,7 @@ import { getDomainPreset, getDomainQuickPrompts, normalizeDomainType, type Domai
 import DraftItemPanel from '@/components/ai/DraftItemPanel.vue'
 import DispatchToClaudeButton from '@/components/ai/DispatchToClaudeButton.vue'
 import { notifyEntityPanelOpened, unregisterEntityPanelCloser } from '@/stores/aiUiState'
+import { sanitizeHtml } from '@/utils/safeHtml'
 
 const props = withDefaults(
   defineProps<{
@@ -34,11 +35,13 @@ const props = withDefaults(
     entityTitle?: string
     projectId?: string
     showDispatchButton?: boolean
+    embedded?: boolean
     quickPrompts?: DomainQuickPrompt[]
     client?: AiPlatformClient
   }>(),
   {
     showDispatchButton: true,
+    embedded: false,
   }
 )
 
@@ -72,13 +75,14 @@ const inputText = ref('')
 const runningJobId = ref<string | null>(null)
 const abortCtrl = ref<AbortController | null>(null)
 const scrollRef = ref<HTMLDivElement | null>(null)
+let sessionLoadSeq = 0
 
 function renderMd(text: string): string {
   if (!text) return ''
   try {
-    return marked.parse(text, { breaks: true, async: false }) as string
+    return sanitizeHtml(marked.parse(text, { breaks: true, async: false }) as string)
   } catch {
-    return text
+    return sanitizeHtml(text)
   }
 }
 
@@ -104,6 +108,12 @@ function extractErr(e: any, fallback: string): string {
 
 async function loadEntitySession() {
   if (!props.entityId || !canonicalType.value) return
+  const seq = ++sessionLoadSeq
+  // 切单瞬间先清空上一单残留对话与草稿，防止错看旧上下文
+  conversationId.value = null
+  entityContext.value = null
+  messagesList.value = []
+  sessionIntents.value = []
   loadingSession.value = true
   try {
     const res: any = await apiClient.value.ensureEntitySession({
@@ -111,6 +121,7 @@ async function loadEntitySession() {
       entity_id: props.entityId,
       title: props.entityTitle || undefined,
     })
+    if (seq !== sessionLoadSeq) return
     entityContext.value = res?.context || null
     conversationId.value = res?.conversation?.id || null
     const rawIntents: any[] = Array.isArray(res?.intents) ? res.intents : []
@@ -127,9 +138,13 @@ async function loadEntitySession() {
       }))
     scrollToBottom()
   } catch (e: any) {
-    message.error(extractErr(e, '加载实体 AI 会话失败'))
+    if (seq === sessionLoadSeq) {
+      message.error(extractErr(e, '加载实体 AI 会话失败'))
+    }
   } finally {
-    loadingSession.value = false
+    if (seq === sessionLoadSeq) {
+      loadingSession.value = false
+    }
   }
 }
 
@@ -280,7 +295,7 @@ watch(
 </script>
 
 <template>
-  <div class="entity-ai-panel">
+  <div class="entity-ai-panel" :class="{ 'is-embedded': embedded }">
     <!-- 顶部上下文与操作栏 -->
     <div class="panel-top-bar">
       <div class="top-info">
@@ -403,6 +418,21 @@ watch(
   height: 100%;
   min-height: 460px;
   gap: 10px;
+}
+
+.entity-ai-panel.is-embedded {
+  min-height: 0;
+  gap: 8px;
+}
+
+.entity-ai-panel.is-embedded .chat-body {
+  min-height: 160px;
+  max-height: none;
+  flex: 1;
+}
+
+.entity-ai-panel.is-embedded .panel-top-bar {
+  padding-bottom: 2px;
 }
 
 .panel-top-bar {

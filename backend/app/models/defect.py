@@ -448,11 +448,37 @@ class DefectComment(Base, TimestampMixin):
         comment="发表人",
     )
 
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("defect_comments.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="父评论 ID（支持评论回复线程层级）",
+    )
+
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="评论内容（支持富文本）")
+
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, comment="是否已软删除")
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="删除时间")
+    deleted_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="删除人",
+    )
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="最后修改时间")
+    edited_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="最后修改人",
+    )
 
     # 关系
     defect: Mapped["Defect"] = relationship("Defect", back_populates="comments")
     user: Mapped["User | None"] = relationship("User", foreign_keys=[user_id], lazy="selectin")
+    deleted_by: Mapped["User | None"] = relationship("User", foreign_keys=[deleted_by_id], lazy="selectin")
+    edited_by: Mapped["User | None"] = relationship("User", foreign_keys=[edited_by_id], lazy="selectin")
 
 class DefectNotificationConfig(BaseModel):
     """缺陷通知模版配置"""

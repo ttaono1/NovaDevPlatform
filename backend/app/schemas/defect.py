@@ -230,6 +230,7 @@ class DefectBase(BaseModel):
     root_cause: Optional[str] = None
     commit_records: Optional[str] = None
     fix_suggestion: Optional[str] = None
+    due_date: Optional[datetime] = None
     attachments: list[str] = []
     custom_data: dict[str, Any] = {}
 
@@ -252,8 +253,29 @@ class DefectUpdate(BaseModel):
     root_cause: Optional[str] = None
     commit_records: Optional[str] = None
     fix_suggestion: Optional[str] = None
+    due_date: Optional[datetime] = None
     attachments: Optional[list[str]] = None
     custom_data: Optional[dict[str, Any]] = None
+
+
+class DefectBatchUpdate(BaseModel):
+    defect_ids: List[uuid.UUID] = Field(..., min_length=1, max_length=50)
+    assignee_ids: Optional[List[uuid.UUID]] = None
+    severity: Optional[str] = None
+    status: Optional[str] = None
+    comment: Optional[str] = None
+    notify: bool = True
+
+
+class DefectBatchFailedItem(BaseModel):
+    id: uuid.UUID
+    defect_num: Optional[str] = None
+    reason: str
+
+
+class DefectBatchUpdateResult(BaseModel):
+    succeeded_ids: List[uuid.UUID] = Field(default_factory=list)
+    failed: List[DefectBatchFailedItem] = Field(default_factory=list)
 
 class DefectStatusTransition(BaseModel):
     to_status: str
@@ -277,12 +299,18 @@ class DefectCommentBase(BaseModel):
     content: str
 
 class DefectCommentCreate(DefectCommentBase):
-    pass
+    parent_id: Optional[uuid.UUID] = None
 
 class DefectCommentRead(DefectCommentBase):
     id: uuid.UUID
     defect_id: uuid.UUID
     user_id: Optional[uuid.UUID] = None
+    parent_id: Optional[uuid.UUID] = None
+    is_deleted: bool = False
+    deleted_at: Optional[datetime] = None
+    deleted_by: Optional[UserBrief] = None
+    edited_at: Optional[datetime] = None
+    edited_by: Optional[UserBrief] = None
     created_at: datetime
     updated_at: datetime
     user: Optional[UserBrief] = None

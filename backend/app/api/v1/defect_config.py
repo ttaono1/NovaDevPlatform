@@ -294,15 +294,14 @@ async def init_default_states(
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     """初始化默认状态和工作流规则"""
-    # 1. 默认状态列表 (精确还原用户之前的配置)
+    # 1. 默认状态列表（去除冗余「打开」中间态：新建直接指派并流转开发处理）
     default_states = [
-        {"name": "新建", "color": "#ff4d4f", "is_default": True, "is_closed": False, "sort_order": 1},
-        {"name": "待评审", "color": "#faad14", "is_default": False, "is_closed": False, "sort_order": 2},
-        {"name": "打开", "color": "#722ed1", "is_default": False, "is_closed": False, "sort_order": 3},
-        {"name": "处理中", "color": "#fa8c16", "is_default": False, "is_closed": False, "sort_order": 4},
-        {"name": "重新打开", "color": "#fadb14", "is_default": False, "is_closed": False, "sort_order": 5},
-        {"name": "已完成", "color": "#52c41a", "is_default": False, "is_closed": False, "sort_order": 6},
-        {"name": "已关闭", "color": "#8c8c8c", "is_default": False, "is_closed": True, "sort_order": 7},
+        {"name": "新建", "color": "#ff4d4f", "is_default": True, "is_closed": False, "responsible_role": "developer", "sort_order": 1},
+        {"name": "待评审", "color": "#faad14", "is_default": False, "is_closed": False, "responsible_role": "project_manager", "sort_order": 2},
+        {"name": "处理中", "color": "#fa8c16", "is_default": False, "is_closed": False, "responsible_role": "developer", "sort_order": 3},
+        {"name": "重新打开", "color": "#fadb14", "is_default": False, "is_closed": False, "responsible_role": "developer", "sort_order": 4},
+        {"name": "已完成", "color": "#52c41a", "is_default": False, "is_closed": False, "responsible_role": "tester", "sort_order": 5},
+        {"name": "已关闭", "color": "#8c8c8c", "is_default": False, "is_closed": True, "responsible_role": None, "sort_order": 6},
     ]
     
     for s in default_states:
@@ -314,17 +313,18 @@ async def init_default_states(
         if not result.scalars().first():
             db.add(DefectStateModel(tenant_id=current_user.tenant_id, **s))
 
-    # 2. 默认工作流规则 (包含待评审路径)
+    # 2. 合理化默认工作流规则（新建/重新打开直通开发处理，异常单可转待评审）
     default_rules = [
-        {"from_state": "新建", "to_state": "待评审", "allowed_group_codes": ["QA", "PM", "ADMIN"]},
-        {"from_state": "待评审", "to_state": "打开", "allowed_group_codes": ["DEV", "PM", "ADMIN"]},
-        {"from_state": "新建", "to_state": "打开", "allowed_group_codes": ["QA", "PM", "ADMIN"]},
-        {"from_state": "打开", "to_state": "处理中", "allowed_group_codes": ["DEV", "PM", "ADMIN"]},
+        {"from_state": "新建", "to_state": "处理中", "allowed_group_codes": ["DEV", "PM", "ADMIN"]},
+        {"from_state": "新建", "to_state": "待评审", "allowed_group_codes": ["QA", "DEV", "PM", "ADMIN"]},
+        {"from_state": "待评审", "to_state": "处理中", "allowed_group_codes": ["DEV", "PM", "ADMIN"]},
+        {"from_state": "待评审", "to_state": "已关闭", "allowed_group_codes": ["PM", "QA", "ADMIN"]},
         {"from_state": "处理中", "to_state": "已完成", "allowed_group_codes": ["DEV", "ADMIN"]},
         {"from_state": "已完成", "to_state": "已关闭", "allowed_group_codes": ["QA", "ADMIN"]},
         {"from_state": "已完成", "to_state": "重新打开", "allowed_group_codes": ["QA", "ADMIN"]},
         {"from_state": "已关闭", "to_state": "重新打开", "allowed_group_codes": ["QA", "ADMIN"]},
-        {"from_state": "重新打开", "to_state": "待评审", "allowed_group_codes": ["QA", "PM", "ADMIN"]},
+        {"from_state": "重新打开", "to_state": "处理中", "allowed_group_codes": ["DEV", "PM", "ADMIN"]},
+        {"from_state": "重新打开", "to_state": "待评审", "allowed_group_codes": ["QA", "DEV", "PM", "ADMIN"]},
     ]
     for r in default_rules:
         stmt = select(DefectWorkflowRuleModel).where(

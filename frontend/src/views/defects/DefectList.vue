@@ -291,12 +291,6 @@
             </a-button>
           </div>
           <a-space>
-            <DispatchToClaudeButton
-              v-if="selectedDefectIds.length > 0"
-              entity-type="defect"
-              :entity-ids="selectedDefectIds"
-              @dispatched="selectedDefectIds = []"
-            />
             <a-button @click="goToMetrics" v-if="userStore.hasPermission('defect:metrics:view')">
               <BarChartOutlined /> 度量报告
             </a-button>
@@ -371,9 +365,14 @@
                 <MenuOutlined /> 显示列
               </a-button>
             </a-popover>
-            <!-- 新建缺陷按钮：两种视图均可用 -->
+            <!-- 快速提单 & 新建缺陷按钮：两种视图均可用 -->
+            <a-tooltip title="快捷键 C：标题 + Ctrl+V 贴图 10 秒完单">
+              <a-button @click="quickCreateOpen = true" v-if="userStore.hasPermission('defect:list:edit')">
+                <ThunderboltOutlined /> 快速提单
+              </a-button>
+            </a-tooltip>
             <a-button type="primary" @click="openCreateModal" v-if="userStore.hasPermission('defect:list:edit')">
-              <PlusOutlined /> 新建缺陷
+              <PlusOutlined /> 完整新建
             </a-button>
           </a-space>
         </div>
@@ -398,15 +397,15 @@
             </a-select>
           </div>
 
-          <!-- 缺陷编号 -->
+          <!-- 缺陷编号（输入 DTS 单号按 Enter 精准命中直接滑出抽屉） -->
           <div class="filter-item">
             <span class="filter-label">缺陷编号</span>
             <a-input
               v-model:value="filters.defect_num"
-              placeholder="输入编号搜索"
-              style="width: 150px"
+              placeholder="搜单号 (DTS 回车直开)"
+              style="width: 170px"
               allow-clear
-              @pressEnter="fetchDefects"
+              @pressEnter="handleDefectNumEnter"
               @change="onDefectNumChange"
             />
           </div>
@@ -461,6 +460,34 @@
 
           <a-button @click="resetFilters">重置</a-button>
 
+          <!-- 高频一键筛选胶囊（后端跨页精准过滤 + 东八区逾期日界线） -->
+          <div class="quick-filter-capsules">
+            <button
+              type="button"
+              class="filter-capsule"
+              :class="{ active: filters.exclude_closed }"
+              @click="toggleExcludeClosed"
+            >
+              仅看未关闭
+            </button>
+            <button
+              type="button"
+              class="filter-capsule"
+              :class="{ active: isHighSeverityActive }"
+              @click="toggleHighSeverity"
+            >
+              P0/P1
+            </button>
+            <button
+              type="button"
+              class="filter-capsule capsule-danger"
+              :class="{ active: filters.overdue_only }"
+              @click="toggleOverdueOnly"
+            >
+              已逾期
+            </button>
+          </div>
+
           <!-- 右侧自定义视图操作（置于右边界） -->
           <div class="custom-view-actions">
             <a-button v-if="sidebarSelectedKeys[0] === 'all'" type="dashed" @click="openSaveViewModal">
@@ -502,6 +529,8 @@
             :data-source="defects"
             :loading="loading"
             row-key="id"
+            :row-class-name="getTableRowClassName"
+            :custom-row="getTableCustomRow"
             :row-selection="defectRowSelection"
             :pagination="false"
             :scroll="{ x: tableScrollX, y: tableScrollY }"
@@ -590,21 +619,31 @@
                       </div>
                     </div>
                   </template>
-                  <span class="defect-title-plain">{{ record.title }}</span>
+                  <div class="title-cell-inline" @click.stop="openDetail(record)">
+                    <span class="defect-title-plain">{{ record.title }}</span>
+                    <span v-if="getRecordOverdueDays(record) > 0" class="list-overdue-badge">
+                      逾期{{ getRecordOverdueDays(record) }}天
+                    </span>
+                  </div>
                 </a-popover>
               </template>
 
               <template v-if="column.key === 'description'">
-                <div class="rich-content" v-html="record.description || '-'" @click.stop="handleImageClick"></div>
+                <div class="rich-content" v-html="sanitizeHtml(record.description || '-')" @click.stop="handleImageClick"></div>
               </template>
 
               <template v-if="column.key === 'status'">
-                <!-- 行内状态快速修改：有权限时显示可点击下拉 -->
+                <!-- 行内状态快速修改：有权限时按需点击挂载下拉（60fps 零冗余实例） -->
                 <template v-if="!userStore.hasPermission('defect:list:edit')">
                   <a-badge :color="getStateColor(record.status)" :text="record.status" />
                 </template>
                 <span v-else @click.stop>
-                  <a-dropdown trigger="['click']">
+                  <a-dropdown
+                    v-if="activeStatusRowId === record.id"
+                    :open="true"
+                    :trigger="['click']"
+                    @open-change="(v: boolean) => { if (!v) activeStatusRowId = null }"
+                  >
                     <a-badge
                       :color="getStateColor(record.status)"
                       :text="record.status"
@@ -617,18 +656,18 @@
                           <a-menu-item
                             v-for="s in getAllowedTargetStatesWithColor(record.status)"
                             :key="s.name"
-                            @click="quickUpdateStatus(record, s.name)"
+                            @click="() => { activeStatusRowId = null; quickUpdateStatus(record, s.name) }"
                             :disabled="quickUpdatingId === record.id"
                           >
                             <a-badge :color="s.color" :text="s.name" />
                           </a-menu-item>
                         </template>
-                        <!-- 如果没有配置工作流规则，显示所有状态作为兑退（排除当前状态） -->
+                        <!-- 如果没有配置工作流规则，显示所有状态作为回退（排除当前状态） -->
                         <template v-else-if="workflowRules.length === 0">
                           <a-menu-item
                             v-for="s in states.filter(s => s.name !== record.status)"
                             :key="s.name"
-                            @click="quickUpdateStatus(record, s.name)"
+                            @click="() => { activeStatusRowId = null; quickUpdateStatus(record, s.name) }"
                             :disabled="quickUpdatingId === record.id"
                           >
                             <a-badge :color="s.color" :text="s.name" />
@@ -643,6 +682,13 @@
                       </a-menu>
                     </template>
                   </a-dropdown>
+                  <a-badge
+                    v-else
+                    :color="getStateColor(record.status)"
+                    :text="record.status"
+                    class="status-badge-clickable"
+                    @click="activeStatusRowId = record.id"
+                  />
                 </span>
               </template>
 
@@ -796,8 +842,13 @@
               </template>
 
               <template v-if="column.key === 'action'">
-                <a-space @click.stop>
+                <a-space @click.stop :size="2">
                   <a-button type="link" size="small" @click="openDetail(record)">详情</a-button>
+                  <a-tooltip title="复制编号">
+                    <a-button type="link" size="small" @click="copyListDefectNum(record)">
+                      <CopyOutlined />
+                    </a-button>
+                  </a-tooltip>
                   <a-button type="link" size="small" @click="openEditDrawer(record)" v-if="userStore.hasPermission('defect:list:edit')">编辑</a-button>
                   <a-button type="link" size="small" @click="handleCopy(record)" v-if="userStore.hasPermission('defect:list:edit')">复制</a-button>
                   <a-popconfirm 
@@ -1043,13 +1094,128 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <!-- 右侧 62% 分屏详情抽屉（连刷不跳页，支持 J/K/Esc、LRU 写穿缓存、0ms 首帧直出） -->
+    <a-drawer
+      :open="detailDrawerOpen"
+      :width="drawerWidth"
+      :closable="false"
+      :header-style="{ display: 'none' }"
+      :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
+      :mask="false"
+      :z-index="980"
+      class="defect-split-drawer"
+      @close="closeDetailDrawer"
+    >
+      <DefectDetailContent
+        ref="detailContentRef"
+        v-if="detailDrawerOpen && activeDrawerDefectId"
+        :defect-id="activeDrawerDefectId"
+        mode="drawer"
+        :initial-row="activeDrawerInitialRow"
+        :shared-lookups="sharedLookups"
+        :prefetched-detail="activeDrawerPrefetched"
+        :can-prev="activeDrawerIndex > 0"
+        :can-next="activeDrawerIndex >= 0 && activeDrawerIndex < defects.length - 1"
+        :index-label="activeDrawerIndex >= 0 ? `${activeDrawerIndex + 1}/${defects.length}` : ''"
+        @loaded="handleDrawerDefectLoaded"
+        @updated="handleDrawerDefectUpdated"
+        @deleted="handleDrawerDefectDeleted"
+        @prev="navigateDrawerBy(-1)"
+        @next="navigateDrawerBy(1)"
+        @close="closeDetailDrawer"
+        @open-fullscreen="openDefectFullscreen"
+      />
+    </a-drawer>
+
+    <!-- 10 秒极速提单弹窗（快捷键 C） -->
+    <DefectQuickCreateModal
+      v-model:open="quickCreateOpen"
+      :projects="projects"
+      :modules="modules"
+      :severities="severities"
+      :states="states"
+      :users="users"
+      :default-project-id="filters.project_id"
+      :get-project-versions="getCachedProjectVersions"
+      @created="handleQuickCreated"
+    />
+
+    <!-- 底部悬浮批量操作条（复用 selectedDefectIds，支持批量转派 / 改严重度 / 改状态 / 派给 Claude） -->
+    <transition name="batch-bar-slide">
+      <div v-if="selectedDefectIds.length > 0 && viewMode === 'list'" class="floating-batch-bar">
+        <span class="batch-count-label">已选 <strong>{{ selectedDefectIds.length }}</strong> 条</span>
+        <a-divider type="vertical" style="border-color: rgba(255,255,255,0.16); margin: 0 2px" />
+
+        <template v-if="userStore.hasPermission('defect:list:edit')">
+          <a-popover v-model:open="batchAssigneePopover" trigger="click" placement="top">
+            <template #content>
+              <div style="width: 240px; display: flex; flex-direction: column; gap: 8px">
+                <a-select
+                  v-model:value="batchAssigneeIds"
+                  mode="multiple"
+                  size="small"
+                  show-search
+                  option-filter-prop="label"
+                  placeholder="选择新责任人"
+                  style="width: 100%"
+                >
+                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                    {{ u.full_name || u.username }}
+                  </a-select-option>
+                </a-select>
+                <div style="display: flex; justify-content: flex-end; gap: 6px">
+                  <a-button size="small" @click="batchAssigneePopover = false">取消</a-button>
+                  <a-button type="primary" size="small" :loading="batchSubmitting" @click="submitBatchAssignees">确认转派</a-button>
+                </div>
+              </div>
+            </template>
+            <a-button size="small" type="text" class="batch-action-btn" :loading="batchSubmitting">批量转派</a-button>
+          </a-popover>
+
+          <a-dropdown :trigger="['click']" placement="top">
+            <a-button size="small" type="text" class="batch-action-btn" :loading="batchSubmitting">改严重度</a-button>
+            <template #overlay>
+              <a-menu>
+                <a-menu-item v-for="s in severities" :key="s.name" @click="submitBatchField({ severity: s.name }, `严重程度 → ${s.name}`)">
+                  <a-tag :color="s.color" style="margin: 0">{{ s.name }}</a-tag>
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+
+          <a-dropdown :trigger="['click']" placement="top">
+            <a-button size="small" type="text" class="batch-action-btn" :loading="batchSubmitting">改状态</a-button>
+            <template #overlay>
+              <a-menu>
+                <a-menu-item v-for="s in states" :key="s.name" @click="submitBatchField({ status: s.name }, `状态 → ${s.name}`)">
+                  <a-badge :color="s.color" :text="s.name" />
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
+        </template>
+
+        <DispatchToClaudeButton
+          entity-type="defect"
+          :entity-ids="selectedDefectIds"
+          size="small"
+          @dispatched="selectedDefectIds = []"
+        />
+
+        <a-button size="small" type="text" class="batch-cancel-btn" @click="selectedDefectIds = []">
+          取消选择
+        </a-button>
+      </div>
+    </transition>
   </a-layout>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, reactive, computed, onUnmounted, watch, nextTick } from 'vue'
+import { ref, onMounted, reactive, computed, onUnmounted, watch, nextTick, h } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
+import { sanitizeHtml } from '@/utils/safeHtml'
 import {
   BugOutlined,
   PlusOutlined,
@@ -1077,10 +1243,14 @@ import {
   FolderOutlined,
   SaveOutlined,
   GlobalOutlined,
-  InfoCircleOutlined
+  InfoCircleOutlined,
+  ThunderboltOutlined,
+  CopyOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 import DispatchToClaudeButton from '@/components/ai/DispatchToClaudeButton.vue'
+import DefectDetailContent, { type DefectSharedLookups } from '@/components/defects/DefectDetailContent.vue'
+import DefectQuickCreateModal from '@/components/defects/DefectQuickCreateModal.vue'
 
 const selectedDefectIds = ref<string[]>([])
 const defectRowSelection = computed(() => ({
@@ -1121,6 +1291,13 @@ const limit = ref(20)
 const showFilter = ref(false)
 const tableWrapRef = ref<HTMLElement | null>(null)
 const dynamicTableHeight = ref(window.innerHeight - 500) // 初始默认值
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1440)
+let tableResizeObserver: ResizeObserver | null = null
+
+function handleWindowResize() {
+  windowWidth.value = window.innerWidth
+  updateTableHeight()
+}
 
 // 计算动态表格 X 轴总宽度，用于彻底取代 'max-content' 从而让列能够被用户无限缩小
 const tableScrollX = computed(() => {
@@ -1387,6 +1564,8 @@ const filters = reactive({
   keyword: parsedFilters.keyword || undefined as string | undefined,
   defect_num: parsedFilters.defect_num || undefined as string | undefined,
   module_id: parsedFilters.module_id || undefined as string | undefined,
+  exclude_closed: Boolean(parsedFilters.exclude_closed || false),
+  overdue_only: Boolean(parsedFilters.overdue_only || false),
 })
 
 const createDrawerVisible = ref(false)
@@ -1429,6 +1608,7 @@ watch(viewMode, (v) => {
 
 // 行内状态快速修改
 const quickUpdatingId = ref<string | null>(null)
+const activeStatusRowId = ref<string | null>(null)
 
 // ---- 工作流规则 ----
 const workflowRules = ref<import('@/api/defectApi').DefectWorkflowRule[]>([])
@@ -1486,6 +1666,8 @@ async function quickUpdateStatus(record: Defect, targetStatus: string) {
   quickUpdatingId.value = record.id
   try {
     await defectApi.transitionStatus(record.id, targetStatus, undefined, true)
+    invalidatePrefetchCache(record.id)
+    syncOpenDrawerIfAffected([record.id])
     await fetchDefects()
     message.success(`已更新为：${targetStatus}`)
   } catch (e: any) {
@@ -1529,6 +1711,8 @@ async function submitAssigneeEdit(record: Defect) {
   if (JSON.stringify(newIds.sort()) === JSON.stringify(oldIds.sort())) return
   try {
     await defectApi.update(record.id, { assignee_ids: newIds })
+    invalidatePrefetchCache(record.id)
+    syncOpenDrawerIfAffected([record.id])
     message.success('责任人已更新')
     // 乐观更新名称
     const idx = defects.value.findIndex(d => d.id === record.id)
@@ -1585,6 +1769,8 @@ async function submitCustomFieldEdit(record: Defect, columnKey: string) {
     }
     
     await defectApi.update(targetDefectId, { custom_data: updatedCustomData })
+    invalidatePrefetchCache(targetDefectId)
+    syncOpenDrawerIfAffected([targetDefectId])
     message.success('自定义字段已更新')
     
     const idx = defects.value.findIndex(d => d.id === targetDefectId)
@@ -1712,6 +1898,8 @@ async function onKanbanDragChange(evt: any, targetStatus: string) {
 
   try {
     await defectApi.transitionStatus(movedCard.id, targetStatus, undefined, true)
+    invalidatePrefetchCache(movedCard.id)
+    syncOpenDrawerIfAffected([movedCard.id])
     await fetchDefects()
     message.success(`已流转至：${targetStatus}`)
   } catch (e: any) {
@@ -1805,6 +1993,8 @@ async function confirmListTransition() {
       listTransitionComment.value || undefined,
       listTransitionNotify.value
     )
+    invalidatePrefetchCache(record.id)
+    syncOpenDrawerIfAffected([record.id])
     
     // 3. 重新获取缺陷列表数据，以保证视图过滤器正确刷新
     await fetchDefects()
@@ -2147,6 +2337,8 @@ async function fetchDefects() {
       module_id: filters.module_id,
       keyword: filters.keyword,
       defect_num: filters.defect_num,
+      exclude_closed: filters.exclude_closed || undefined,
+      overdue_only: filters.overdue_only || undefined,
       scope: sidebarSelectedKeys.value[0]?.startsWith('custom_') ? 'all' : sidebarSelectedKeys.value[0],
       skip: (page.value - 1) * limit.value,
       limit: limit.value,
@@ -2218,6 +2410,12 @@ function handleSidebarClick() {
   }
   fetchDefects()
 
+  // 切换左侧视图时关闭分屏抽屉，保持 URL 与抽屉状态一致
+  if (detailDrawerOpen.value) {
+    detailDrawerOpen.value = false
+    activeDrawerDefectId.value = ''
+  }
+
   // 仅在自定义视图下同步状态到 URL 查询参数，常规视图（所有缺陷、我的待办等）使用 scope 参数，使 watch 能正确识别并不发生意外覆盖
   if (activeKey?.startsWith('custom_')) {
     const newQuery = {
@@ -2241,6 +2439,8 @@ function resetFilters() {
   filters.keyword = undefined
   filters.defect_num = undefined
   filters.module_id = undefined
+  filters.exclude_closed = false
+  filters.overdue_only = false
   
   // 清除自定义字段的过滤条件
   Object.keys(filters).forEach(key => {
@@ -2298,6 +2498,23 @@ watch(
         localStorage.removeItem(FILTER_CACHE_KEY)
       }
       fetchDefects()
+    }
+  }
+)
+
+// 监听 route.query.defectId 变化，支持浏览器前进/后退同步分屏抽屉
+watch(
+  () => route.query.defectId,
+  (newDefectId) => {
+    const nextId = typeof newDefectId === 'string' ? newDefectId.trim() : ''
+    if (nextId) {
+      if (activeDrawerDefectId.value !== nextId || !detailDrawerOpen.value) {
+        activeDrawerDefectId.value = nextId
+        detailDrawerOpen.value = true
+      }
+    } else if (detailDrawerOpen.value) {
+      detailDrawerOpen.value = false
+      activeDrawerDefectId.value = ''
     }
   }
 )
@@ -2533,8 +2750,407 @@ function onPageSizeChange(_current: number, size: number) {
   fetchDefects()
 }
 
+// ============================================================
+// v3.1 分屏抽屉、20 条 30s LRU 写穿缓存、高频胶囊、快捷键、批量操作条
+// ============================================================
+const DETAIL_CACHE_MAX = 20
+const DETAIL_CACHE_TTL_MS = 30 * 1000
+const detailPrefetchCache = new Map<string, { data: Defect; ts: number }>()
+const cacheVersionMap = new Map<string, number>()
+const projectVersionsCache = new Map<string, any[]>()
+
+function bumpCacheVersion(id: string): number {
+  const next = (cacheVersionMap.get(id) || 0) + 1
+  cacheVersionMap.set(id, next)
+  return next
+}
+
+function getPrefetchCache(id: string): Defect | null {
+  const entry = detailPrefetchCache.get(id)
+  if (!entry) return null
+  if (Date.now() - entry.ts > DETAIL_CACHE_TTL_MS) {
+    detailPrefetchCache.delete(id)
+    return null
+  }
+  // LRU 刷新热度
+  detailPrefetchCache.delete(id)
+  detailPrefetchCache.set(id, entry)
+  return entry.data
+}
+
+function setPrefetchCache(defect: Defect, expectedVersion?: number) {
+  if (!defect?.id) return
+  if (expectedVersion !== undefined && (cacheVersionMap.get(defect.id) || 0) !== expectedVersion) {
+    // 预取期间该记录已发生写操作或失效，丢弃旧快照避免覆盖新数据
+    return
+  }
+  bumpCacheVersion(defect.id)
+  if (detailPrefetchCache.has(defect.id)) {
+    detailPrefetchCache.delete(defect.id)
+  } else if (detailPrefetchCache.size >= DETAIL_CACHE_MAX) {
+    const oldestKey = detailPrefetchCache.keys().next().value
+    if (oldestKey) detailPrefetchCache.delete(oldestKey)
+  }
+  detailPrefetchCache.set(defect.id, { data: defect, ts: Date.now() })
+}
+
+function invalidatePrefetchCache(id?: string | null) {
+  if (!id) return
+  bumpCacheVersion(id)
+  detailPrefetchCache.delete(id)
+}
+
+async function getCachedProjectVersions(projectId: string): Promise<any[]> {
+  if (!projectId) return []
+  if (projectVersionsCache.has(projectId)) {
+    return projectVersionsCache.get(projectId) || []
+  }
+  try {
+    const res = await versionApi.list({ project_id: projectId } as any)
+    const list = Array.isArray(res) ? res : (res as any)?.items || []
+    projectVersionsCache.set(projectId, list)
+    return list
+  } catch {
+    return []
+  }
+}
+
+const sharedLookups = computed<DefectSharedLookups>(() => ({
+  states: states.value,
+  workflowRules: workflowRules.value,
+  severities: severities.value,
+  customFields: customFieldConfigs.value,
+  users: users.value,
+  projects: projects.value,
+  modules: modules.value,
+  getProjectVersions: getCachedProjectVersions,
+}))
+
+const detailDrawerOpen = ref(false)
+const activeDrawerDefectId = ref<string>('')
+const detailContentRef = ref<InstanceType<typeof DefectDetailContent> | null>(null)
+const quickCreateOpen = ref(false)
+
+function syncOpenDrawerIfAffected(ids: string[]) {
+  if (!detailDrawerOpen.value || !activeDrawerDefectId.value) return
+  if (ids.includes(activeDrawerDefectId.value)) {
+    void detailContentRef.value?.refresh()
+  }
+}
+
+const drawerWidth = computed(() => {
+  return `${Math.max(760, Math.round(windowWidth.value * 0.62))}px`
+})
+
+const activeDrawerIndex = computed(() =>
+  activeDrawerDefectId.value ? defects.value.findIndex((d) => d.id === activeDrawerDefectId.value) : -1
+)
+
+const activeDrawerInitialRow = computed<Partial<Defect> | null>(() => {
+  if (activeDrawerIndex.value >= 0) return defects.value[activeDrawerIndex.value]
+  return null
+})
+
+const activeDrawerPrefetched = computed<Defect | null>(() => {
+  if (!activeDrawerDefectId.value) return null
+  return getPrefetchCache(activeDrawerDefectId.value)
+})
+
+function syncDefectIdToUrl(defectId: string | null) {
+  const nextQuery: Record<string, any> = { ...route.query }
+  if (defectId) {
+    nextQuery.defectId = defectId
+  } else {
+    delete nextQuery.defectId
+  }
+  void router.replace({ query: nextQuery })
+}
+
 function openDetail(record: Defect) {
-  router.push({ name: 'defect-detail', params: { id: record.defect_num } })
+  if (!record?.id) return
+  activeDrawerDefectId.value = record.id
+  detailDrawerOpen.value = true
+  syncDefectIdToUrl(record.id)
+}
+
+function closeDetailDrawer() {
+  detailDrawerOpen.value = false
+  activeDrawerDefectId.value = ''
+  syncDefectIdToUrl(null)
+}
+
+function openDefectFullscreen(defectId: string) {
+  const found = defects.value.find((d) => d.id === defectId)
+  router.push({ name: 'defect-detail', params: { id: found?.defect_num || defectId } })
+}
+
+function navigateDrawerBy(delta: number) {
+  if (activeDrawerIndex.value < 0) return
+  const nextIdx = activeDrawerIndex.value + delta
+  if (nextIdx < 0 || nextIdx >= defects.value.length) return
+  const nextRow = defects.value[nextIdx]
+  if (nextRow) openDetail(nextRow)
+}
+
+function prefetchNextDefect(currentId: string) {
+  const idx = defects.value.findIndex((d) => d.id === currentId)
+  if (idx < 0 || idx + 1 >= defects.value.length) return
+  const nextItem = defects.value[idx + 1]
+  if (!nextItem?.id || getPrefetchCache(nextItem.id)) return
+  const versionBeforeFetch = cacheVersionMap.get(nextItem.id) || 0
+  void defectApi
+    .get(nextItem.id)
+    .then((detail) => setPrefetchCache(detail, versionBeforeFetch))
+    .catch(() => {})
+}
+
+function handleDrawerDefectLoaded(detail: Defect) {
+  setPrefetchCache(detail)
+  prefetchNextDefect(detail.id)
+}
+
+function handleDrawerDefectUpdated(updated: Defect) {
+  setPrefetchCache(updated)
+  const idx = defects.value.findIndex((d) => d.id === updated.id)
+  if (idx !== -1) {
+    defects.value[idx] = {
+      ...defects.value[idx],
+      ...updated,
+      comment_count: updated.comments ? updated.comments.length : (defects.value[idx] as any).comment_count,
+    }
+    if (viewMode.value === 'kanban') {
+      syncKanbanFromDefects()
+    }
+  }
+  fetchTodoCount()
+}
+
+function handleDrawerDefectDeleted(deletedId: string) {
+  invalidatePrefetchCache(deletedId)
+  const idx = defects.value.findIndex((d) => d.id === deletedId)
+  if (idx !== -1) {
+    defects.value.splice(idx, 1)
+    total.value = Math.max(0, total.value - 1)
+  }
+  selectedDefectIds.value = selectedDefectIds.value.filter((id) => id !== deletedId)
+  if (defects.value.length > 0 && idx >= 0) {
+    const nextRow = defects.value[Math.min(idx, defects.value.length - 1)]
+    if (nextRow) openDetail(nextRow)
+    else closeDetailDrawer()
+  } else {
+    closeDetailDrawer()
+  }
+  fetchTodoCount()
+}
+
+function getTableRowClassName(record: Defect) {
+  const classes: string[] = []
+  if (record.severity === 'P0') classes.push('defect-row-p0')
+  else if (record.severity === 'P1') classes.push('defect-row-p1')
+  if (detailDrawerOpen.value && activeDrawerDefectId.value === record.id) {
+    classes.push('defect-row-drawer-active')
+  }
+  return classes.join(' ')
+}
+
+function getTableCustomRow(record: Defect) {
+  return {
+    onClick: (e: MouseEvent) => {
+      const target = e?.target as HTMLElement | null
+      if (
+        target?.closest(
+          '.ant-table-selection-column, .ant-checkbox-wrapper, input, button, a, .ant-select, .ant-dropdown-trigger, .ant-popover'
+        )
+      ) {
+        return
+      }
+      openDetail(record)
+    },
+    style: { cursor: 'pointer' },
+  }
+}
+
+function getEast8DateKey(d: Date): string {
+  const shifted = new Date(d.getTime() + 8 * 3600 * 1000)
+  return shifted.toISOString().slice(0, 10)
+}
+
+function getRecordOverdueDays(record: Defect): number {
+  if (!record?.due_date) return 0
+  const st = states.value.find((s) => s.name === record.status)
+  if (st?.is_closed) return 0
+  const due = new Date(record.due_date)
+  if (Number.isNaN(due.getTime())) return 0
+  const dueKey = getEast8DateKey(due)
+  const todayKey = getEast8DateKey(new Date())
+  if (todayKey <= dueKey) return 0
+  return Math.max(
+    0,
+    Math.round((Date.parse(`${todayKey}T00:00:00Z`) - Date.parse(`${dueKey}T00:00:00Z`)) / (24 * 3600 * 1000))
+  )
+}
+
+const isHighSeverityActive = computed(() => {
+  const arr = Array.isArray(filters.severity) ? filters.severity : []
+  return arr.length === 2 && arr.includes('P0') && arr.includes('P1')
+})
+
+function toggleExcludeClosed() {
+  filters.exclude_closed = !filters.exclude_closed
+  page.value = 1
+  fetchDefects()
+}
+
+function toggleHighSeverity() {
+  filters.severity = isHighSeverityActive.value ? [] : ['P0', 'P1']
+  page.value = 1
+  fetchDefects()
+}
+
+function toggleOverdueOnly() {
+  filters.overdue_only = !filters.overdue_only
+  page.value = 1
+  fetchDefects()
+}
+
+async function handleDefectNumEnter() {
+  const raw = (filters.defect_num || '').trim()
+  await fetchDefects()
+  if (!raw) return
+  const upper = raw.toUpperCase()
+  const exact = defects.value.find((d) => (d.defect_num || '').toUpperCase() === upper)
+  if (exact) {
+    openDetail(exact)
+  } else if (defects.value.length === 1 && upper.startsWith('DTS')) {
+    openDetail(defects.value[0])
+  }
+}
+
+async function copyListDefectNum(record: Defect) {
+  const txt = record.defect_num || record.id
+  try {
+    await navigator.clipboard.writeText(txt)
+    message.success(`已复制 ${txt}`)
+  } catch {
+    fallbackCopyText(txt)
+  }
+}
+
+function handleQuickCreated(created: Defect) {
+  setPrefetchCache(created)
+  fetchDefects()
+}
+
+const batchSubmitting = ref(false)
+const batchAssigneePopover = ref(false)
+const batchAssigneeIds = ref<string[]>([])
+
+async function submitBatchAssignees() {
+  if (!batchAssigneeIds.value.length) {
+    message.warning('请选择至少一位责任人')
+    return
+  }
+  await submitBatchField({ assignee_ids: [...batchAssigneeIds.value] }, '批量转派')
+  batchAssigneePopover.value = false
+  batchAssigneeIds.value = []
+}
+
+async function submitBatchField(
+  patch: { assignee_ids?: string[]; severity?: string; status?: string },
+  label: string
+) {
+  if (!selectedDefectIds.value.length) return
+  if (!userStore.hasPermission('defect:list:edit')) {
+    message.warning('您没有批量编辑缺陷的权限')
+    return
+  }
+  const ids = [...selectedDefectIds.value]
+  if (ids.length > 50) {
+    message.warning(`单次批量操作最多支持 50 条（当前已勾选 ${ids.length} 条），请缩小勾选范围`)
+    return
+  }
+  batchSubmitting.value = true
+  try {
+    const res = await defectApi.batchUpdate({
+      defect_ids: ids,
+      ...patch,
+      notify: true,
+    })
+    res.succeeded_ids.forEach((id) => invalidatePrefetchCache(id))
+    syncOpenDrawerIfAffected(res.succeeded_ids)
+    if (res.failed.length === 0) {
+      message.success(`${label}成功（共 ${res.succeeded_ids.length} 条）`)
+    } else {
+      const failedText = res.failed
+        .map((f) => `${f.defect_num || f.id.slice(0, 8)}：${f.reason}`)
+        .join('\n')
+      Modal.info({
+        title: `${label}完成：成功 ${res.succeeded_ids.length} 条，跳过 ${res.failed.length} 条`,
+        width: 520,
+        content: h(
+          'div',
+          { style: { whiteSpace: 'pre-line', maxHeight: '300px', overflowY: 'auto', lineHeight: '1.7' } },
+          failedText
+        ),
+      })
+    }
+    selectedDefectIds.value = []
+    await fetchDefects()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || e?.message || `${label}失败`)
+  } finally {
+    batchSubmitting.value = false
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable) return true
+  if (el.closest?.('[contenteditable="true"], .ql-editor, .ant-modal-root')) return true
+  return false
+}
+
+function hasVisibleModalOrNestedDrawer(): boolean {
+  if (createDrawerVisible.value || editDrawerVisible.value || quickCreateOpen.value || listTransitionModalVisible.value) {
+    return true
+  }
+  const openDrawers = document.querySelectorAll('.ant-drawer-open').length
+  if (openDrawers > (detailDrawerOpen.value ? 1 : 0)) {
+    return true
+  }
+  const modalWraps = Array.from(document.querySelectorAll<HTMLElement>('.ant-modal-wrap'))
+  return modalWraps.some((el) => {
+    const style = window.getComputedStyle(el)
+    return style.display !== 'none' && style.visibility !== 'hidden'
+  })
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  if (isEditableTarget(e.target)) return
+  if (hasVisibleModalOrNestedDrawer()) return
+  if (e.key === 'Escape') {
+    if (detailDrawerOpen.value) {
+      closeDetailDrawer()
+    }
+    return
+  }
+  const lower = e.key.toLowerCase()
+  if (detailDrawerOpen.value && lower === 'j') {
+    e.preventDefault()
+    navigateDrawerBy(1)
+  } else if (detailDrawerOpen.value && lower === 'k') {
+    e.preventDefault()
+    navigateDrawerBy(-1)
+  } else if (lower === 'c' && !detailDrawerOpen.value) {
+    if (userStore.hasPermission('defect:list:edit')) {
+      e.preventDefault()
+      quickCreateOpen.value = true
+    }
+  }
 }
 
 function openCreateModal() {
@@ -2587,7 +3203,10 @@ async function handleCreateSubmit(formData: any) {
 async function handleEditSubmit(formData: any) {
   if (!editingDefect.value) return
   try {
-    await defectApi.update(editingDefect.value.id, formData)
+    const editedId = editingDefect.value.id
+    await defectApi.update(editedId, formData)
+    invalidatePrefetchCache(editedId)
+    syncOpenDrawerIfAffected([editedId])
     message.success('更新成功')
     editDrawerVisible.value = false
     fetchDefects()
@@ -2599,6 +3218,8 @@ async function handleEditSubmit(formData: any) {
 async function deleteDefect(id: string) {
   try {
     await defectApi.delete(id)
+    invalidatePrefetchCache(id)
+    if (activeDrawerDefectId.value === id) closeDetailDrawer()
     message.success('删除成功')
     fetchDefects()
   } catch (e: any) {
@@ -2656,6 +3277,13 @@ function initFromUrlQuery() {
     } else {
       sidebarSelectedKeys.value = ['todo']
     }
+  }
+
+  // 3. 若 URL 带 ?defectId=xxx，自动滑出分屏抽屉
+  const urlDefectId = route.query.defectId as string
+  if (urlDefectId) {
+    activeDrawerDefectId.value = urlDefectId
+    detailDrawerOpen.value = true
   }
 }
 
@@ -2722,23 +3350,28 @@ onMounted(() => {
   fetchSeverities()
   fetchStates()
   fetchWorkflowRules()
+  fetchModules()
   fetchUserPreference()
   fetchCustomViews()
 
-  // 监听窗口大小
-  window.addEventListener('resize', updateTableHeight)
+  // 监听窗口大小与全局快捷键（J/K/Esc/C）
+  window.addEventListener('resize', handleWindowResize)
+  window.addEventListener('keydown', handleGlobalKeydown)
   
   // 监听容器大小
   if (tableWrapRef.value) {
-    const observer = new ResizeObserver(updateTableHeight)
-    observer.observe(tableWrapRef.value)
+    tableResizeObserver = new ResizeObserver(updateTableHeight)
+    tableResizeObserver.observe(tableWrapRef.value)
     // 初始计算
     setTimeout(updateTableHeight, 100)
   }
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', updateTableHeight)
+  window.removeEventListener('resize', handleWindowResize)
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  tableResizeObserver?.disconnect()
+  tableResizeObserver = null
 })
 </script>
 
@@ -3815,6 +4448,130 @@ onUnmounted(() => {
 .draggable-menu-item-wrapper {
   display: block;
   outline: none;
+}
+
+/* ==================== v3.1 高频筛选胶囊 ==================== */
+.quick-filter-capsules {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+}
+
+.filter-capsule {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.filter-capsule:hover {
+  border-color: rgba(24, 144, 255, 0.55);
+  color: #fff;
+}
+
+.filter-capsule.active {
+  border-color: #1890ff;
+  background: rgba(24, 144, 255, 0.22);
+  color: #69b1ff;
+  font-weight: 600;
+}
+
+.filter-capsule.capsule-danger.active {
+  border-color: #ff4d4f;
+  background: rgba(255, 77, 79, 0.2);
+  color: #ff7875;
+}
+
+/* ==================== v3.1 视觉分层：P0 红色 / P1 橙色高危色条 + 抽屉激活行 ==================== */
+:deep(.ant-table-tbody > tr.defect-row-p0 > td:first-child) {
+  box-shadow: inset 3px 0 0 #ff4d4f;
+}
+
+:deep(.ant-table-tbody > tr.defect-row-p1 > td:first-child) {
+  box-shadow: inset 3px 0 0 #fa8c16;
+}
+
+:deep(.ant-table-tbody > tr.defect-row-drawer-active > td) {
+  background: rgba(24, 144, 255, 0.14) !important;
+}
+
+.title-cell-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  cursor: pointer;
+}
+
+.list-overdue-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ff7875;
+  background: rgba(255, 77, 79, 0.14);
+  border: 1px solid rgba(255, 77, 79, 0.35);
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: 4px;
+}
+
+/* ==================== v3.1 底部悬浮批量操作条 ==================== */
+.floating-batch-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 28px;
+  background: rgba(24, 26, 32, 0.96);
+  border: 1px solid rgba(24, 144, 255, 0.45);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+}
+
+.batch-count-label {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.batch-count-label strong {
+  color: #40a9ff;
+}
+
+.batch-action-btn {
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12.5px;
+}
+
+.batch-action-btn:hover {
+  color: #40a9ff;
+  background: rgba(24, 144, 255, 0.12);
+}
+
+.batch-cancel-btn {
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 12px;
+}
+
+.batch-bar-slide-enter-active,
+.batch-bar-slide-leave-active {
+  transition: all 0.2s ease;
+}
+
+.batch-bar-slide-enter-from,
+.batch-bar-slide-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 16px);
 }
 </style>
 

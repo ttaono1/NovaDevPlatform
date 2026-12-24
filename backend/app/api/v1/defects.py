@@ -9,6 +9,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, List, Optional
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, status, File, UploadFile, Request
 from sqlalchemy import select, func, cast, Date, or_, text
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY, TEXT, array
@@ -40,6 +41,7 @@ from app.models.project import Project as ProjectModel
 from app.models.sys_admin import Group as GroupModel
 from app.schemas.defect import (
     DefectRead, DefectCreate, DefectUpdate, DefectStatusTransition,
+    DefectBatchUpdate, DefectBatchFailedItem, DefectBatchUpdateResult,
     DefectHistoryRead, AttachmentInfo,
     DefectCommentCreate, DefectCommentRead,
     DefectState, DefectStateCreate, DefectStateUpdate,
@@ -54,6 +56,43 @@ from app.schemas.defect import (
     UserDefectPreferenceRead, UserDefectPreferenceUpdate,
     UserDefectViewCreate, UserDefectViewUpdate, UserDefectViewRead
 )
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _today_start_east8() -> datetime:
+    """东八区当日 00:00:00（与飞书提醒 reminders.py 逾期口径 100% 一致：到期日当天不算逾期，次日 00:00 起算逾期）"""
+    return datetime.now(SHANGHAI_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _format_user_names(users: list[User] | None) -> str:
+    if not users:
+        return "无"
+    names = sorted((u.full_name or u.username or str(u.id)[:8]) for u in users)
+    return "、".join(names)
+
+
+def _format_due_date_east8(dt: datetime | None) -> str:
+    if not dt:
+        return "无"
+    if dt.tzinfo is None:
+        return dt.strftime("%Y-%m-%d")
+    return dt.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d")
+
+
+def _format_version_label(v: VersionModel | None) -> str:
+    if not v:
+        return "无"
+    return v.version_number or v.version_name or str(v.id)[:8]
+
+
+def _format_cf_val(val: Any) -> str:
+    if val is None or val == "" or val == []:
+        return "空"
+    if isinstance(val, list):
+        return "、".join(str(x) for x in val)
+    return str(val)
+
 
 def _enrich_defect_attachments(obj, res_schema):
     """填充附件详情（检查物理文件是否存在）"""
@@ -87,6 +126,8 @@ async def list_defects(
     defect_num: Optional[str] = Query(None, description="按编号筛选"),
     keyword: Optional[str] = Query(None),
     scope: str = Query("all", description="视图范围: all/todo/processed"),
+    exclude_closed: bool = Query(False, description="仅看未关闭"),
+    overdue_only: bool = Query(False, description="仅看已逾期（东八区次日 00:00 起算）"),
     skip: int = 0,
     limit: int = 50,
     current_user: User = Depends(get_current_user),
@@ -207,6 +248,22 @@ async def list_defects(
                 DefectModel.title.ilike(f"%{keyword}%"),
                 DefectModel.description.ilike(f"%{keyword}%")
             )
+        )
+    if exclude_closed or overdue_only:
+        closed_res = await db.execute(
+            select(DefectStateModel.name).where(
+                DefectStateModel.tenant_id == current_user.tenant_id,
+                DefectStateModel.is_closed == True,
+            )
+        )
+        closed_names = list(closed_res.scalars().all())
+        if closed_names:
+            stmt = stmt.where(~DefectModel.status.in_(closed_names))
+    if overdue_only:
+        today_start = _today_start_east8()
+        stmt = stmt.where(
+            DefectModel.due_date.is_not(None),
+            DefectModel.due_date < today_start,
         )
     
     try:
@@ -371,18 +428,22 @@ async def create_defect(
     initial_state_res = await db.execute(initial_state_stmt)
     initial_state = initial_state_res.scalars().first()
     
-    if initial_state and initial_state.responsible_role:
+    # 新建时，仅在前端未显式指定责任人时才按初始状态的 responsible_role 自动填充（且仅当候选非空才覆盖）
+    if not data.assignee_ids and initial_state and initial_state.responsible_role:
         role = initial_state.responsible_role
+        candidate_ids: list[uuid.UUID] = []
         if role == "tester":
-            data.assignee_ids = list(data.tester_ids)
+            candidate_ids = list(data.tester_ids)
         elif role == "developer":
-            data.assignee_ids = list(data.developer_ids)
+            candidate_ids = list(data.developer_ids)
         elif role == "reporter":
-            data.assignee_ids = [current_user.id]
+            candidate_ids = [current_user.id]
         elif role == "project_manager":
-            data.assignee_ids = list(data.project_manager_ids)
+            candidate_ids = list(data.project_manager_ids)
         elif role == "product_manager":
-            data.assignee_ids = list(data.product_manager_ids)
+            candidate_ids = list(data.product_manager_ids)
+        if candidate_ids:
+            data.assignee_ids = candidate_ids
     
     if not data.assignee_ids:
         data.assignee_ids = [current_user.id]
@@ -716,6 +777,283 @@ async def delete_custom_view(
     await db.commit()
 
 
+@router.post("/batch-update", response_model=DefectBatchUpdateResult)
+async def batch_update_defects(
+    data: DefectBatchUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> Any:
+    """
+    批量更新缺陷（责任人 / 严重程度 / 状态）：
+    - 单次最多 50 条
+    - 批量改状态复用单条工作流角色权限校验、`处理中 -> 已完成` 解决信息必填校验与 `responsible_role` 自动切责任人
+    - 站内消息逐条落库，飞书 1v1 按接收人聚合（1~2 条单卡，>= 3 条合并批量汇总卡，过滤操作人本人）
+    """
+    if data.assignee_ids is None and data.severity is None and data.status is None:
+        raise HTTPException(status_code=400, detail="请至少指定一项需要批量修改的字段（责任人 / 严重程度 / 状态）")
+
+    unique_ids: list[uuid.UUID] = list(dict.fromkeys(data.defect_ids))
+    stmt = (
+        select(DefectModel)
+        .where(
+            DefectModel.tenant_id == current_user.tenant_id,
+            DefectModel.id.in_(unique_ids),
+        )
+        .options(
+            selectinload(DefectModel.reporter),
+            selectinload(DefectModel.assignees),
+            selectinload(DefectModel.testers),
+            selectinload(DefectModel.developers),
+            selectinload(DefectModel.project_managers),
+            selectinload(DefectModel.product_managers),
+        )
+    )
+    res = await db.execute(stmt)
+    defect_map: dict[uuid.UUID, DefectModel] = {d.id: d for d in res.scalars().all()}
+
+    explicit_assignees: list[User] | None = None
+    if data.assignee_ids is not None:
+        if data.assignee_ids:
+            u_res = await db.execute(
+                select(User).where(
+                    User.tenant_id == current_user.tenant_id,
+                    User.id.in_(data.assignee_ids),
+                )
+            )
+            explicit_assignees = list(u_res.scalars().all())
+        else:
+            explicit_assignees = []
+
+    target_state: DefectStateModel | None = None
+    workflow_rule_map: dict[str, DefectWorkflowRuleModel] = {}
+    user_group_codes: list[str] = []
+    if data.status is not None:
+        ts_res = await db.execute(
+            select(DefectStateModel).where(
+                DefectStateModel.tenant_id == current_user.tenant_id,
+                DefectStateModel.name == data.status,
+            )
+        )
+        target_state = ts_res.scalars().first()
+        if target_state is None:
+            raise HTTPException(status_code=400, detail=f"目标状态「{data.status}」不存在")
+
+        if not current_user.is_superuser:
+            u_stmt = select(User).where(User.id == current_user.id).options(selectinload(User.groups))
+            user_obj = (await db.execute(u_stmt)).scalars().first()
+            user_group_codes = [g.group_code for g in (user_obj.groups or []) if g.group_code] if user_obj else []
+
+            rules_res = await db.execute(
+                select(DefectWorkflowRuleModel).where(
+                    DefectWorkflowRuleModel.tenant_id == current_user.tenant_id,
+                    DefectWorkflowRuleModel.to_state == data.status,
+                )
+            )
+            for rule in rules_res.scalars().all():
+                workflow_rule_map[rule.from_state] = rule
+
+    succeeded_ids: list[uuid.UUID] = []
+    failed: list[DefectBatchFailedItem] = []
+    assigned_changed_defects: list[DefectModel] = []
+    in_app_events: list[tuple[DefectModel, str, str, list[uuid.UUID]]] = []
+
+    for did in unique_ids:
+        obj = defect_map.get(did)
+        if not obj:
+            failed.append(DefectBatchFailedItem(id=did, defect_num=None, reason="缺陷不存在或无权访问"))
+            continue
+
+        old_status = obj.status
+        old_severity = obj.severity
+        old_assignee_ids = {u.id for u in obj.assignees}
+        old_assignee_names = _format_user_names(obj.assignees)
+
+        status_will_change = data.status is not None and data.status != old_status
+        if status_will_change:
+            # 1. 工作流角色权限校验
+            if not current_user.is_superuser:
+                rule = workflow_rule_map.get(old_status)
+                if not rule:
+                    failed.append(
+                        DefectBatchFailedItem(
+                            id=obj.id,
+                            defect_num=obj.defect_num,
+                            reason=f"不存在从「{old_status}」到「{data.status}」的流转规则",
+                        )
+                    )
+                    continue
+                allowed_codes = rule.allowed_group_codes or []
+                if allowed_codes and not any(code in allowed_codes for code in user_group_codes):
+                    failed.append(
+                        DefectBatchFailedItem(
+                            id=obj.id,
+                            defect_num=obj.defect_num,
+                            reason=f"无权将状态从「{old_status}」流转到「{data.status}」",
+                        )
+                    )
+                    continue
+            # 2. 处理中 -> 已完成 解决信息必填卡点
+            if old_status == "处理中" and data.status == "已完成":
+                missing = []
+                if not (obj.root_cause or "").strip():
+                    missing.append("问题原因")
+                if not (obj.fix_suggestion or "").strip():
+                    missing.append("修复方法及测试建议")
+                if not (obj.commit_records or "").strip():
+                    missing.append("代码提交记录")
+                if missing:
+                    failed.append(
+                        DefectBatchFailedItem(
+                            id=obj.id,
+                            defect_num=obj.defect_num,
+                            reason=f"「处理中 → 已完成」需先填写：{'、'.join(missing)}",
+                        )
+                    )
+                    continue
+
+        diff_parts: list[str] = []
+        if data.severity is not None and data.severity != old_severity:
+            obj.severity = data.severity
+            diff_parts.append(f"严重程度：{old_severity or '无'} → {data.severity}")
+
+        if status_will_change and data.status is not None:
+            obj.status = data.status
+            # 未显式传 assignee_ids 时，复用单条流转的 responsible_role 自动切换责任人逻辑
+            if explicit_assignees is None and target_state and target_state.responsible_role:
+                role = target_state.responsible_role
+                candidate: list[User] = []
+                if role == "tester":
+                    candidate = list(obj.testers)
+                elif role == "developer":
+                    candidate = list(obj.developers)
+                elif role == "reporter":
+                    candidate = [obj.reporter] if obj.reporter else []
+                elif role == "project_manager":
+                    candidate = list(obj.project_managers)
+                elif role == "product_manager":
+                    candidate = list(obj.product_managers)
+                if candidate:
+                    obj.assignees = candidate
+
+            is_closed = target_state.is_closed if target_state else False
+            if is_closed or data.status in ("已完成", "已关闭"):
+                if not obj.resolved_at:
+                    obj.resolved_at = datetime.now(timezone.utc)
+            else:
+                obj.resolved_at = None
+
+        if explicit_assignees is not None:
+            new_explicit_ids = {u.id for u in explicit_assignees}
+            if new_explicit_ids != old_assignee_ids:
+                obj.assignees = list(explicit_assignees)
+                diff_parts.append(f"责任人：{old_assignee_names} → {_format_user_names(obj.assignees)}")
+
+        new_assignee_ids = {u.id for u in obj.assignees}
+        assignee_changed = new_assignee_ids != old_assignee_ids
+
+        if not status_will_change and not diff_parts:
+            succeeded_ids.append(obj.id)
+            continue
+
+        if status_will_change:
+            comment_pieces = []
+            if data.comment:
+                comment_pieces.append(data.comment)
+            if diff_parts:
+                comment_pieces.append("同时修改了 " + "；".join(diff_parts))
+            db.add(
+                DefectHistoryModel(
+                    defect_id=obj.id,
+                    operator_id=current_user.id,
+                    from_status=old_status,
+                    to_status=obj.status,
+                    comment="；".join(comment_pieces) if comment_pieces else "批量状态流转",
+                )
+            )
+        elif diff_parts:
+            db.add(
+                DefectHistoryModel(
+                    defect_id=obj.id,
+                    operator_id=current_user.id,
+                    from_status=obj.status,
+                    to_status=obj.status,
+                    comment="修改了 " + "；".join(diff_parts),
+                )
+            )
+
+        succeeded_ids.append(obj.id)
+        if data.notify and (assignee_changed or status_will_change):
+            skip_notify = (
+                status_will_change
+                and old_status in ("新建", "打开")
+                and obj.status == "处理中"
+                and not assignee_changed
+            )
+            if not skip_notify:
+                recipient_ids = [u.id for u in obj.assignees]
+                if assignee_changed and recipient_ids:
+                    assigned_changed_defects.append(obj)
+                if recipient_ids:
+                    if status_will_change:
+                        in_app_events.append(
+                            (
+                                obj,
+                                f"缺陷状态变更: {obj.defect_num}",
+                                f"{current_user.full_name or current_user.username} 将缺陷 [{obj.title}] 的状态由「{old_status}」变更为「{obj.status}」",
+                                recipient_ids,
+                            )
+                        )
+                    elif assignee_changed:
+                        in_app_events.append(
+                            (
+                                obj,
+                                f"缺陷已重新指派给您: {obj.defect_num}",
+                                f"{current_user.full_name or current_user.username} 将缺陷 [{obj.title}] 指派给您处理",
+                                recipient_ids,
+                            )
+                        )
+
+    await db.commit()
+
+    # 站内消息逐条落库
+    if in_app_events:
+        try:
+            for obj, title, content, recipient_ids in in_app_events:
+                await notif_svc.notify(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    source="defect",
+                    type_="assign",
+                    recipients=recipient_ids,
+                    title=title,
+                    content=content,
+                    sender_id=current_user.id,
+                    link_type="defect",
+                    link_id=obj.defect_num,
+                )
+            await db.commit()
+        except Exception as e:
+            print(f"[InApp] Failed to send batch defect notifications: {e}")
+
+    # 飞书 1v1 通知按接收人聚合（1~2 条单卡，>= 3 条汇总卡，过滤操作人本人）
+    if assigned_changed_defects:
+        try:
+            from app.modules.ai_platform.im.reminders import notify_defects_batch_assigned_private
+
+            action_label = "批量流转并指派" if data.status is not None and data.assignee_ids is None else "批量指派"
+            await notify_defects_batch_assigned_private(
+                db,
+                assigned_changed_defects,
+                actor=current_user,
+                action_label=action_label,
+            )
+            await db.commit()
+        except Exception as e:
+            print(f"[Feishu] Failed to send batch defect assignee cards: {e}")
+
+    return DefectBatchUpdateResult(succeeded_ids=succeeded_ids, failed=failed)
+
+
 @router.get("/{defect_id}", response_model=DefectRead)
 async def get_defect(
     defect_id: str,
@@ -765,40 +1103,158 @@ async def update_defect(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
-    """更新缺陷基础信息"""
-    # 390: fetch with assignees preloaded to avoid MissingGreenlet during comparison
-    stmt = select(DefectModel).where(DefectModel.id == defect_id).options(selectinload(DefectModel.assignees))
+    """更新缺陷基础信息（含全字段变更 Diff 审计历史）"""
+    # 预先 selectinload 全部 5 类角色及模块/版本，防止计算 Diff 时在异步会话下触发 MissingGreenlet
+    stmt = (
+        select(DefectModel)
+        .where(DefectModel.id == defect_id)
+        .options(
+            selectinload(DefectModel.assignees),
+            selectinload(DefectModel.testers),
+            selectinload(DefectModel.developers),
+            selectinload(DefectModel.project_managers),
+            selectinload(DefectModel.product_managers),
+            selectinload(DefectModel.module),
+            selectinload(DefectModel.affected_version),
+            selectinload(DefectModel.fix_version),
+        )
+    )
     res = await db.execute(stmt)
     obj = res.scalars().first()
     
     if not obj or obj.tenant_id != current_user.tenant_id:
         raise HTTPException(status_code=404, detail="Defect not found")
 
-    # 记录原始责任人列表，用于判断是否变更
+    # 记录更新前快照
     old_assignee_ids = set(obj.assignee_ids)
-    assignee_changed = False
+    old_title = obj.title
+    old_description = obj.description
+    old_severity = obj.severity
+    old_module_id = obj.module_id
+    old_module_name = obj.module.name if obj.module else "无"
+    old_affected_version_id = obj.affected_version_id
+    old_affected_version_name = _format_version_label(obj.affected_version)
+    old_fix_version_id = obj.fix_version_id
+    old_fix_version_name = _format_version_label(obj.fix_version)
+    old_due_date_str = _format_due_date_east8(obj.due_date)
+    old_root_cause = obj.root_cause
+    old_fix_suggestion = obj.fix_suggestion
+    old_commit_records = obj.commit_records
+    old_attachments = list(obj.attachments or [])
+    old_custom_data = dict(obj.custom_data or {})
 
     role_fields = ["assignee_ids", "tester_ids", "developer_ids", "project_manager_ids", "product_manager_ids"]
     role_map = {
-        "assignee_ids": "assignees",
-        "tester_ids": "testers",
-        "developer_ids": "developers",
-        "project_manager_ids": "project_managers",
-        "product_manager_ids": "product_managers"
+        "assignee_ids": ("assignees", "责任人"),
+        "tester_ids": ("testers", "测试人员"),
+        "developer_ids": ("developers", "开发人员"),
+        "project_manager_ids": ("project_managers", "项目经理"),
+        "product_manager_ids": ("product_managers", "产品经理"),
     }
-    
+    old_role_snapshots = {
+        field: (
+            {u.id for u in (getattr(obj, rel_name) or [])},
+            _format_user_names(getattr(obj, rel_name) or []),
+        )
+        for field, (rel_name, _label) in role_map.items()
+    }
+
+    assignee_changed = False
+    diff_parts: list[str] = []
+
     update_data = data.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         if field in role_fields:
             if value is not None:
-                res = await db.execute(select(User).where(User.id.in_(value)))
-                new_users = list(res.scalars().all())
-                setattr(obj, role_map[field], new_users)
-                
+                rel_name, role_label = role_map[field]
+                if value:
+                    u_res = await db.execute(
+                        select(User).where(
+                            User.tenant_id == current_user.tenant_id,
+                            User.id.in_(value),
+                        )
+                    )
+                    new_users = list(u_res.scalars().all())
+                else:
+                    new_users = []
+                setattr(obj, rel_name, new_users)
+
+                old_ids, old_names = old_role_snapshots[field]
+                new_ids = {u.id for u in new_users}
+                if new_ids != old_ids:
+                    diff_parts.append(f"{role_label}：{old_names} → {_format_user_names(new_users)}")
                 if field == "assignee_ids" and set(value) != old_assignee_ids:
                     assignee_changed = True
         else:
             setattr(obj, field, value)
+
+    # 非角色字段 Diff
+    if "title" in update_data and update_data["title"] != old_title:
+        diff_parts.append(f"标题：「{old_title}」→「{update_data['title']}」")
+    if "severity" in update_data and update_data["severity"] != old_severity:
+        diff_parts.append(f"严重程度：{old_severity or '无'} → {update_data['severity'] or '无'}")
+    if "module_id" in update_data and update_data["module_id"] != old_module_id:
+        new_mod_name = "无"
+        if update_data["module_id"]:
+            m_obj = await db.get(DefectModuleModel, update_data["module_id"])
+            if m_obj:
+                new_mod_name = m_obj.name
+        diff_parts.append(f"所属模块：{old_module_name} → {new_mod_name}")
+    if "affected_version_id" in update_data and update_data["affected_version_id"] != old_affected_version_id:
+        new_ver_name = "无"
+        if update_data["affected_version_id"]:
+            v_obj = await db.get(VersionModel, update_data["affected_version_id"])
+            new_ver_name = _format_version_label(v_obj)
+        diff_parts.append(f"影响版本：{old_affected_version_name} → {new_ver_name}")
+    if "fix_version_id" in update_data and update_data["fix_version_id"] != old_fix_version_id:
+        new_ver_name = "无"
+        if update_data["fix_version_id"]:
+            v_obj = await db.get(VersionModel, update_data["fix_version_id"])
+            new_ver_name = _format_version_label(v_obj)
+        diff_parts.append(f"修复版本：{old_fix_version_name} → {new_ver_name}")
+    if "due_date" in update_data:
+        new_due_date_str = _format_due_date_east8(update_data["due_date"])
+        if new_due_date_str != old_due_date_str:
+            diff_parts.append(f"截止日期：{old_due_date_str} → {new_due_date_str}")
+    if "description" in update_data and (update_data["description"] or "") != (old_description or ""):
+        diff_parts.append("更新了缺陷描述")
+    if "root_cause" in update_data and (update_data["root_cause"] or "") != (old_root_cause or ""):
+        diff_parts.append("更新了问题原因")
+    if "fix_suggestion" in update_data and (update_data["fix_suggestion"] or "") != (old_fix_suggestion or ""):
+        diff_parts.append("更新了修复方法及测试建议")
+    if "commit_records" in update_data and (update_data["commit_records"] or "") != (old_commit_records or ""):
+        diff_parts.append("更新了代码提交记录")
+    if "attachments" in update_data and list(update_data["attachments"] or []) != old_attachments:
+        diff_parts.append(f"附件数：{len(old_attachments)} → {len(update_data['attachments'] or [])}")
+    if "custom_data" in update_data and update_data["custom_data"] is not None:
+        new_custom_data = dict(update_data["custom_data"] or {})
+        all_cf_keys = sorted(set(old_custom_data.keys()) | set(new_custom_data.keys()))
+        changed_cf_keys = [
+            k for k in all_cf_keys
+            if _format_cf_val(old_custom_data.get(k)) != _format_cf_val(new_custom_data.get(k))
+        ]
+        if changed_cf_keys:
+            cf_res = await db.execute(
+                select(DefectFieldConfigModel).where(
+                    DefectFieldConfigModel.tenant_id == current_user.tenant_id,
+                    DefectFieldConfigModel.field_key.in_(changed_cf_keys),
+                )
+            )
+            cf_name_map = {c.field_key: c.field_name for c in cf_res.scalars().all()}
+            for k in changed_cf_keys:
+                label = cf_name_map.get(k, k)
+                diff_parts.append(f"{label}：{_format_cf_val(old_custom_data.get(k))} → {_format_cf_val(new_custom_data.get(k))}")
+
+    if diff_parts:
+        db.add(
+            DefectHistoryModel(
+                defect_id=obj.id,
+                operator_id=current_user.id,
+                from_status=obj.status,
+                to_status=obj.status,
+                comment="修改了 " + "；".join(diff_parts),
+            )
+        )
 
     await db.commit()
     
@@ -886,19 +1342,61 @@ async def create_comment(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
-    """发表交流备注"""
+    """发表交流备注（支持 parent_id 父子层级回复）"""
     defect = await db.get(DefectModel, defect_id)
-    if not defect:
+    if not defect or defect.tenant_id != current_user.tenant_id:
         raise HTTPException(status_code=404, detail="缺陷不存在")
-    
+
+    resolved_parent_id: uuid.UUID | None = None
+    replied_user_id: uuid.UUID | None = None
+    if data.parent_id:
+        parent_comment = await db.get(DefectCommentModel, data.parent_id)
+        if not parent_comment or parent_comment.defect_id != defect_id:
+            raise HTTPException(status_code=400, detail="被回复的评论不存在")
+        # 最多支持 3 级线程（L1 主评 -> L2 一级回复 -> L3 二级追问）：
+        # - 回复 L1 (parent.parent_id is None) => 挂到 L1（生成 L2）
+        # - 回复 L2 (grandparent.parent_id is None) => 挂到 L2（生成 L3）
+        # - 回复 L3 及更深 => 保持挂在同一 L2 下（平铺于 L3，防止无限缩进变楼梯）
+        if parent_comment.parent_id is None:
+            resolved_parent_id = parent_comment.id
+        else:
+            grandparent = await db.get(DefectCommentModel, parent_comment.parent_id)
+            if grandparent and grandparent.parent_id is None:
+                resolved_parent_id = parent_comment.id
+            else:
+                resolved_parent_id = parent_comment.parent_id
+        replied_user_id = parent_comment.user_id
+
     comment = DefectCommentModel(
         defect_id=defect_id,
         user_id=current_user.id,
+        parent_id=resolved_parent_id,
         content=data.content
     )
     db.add(comment)
     await db.commit()
     await db.refresh(comment)
+
+    # 回复他人评论时，若被回复人非本人则发 1 条免去重站内回复通知（并在下方 @mention 列表排除该人防双发）
+    reply_notified_uid: uuid.UUID | None = None
+    if replied_user_id and replied_user_id != current_user.id:
+        try:
+            await notif_svc.notify(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                source="defect",
+                type_="comment_mention",
+                recipients=[replied_user_id],
+                title=f"缺陷评论新回复: {defect.defect_num}",
+                content=f"{current_user.full_name or current_user.username} 回复了您在缺陷 [{defect.title}] 中的评论",
+                sender_id=current_user.id,
+                link_type="defect",
+                link_id=defect.defect_num,
+            )
+            await db.commit()
+            reply_notified_uid = replied_user_id
+        except Exception as e:
+            print(f"[InApp] Failed to send comment reply notification: {e}")
 
     # 【站内通知】评论 @ 人通知
     try:
@@ -930,6 +1428,9 @@ async def create_comment(
             for u in res.scalars().all():
                 if u.id not in mentioned_uuids:
                     mentioned_uuids.append(u.id)
+
+        if reply_notified_uid:
+            mentioned_uuids = [uid for uid in mentioned_uuids if uid != reply_notified_uid]
                     
         if mentioned_uuids:
             # 清理 HTML 标签并保留单行文本（限制长度在合理范围）
@@ -969,6 +1470,9 @@ async def list_comments(
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     """获取缺陷交流备注列表"""
+    defect = await db.get(DefectModel, defect_id)
+    if not defect or defect.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="缺陷不存在")
     result = await db.execute(
         select(DefectCommentModel)
         .where(DefectCommentModel.defect_id == defect_id)
@@ -986,23 +1490,40 @@ async def update_comment(
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     """编辑交流备注"""
+    defect = await db.get(DefectModel, defect_id)
+    if not defect or defect.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+
     comment = await db.get(DefectCommentModel, comment_id)
     if not comment:
         raise HTTPException(status_code=404, detail="交流备注不存在")
     
     if comment.defect_id != defect_id:
         raise HTTPException(status_code=400, detail="交流备注与缺陷不匹配")
+
+    if comment.is_deleted:
+        raise HTTPException(status_code=400, detail="已删除的评论不可编辑")
         
-    if comment.user_id != current_user.id:
+    if not (current_user.is_superuser or comment.user_id == current_user.id):
         raise HTTPException(status_code=403, detail="只能编辑自己提交的评论")
     
     is_changed = comment.content != data.content
-    comment.content = data.content
-    comment.updated_at = datetime.utcnow()
+    if is_changed:
+        now_utc = datetime.now(timezone.utc)
+        comment.content = data.content
+        comment.updated_at = now_utc
+        comment.edited_at = now_utc
+        comment.edited_by_id = current_user.id
+        db.add(
+            DefectHistoryModel(
+                defect_id=defect.id,
+                operator_id=current_user.id,
+                from_status=defect.status,
+                to_status=defect.status,
+                comment="修改了一条评论",
+            )
+        )
     await db.commit()
-    
-    # 获取缺陷对象用于获取缺陷编号
-    defect = await db.get(DefectModel, defect_id)
     
     # 【站内通知】评论编辑 @ 人通知 (仅在内容有实际修改时触发)
     if is_changed and defect:
@@ -1064,7 +1585,63 @@ async def update_comment(
     result = await db.execute(
         select(DefectCommentModel)
         .where(DefectCommentModel.id == comment_id)
-        .options(selectinload(DefectCommentModel.user))
+        .options(
+            selectinload(DefectCommentModel.user),
+            selectinload(DefectCommentModel.edited_by),
+            selectinload(DefectCommentModel.deleted_by),
+        )
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+@router.delete("/{defect_id}/comments/{comment_id}", response_model=DefectCommentRead)
+async def delete_comment(
+    defect_id: uuid.UUID,
+    comment_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> Any:
+    """软删除交流备注（保留线程结构与原地「xx 删除了评论」留痕）"""
+    defect = await db.get(DefectModel, defect_id)
+    if not defect or defect.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+
+    comment = await db.get(DefectCommentModel, comment_id)
+    if not comment:
+        raise HTTPException(status_code=404, detail="交流备注不存在")
+    if comment.defect_id != defect_id:
+        raise HTTPException(status_code=400, detail="交流备注与缺陷不匹配")
+    if not (current_user.is_superuser or comment.user_id == current_user.id):
+        raise HTTPException(status_code=403, detail="仅允许本人或管理员删除此评论")
+
+    if not comment.is_deleted:
+        now_utc = datetime.now(timezone.utc)
+        comment.is_deleted = True
+        comment.content = ""
+        comment.deleted_at = now_utc
+        comment.deleted_by_id = current_user.id
+        comment.updated_at = now_utc
+        db.add(
+            DefectHistoryModel(
+                defect_id=defect.id,
+                operator_id=current_user.id,
+                from_status=defect.status,
+                to_status=defect.status,
+                comment="删除了一条评论",
+            )
+        )
+        await db.commit()
+
+    result = await db.execute(
+        select(DefectCommentModel)
+        .where(DefectCommentModel.id == comment_id)
+        .options(
+            selectinload(DefectCommentModel.user),
+            selectinload(DefectCommentModel.edited_by),
+            selectinload(DefectCommentModel.deleted_by),
+        )
+        .execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -1145,28 +1722,31 @@ async def transition_defect_status(
     obj.status = target_status
     old_assignee_ids = {u.id for u in obj.assignees}
 
-    # 自动流转责任人 (根据状态配置的角色)
+    # 自动流转责任人 (根据状态配置的角色；角色候选为空时保持原责任人不被清空)
     target_state_stmt = select(DefectStateModel).where(
         DefectStateModel.tenant_id == current_user.tenant_id,
         DefectStateModel.name == target_status
     )
     target_state_res = await db.execute(target_state_stmt)
     target_state = target_state_res.scalars().first()
+    if target_state is None:
+        raise HTTPException(status_code=400, detail=f"目标状态「{target_status}」不存在")
     
     if target_state and target_state.responsible_role:
         role = target_state.responsible_role
+        candidate: list[User] = []
         if role == "tester":
-            obj.assignees = list(obj.testers)
+            candidate = list(obj.testers)
         elif role == "developer":
-            obj.assignees = list(obj.developers)
+            candidate = list(obj.developers)
         elif role == "reporter":
-            # 报告人是单选，封装成列表
-            obj.assignees = [obj.reporter] if obj.reporter else []
+            candidate = [obj.reporter] if obj.reporter else []
         elif role == "project_manager":
-            obj.assignees = list(obj.project_managers)
+            candidate = list(obj.project_managers)
         elif role == "product_manager":
-            obj.assignees = list(obj.product_managers)
-        # 如果角色对应的字段为空，保持原负责人
+            candidate = list(obj.product_managers)
+        if candidate:
+            obj.assignees = candidate
     
     new_assignee_ids = {u.id for u in obj.assignees}
     
@@ -1199,7 +1779,7 @@ async def transition_defect_status(
     # 异步触发通知 (状态变更)
     try:
         skip_notification = False
-        if old_status == "打开" and target_status == "处理中" and old_assignee_ids == new_assignee_ids:
+        if old_status in ("新建", "打开") and target_status == "处理中" and old_assignee_ids == new_assignee_ids:
             skip_notification = True
 
         if data.notify and not skip_notification:

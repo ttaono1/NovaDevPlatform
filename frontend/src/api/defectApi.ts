@@ -125,6 +125,12 @@ export interface DefectComment {
   id: string
   defect_id: string
   user_id?: string
+  parent_id?: string | null
+  is_deleted?: boolean
+  deleted_at?: string | null
+  deleted_by?: UserBrief | null
+  edited_at?: string | null
+  edited_by?: UserBrief | null
   content: string
   created_at: string
   updated_at: string
@@ -152,6 +158,7 @@ export interface Defect {
   root_cause?: string
   commit_records?: string
   fix_suggestion?: string
+  due_date?: string | null
   attachments: string[]
   attachment_details?: AttachmentInfo[]
   custom_data: Record<string, any>
@@ -169,6 +176,7 @@ export interface Defect {
   fix_version?: VersionBrief
   histories: DefectHistory[]
   comments: DefectComment[]
+  comment_count?: number
 }
 
 export interface UserStatusDistribution {
@@ -257,7 +265,10 @@ export const defectApi = {
     affected_version_id?: string;
     fix_version_id?: string;
     keyword?: string;
+    defect_num?: string;
     scope?: string;
+    exclude_closed?: boolean;
+    overdue_only?: boolean;
     skip?: number;
     limit?: number;
     [key: string]: any
@@ -266,6 +277,18 @@ export const defectApi = {
   create: (data: any) => http.post('/defects', data) as Promise<Defect>,
   update: (id: string, data: any) => http.put(`/defects/${id}`, data) as Promise<Defect>,
   delete: (id: string) => http.delete(`/defects/${id}`),
+  batchUpdate: (data: {
+    defect_ids: string[];
+    assignee_ids?: string[];
+    severity?: string;
+    status?: string;
+    comment?: string;
+    notify?: boolean;
+  }) =>
+    http.post('/defects/batch-update', data) as Promise<{
+      succeeded_ids: string[];
+      failed: { id: string; defect_num?: string; reason: string }[];
+    }>,
 
   // 状态流转
   transitionStatus: (id: string, targetStatus: string, comment?: string, notify: boolean = true) =>
@@ -281,13 +304,18 @@ export const defectApi = {
     }) as Promise<{ filename: string; url: string }>
   },
 
-  // 评论/备注接口
-  createComment: (defectId: string, content: string) =>
-    http.post(`/defects/${defectId}/comments`, { content }) as Promise<DefectComment>,
+  // 评论/备注接口（支持 parentId 父子层级回复）
+  createComment: (defectId: string, content: string, parentId?: string | null) =>
+    http.post(`/defects/${defectId}/comments`, {
+      content,
+      ...(parentId ? { parent_id: parentId } : {}),
+    }) as Promise<DefectComment>,
   getComments: (defectId: string) =>
     http.get(`/defects/${defectId}/comments`) as Promise<DefectComment[]>,
   updateComment: (defectId: string, commentId: string, content: string) =>
     http.put(`/defects/${defectId}/comments/${commentId}`, { content }) as Promise<DefectComment>,
+  deleteComment: (defectId: string, commentId: string) =>
+    http.delete(`/defects/${defectId}/comments/${commentId}`) as Promise<DefectComment>,
 
   // 度量
   getTrend: (projectId: string, days = 30) =>

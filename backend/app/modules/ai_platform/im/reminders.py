@@ -32,6 +32,7 @@ from app.modules.ai_platform.adapters.recipient_resolver import (
     send_targeted_private_notification,
 )
 from app.modules.ai_platform.im.cards import (
+    build_batch_defects_assigned_card,
     build_daily_task_digest_card,
     build_due_reminder_card,
     build_self_healing_approval_card,
@@ -136,6 +137,119 @@ async def notify_defect_assigned_private(
         card_context=ctx,
         create_in_app=False,
     )
+
+
+async def notify_defects_batch_assigned_private(
+    db: AsyncSession,
+    defects: list[Defect],
+    actor: User | None = None,
+    action_label: str = "批量指派",
+) -> int:
+    """
+    批量缺陷指派/流转飞书 1v1 聚合提醒：
+    - 过滤操作人本人
+    - 同一接收人命中 1~2 条：发常规单条指派交互卡
+    - 同一接收人命中 >= 3 条：合并为 1 条批量汇总私聊卡（列出前 5 条单号/标题 + 总数 + 跳转我的待办）
+    """
+    if not defects:
+        return 0
+
+    tenant_id = defects[0].tenant_id
+    cfg = (
+        await db.execute(select(FeishuIntegrationConfig).where(FeishuIntegrationConfig.tenant_id == tenant_id))
+    ).scalars().first()
+    base_url = resolve_frontend_base_url(cfg.frontend_url if cfg else None)
+    todo_url = f"{base_url}/defects?scope=todo"
+    actor_name = (actor.full_name or actor.username) if actor else ""
+    actor_id = actor.id if actor else None
+
+    # 预加载项目名，避免循环查询
+    project_ids = {d.project_id for d in defects if d.project_id}
+    project_name_map: dict[uuid.UUID, str] = {}
+    if project_ids:
+        proj_res = await db.execute(select(Project).where(Project.id.in_(project_ids)))
+        for proj in proj_res.scalars().all():
+            project_name_map[proj.id] = proj.name
+
+    # 按接收人聚合
+    per_recipient: dict[uuid.UUID, tuple[User, list[Defect]]] = {}
+    for defect in defects:
+        recipients = await RecipientResolver.resolve_defect_recipients(db, defect)
+        for u in recipients:
+            if actor_id and u.id == actor_id:
+                continue
+            if u.id not in per_recipient:
+                per_recipient[u.id] = (u, [])
+            per_recipient[u.id][1].append(defect)
+
+    sent_cards = 0
+    for _uid, (recipient_user, user_defects) in per_recipient.items():
+        if len(user_defects) <= 2:
+            for defect in user_defects:
+                due_dt = parse_defect_due_datetime(defect)
+                due_str = due_dt.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M") if due_dt else "未设置"
+                detail_url = f"{base_url}/defects/{defect.id}"
+                display_num = defect.defect_num or str(defect.id)[:8]
+                ctx = {
+                    "entity_type": "defect",
+                    "entity_id": str(defect.id),
+                    "display_num": display_num,
+                    "title": defect.title,
+                    "status_label": defect.status,
+                    "priority": defect.severity,
+                    "project_name": project_name_map.get(defect.project_id, ""),
+                    "due_str": due_str,
+                    "actor_name": actor_name,
+                    "detail_url": detail_url,
+                }
+                card = build_task_assigned_card(**ctx)
+                await send_targeted_private_notification(
+                    db,
+                    tenant_id=tenant_id,
+                    recipients=[recipient_user],
+                    actor_id=actor_id,
+                    event_category="defect_assign",
+                    title=f"缺陷指派: [{display_num}] {defect.title}",
+                    summary_text=f"状态: {defect.status} | 级别: {defect.severity}",
+                    card=card,
+                    ref_type="defect",
+                    ref_id=str(defect.id),
+                    card_context=ctx,
+                    create_in_app=False,
+                )
+                sent_cards += 1
+        else:
+            items = [
+                {
+                    "defect_num": d.defect_num or str(d.id)[:8],
+                    "title": d.title,
+                    "severity": d.severity or "",
+                }
+                for d in user_defects
+            ]
+            card = build_batch_defects_assigned_card(
+                items=items,
+                total_count=len(user_defects),
+                actor_name=actor_name,
+                todo_url=todo_url,
+                action_label=action_label,
+            )
+            await send_targeted_private_notification(
+                db,
+                tenant_id=tenant_id,
+                recipients=[recipient_user],
+                actor_id=actor_id,
+                event_category="defect_assign",
+                title=f"批量指派缺陷汇总 · 共 {len(user_defects)} 条",
+                summary_text=f"{actor_name or '同事'}向您{action_label}了 {len(user_defects)} 条缺陷",
+                card=card,
+                ref_type="defect_batch",
+                ref_id=str(user_defects[0].id),
+                aggregate_window_seconds=0,
+                create_in_app=False,
+            )
+            sent_cards += 1
+    return sent_cards
 
 
 async def notify_self_healing_verified_private(

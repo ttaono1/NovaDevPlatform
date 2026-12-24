@@ -121,6 +121,60 @@ def build_task_assigned_card(
     }
 
 
+def build_batch_defects_assigned_card(
+    *,
+    items: list[dict[str, str]],
+    total_count: int,
+    actor_name: str = "",
+    todo_url: str = "",
+    action_label: str = "批量指派",
+) -> dict[str, Any]:
+    """批量缺陷指派汇总 1v1 私聊卡片（同一接收人命中 >= 3 条时合并防刷屏）"""
+    lines = []
+    for item in items[:5]:
+        num = item.get("defect_num") or "-"
+        title = (item.get("title") or "").strip()
+        if len(title) > 48:
+            title = title[:47] + "…"
+        sev = item.get("severity") or ""
+        sev_badge = f"[{sev}] " if sev else ""
+        lines.append(f"• **{num}** {sev_badge}{title}")
+    if total_count > 5:
+        lines.append(f"• ……另有 **{total_count - 5}** 条缺陷")
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": f"{actor_name or '同事'}向您{action_label}了 **{total_count} 条缺陷**：\n" + "\n".join(lines),
+            },
+        }
+    ]
+    if todo_url:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "前往我的待办处理"},
+                        "type": "primary",
+                        "url": todo_url,
+                    }
+                ],
+            }
+        )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": f"📌 批量指派缺陷汇总 · 共 {total_count} 条"},
+        },
+        "elements": elements,
+    }
+
+
 def build_due_reminder_card(
     *,
     stage: str,  # "overdue" | "pre"
