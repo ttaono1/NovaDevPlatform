@@ -364,7 +364,10 @@ const handleUpdatePwd = async () => {
       <!-- Logo -->
       <div class="logo">
         <div class="logo-icon">
-          <BugOutlined />
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <path d="M5.5 18.5V6.2C5.5 5.65 6.18 5.38 6.56 5.78L15.44 15.22C15.82 15.62 16.5 15.35 16.5 14.8V10.5" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M17.5 3.2L18.45 5.55L20.8 6.5L18.45 7.45L17.5 9.8L16.55 7.45L14.2 6.5L16.55 5.55L17.5 3.2Z" fill="currentColor" />
+          </svg>
         </div>
         <span v-if="!collapsed" class="logo-text">{{ appBrandName }}</span>
       </div>

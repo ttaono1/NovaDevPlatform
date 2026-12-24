@@ -230,9 +230,20 @@ const projectLoadedStats = computed(() => {
   }
 })
 
-const queuedActiveCount = computed(
-  () => queueItems.value.filter((q) => q.status === 'queued' || q.status === 'running').length
+const pendingQueueItems = computed(() => queueItems.value.filter((q) => q.status === 'queued'))
+const historyQueueItems = computed(() =>
+  queueItems.value.filter((q) => q.status !== 'queued').slice().reverse()
 )
+const queuedActiveCount = computed(() => pendingQueueItems.value.length)
+
+function queueStatusLabel(st?: string): string {
+  if (st === 'queued') return '排队中'
+  if (st === 'running') return '执行中'
+  if (st === 'dispatched') return '已派发'
+  if (st === 'done') return '已完成'
+  if (st === 'cancelled') return '已取消'
+  return st || '未知'
+}
 const isSessionBusy = computed(
   () =>
     Boolean(
@@ -1784,7 +1795,7 @@ onBeforeUnmount(() => {
           :has-unknown-or-error="hasUnknownOrErrorRun"
           :has-unresolved-unknown="!!unresolvedUnknownRun"
           :resolving-unknown="resolvingUnknown"
-          :queued-count="queueItems.length"
+          :queued-count="pendingQueueItems.length"
           :closed="activeSession.status === 'archived'"
           @open-approvals="() => { rightPanelOpen = true; rightTab = 'approvals' }"
           @open-queue="() => { rightPanelOpen = true; rightTab = 'queue' }"
@@ -2411,7 +2422,7 @@ onBeforeUnmount(() => {
         <div v-else-if="rightTab === 'queue'" class="tab-pane">
           <div class="panel-card">
             <div class="card-heading-row">
-              <span class="card-heading">指令排队（{{ queueItems.length }}）</span>
+              <span class="card-heading">待执行队列（{{ pendingQueueItems.length }}）</span>
               <a-button size="small" type="text" @click="loadSessionDetails(activeSession.id)">
                 <template #icon><ReloadOutlined /></template>
               </a-button>
@@ -2425,17 +2436,13 @@ onBeforeUnmount(() => {
                 @search="handleSendPrompt(enqueueText)"
               />
             </div>
-            <div v-if="!queueItems.length" class="muted-text" style="margin-top: 12px">当前无排队任务</div>
-            <div v-for="q in queueItems" :key="q.id" class="queue-item">
+            <div v-if="!pendingQueueItems.length" class="muted-text" style="margin-top: 12px">当前无待执行排队任务</div>
+            <div v-for="q in pendingQueueItems" :key="q.id" class="queue-item">
               <div class="queue-item-head">
-                <a-tag
-                  size="small"
-                  :color="q.status === 'running' ? 'processing' : q.status === 'queued' ? 'gold' : q.status === 'done' ? 'green' : 'default'"
-                >
-                  {{ q.status }}
+                <a-tag size="small" color="gold">
+                  {{ queueStatusLabel(q.status) }}
                 </a-tag>
                 <a-button
-                  v-if="q.status === 'queued'"
                   size="small"
                   type="text"
                   danger
@@ -2446,6 +2453,25 @@ onBeforeUnmount(() => {
               </div>
               <div class="queue-prompt">{{ q.prompt }}</div>
             </div>
+
+            <template v-if="historyQueueItems.length">
+              <div class="card-heading-row" style="margin-top: 14px; padding-top: 10px; border-top: 1px solid #2a2f38">
+                <span class="card-heading" style="opacity: 0.72; font-size: 12px">
+                  历史已派发记录（{{ historyQueueItems.length }}）
+                </span>
+              </div>
+              <div v-for="q in historyQueueItems" :key="q.id" class="queue-item" style="opacity: 0.72">
+                <div class="queue-item-head">
+                  <a-tag
+                    size="small"
+                    :color="q.status === 'done' ? 'green' : q.status === 'running' ? 'processing' : 'default'"
+                  >
+                    {{ queueStatusLabel(q.status) }}
+                  </a-tag>
+                </div>
+                <div class="queue-prompt">{{ q.prompt }}</div>
+              </div>
+            </template>
           </div>
         </div>
 
