@@ -385,6 +385,8 @@ export const aiPlatformApi = {
   // ==================== 7. 治理、三层审批与审计 ====================
   getMyUserPolicy: () => http.get(`${BASE}/governance/policies/me`),
   listUserPolicies: () => http.get(`${BASE}/governance/policies`),
+  upsertGlobalPolicy: (data: Record<string, any>) =>
+    http.put(`${BASE}/governance/policies/global`, data),
   upsertUserPolicy: (userId: string, data: Record<string, any>) =>
     http.put(`${BASE}/governance/policies/${userId}`, data),
   listUnifiedApprovals: (status = 'pending') =>

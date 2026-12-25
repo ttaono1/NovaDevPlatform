@@ -72,6 +72,21 @@ def _match_bash_prefix(cmd: str, prefix: str) -> bool:
     return False
 
 
+GLOBAL_DEFAULT_POLICY_KV_KEY = "ai_platform.global_default_policy"
+
+
+async def load_global_default_policy(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+) -> dict[str, Any] | None:
+    """读取租户级全局默认 AI 安全策略（存储于 ConfigKVSetting tenant 作用域）"""
+    from app.modules.config_center.kv_service import resolve_kv
+
+    res = await resolve_kv(db, GLOBAL_DEFAULT_POLICY_KV_KEY, tenant_id=tenant_id, default=None)
+    val = res.get("value") if isinstance(res, dict) else None
+    return val if isinstance(val, dict) else None
+
+
 async def load_user_policy(
     db: AsyncSession,
     tenant_id: uuid.UUID,
@@ -106,8 +121,13 @@ async def check_server_access_allowed(
 
     if not user.is_superuser:
         pol = await load_user_policy(db, user.tenant_id, user.id)
-        if pol and isinstance(pol.allowed_server_ids, list) and len(pol.allowed_server_ids) > 0:
-            allowed_set = {str(x) for x in pol.allowed_server_ids if x}
+        allowed_ids = pol.allowed_server_ids if (pol and isinstance(pol.allowed_server_ids, list) and len(pol.allowed_server_ids) > 0) else None
+        if allowed_ids is None:
+            gpol = await load_global_default_policy(db, user.tenant_id)
+            if gpol and isinstance(gpol.get("allowed_server_ids"), list) and len(gpol["allowed_server_ids"]) > 0:
+                allowed_ids = gpol["allowed_server_ids"]
+        if allowed_ids:
+            allowed_set = {str(x) for x in allowed_ids if x}
             if str(server.id) not in allowed_set:
                 raise HTTPException(status_code=403, detail="管理员策略未授权您访问该执行服务器（不在服务器白名单内）")
 
@@ -143,35 +163,52 @@ async def evaluate_tool_policy(
             if _match_bash_prefix(cmd, hard):
                 return "deny", f"命中系统硬禁止高危命令策略（{hard}）", "high"
 
-    # 第 2 级：管理员个人策略 (AIUserPolicy)
+    # 第 2 级：管理员个人策略 (AIUserPolicy) > 全局默认策略 (ConfigKVSetting)
     pol = await load_user_policy(db, tenant_id, user_id)
+    gpol = await load_global_default_policy(db, tenant_id)
+    policy_layers: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     if pol:
+        policy_layers.append((
+            "管理员个人策略",
+            pol.bash_prefix_policies if isinstance(pol.bash_prefix_policies, dict) else {},
+            pol.platform_mcp_policies if isinstance(pol.platform_mcp_policies, dict) else {},
+            pol.builtin_tool_policies if isinstance(pol.builtin_tool_policies, dict) else {},
+        ))
+    if gpol:
+        policy_layers.append((
+            "全局默认策略",
+            gpol.get("bash_prefix_policies") if isinstance(gpol.get("bash_prefix_policies"), dict) else {},
+            gpol.get("platform_mcp_policies") if isinstance(gpol.get("platform_mcp_policies"), dict) else {},
+            gpol.get("builtin_tool_policies") if isinstance(gpol.get("builtin_tool_policies"), dict) else {},
+        ))
+
+    for scope_label, bash_pols, mcp_pols, builtin_pols in policy_layers:
         # 2a. Bash 命令前缀策略（先判 deny 再判 allow / ask）
-        if t_name == "Bash" and cmd and isinstance(pol.bash_prefix_policies, dict):
-            for pref, act in pol.bash_prefix_policies.items():
+        if t_name == "Bash" and cmd and bash_pols:
+            for pref, act in bash_pols.items():
                 if str(act).lower() == "deny" and _match_bash_prefix(cmd, str(pref)):
-                    return "deny", f"命中管理员个人策略：禁止执行包含 `{pref}` 的命令", "high"
-            for pref, act in pol.bash_prefix_policies.items():
+                    return "deny", f"命中{scope_label}：禁止执行包含 `{pref}` 的命令", "high"
+            for pref, act in bash_pols.items():
                 if str(act).lower() == "ask" and _match_bash_prefix(cmd, str(pref)):
-                    return "ask", f"命中管理员个人策略：`{pref}` 需逐次审批", risk
-            for pref, act in pol.bash_prefix_policies.items():
+                    return "ask", f"命中{scope_label}：`{pref}` 需逐次审批", risk
+            for pref, act in bash_pols.items():
                 if str(act).lower() == "allow" and _match_bash_prefix(cmd, str(pref)):
-                    return "allow", f"命中管理员个人白名单：`{pref}` 免审放行", risk
+                    return "allow", f"命中{scope_label}：`{pref}` 免审放行", risk
 
         # 2b. 平台 MCP 工具三态策略
-        if t_name.startswith("mcp__") and isinstance(pol.platform_mcp_policies, dict):
+        if t_name.startswith("mcp__") and mcp_pols:
             short_name = t_name.split("__")[-1]
-            act = pol.platform_mcp_policies.get(short_name) or pol.platform_mcp_policies.get(t_name)
+            act = mcp_pols.get(short_name) or mcp_pols.get(t_name)
             if act in ("deny", "allow", "ask"):
                 label = {"deny": "禁止", "allow": "免审放行", "ask": "需审批"}[act]
-                return act, f"命中管理员 MCP 工具策略（{short_name}: {label}）", risk
+                return act, f"命中{scope_label} MCP 工具（{short_name}: {label}）", risk
 
         # 2c. 内置工具三态策略（Bash / Edit / Write / Read / WebFetch 等）
-        if isinstance(pol.builtin_tool_policies, dict):
-            act = pol.builtin_tool_policies.get(t_name)
+        if builtin_pols:
+            act = builtin_pols.get(t_name)
             if act in ("deny", "allow", "ask"):
                 label = {"deny": "禁止", "allow": "免审放行", "ask": "需审批"}[act]
-                return act, f"命中管理员内置工具策略（{t_name}: {label}）", risk
+                return act, f"命中{scope_label}内置工具（{t_name}: {label}）", risk
 
     # 第 3 级：会话级覆盖策略
     if isinstance(session_policy_overrides, dict):

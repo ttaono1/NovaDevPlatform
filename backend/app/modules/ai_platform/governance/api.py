@@ -125,8 +125,12 @@ async def list_user_policies(
         d["username"] = uname or "unknown"
         d["full_name"] = fname or uname or "未知用户"
         policies_out.append(d)
+    from app.modules.ai_platform.governance.policy_engine import load_global_default_policy
+
+    global_policy = await load_global_default_policy(db, current_user.tenant_id)
     return {
         "system_hard_deny_bash": list(SYSTEM_HARD_DENY_BASH_PREFIXES),
+        "global_policy": global_policy,
         "policies": policies_out,
     }
 
@@ -136,6 +140,9 @@ async def get_my_effective_policy(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    from app.modules.ai_platform.governance.policy_engine import load_global_default_policy
+
+    global_policy = await load_global_default_policy(db, current_user.tenant_id)
     row = (
         await db.execute(
             select(AIUserPolicy).where(
@@ -146,8 +153,56 @@ async def get_my_effective_policy(
     ).scalars().first()
     return {
         "system_hard_deny_bash": list(SYSTEM_HARD_DENY_BASH_PREFIXES),
+        "global_policy": global_policy,
         "policy": row.to_dict() if row else None,
     }
+
+
+@router.put("/policies/global")
+async def upsert_global_policy(
+    req: UserPolicyUpsertReq,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """配置租户级全局默认 AI 安全执行策略（全员兜底，成员未单独覆盖时生效）"""
+    _require_gov_admin(current_user)
+    from app.modules.ai_platform.governance.policy_engine import GLOBAL_DEFAULT_POLICY_KV_KEY
+    from app.modules.config_center.kv_service import set_kv_value
+
+    payload = {
+        "permission_mode_max": req.permission_mode_max,
+        "allowed_server_ids": req.allowed_server_ids,
+        "builtin_tool_policies": req.builtin_tool_policies,
+        "bash_prefix_policies": req.bash_prefix_policies,
+        "platform_mcp_policies": req.platform_mcp_policies,
+    }
+    await set_kv_value(
+        db,
+        key=GLOBAL_DEFAULT_POLICY_KV_KEY,
+        value=payload,
+        scope_type="tenant",
+        scope_id=str(current_user.tenant_id),
+        tenant_id=current_user.tenant_id,
+        description="AI 平台租户级全局默认安全执行策略",
+        updated_by=current_user.username,
+    )
+    await write_ai_audit_log(
+        db,
+        tenant_id=current_user.tenant_id,
+        actor=current_user,
+        event_type="policy.global_updated",
+        target_type="tenant",
+        target_id=str(current_user.tenant_id),
+        summary=f"更新全局默认 AI 执行策略 (max_mode={req.permission_mode_max})",
+    )
+    await db.commit()
+    try:
+        from app.modules.ai_platform.host.api import sync_global_policy_to_all_hosts
+
+        await sync_global_policy_to_all_hosts(db, current_user.tenant_id)
+    except Exception:
+        pass
+    return payload
 
 
 @router.put("/policies/{target_user_id}")

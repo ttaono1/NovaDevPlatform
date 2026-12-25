@@ -27,6 +27,7 @@ const router = useRouter()
 const loading = ref(false)
 const servers = ref<any[]>([])
 const userPolicies = ref<any[]>([])
+const globalPolicy = ref<any>(null)
 const systemHardDeny = ref<string[]>([])
 const tenantUsers = ref<Array<{ id: string; username: string; full_name: string }>>([])
 const toolCatalog = ref<Array<{ name: string; description: string; is_write?: boolean }>>([])
@@ -111,6 +112,7 @@ const policyModalOpen = ref(false)
 const policySubmitting = ref(false)
 const BUILTIN_TOOLS = ['Bash', 'Edit', 'Write', 'Read', 'WebFetch', 'WebSearch']
 const policyForm = ref({
+  is_global: false,
   target_user_id: undefined as string | undefined,
   permission_mode_max: 'auto' as 'manual' | 'accept_edits' | 'auto',
   allowed_server_ids: [] as string[],
@@ -189,6 +191,7 @@ async function loadAll() {
     ])
     servers.value = Array.isArray(s) ? s : []
     userPolicies.value = Array.isArray(pol?.policies) ? pol.policies : []
+    globalPolicy.value = pol?.global_policy || null
     systemHardDeny.value = Array.isArray(pol?.system_hard_deny_bash) ? pol.system_hard_deny_bash : []
     tenantUsers.value = Array.isArray(users) ? users : []
     toolCatalog.value = Array.isArray(tools) ? tools : []
@@ -373,14 +376,15 @@ async function provisionUser() {
   }
 }
 
-function openPolicyModal(existing?: any) {
+function openPolicyModal(existing?: any, isGlobal = false) {
   if (existing) {
     const rules = Object.entries(existing.bash_prefix_policies || {}).map(([prefix, action]) => ({
       prefix,
       action: (['allow', 'ask', 'deny'].includes(String(action)) ? String(action) : 'deny') as 'allow' | 'ask' | 'deny',
     }))
     policyForm.value = {
-      target_user_id: existing.user_id,
+      is_global: isGlobal,
+      target_user_id: isGlobal ? undefined : existing.user_id,
       permission_mode_max: existing.permission_mode_max || 'auto',
       allowed_server_ids: Array.isArray(existing.allowed_server_ids) ? [...existing.allowed_server_ids] : [],
       builtin_tool_policies: { ...(existing.builtin_tool_policies || {}) },
@@ -389,6 +393,7 @@ function openPolicyModal(existing?: any) {
     }
   } else {
     policyForm.value = {
+      is_global: isGlobal,
       target_user_id: undefined,
       permission_mode_max: 'auto',
       allowed_server_ids: [],
@@ -413,7 +418,7 @@ function removeBashRule(idx: number) {
 }
 
 async function submitUserPolicy() {
-  if (!policyForm.value.target_user_id) {
+  if (!policyForm.value.is_global && !policyForm.value.target_user_id) {
     message.warning('请选择目标平台成员')
     return
   }
@@ -431,19 +436,25 @@ async function submitUserPolicy() {
     if (v && v !== 'default') cleanMcp[k] = v
   }
   policySubmitting.value = true
+  const payload = {
+    permission_mode_max: policyForm.value.permission_mode_max,
+    allowed_server_ids: policyForm.value.allowed_server_ids,
+    builtin_tool_policies: cleanBuiltin,
+    bash_prefix_policies: bashPolicies,
+    platform_mcp_policies: cleanMcp,
+  }
   try {
-    await aiPlatformApi.upsertUserPolicy(policyForm.value.target_user_id, {
-      permission_mode_max: policyForm.value.permission_mode_max,
-      allowed_server_ids: policyForm.value.allowed_server_ids,
-      builtin_tool_policies: cleanBuiltin,
-      bash_prefix_policies: bashPolicies,
-      platform_mcp_policies: cleanMcp,
-    })
+    if (policyForm.value.is_global) {
+      await aiPlatformApi.upsertGlobalPolicy(payload)
+      message.success('全局默认安全策略已保存并同步至所有在线宿主机')
+    } else {
+      await aiPlatformApi.upsertUserPolicy(policyForm.value.target_user_id!, payload)
+      message.success('四级个人安全执行策略已生效并写入安全审计日志')
+    }
     policyModalOpen.value = false
-    message.success('四级个人安全执行策略已生效并写入安全审计日志')
     await loadAll()
   } catch (e: any) {
-    message.error(extractErr(e, '保存个人执行策略失败'))
+    message.error(extractErr(e, '保存执行策略失败'))
   } finally {
     policySubmitting.value = false
   }
@@ -591,23 +602,52 @@ onMounted(loadAll)
         </a-space>
       </a-card>
 
-      <!-- 3. 四级个人安全执行策略 -->
+      <!-- 3. 四级安全执行策略（全局默认 + 成员覆盖） -->
       <a-card size="small" class="dark-card">
         <template #title>
-          <span><SafetyCertificateOutlined /> 3. 四级个人安全执行策略（运行态实时强拦截）</span>
+          <span><SafetyCertificateOutlined /> 3. 安全执行策略（全局默认兜底 + 成员覆盖，运行态实时生效）</span>
         </template>
         <template #extra>
-          <a-button type="primary" size="small" @click="openPolicyModal()">
-            <template #icon><PlusOutlined /></template>
-            配置成员安全策略
-          </a-button>
+          <a-space>
+            <a-button size="small" @click="openPolicyModal(globalPolicy, true)">
+              <template #icon><SafetyCertificateOutlined /></template>
+              配置全局默认策略
+            </a-button>
+            <a-button type="primary" size="small" @click="openPolicyModal(undefined, false)">
+              <template #icon><PlusOutlined /></template>
+              配置成员覆盖策略
+            </a-button>
+          </a-space>
         </template>
+
+        <a-alert
+          type="info"
+          show-icon
+          style="margin-bottom: 10px"
+          :message="`全局默认策略：${globalPolicy ? '已配置（全员默认生效，成员未单独覆盖时兜底）' : '未配置（默认按会话模式执行）'}`"
+        >
+          <template #description>
+            <div v-if="globalPolicy" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px">
+              <a-tag color="blue">上限: {{ globalPolicy.permission_mode_max || 'auto' }}</a-tag>
+              <a-tag v-for="(act, tool) in globalPolicy.builtin_tool_policies || {}" :key="'gb-' + tool" :color="act === 'deny' ? 'red' : act === 'allow' ? 'green' : 'orange'">
+                {{ tool }}:{{ act }}
+              </a-tag>
+              <a-tag v-for="(act, pref) in globalPolicy.bash_prefix_policies || {}" :key="'gp-' + pref" :color="act === 'deny' ? 'red' : act === 'allow' ? 'green' : 'orange'">
+                bash:{{ pref }}={{ act }}
+              </a-tag>
+              <a-tag v-for="(act, mcp) in globalPolicy.platform_mcp_policies || {}" :key="'gm-' + mcp" :color="act === 'deny' ? 'red' : act === 'allow' ? 'green' : 'orange'">
+                mcp:{{ mcp }}={{ act }}
+              </a-tag>
+            </div>
+            <span v-else>点击右上角「配置全局默认策略」，即可一次为全员统一放行/禁止 MCP 与内置工具（无需逐个成员重复配置）。</span>
+          </template>
+        </a-alert>
 
         <a-alert
           type="error"
           show-icon
           style="margin-bottom: 12px"
-          message="生效优先级：系统硬禁止（不可覆盖） > 管理员个人策略 > 会话级策略 > 权限模式"
+          message="生效优先级：系统硬禁止（不可覆盖） > 成员个人策略 > 全局默认策略 > 会话级策略 > 权限模式"
           :description="`系统硬禁止 Bash 命令（任何模式含本会话放行均自动拦截并记审计日志）：${systemHardDeny.join('  |  ')}`"
         />
 
@@ -894,19 +934,26 @@ onMounted(loadAll)
       </a-space>
     </a-modal>
 
-    <!-- 四级个人安全执行策略配置弹窗 -->
+    <!-- 四级安全执行策略配置弹窗（支持全局默认 & 成员覆盖） -->
     <a-modal
       v-model:open="policyModalOpen"
-      title="配置成员四级安全执行策略（运行态实时生效）"
+      :title="policyForm.is_global ? '配置全局默认安全策略（全员兜底，运行态实时生效）' : '配置成员覆盖安全策略（运行态实时生效）'"
       :confirm-loading="policySubmitting"
       width="760px"
       ok-text="保存策略"
       cancel-text="取消"
       @ok="submitUserPolicy"
     >
+      <a-alert
+        v-if="policyForm.is_global"
+        type="info"
+        show-icon
+        style="margin-bottom: 12px"
+        message="此策略将作为全员默认兜底规则，保存后自动同步至所有在线宿主机；若某个成员单独配置了个人策略，则优先以成员策略为准。"
+      />
       <a-form layout="vertical">
         <a-row :gutter="12">
-          <a-col :span="12">
+          <a-col v-if="!policyForm.is_global" :span="12">
             <a-form-item label="目标平台成员" required>
               <a-select
                 v-model:value="policyForm.target_user_id"
@@ -917,7 +964,7 @@ onMounted(loadAll)
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :span="policyForm.is_global ? 24 : 12">
             <a-form-item label="最高允许权限模式">
               <a-select v-model:value="policyForm.permission_mode_max">
                 <a-select-option value="manual">逐项审批 (manual)</a-select-option>
