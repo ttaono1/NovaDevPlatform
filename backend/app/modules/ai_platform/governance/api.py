@@ -167,7 +167,7 @@ async def upsert_global_policy(
     """配置租户级全局默认 AI 安全执行策略（全员兜底，成员未单独覆盖时生效）"""
     _require_gov_admin(current_user)
     from app.modules.ai_platform.governance.policy_engine import GLOBAL_DEFAULT_POLICY_KV_KEY
-    from app.modules.config_center.kv_service import set_kv_value
+    from app.modules.config_center.kv_service import set_kv
 
     payload = {
         "permission_mode_max": req.permission_mode_max,
@@ -176,15 +176,16 @@ async def upsert_global_policy(
         "bash_prefix_policies": req.bash_prefix_policies,
         "platform_mcp_policies": req.platform_mcp_policies,
     }
-    await set_kv_value(
+    await set_kv(
         db,
-        key=GLOBAL_DEFAULT_POLICY_KV_KEY,
-        value=payload,
+        tenant_id=current_user.tenant_id,
         scope_type="tenant",
         scope_id=str(current_user.tenant_id),
-        tenant_id=current_user.tenant_id,
+        key=GLOBAL_DEFAULT_POLICY_KV_KEY,
+        value=payload,
         description="AI 平台租户级全局默认安全执行策略",
-        updated_by=current_user.username,
+        actor_id=current_user.id,
+        is_superuser=bool(current_user.is_superuser),
     )
     await write_ai_audit_log(
         db,
