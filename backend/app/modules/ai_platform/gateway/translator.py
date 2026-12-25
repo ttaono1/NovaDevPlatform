@@ -555,6 +555,9 @@ class OpenAIToAnthropicStreamTranslator:
                         "stop_sequence": None,
                     },
                     "usage": {
+                        "input_tokens": self.usage.input_tokens,
+                        "cache_creation_input_tokens": self.usage.cache_write_tokens,
+                        "cache_read_input_tokens": self.usage.cache_read_tokens,
                         "output_tokens": self.usage.output_tokens + self.usage.thinking_tokens,
                     },
                 },

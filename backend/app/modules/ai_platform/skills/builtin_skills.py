@@ -151,16 +151,32 @@ BUILTIN_SKILLS: list[dict[str, Any]] = [
     {
         "code": "test-evidence-upload",
         "name": "测试证据日志与附件归档",
-        "description": "整理测试执行日志、截图证据并关联缺陷或报告",
-        "when_to_use": "需要归档测试日志、抓包或截图证据时",
-        "priority": 80,
+        "description": "主动采集多端日志与截图证据并脱敏上传归档，适用于缺陷、任务、需求等所有工作项",
+        "when_to_use": "需要为缺陷、任务、需求或测试报告主动获取日志/截图并上传附件证据时",
+        "priority": 85,
         "claude_enabled": True,
-        "triggers": ["上传证据", "归档日志", "测试截图"],
+        "triggers": ["上传证据", "归档日志", "测试截图", "上传附件", "补充证据", "抓日志", "截图证据"],
         "triggers_all": [],
-        "gated_tools": ["get_failed_steps_with_diagnosis"],
+        "gated_tools": ["upload_defect_attachment", "get_failed_steps_with_diagnosis"],
         "body_md": (
-            "## 测试证据归档规程\n"
-            "核对证据文件脱敏（擦除 Authorization / Cookie / 密钥），标明采集时间、环境、版本号及对应缺陷编号。"
+            "## 通用证据采集与附件上传规程（适用于缺陷 / 任务 / 需求等所有工作项）\n"
+            "### 1. 先判断能否主动获取到证据\n"
+            "- 在执行采集前，先探测当前环境是否具备访问目标设备、浏览器或服务日志的条件；\n"
+            "- 若**无法获取**（例如无 ADB 设备连接、目标站点不可达、无权限、纯外部桌面操作无日志），必须**明确向用户说明无法自动获取的原因**以及需要用户补充的具体截图/日志，严禁伪造或空传附件。\n\n"
+            "### 2. 多端主动采集方式\n"
+            "- **Android 设备（ADB）**：\n"
+            "  1. 先执行 `adb devices` 确认设备在线；\n"
+            "  2. 截图：`adb exec-out screencap -p > /tmp/evidence_android.png`（校验文件非空）；\n"
+            "  3. 日志：`adb logcat -d -t 500 > /tmp/evidence_logcat.txt`（闪退/ANR 可过滤 `FATAL|Exception|ANR`）。\n"
+            "- **Web / 前端页面**：\n"
+            "  1. 若环境可用 Playwright / 无头浏览器，自动打开复现页面截图（保存为 PNG）并采集 Console Error 与失败的 Network 请求响应；\n"
+            "  2. 若为接口/接口联调问题，使用 `curl -i` 或脚本记录完整请求 URL、状态码与响应体作为日志证据。\n"
+            "- **服务端 / 容器日志**：\n"
+            "  - 通过 `docker compose logs --tail=200 <service>` 或读取应用日志文件提取含时间戳的异常堆栈。\n\n"
+            "### 3. 脱敏校验与上传归档\n"
+            "- **脱敏**：上传前擦除 `Authorization`、`Bearer`、`Cookie`、密码、密钥等敏感字段；\n"
+            "- **元信息**：在说明中标明采集时间、环境/设备型号、版本及关联的工作项编号（缺陷/任务/需求）；\n"
+            "- **上传**：调用 `upload_defect_attachment`（或对应工作项附件工具）上传本地文件，确认返回成功且文件非空。"
         ),
     },
     {
