@@ -20,7 +20,7 @@ import {
   LinkOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons-vue'
-import { aiPlatformApi } from '@/api/aiPlatformApi'
+import { aiPlatformApi } from '@/modules/ai-platform/api/aiPlatformApi'
 import { resolveRouteAiContext } from '@/utils/aiRouteContext'
 
 const props = defineProps<{ open: boolean }>()

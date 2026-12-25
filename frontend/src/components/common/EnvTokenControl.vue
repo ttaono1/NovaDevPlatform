@@ -2,7 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { KeyOutlined, SyncOutlined } from '@ant-design/icons-vue'
-import { environmentApi } from '@/api/apiTestApi'
+import { environmentApi } from '@/modules/api-testing/api/apiTestApi'
 
 export interface EnvTokenInfo {
   id: string

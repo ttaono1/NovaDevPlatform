@@ -196,6 +196,7 @@ async def _on_user_offboarded_handover_defects(event: Any) -> None:
                         dedup_key=f"offboard_handover:{event.user_id}:{handover_user.id}",
                     ),
                 )
+                await db.commit()
                 return
 
         # 未指定交接人时，提醒执行离职操作的管理员手动处理在办缺陷
@@ -213,6 +214,7 @@ async def _on_user_offboarded_handover_defects(event: Any) -> None:
                 link_type="defect_list",
             ),
         )
+        await db.commit()
 
 
 def register_work_item_events(bus: DomainEventBus) -> None:

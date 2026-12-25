@@ -75,10 +75,10 @@ def _register_events(bus: Any) -> None:
 
 
 def _register_ai_adapters() -> None:
-    """注册尚未迁为独立模块的其他宿主域适配器（work_items 由其自身模块自主注册）"""
-    from app.domains.ai_adapters import register_novadev_ai_domains
+    """仅注册 AI 中台自有知识源（项目记忆/代码仓文档）与通用草稿；业务域适配器由各模块自主注册"""
+    from app.modules.ai_platform.adapters.builtin_providers import register_ai_platform_builtin_providers
 
-    register_novadev_ai_domains(include_work_items=False)
+    register_ai_platform_builtin_providers()
 
 
 def _build_due_reminder_loop() -> WorkerLoopFactory:
@@ -152,6 +152,35 @@ def _register_worker_loops() -> list[tuple[str, WorkerLoopFactory]]:
     return loops
 
 
+def _register_config_sections() -> list[dict[str, Any]]:
+    return [
+        {
+            "key": "settings-ai-gateway",
+            "module_code": "ai_platform",
+            "title": "LLM 网关管理",
+            "route": "/settings/ai-gateway",
+            "permission": "config:ai:view",
+            "order": 12,
+        },
+        {
+            "key": "settings-ai-skills",
+            "module_code": "ai_platform",
+            "title": "Skill 与 Agent 配置",
+            "route": "/settings/ai-skills",
+            "permission": "config:ai:view",
+            "order": 14,
+        },
+        {
+            "key": "settings-ai-servers",
+            "module_code": "ai_platform",
+            "title": "执行服务器与审计",
+            "route": "/settings/ai-servers",
+            "permission": "config:ai:view",
+            "order": 16,
+        },
+    ]
+
+
 MODULE_MANIFEST = ModuleManifest(
     code="ai_platform",
     name="AI 工作台与智能中台",
@@ -163,6 +192,7 @@ MODULE_MANIFEST = ModuleManifest(
     register_events=_register_events,
     register_ai_adapters=_register_ai_adapters,
     register_worker_loops=_register_worker_loops,
+    register_config_sections=_register_config_sections,
 )
 
 __all__ = ["MODULE_MANIFEST"]

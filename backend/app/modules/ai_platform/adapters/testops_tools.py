@@ -1385,58 +1385,21 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
         if not plan_id_str:
             raise ValueError("缺少测试计划 ID")
         plan_uuid = uuid.UUID(plan_id_str)
-        plan = (
-            await db.execute(select(TestPlan).where(TestPlan.id == plan_uuid, TestPlan.tenant_id == user.tenant_id))
-        ).scalars().first()
-        if not plan:
-            raise ValueError("目标测试计划不存在")
-        import asyncio
-        from app.api.v1.execution import (
-            _resolve_execution_space,
-            determine_test_mode,
-            prepare_execution_environment,
-            run_plan_async,
-        )
+        from app.modules.api_testing.facade import prepare_plan_execution, schedule_plan_execution
 
         env_id_raw = str(p.get("environment_id") or "").strip() or None
-        environment_id = await prepare_execution_environment(db, user, env_id_raw, plan_id=plan_id_str)
-        exc_id = uuid.uuid4()
-        test_mode = await determine_test_mode(db, plan_id=plan_id_str)
-        execution = TestExecution(
-            id=exc_id,
-            tenant_id=user.tenant_id,
+        res, run_kwargs = await prepare_plan_execution(
+            db,
+            actor=user,
             plan_id=plan_uuid,
-            status="pending",
-            test_mode=test_mode,
-            trigger_by=user.username,
+            environment_id_raw=env_id_raw,
             trigger_source="ai_draft",
-            environment_snapshot={},
-            environment_id=environment_id,
-            space=await _resolve_execution_space(db, None, plan_uuid),
         )
-        db.add(execution)
-        await db.flush()
-        res = {
-            "execution_id": str(exc_id),
-            "plan_id": plan_id_str,
-            "plan_name": plan.name,
-            "environment_id": str(environment_id) if environment_id else None,
-            "triggered_by": user.username,
-            "status": "pending",
-        }
         intent.status = "executed"
         intent.confirmed_by_id = user.id
         intent.executed_result = res
         await db.commit()
-        asyncio.create_task(
-            run_plan_async(
-                plan_id=plan_id_str,
-                execution_id=str(exc_id),
-                variables={},
-                environment_id=environment_id,
-                refresh_token=False,
-            )
-        )
+        schedule_plan_execution(run_kwargs)
         return res
     else:
         raise ValueError(f"未知的意图类型: {intent.intent_type}")

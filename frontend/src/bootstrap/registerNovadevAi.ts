@@ -161,6 +161,63 @@ export function registerNovadevAi(): void {
     ],
   })
 
+  registerDomainPreset({
+    entityType: 'test_case',
+    displayLabel: '测试用例',
+    prompts: [
+      {
+        label: '审查步骤与边界覆盖',
+        desc: '找出前置条件漏洞、模糊预期结果与漏测边界',
+        prompt: '请评审当前测试用例的前置条件、操作步骤与预期结果，指出模糊表述、隐含依赖和遗漏的异常/多端边界场景，并给出优化后的步骤建议。',
+      },
+      {
+        label: '补充多端适配检查点',
+        desc: '针对 Web / Android / iOS 给出差异化验证要点',
+        prompt: '请基于当前测试用例，补充在 Web、Android、iOS 不同端上的关键兼容与弱网/权限检查点。',
+      },
+      {
+        label: '转为自动化实现思路',
+        desc: '评估可自动化程度与接口/UI 断言建议',
+        prompt: '请评估当前用例是否适合接口自动化或 UI 自动化，给出关键请求/页面断言点与测试数据准备方案。',
+      },
+    ],
+  })
+
+  registerDomainPreset({
+    entityType: 'suite',
+    displayLabel: '测试轮次/套件',
+    aliases: ['execution_suite'],
+    prompts: [
+      {
+        label: '汇总当前轮次阻塞与风险',
+        desc: '梳理失败与阻塞用例，定位优先修复项',
+        prompt: '请汇总当前测试轮次的执行率、通过率、主要失败与阻塞原因，给出是否具备放行条件的初步建议。',
+      },
+      {
+        label: '整理待人工复核清单',
+        desc: '聚焦 AI 执行冲突、缺证据与未执行用例',
+        prompt: '请列出当前测试轮次中需要测试人员优先人工复核的高风险用例（失败/冲突/缺少证据/无法执行）。',
+      },
+    ],
+  })
+
+  registerDomainPreset({
+    entityType: 'tm_plan',
+    displayLabel: '手工测试计划',
+    prompts: [
+      {
+        label: '评估发版质量门禁',
+        desc: '按端核查执行率、通过率与高优缺陷',
+        prompt: '请综合当前测试计划下各端（Web/Android/iOS）的测试轮次结果，评估是否满足发版质量门禁并列出剩余风险。',
+      },
+      {
+        label: '生成阶段测试进展简报',
+        desc: '输出可直接同步项目群的精简播报',
+        prompt: '请基于当前测试计划各轮次进展，生成一份可直接发到飞书群的测试进度简报（含总体数据、已完成端、待跟进风险）。',
+      },
+    ],
+  })
+
   // 2. 注册 NovaDev 默认草稿展示元数据
   registerDraftType({
     intentType: 'create_defect',

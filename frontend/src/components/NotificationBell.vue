@@ -173,8 +173,8 @@ import {
   CheckCircleOutlined, SettingOutlined,
 } from '@ant-design/icons-vue'
 import { useNotificationStore } from '@/stores/notification'
-import { notificationApi } from '@/api/notificationApi'
-import type { Notification } from '@/api/notificationApi'
+import { notificationApi } from '@/modules/notification-center/api/notificationApi'
+import type { Notification } from '@/modules/notification-center/api/notificationApi'
 
 const notifStore = useNotificationStore()
 const router = useRouter()

@@ -640,7 +640,7 @@ async def resolve_diagnosis_prompt(prompt_content: str | None) -> str:
     if prompt_content:
         return prompt_content
 
-    from app.api.v1.settings_api import get_default_prompt_by_type
+    from app.modules.config_center.settings_api import get_default_prompt_by_type
     db_prompt = await get_default_prompt_by_type(SELF_HEALING_PROMPT_TYPE)
     if db_prompt:
         return db_prompt["content"]

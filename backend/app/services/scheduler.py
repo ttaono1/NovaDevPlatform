@@ -32,41 +32,17 @@ class SchedulerService:
         
         # 启动调度器
         self.scheduler.start()
-        
-        # 加载活跃任务
-        await self.load_all_tasks()
 
-        # 按 ENABLED_MODULES 委托各已启用模块自注册其定时任务（如 work_items 的 system_defect_todo_check）
+        # 按 ENABLED_MODULES 委托各已启用模块自注册其定时任务
+        # （work_items -> system_defect_todo_check；notification_center -> system_notification_cleanup；
+        #  ui_testing -> system_ui_automation_orphan_sweep / system_ui_artifacts_cleanup）
         from app.core.module_registry import module_registry
 
+        # 仅当 api_testing 启用时才加载接口测试计划定时任务
+        if module_registry.is_enabled("api_testing"):
+            await self.load_all_tasks()
+
         module_registry.bootstrap_schedulers(self)
-
-        # 注册系统内部定时任务：清理 30 天前的已读站内通知 (每天凌晨 3 点)
-        self.scheduler.add_job(
-            self._cleanup_old_notifications,
-            trigger='cron',
-            hour=3, minute=0,
-            id='system_notification_cleanup',
-            replace_existing=True
-        )
-
-        # 注册系统内部定时任务：UI 自动化任务队列孤儿消息回收 (每 5 分钟一次)
-        self.scheduler.add_job(
-            self._sweep_ui_automation_orphans,
-            trigger='cron',
-            minute='*/5',
-            id='system_ui_automation_orphan_sweep',
-            replace_existing=True
-        )
-
-        # 注册系统内部定时任务：清理超过保留期的 UI 自动化截图 (每天凌晨 4 点)
-        self.scheduler.add_job(
-            self._cleanup_ui_artifacts,
-            trigger='cron',
-            hour=4, minute=0,
-            id='system_ui_artifacts_cleanup',
-            replace_existing=True
-        )
 
         self._is_initialized = True
         logger.info("✅ Scheduler Service started and tasks loaded.")
@@ -124,7 +100,7 @@ class SchedulerService:
     async def _run_task_handler(self, task_id, plan_id, environment_id):
         """任务触发时的核心处理函数"""
         from datetime import datetime, timezone
-        from app.api.v1.execution import run_plan_async, determine_test_mode, _resolve_execution_space
+        from app.modules.api_testing.api.execution import run_plan_async, determine_test_mode, _resolve_execution_space
         from app.models.test_execution import TestExecution, ExecutionStatus
         
         logger.info(f"⏰ Triggering scheduled task {task_id} (Plan: {plan_id})")
@@ -194,36 +170,22 @@ class SchedulerService:
         await check_and_send_defect_summaries_job()
 
     async def _cleanup_old_notifications(self):
-        """系统定时任务：清理 30 天前已读的站内通知"""
-        try:
-            from app.services.in_app_notification_service import InAppNotificationService
-            async with async_session_factory() as db:
-                count = await InAppNotificationService.cleanup_old_notifications(db, days=30)
-                await db.commit()
-                if count > 0:
-                    logger.info(f"🗑️ Cleaned up {count} old in-app notifications")
-        except Exception as e:
-            logger.error(f"❌ Notification cleanup failed: {e}")
+        """过渡期兼容代理：已迁由 notification_center 模块通过 register_schedulers 自注册"""
+        from app.modules.notification_center.jobs import cleanup_old_notifications_job
+
+        await cleanup_old_notifications_job()
 
     async def _sweep_ui_automation_orphans(self):
-        """系统定时任务：回收 UI 自动化任务队列里长时间未 ACK 的孤儿消息"""
-        try:
-            from app.modules.ui_automation.queue import sweep_orphans
-            cleaned = await sweep_orphans()
-            if cleaned:
-                logger.warning(f"🧹 UI automation orphan sweep: cleaned {cleaned} stale message(s)")
-        except Exception as e:
-            logger.error(f"❌ UI automation orphan sweep failed: {e}")
+        """过渡期兼容代理：已迁由 ui_testing 模块通过 register_schedulers 自注册"""
+        from app.modules.ui_testing.jobs import sweep_ui_automation_orphans_job
+
+        await sweep_ui_automation_orphans_job()
 
     async def _cleanup_ui_artifacts(self):
-        """系统定时任务：清理超过保留期（默认 30 天）的 UI 自动化截图目录"""
-        try:
-            from app.modules.ui_automation.artifacts import cleanup_ui_artifacts
-            removed = await cleanup_ui_artifacts(retention_days=30)
-            if removed:
-                logger.info(f"🗑️ UI artifacts cleanup: removed {removed} expired execution folder(s)")
-        except Exception as e:
-            logger.error(f"❌ UI artifacts cleanup failed: {e}")
+        """过渡期兼容代理：已迁由 ui_testing 模块通过 register_schedulers 自注册"""
+        from app.modules.ui_testing.jobs import cleanup_ui_artifacts_job
+
+        await cleanup_ui_artifacts_job()
 
 
 # 全局单例

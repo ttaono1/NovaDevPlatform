@@ -12,7 +12,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from app.api.v1.defects import _format_due_date_east8, _today_start_east8
+from app.modules.work_items.shared.east8_time import (
+    format_due_date_east8 as _format_due_date_east8,
+    today_start_east8 as _today_start_east8,
+)
 from app.modules.ai_platform.im.cards import build_batch_defects_assigned_card
 from app.modules.ai_platform.im.reminders import classify_due_stage_east8
 from app.schemas.defect import DefectBatchUpdate, DefectCreate, DefectUpdate

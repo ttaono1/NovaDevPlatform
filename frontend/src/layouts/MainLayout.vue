@@ -98,8 +98,17 @@ function getOpenKeyFromRoute() {
   ) {
     return 'ai-platform'
   }
-  if (path.startsWith('/ai')) return 'ai'
-  if (path.startsWith('/cases')) return 'cases'
+  if (
+    path.startsWith('/testing') ||
+    path.startsWith('/cases') ||
+    path.startsWith('/ai/documents') ||
+    path.startsWith('/ai/generate') ||
+    path.startsWith('/ai/records') ||
+    path.startsWith('/ai/review') ||
+    path.startsWith('/api-test/specialized-test')
+  ) {
+    return 'cases'
+  }
   if (path.startsWith('/api-test')) return 'api-test'
   if (path.startsWith('/ui-test')) return 'ui-test'
   if (path.startsWith('/tools')) return 'tools'
@@ -157,16 +166,25 @@ const selectedKeys = computed(() => {
   if (path === '/ai/batch') return ['ai-batch']
   if (path === '/ai/approvals') return ['ai-approvals']
   if (path === '/ai/audit-reports') return ['ai-audit-reports']
-  // AI 测试用例生成
-  if (path === '/ai/documents') return ['ai-documents']
-  if (path === '/ai/generate') return ['ai-generate']
-  if (path.startsWith('/ai/records')) return ['ai-records']
-  if (path === '/ai/review') return ['ai-review']
-  if (path === '/ai/review-records') return ['ai-review-records']
-  // 测试用例库
+  // 统一测试管理（8 入口）
+  if (path === '/testing/overview') return ['tm-overview']
   if (path === '/cases/list') return ['case-list']
-  if (path === '/cases/suites') return ['test-suites']
-  if (path === '/cases/executions') return ['case-executions']
+  if (path.startsWith('/testing/plans') || path.startsWith('/testing/suites') || path.startsWith('/cases/suites') || path === '/cases/executions') {
+    return ['tm-plans']
+  }
+  if (path.startsWith('/testing/devices')) return ['tm-devices']
+  if (path.startsWith('/testing/self-tests')) return ['tm-self-tests']
+  if (path.startsWith('/testing/reports')) return ['tm-reports']
+  if (
+    path.startsWith('/testing/ai-studio') ||
+    path === '/ai/documents' ||
+    path === '/ai/generate' ||
+    path.startsWith('/ai/records') ||
+    path === '/ai/review' ||
+    path === '/ai/review-records'
+  ) {
+    return ['tm-ai-studio']
+  }
   // 接口测试
   if (path === '/api-test/projects') return ['api-projects']
   if (path === '/api-test/debug') return ['api-debug']
@@ -192,6 +210,7 @@ const selectedKeys = computed(() => {
   // 其他工具
   if (path === '/tools/scripts') return ['tools-scripts']
   // 统一配置中心
+  if (path === '/settings/config-center') return ['settings-config-center']
   if (path === '/settings/ai-models') return ['settings-ai']
   if (path === '/settings/ai-gateway') return ['settings-ai-gateway']
   if (path === '/settings/ai-skills') return ['settings-ai-skills']
@@ -199,6 +218,9 @@ const selectedKeys = computed(() => {
   if (path === '/settings/feishu-bot') return ['settings-feishu-bot']
   if (path === '/settings/prompts') return ['settings-prompts']
   if (path === '/settings/notifications') return ['settings-notifications']
+  if (path === '/sys/users' || path.startsWith('/sys/users/')) return ['settings-users']
+  if (path === '/sys/groups' || path.startsWith('/sys/groups/')) return ['settings-groups']
+  if (path === '/profile' || path.startsWith('/profile/')) return []
   // 项目管理
   if (path === '/management/projects') return ['mgmt-projects']
   if (path === '/management/versions') return ['mgmt-versions']
@@ -225,16 +247,14 @@ function handleMenuClick({ key }: { key: string }) {
     'ai-batch': '/ai/batch',
     'ai-approvals': '/ai/approvals',
     'ai-audit-reports': '/ai/audit-reports',
-    // AI
-    'ai-documents': '/ai/documents',
-    'ai-generate': '/ai/generate',
-    'ai-records': '/ai/records',
-    'ai-review': '/ai/review',
-    'ai-review-records': '/ai/review-records',
-    // 用例库
+    // 统一测试管理（8 入口）
+    'tm-overview': '/testing/overview',
     'case-list': '/cases/list',
-    'test-suites': '/cases/suites',
-    'case-executions': '/cases/executions',
+    'tm-plans': '/testing/plans',
+    'tm-devices': '/testing/devices',
+    'tm-self-tests': '/testing/self-tests',
+    'tm-reports': '/testing/reports',
+    'tm-ai-studio': '/testing/ai-studio',
     // 接口测试
     'api-projects': '/api-test/projects',
     'api-debug': '/api-test/debug',
@@ -261,6 +281,7 @@ function handleMenuClick({ key }: { key: string }) {
     // 工具
     'tools-scripts': '/tools/scripts',
     // 配置
+    'settings-config-center': '/settings/config-center',
     'settings-ai': '/settings/ai-models',
     'settings-ai-gateway': '/settings/ai-gateway',
     'settings-ai-skills': '/settings/ai-skills',
@@ -388,8 +409,8 @@ const handleUpdatePwd = async () => {
           <span>仪表盘</span>
         </a-menu-item>
         
-        <!-- 项目管理模块 -->
-        <a-sub-menu key="management" v-if="userStore.hasPermission('mgmt:project:view') || userStore.hasPermission('mgmt:version:view')">
+        <!-- 项目管理模块（projects 模块开关守卫） -->
+        <a-sub-menu key="management" v-if="isModuleEnabled('projects') && (userStore.hasPermission('mgmt:project:view') || userStore.hasPermission('mgmt:version:view'))">
           <template #icon><AppstoreOutlined /></template>
           <template #title>项目管理</template>
           <a-menu-item key="mgmt-projects" v-if="userStore.hasPermission('mgmt:project:view')">
@@ -465,105 +486,117 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
 
-        <a-sub-menu key="ai" v-if="userStore.hasPermission('ai:docs:view') || userStore.hasPermission('ai:generate:view') || userStore.hasPermission('ai:records:view') || userStore.hasPermission('ai:review:view')">
-          <template #icon><RobotOutlined /></template>
-          <template #title>AI测试用例生成</template>
-          <a-menu-item key="ai-documents" v-if="userStore.hasPermission('ai:docs:view')">
-            <FolderOpenOutlined />
-            <span>文档管理</span>
+        <!-- 2. 统一测试管理（8 入口收口，test_management + specialized_testing 模块开关守卫） -->
+        <a-sub-menu
+          key="cases"
+          v-if="
+            isModuleEnabled('test_management') ||
+            (isModuleEnabled('specialized_testing') && userStore.hasPermission('specialized:test:view'))
+          "
+        >
+          <template #icon><ExperimentOutlined /></template>
+          <template #title>测试管理</template>
+          <a-menu-item key="tm-overview" v-if="isModuleEnabled('test_management')">
+            <DashboardOutlined />
+            <span>测试概览</span>
           </a-menu-item>
-          <a-menu-item key="ai-generate" v-if="userStore.hasPermission('ai:generate:view')">
-            <ThunderboltOutlined />
-            <span>用例生成</span>
-          </a-menu-item>
-          <a-menu-item key="ai-records" v-if="userStore.hasPermission('ai:records:view')">
-            <HistoryOutlined />
-            <span>生成记录</span>
-          </a-menu-item>
-          <a-menu-item key="ai-review" v-if="userStore.hasPermission('ai:review:view')">
-            <AuditOutlined />
-            <span>用例评审</span>
-          </a-menu-item>
-          <a-menu-item key="ai-review-records" v-if="userStore.hasPermission('ai:review_records:view')">
-            <HistoryOutlined />
-            <span>评审记录</span>
-          </a-menu-item>
-        </a-sub-menu>
-        
-        <!-- 2. 测试用例库 -->
-        <a-sub-menu key="cases" v-if="userStore.hasPermission('case:list:view') || userStore.hasPermission('case:suite:view') || userStore.hasPermission('case:execution:view')">
-          <template #icon><DatabaseOutlined /></template>
-          <template #title>测试用例库</template>
-          <a-menu-item key="case-list" v-if="userStore.hasPermission('case:list:view')">
+          <a-menu-item key="case-list" v-if="isModuleEnabled('test_management') && userStore.hasPermission('case:list:view')">
             <DatabaseOutlined />
-            <span>用例管理</span>
+            <span>用例库</span>
           </a-menu-item>
-          <a-menu-item key="test-suites" v-if="userStore.hasPermission('case:suite:view')">
+          <a-menu-item
+            key="tm-plans"
+            v-if="isModuleEnabled('test_management') && (userStore.hasPermission('case:suite:view') || userStore.hasPermission('case:plan:view'))"
+          >
             <BlockOutlined />
-            <span>测试套件</span>
+            <span>测试计划与套件</span>
           </a-menu-item>
-          <a-menu-item key="case-executions" v-if="userStore.hasPermission('case:execution:view')">
-             <PlayCircleOutlined />
-            <span>执行结果</span>
+          <a-menu-item
+            key="tm-devices"
+            v-if="isModuleEnabled('test_management') && (userStore.hasPermission('case:device:view') || userStore.hasPermission('case:suite:view'))"
+          >
+            <MobileOutlined />
+            <span>测试设备</span>
           </a-menu-item>
-        </a-sub-menu>
-        
-        <!-- 3. 接口测试 -->
-        <a-sub-menu key="api-test" v-if="userStore.hasPermission('api:asset:view') || userStore.hasPermission('api:scenario:view') || userStore.hasPermission('api:plan:view') || userStore.hasPermission('api:env:view') || userStore.hasPermission('api:schedule:view') || userStore.hasPermission('api:execution:view') || userStore.hasPermission('specialized:test:view')">
-          <template #icon><ApiOutlined /></template>
-          <template #title>接口测试</template>
-          <a-menu-item key="api-projects" v-if="userStore.hasPermission('api:asset:view')">
-            <AppstoreOutlined />
-            <span>接口资产</span>
+          <a-menu-item
+            key="tm-self-tests"
+            v-if="isModuleEnabled('test_management') && (userStore.hasPermission('case:self_test:view') || userStore.hasPermission('case:self_test:submit') || userStore.hasPermission('case:suite:view'))"
+          >
+            <ToolOutlined />
+            <span>开发自测</span>
           </a-menu-item>
-          <a-menu-item key="api-debug" v-if="userStore.hasPermission('api:debug:view')">
-            <BugOutlined />
-            <span>接口调试</span>
-          </a-menu-item>
-          <a-menu-item key="api-scenarios" v-if="userStore.hasPermission('api:scenario:view')">
-            <BlockOutlined />
-            <span>测试场景</span>
-          </a-menu-item>
-          <a-menu-item key="api-plans" v-if="userStore.hasPermission('api:plan:view')">
-            <OrderedListOutlined />
-            <span>测试计划</span>
-          </a-menu-item>
-          <a-menu-item key="api-environments" v-if="userStore.hasPermission('api:env:view')">
-            <GlobalOutlined />
-            <span>环境变量</span>
-          </a-menu-item>
-          <a-menu-item key="api-schedules" v-if="userStore.hasPermission('api:schedule:view')">
-            <ClockCircleOutlined />
-            <span>定时任务</span>
-          </a-menu-item>
-          <a-menu-item key="api-executions" v-if="userStore.hasPermission('api:execution:view')">
-            <PlayCircleOutlined />
-            <span>执行记录</span>
-          </a-menu-item>
-          <a-menu-item key="api-documents" v-if="userStore.hasPermission('api:asset:view')">
+          <a-menu-item
+            key="tm-reports"
+            v-if="isModuleEnabled('test_management') && (userStore.hasPermission('case:report:view') || userStore.hasPermission('case:suite:view'))"
+          >
             <FileTextOutlined />
-            <span>接口文档管理</span>
+            <span>质量报告</span>
           </a-menu-item>
-          <a-menu-item key="api-generate" v-if="userStore.hasPermission('api:asset:view')">
+          <a-menu-item
+            key="tm-ai-studio"
+            v-if="isModuleEnabled('test_management') && (userStore.hasPermission('ai:docs:view') || userStore.hasPermission('ai:generate:view') || userStore.hasPermission('ai:records:view') || userStore.hasPermission('ai:review:view'))"
+          >
             <RobotOutlined />
-            <span>AI用例生成</span>
+            <span>AI 用例工坊</span>
           </a-menu-item>
-          <a-menu-item key="api-generation-records" v-if="userStore.hasPermission('api:asset:view')">
-            <HistoryOutlined />
-            <span>AI生成记录</span>
-          </a-menu-item>
-          <a-menu-item key="api-test-settings" v-if="userStore.hasPermission('api:asset:view')">
-            <SettingOutlined />
-            <span>接口测试配置</span>
-          </a-menu-item>
-          <a-menu-item key="specialized-test" v-if="userStore.hasPermission('specialized:test:view')">
+          <a-menu-item key="specialized-test" v-if="isModuleEnabled('specialized_testing') && userStore.hasPermission('specialized:test:view')">
             <ThunderboltOutlined />
             <span>专项测试</span>
           </a-menu-item>
         </a-sub-menu>
+        
+        <!-- 3. 接口测试（api_testing 模块开关守卫） -->
+        <a-sub-menu key="api-test" v-if="isModuleEnabled('api_testing') && (userStore.hasPermission('api:asset:view') || userStore.hasPermission('api:scenario:view') || userStore.hasPermission('api:plan:view') || userStore.hasPermission('api:env:view') || userStore.hasPermission('api:schedule:view') || userStore.hasPermission('api:execution:view'))">
+          <template #icon><ApiOutlined /></template>
+          <template #title>接口测试</template>
+          <a-menu-item key="api-projects" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:asset:view')">
+            <AppstoreOutlined />
+            <span>接口资产</span>
+          </a-menu-item>
+          <a-menu-item key="api-debug" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:debug:view')">
+            <BugOutlined />
+            <span>接口调试</span>
+          </a-menu-item>
+          <a-menu-item key="api-scenarios" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:scenario:view')">
+            <BlockOutlined />
+            <span>测试场景</span>
+          </a-menu-item>
+          <a-menu-item key="api-plans" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:plan:view')">
+            <OrderedListOutlined />
+            <span>测试计划</span>
+          </a-menu-item>
+          <a-menu-item key="api-environments" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:env:view')">
+            <GlobalOutlined />
+            <span>环境变量</span>
+          </a-menu-item>
+          <a-menu-item key="api-schedules" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:schedule:view')">
+            <ClockCircleOutlined />
+            <span>定时任务</span>
+          </a-menu-item>
+          <a-menu-item key="api-executions" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:execution:view')">
+            <PlayCircleOutlined />
+            <span>执行记录</span>
+          </a-menu-item>
+          <a-menu-item key="api-documents" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:asset:view')">
+            <FileTextOutlined />
+            <span>接口文档管理</span>
+          </a-menu-item>
+          <a-menu-item key="api-generate" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:asset:view')">
+            <RobotOutlined />
+            <span>AI用例生成</span>
+          </a-menu-item>
+          <a-menu-item key="api-generation-records" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:asset:view')">
+            <HistoryOutlined />
+            <span>AI生成记录</span>
+          </a-menu-item>
+          <a-menu-item key="api-test-settings" v-if="isModuleEnabled('api_testing') && userStore.hasPermission('api:asset:view')">
+            <SettingOutlined />
+            <span>接口测试配置</span>
+          </a-menu-item>
+        </a-sub-menu>
 
-        <!-- 4. UI 自动化测试 -->
-        <a-sub-menu key="ui-test" v-if="userStore.hasPermission('ui:ai:view') || userStore.hasPermission('ui:element:view') || userStore.hasPermission('ui:suite:view') || userStore.hasPermission('ui:execution:view') || userStore.hasPermission('ui:comparison:view') || userStore.hasPermission('ui:comparison:profile:manage') || userStore.hasPermission('ui:agent:view') || userStore.hasPermission('ui:device:view')">
+        <!-- 4. UI 自动化测试（ui_testing 模块开关守卫） -->
+        <a-sub-menu key="ui-test" v-if="isModuleEnabled('ui_testing') && (userStore.hasPermission('ui:ai:view') || userStore.hasPermission('ui:element:view') || userStore.hasPermission('ui:suite:view') || userStore.hasPermission('ui:execution:view') || userStore.hasPermission('ui:comparison:view') || userStore.hasPermission('ui:comparison:profile:manage') || userStore.hasPermission('ui:agent:view') || userStore.hasPermission('ui:device:view'))">
           <template #icon><DesktopOutlined /></template>
           <template #title>UI自动化测试</template>
           <a-menu-item key="ai-ui-automation" v-if="userStore.hasPermission('ui:ai:view')">
@@ -614,6 +647,10 @@ const handleUpdatePwd = async () => {
         <a-sub-menu key="settings" v-if="userStore.hasPermission('config:ai:view') || userStore.hasPermission('config:prompt:view') || userStore.hasPermission('config:notify:view') || userStore.hasPermission('sys:user:view') || userStore.hasPermission('sys:group:view')">
           <template #icon><SettingOutlined /></template>
           <template #title>统一配置中心</template>
+          <a-menu-item key="settings-config-center" v-if="userStore.hasPermission('config:ai:view')">
+            <DatabaseOutlined />
+            <span>系统参数与字典</span>
+          </a-menu-item>
           <a-menu-item key="settings-ai" v-if="userStore.hasPermission('config:ai:view')">
             <RobotOutlined />
             <span>AI模型配置</span>

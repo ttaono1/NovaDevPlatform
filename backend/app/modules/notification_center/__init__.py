@@ -18,6 +18,19 @@ def _register_routes(api_router: APIRouter) -> None:
     api_router.include_router(notif_router, prefix="/notifications", tags=["Notifications"])
 
 
+def _register_schedulers(scheduler_svc) -> None:
+    from app.modules.notification_center.jobs import cleanup_old_notifications_job
+
+    scheduler_svc.scheduler.add_job(
+        cleanup_old_notifications_job,
+        trigger="cron",
+        hour=3,
+        minute=0,
+        id="system_notification_cleanup",
+        replace_existing=True,
+    )
+
+
 MODULE_MANIFEST = ModuleManifest(
     code="notification_center",
     name="通知中心",
@@ -25,6 +38,7 @@ MODULE_MANIFEST = ModuleManifest(
     required=True,
     depends_on=("infra", "iam", "config_center"),
     register_routes=_register_routes,
+    register_schedulers=_register_schedulers,
 )
 
 __all__ = [

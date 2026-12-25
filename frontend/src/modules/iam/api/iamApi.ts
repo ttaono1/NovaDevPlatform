@@ -118,4 +118,7 @@ export const iamApi = {
     userId: string,
     payload: { handover_to_user_id?: string | null; reason?: string }
   ): Promise<any> => http.post(`/sys/users/${userId}/offboard`, payload),
+
+  // 账号批量导出 CSV
+  exportUsersCsv: (): Promise<Blob> => http.get('/iam/users/export', { responseType: 'blob' }),
 }

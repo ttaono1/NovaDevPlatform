@@ -9,7 +9,7 @@ from app.core.security import get_password_hash
 from app.models.user import User
 from app.models.sys_admin import Group, Permission
 from app.models.prompt import PromptTemplate
-from app.modules.ui_automation.models import UIModelFamilyRule
+from app.modules.ui_testing.automation.models import UIModelFamilyRule
 from seed_all_prompts import PROMPTS as SEED_PROMPTS
 
 # 提示词正文只在 seed_all_prompts.py 里维护一份（"唯一权威来源"），这里按 type 查表取用，
@@ -53,16 +53,29 @@ DEFAULT_PERMISSIONS = [
     {"module": "AI测试用例生成", "name": "用例评审:操作", "code": "ai:review:edit"},
     {"module": "AI测试用例生成", "name": "评审记录:查看", "code": "ai:review_records:view"},
 
-    # ==================== 5. 测试用例库 ====================
-    {"module": "测试用例库", "name": "用例管理:查看", "code": "case:list:view"},
-    {"module": "测试用例库", "name": "用例管理:新建/编辑", "code": "case:list:edit"},
-    {"module": "测试用例库", "name": "用例管理:删除", "code": "case:list:delete"},
-    {"module": "测试用例库", "name": "用例管理:导出", "code": "case:list:export"},
-    {"module": "测试用例库", "name": "测试套件:查看", "code": "case:suite:view"},
-    {"module": "测试用例库", "name": "测试套件:新建/编辑", "code": "case:suite:edit"},
-    {"module": "测试用例库", "name": "测试套件:删除", "code": "case:suite:delete"},
-    {"module": "测试用例库", "name": "测试套件:执行", "code": "case:suite:run"},
-    {"module": "测试用例库", "name": "执行结果:查看", "code": "case:execution:view"},
+    # ==================== 5. 测试管理（用例库 / 计划套件 / 设备 / 自测 / 质量报告） ====================
+    {"module": "测试管理", "name": "用例管理:查看", "code": "case:list:view"},
+    {"module": "测试管理", "name": "用例管理:新建/编辑", "code": "case:list:edit"},
+    {"module": "测试管理", "name": "用例管理:删除", "code": "case:list:delete"},
+    {"module": "测试管理", "name": "用例管理:导出", "code": "case:list:export"},
+    {"module": "测试管理", "name": "用例管理:评审", "code": "case:list:review"},
+    {"module": "测试管理", "name": "测试套件:查看", "code": "case:suite:view"},
+    {"module": "测试管理", "name": "测试套件:新建/编辑", "code": "case:suite:edit"},
+    {"module": "测试管理", "name": "测试套件:删除", "code": "case:suite:delete"},
+    {"module": "测试管理", "name": "测试套件:执行", "code": "case:suite:run"},
+    {"module": "测试管理", "name": "执行结果:查看", "code": "case:execution:view"},
+    {"module": "测试管理", "name": "测试计划:查看", "code": "case:plan:view"},
+    {"module": "测试管理", "name": "测试计划:新建/编辑", "code": "case:plan:edit"},
+    {"module": "测试管理", "name": "测试计划:删除", "code": "case:plan:delete"},
+    {"module": "测试管理", "name": "测试设备:查看", "code": "case:device:view"},
+    {"module": "测试管理", "name": "测试设备:管理", "code": "case:device:manage"},
+    {"module": "测试管理", "name": "开发自测:查看", "code": "case:self_test:view"},
+    {"module": "测试管理", "name": "开发自测:新建/编辑", "code": "case:self_test:edit"},
+    {"module": "测试管理", "name": "开发自测:勾选提测", "code": "case:self_test:submit"},
+    {"module": "测试管理", "name": "开发自测:验收/打回", "code": "case:self_test:review"},
+    {"module": "测试管理", "name": "质量报告:查看", "code": "case:report:view"},
+    {"module": "测试管理", "name": "质量报告:编辑", "code": "case:report:edit"},
+    {"module": "测试管理", "name": "质量报告:发布", "code": "case:report:publish"},
 
     # ==================== 6. 接口测试 ====================
     {"module": "接口测试", "name": "接口资产:查看", "code": "api:asset:view"},

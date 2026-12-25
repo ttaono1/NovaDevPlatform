@@ -135,7 +135,9 @@ class TestPhase2AIamAndNotifyBoundaries(unittest.TestCase):
 
     def test_dashboard_settings_and_users_endpoints_all_require_auth(self):
         from fastapi.params import Depends
-        from app.api.v1 import dashboard, settings_api, users
+        from app.modules.config_center import settings_api
+        from app.modules.iam import users_api as users
+        from app.modules.infra import dashboard_api as dashboard
 
         def _has_current_user_dep(fn) -> bool:
             sig = inspect.signature(fn)
@@ -173,9 +175,14 @@ class TestPhase2AIamAndNotifyBoundaries(unittest.TestCase):
         for fn in (users.list_users, users.get_user, users.update_user, users.delete_user):
             self.assertTrue(_has_current_user_dep(fn), f"users.{fn.__name__} 缺少鉴权依赖")
 
-        # 回归防呆：PromptTemplate 未继承 BaseModel（无 tenant_id 列），settings_api 严禁引用 PromptTemplate.tenant_id
-        settings_src = (BACKEND_ROOT / "app" / "api" / "v1" / "settings_api.py").read_text(encoding="utf-8")
-        self.assertNotIn("PromptTemplate.tenant_id", settings_src)
+        # 回归防呆：PromptTemplate 已通过 v85_prompt_tenant_id 补齐 tenant_id 列并在 settings_api 启用租户隔离
+        from app.models.prompt import PromptTemplate
+
+        self.assertIn("tenant_id", PromptTemplate.__table__.c)
+        settings_src = (
+            BACKEND_ROOT / "app" / "modules" / "config_center" / "settings_api.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("PromptTemplate.tenant_id", settings_src)
 
 
 class TestPhase2ASecurityAndMultiChannel(unittest.IsolatedAsyncioTestCase):

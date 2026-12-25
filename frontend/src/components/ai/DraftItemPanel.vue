@@ -24,10 +24,10 @@ import {
 } from '@ant-design/icons-vue'
 import { defaultAiPlatformClient, type AiPlatformClient } from '@/sdk/aiPlatformClient'
 import { getDraftTypeMeta } from '@/components/ai/draftSchemas'
-import { defectApi, defectConfigApi } from '@/api/defectApi'
+import { defectApi, defectConfigApi } from '@/modules/work-items/defects/api/defectApi'
 import { isModuleEnabled } from '@/core/moduleRegistry'
 import { projectApi, userApi, versionApi } from '@/api'
-import { environmentApi } from '@/api/apiTestApi'
+import { environmentApi } from '@/modules/api-testing/api/apiTestApi'
 
 export interface DraftLookupOptions {
   projects?: any[]

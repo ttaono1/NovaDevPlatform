@@ -8,7 +8,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { FileTextOutlined, ExportOutlined } from '@ant-design/icons-vue'
-import { aiPlatformApi } from '@/api/aiPlatformApi'
+import { aiPlatformApi } from '@/modules/ai-platform/api/aiPlatformApi'
 import DraftItemPanel from '@/components/ai/DraftItemPanel.vue'
 
 export interface ClaudeDraftSnapshot {

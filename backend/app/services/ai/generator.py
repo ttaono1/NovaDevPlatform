@@ -1158,7 +1158,7 @@ class TestCaseGenerator:
                     target_alias = "default"
                     cfg_meta = None
                     if model_id:
-                        from app.api.v1.settings_api import get_ai_model
+                        from app.modules.config_center.settings_api import get_ai_model
                         cfg_meta = await get_ai_model(model_id)
                         if cfg_meta and cfg_meta.get("model"):
                             target_alias = cfg_meta["model"]
@@ -1167,7 +1167,7 @@ class TestCaseGenerator:
             # 数据库尚未执行 v68 迁移或处于无库单元测试时，静默回落旧路径
             pass
 
-        from app.api.v1.settings_api import get_ai_model, get_default_global_ai_model
+        from app.modules.config_center.settings_api import get_ai_model, get_default_global_ai_model
 
         model_config = None
         if model_id:
@@ -1202,7 +1202,7 @@ class TestCaseGenerator:
     async def _get_prompt(self, prompt_id: str | None = None) -> str:
         """Get prompt content, optionally by prompt_id from settings"""
         if prompt_id:
-            from app.api.v1.settings_api import get_prompt
+            from app.modules.config_center.settings_api import get_prompt
             prompt_config = await get_prompt(prompt_id)
             if prompt_config:
                 return prompt_config["content"]
@@ -1216,12 +1216,12 @@ class TestCaseGenerator:
         硬编码常量只是"数据库还没跑导入脚本时"的安全网,不是长期依赖的内容来源。
         """
         if prompt_id:
-            from app.api.v1.settings_api import get_prompt
+            from app.modules.config_center.settings_api import get_prompt
             prompt_config = await get_prompt(prompt_id)
             if prompt_config:
                 return prompt_config["content"]
 
-        from app.api.v1.settings_api import get_default_prompt_by_type
+        from app.modules.config_center.settings_api import get_default_prompt_by_type
         db_prompt = await get_default_prompt_by_type(prompt_type)
         if db_prompt:
             return db_prompt["content"]

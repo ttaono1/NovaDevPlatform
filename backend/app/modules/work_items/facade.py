@@ -327,6 +327,173 @@ async def fetch_open_digest_items(db: AsyncSession, tenant_id: uuid.UUID) -> lis
     return items
 
 
+async def get_defect_dashboard_stats(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+) -> dict[str, int]:
+    """获取当前租户缺陷总览统计（供 infra 仪表盘卡片插件聚合）"""
+    closed_states = set(
+        (
+            await db.execute(
+                select(DefectStateModel.name).where(
+                    DefectStateModel.tenant_id == tenant_id,
+                    DefectStateModel.is_closed.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rows = (
+        await db.execute(
+            select(DefectModel.status, func.count(DefectModel.id))
+            .where(DefectModel.tenant_id == tenant_id)
+            .group_by(DefectModel.status)
+        )
+    ).all()
+    total = 0
+    closed = 0
+    for st, cnt in rows:
+        n = int(cnt)
+        total += n
+        if st in closed_states or (st or "").strip().lower() in CLOSED_DEFECT_STATE_NAMES:
+            closed += n
+    return {"total": total, "open": total - closed, "closed": closed}
+
+
+async def get_defect_briefs_map(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    defect_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, DefectBrief]:
+    """批量获取缺陷简要信息（供测试管理展示关联缺陷与待复测进度，零跨表直查）"""
+    if not defect_ids:
+        return {}
+    rows = list(
+        (
+            await db.execute(
+                select(DefectModel)
+                .where(DefectModel.tenant_id == tenant_id, DefectModel.id.in_(defect_ids))
+                .options(selectinload(DefectModel.assignees))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        obj.id: DefectBrief(
+            id=obj.id,
+            defect_num=obj.defect_num or str(obj.id)[:8],
+            title=obj.title,
+            status=obj.status,
+            severity=obj.severity,
+            project_id=obj.project_id,
+            assignee_ids=tuple(u.id for u in (obj.assignees or [])),
+        )
+        for obj in rows
+    }
+
+
+async def list_open_defects_for_user(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    project_id: uuid.UUID | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """供测试概览（DEV 视角）拉取指派给当前用户的未关闭缺陷摘要"""
+    closed_states = set(
+        (
+            await db.execute(
+                select(DefectStateModel.name).where(
+                    DefectStateModel.tenant_id == tenant_id,
+                    DefectStateModel.is_closed.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    stmt = (
+        select(DefectModel)
+        .where(
+            DefectModel.tenant_id == tenant_id,
+            DefectModel.assignees.any(User.id == user_id),
+        )
+        .order_by(DefectModel.updated_at.desc())
+        .limit(limit * 3)
+    )
+    if project_id is not None:
+        stmt = stmt.where(DefectModel.project_id == project_id)
+    rows = list((await db.execute(stmt)).scalars().all())
+    out: list[dict[str, Any]] = []
+    for d in rows:
+        st_clean = (d.status or "").strip()
+        if st_clean in closed_states or st_clean.lower() in CLOSED_DEFECT_STATE_NAMES:
+            continue
+        out.append(
+            {
+                "id": str(d.id),
+                "defect_num": d.defect_num or str(d.id)[:8],
+                "title": d.title,
+                "status": d.status,
+                "severity": d.severity,
+                "project_id": str(d.project_id) if d.project_id else None,
+                "updated_at": d.updated_at.isoformat() if d.updated_at else None,
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def get_open_high_severity_counts_by_project(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, int]]:
+    """按项目统计未关闭 P0/P1 高危缺陷数量（供测试概览活跃交付雷达使用）"""
+    if not project_ids:
+        return {}
+    closed_states = set(
+        (
+            await db.execute(
+                select(DefectStateModel.name).where(
+                    DefectStateModel.tenant_id == tenant_id,
+                    DefectStateModel.is_closed.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rows = (
+        await db.execute(
+            select(DefectModel.project_id, DefectModel.status, DefectModel.severity, func.count(DefectModel.id))
+            .where(DefectModel.tenant_id == tenant_id, DefectModel.project_id.in_(project_ids))
+            .group_by(DefectModel.project_id, DefectModel.status, DefectModel.severity)
+        )
+    ).all()
+    out: dict[uuid.UUID, dict[str, int]] = {pid: {"p0": 0, "p1": 0, "open": 0} for pid in project_ids}
+    for pid, st, sev, cnt in rows:
+        st_clean = (st or "").strip()
+        if st_clean in closed_states or st_clean.lower() in CLOSED_DEFECT_STATE_NAMES:
+            continue
+        bucket = out.setdefault(pid, {"p0": 0, "p1": 0, "open": 0})
+        n = int(cnt or 0)
+        bucket["open"] += n
+        sev_up = str(sev or "").strip().upper()
+        if sev_up in ("P0", "CRITICAL", "致命", "阻塞"):
+            bucket["p0"] += n
+        elif sev_up in ("P1", "HIGH", "严重"):
+            bucket["p1"] += n
+    return out
+
+
 __all__ = [
     "DefectBrief",
     "LinkCreateSpec",
@@ -338,8 +505,12 @@ __all__ = [
     "add_comment",
     "delete_defect",
     "get_defect_brief",
+    "get_defect_briefs_map",
+    "list_open_defects_for_user",
+    "get_open_high_severity_counts_by_project",
     "list_by_links",
     "get_project_summary",
+    "get_defect_dashboard_stats",
     "fetch_due_reminder_items",
     "fetch_open_digest_items",
     "publish_pending_events",

@@ -1,8 +1,8 @@
 """
 全平台模块注册装配入口（同时服务 main.py 与 worker_main.py）
 
-注册 L0（4 基础模块）+ L1（6 业务模块，未迁移域采用轻量 bridge manifest 占位）+ L2（ai_platform），
-确保 GET /api/v1/system/modules 从 Phase 0 第一天起返回全量准确的模块视图，且 ENABLED_MODULES 真实生效。
+全平台 11 个内置模块（4 个 L0 基础模块 + 6 个 L1 业务域 + 1 个 L2 AI 中台）已 100% 完成独立模块化，
+全部由 ModuleRegistry 按 ENABLED_MODULES 统一驱动装配。
 """
 
 from __future__ import annotations
@@ -10,44 +10,17 @@ from __future__ import annotations
 from app.core.event_bus import event_bus
 from app.core.module_registry import ModuleManifest, module_registry
 from app.modules.ai_platform.manifest import MODULE_MANIFEST as AI_PLATFORM_MANIFEST
+from app.modules.api_testing import MODULE_MANIFEST as API_TESTING_MANIFEST
 from app.modules.config_center import MODULE_MANIFEST as CONFIG_CENTER_MANIFEST
 from app.modules.iam import MODULE_MANIFEST as IAM_MANIFEST
 from app.modules.infra import MODULE_MANIFEST as INFRA_MANIFEST
 from app.modules.notification_center import MODULE_MANIFEST as NOTIFICATION_CENTER_MANIFEST
 from app.modules.notification_center.facade import notification_center
 from app.modules.projects import MODULE_MANIFEST as PROJECTS_MANIFEST
+from app.modules.specialized_testing import MODULE_MANIFEST as SPECIALIZED_TESTING_MANIFEST
+from app.modules.test_management import MODULE_MANIFEST as TEST_MANAGEMENT_MANIFEST
+from app.modules.ui_testing import MODULE_MANIFEST as UI_TESTING_MANIFEST
 from app.modules.work_items import MODULE_MANIFEST as WORK_ITEMS_MANIFEST
-
-# 尚未进入迁移阶段的既有业务域轻量 bridge manifest（供 /system/modules 完整展示与前置校验）
-TEST_MANAGEMENT_MANIFEST = ModuleManifest(
-    code="test_management",
-    name="测试管理",
-    version="1.0.0",
-    depends_on=("infra", "iam"),
-    optional_depends_on=("projects", "work_items", "ai_platform"),
-)
-API_TESTING_MANIFEST = ModuleManifest(
-    code="api_testing",
-    name="接口自动化测试",
-    version="1.0.0",
-    depends_on=("infra", "iam"),
-    optional_depends_on=("projects", "work_items", "ai_platform"),
-)
-UI_TESTING_MANIFEST = ModuleManifest(
-    code="ui_testing",
-    name="UI 自动化与视觉比对",
-    version="1.0.0",
-    depends_on=("infra", "iam"),
-    optional_depends_on=("projects", "work_items", "ai_platform"),
-)
-SPECIALIZED_TESTING_MANIFEST = ModuleManifest(
-    code="specialized_testing",
-    name="专项测试",
-    version="1.0.0",
-    menu_parent="test_management",
-    depends_on=("infra", "iam"),
-    optional_depends_on=("projects", "ai_platform"),
-)
 
 ALL_BUILTIN_MANIFESTS: tuple[ModuleManifest, ...] = (
     INFRA_MANIFEST,
@@ -67,10 +40,15 @@ ALL_BUILTIN_MANIFESTS: tuple[ModuleManifest, ...] = (
 def register_all_modules(*, enabled_modules: str | None = None, reset: bool = False) -> set[str]:
     """注册全平台内置模块并解析 ENABLED_MODULES；reset=True 供单测安全切换开关"""
     if reset:
+        from app.modules.config_center.section_registry import clear_config_sections
+        from app.modules.infra.dashboard_registry import clear_dashboard_providers
+
         module_registry.clear()
         event_bus.clear()
         notification_center.clear_reminder_sources()
         notification_center.reset_default_providers()
+        clear_dashboard_providers()
+        clear_config_sections()
     for mf in ALL_BUILTIN_MANIFESTS:
         module_registry.register(mf)
     return module_registry.configure(enabled_modules)

@@ -81,7 +81,14 @@ async function handleLogin() {
       router.push('/profile')
     } else {
       message.success('登录成功')
-      router.push('/dashboard')
+      const rawRedirect = typeof router.currentRoute.value.query.redirect === 'string'
+        ? router.currentRoute.value.query.redirect.trim()
+        : ''
+      // 严防开放重定向攻击：仅允许以单斜杠 '/' 开头的合法站内相对路径
+      const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && !rawRedirect.startsWith('/login')
+        ? rawRedirect
+        : '/dashboard'
+      router.push(safeRedirect)
     }
   } catch (e: any) {
     console.error(e)

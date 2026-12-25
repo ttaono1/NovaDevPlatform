@@ -164,21 +164,20 @@ class User(BaseModel, SoftDeleteMixin):
         comment="离职处理时间",
     )
 
-    # ============== 空间角色(接口测试模块) ==============
+    # ============== 空间角色（兼容过渡列，推荐优先通过职能团队/配置中心管理） ==============
     role: Mapped[str | None] = mapped_column(
         String(20),
         nullable=True,
-        comment="空间角色兜底: dev/test(职能团队判不出时用户自选)",
+        comment="[Deprecated compat] 空间角色兜底: dev/test(职能团队判不出时用户自选)",
     )
 
-    # ============== 多租户隔离 ==============
-    
     # ============== 关联关系 ==============
+    # 注意：严禁使用 lazy="selectin"，避免每次鉴权查询 User 时隐式关联扫 projects 表
     projects: Mapped[list["Project"]] = relationship(
         "Project",
         back_populates="owner",
         foreign_keys="[Project.owner_id]",
-        lazy="selectin",
+        lazy="select",
     )
     
     # 用户所属组

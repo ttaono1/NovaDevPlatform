@@ -5,10 +5,11 @@
 """
 
 import uuid
-from sqlalchemy import ForeignKey, String, Text, Integer, Identity, FetchedValue
-from sqlalchemy.dialects.postgresql import UUID
+from datetime import datetime
+from sqlalchemy import DateTime, ForeignKey, String, Text, Integer, inspect as sa_inspect
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.models.base import BaseModel, SoftDeleteMixin
 
@@ -64,9 +65,96 @@ class ExecutionSuite(BaseModel, SoftDeleteMixin):
     
     status: Mapped[str] = mapped_column(
         String(20),
-        default="planned",
+        default="pending",
         nullable=False,
-        comment="套件状态: planned, pending, completed",
+        comment="套件/轮次状态: waiting_build, pending, in_progress, closed（兼容历史 planned/completed）",
+    )
+
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tm_test_plans.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属测试计划 ID（为空表示独立轻量执行套件）",
+    )
+
+    round_no: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        nullable=False,
+        comment="计划下轮次序号（默认 1）",
+    )
+
+    suite_kind: Mapped[str] = mapped_column(
+        String(20),
+        default="standalone",
+        nullable=False,
+        comment="套件类型: smoke / full / regression / standalone",
+    )
+
+    platform_type: Mapped[str] = mapped_column(
+        String(20),
+        default="web",
+        nullable=False,
+        comment="测试端类型: web / android / ios / api / mixed",
+    )
+
+    target_context_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="测试靶标上下文（Web URL/浏览器、Android APK/设备、iOS IPA/TF/设备）",
+    )
+
+    parent_suite_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("execution_suites.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="复测派生来源轮次 ID",
+    )
+
+    ai_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联的 Claude 自动执行会话 ID",
+    )
+
+    ai_batch_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="关联的 Claude 批量派发任务 ID",
+    )
+
+    ai_dispatch_generation: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+        comment="AI 派发/强停代次号（每次派发或 ai-stop 自增 1，防僵尸回包覆写）",
+    )
+
+    env_matrix: Mapped[list[Any] | dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="可选多端兼容执行矩阵配置",
+    )
+
+    start_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="计划/实际开始时间",
+    )
+
+    end_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="计划截止时间",
+    )
+
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="结轮锁定时间",
     )
     
     # ============== 关联信息 ==============
@@ -140,55 +228,93 @@ class ExecutionSuite(BaseModel, SoftDeleteMixin):
         back_populates="execution_suites",  # Need to add this to Project model too
     )
     
-    # 套件中的用例 (通过关联表)
+    # 套件中的用例（改为 lazy="select" 防止列表查 50 条套件时一次性把全量 suite_cases 拉进内存 OOM）
     suite_cases: Mapped[list["SuiteCase"]] = relationship(
         "SuiteCase",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
-    
 
     def __repr__(self) -> str:
         return f"<ExecutionSuite(id={self.id}, name={self.name})>"
-        
+
     @property
     def statistics(self):
-        """计算统计信息"""
+        """计算统计信息（安全处理异步未加载关系；分离执行进度与真实有效通过率）"""
+        override = getattr(self, "_statistics_override", None)
+        if override is not None:
+            return override
+
+        insp = sa_inspect(self)
+        if "suite_cases" in insp.unloaded:
+            return {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "blocked": 0,
+                "skipped": 0,
+                "na": 0,
+                "deprecated": 0,
+                "not_executed": 0,
+                "next_version": 0,
+                "execution_rate": 0.0,
+                "pass_rate": 0.0,
+                "ai_pending_pass_rate": 0.0,
+            }
+
         total = len(self.suite_cases)
-        passed = 0
+        confirmed_passed = 0
+        ai_pending_passed = 0
         failed = 0
         blocked = 0
-        skipped = 0
+        na = 0
+        deprecated = 0
         not_executed = 0
-        next_version = 0
-        
+
         for sc in self.suite_cases:
-            # Normalize to string if enum
-            status = str(sc.execution_status.value if hasattr(sc.execution_status, 'value') else sc.execution_status).lower()
-            if status == 'executed':
-                passed += 1
-            elif status == 'failed':
+            raw_status = str(
+                sc.execution_status.value if hasattr(sc.execution_status, "value") else sc.execution_status
+            ).lower()
+            review_st = str(getattr(sc, "review_status", "none") or "none").lower()
+            src = str(getattr(sc, "source", "manual") or "manual").lower()
+            if raw_status in ("pass", "executed", "passed"):
+                if src == "ai" and review_st == "pending":
+                    ai_pending_passed += 1
+                else:
+                    confirmed_passed += 1
+            elif raw_status in ("fail", "failed"):
                 failed += 1
-            elif status == 'blocked':
+            elif raw_status == "blocked":
                 blocked += 1
-            elif status == 'skipped':
-                skipped += 1
-            elif status == 'next_version':
-                next_version += 1
+            elif raw_status in ("na", "next_version", "skip", "skipped"):
+                na += 1
+            elif raw_status == "deprecated":
+                deprecated += 1
             else:
                 not_executed += 1
-                
-        # 总体进度的统计维度修改为 非未执行状态的 / 总用例树
+
         executed_total = total - not_executed
-        pass_rate = (executed_total / total * 100) if total > 0 else 0.0
-        
+        effective_total = max(total - na - deprecated, 0)
+        execution_rate = (executed_total / total * 100) if total > 0 else 0.0
+        pass_rate = (confirmed_passed / effective_total * 100) if effective_total > 0 else 0.0
+        ai_est_pass_rate = (
+            ((confirmed_passed + ai_pending_passed) / effective_total * 100)
+            if effective_total > 0
+            else 0.0
+        )
+
         return {
             "total": total,
-            "passed": passed,
+            "passed": confirmed_passed,
+            "ai_pending_passed": ai_pending_passed,
             "failed": failed,
             "blocked": blocked,
-            "skipped": skipped,
+            "skipped": na,
+            "na": na,
+            "deprecated": deprecated,
             "not_executed": not_executed,
-            "next_version": next_version,
-            "pass_rate": round(pass_rate, 1)
+            "next_version": na,
+            "execution_rate": round(execution_rate, 1),
+            "pass_rate": round(pass_rate, 1),
+            "ai_pending_pass_rate": round(ai_est_pass_rate, 1),
         }

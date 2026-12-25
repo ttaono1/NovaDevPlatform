@@ -8,6 +8,12 @@ class PromptTemplate(Base):
     __tablename__ = "prompt_templates"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="所属租户 ID（系统内置全局模板可为 NULL，自定义模板归属创建租户）",
+    )
     name = Column(String(100), nullable=False)
     description = Column(String(255), nullable=True)
     content = Column(Text, nullable=False)

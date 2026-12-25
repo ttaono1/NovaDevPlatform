@@ -99,10 +99,10 @@ async def is_user_token_revoked(
         if raw is None:
             return False
         revoked_before = int(raw.decode() if isinstance(raw, bytes) else raw)
-        # 无 iat 的旧令牌在全量踢下线后一律视为失效
+        # 无 iat 的旧令牌在全量踢下线后一律视为失效；使用严格小于 `<` 避免重置密码后同秒内重新登录的新令牌被误判吊销
         if token_iat is None:
             return True
-        return int(token_iat) <= revoked_before
+        return int(token_iat) < revoked_before
     except Exception as exc:
         logger.debug("is_user_token_revoked fallback: %s", exc)
         return False

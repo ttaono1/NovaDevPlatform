@@ -58,6 +58,34 @@ def _register_schedulers(scheduler_svc: Any) -> None:
     )
 
 
+def _register_dashboard_providers() -> None:
+    from app.modules.infra.dashboard_registry import DashboardWidgetProvider, register_dashboard_provider
+    from app.modules.work_items.facade import get_defect_dashboard_stats
+
+    register_dashboard_provider(
+        DashboardWidgetProvider(
+            code="work_items.defects_overview",
+            module_code="work_items",
+            title="缺陷待办概览",
+            order=15,
+            fetch=get_defect_dashboard_stats,
+        )
+    )
+
+
+def _register_config_sections() -> list[dict[str, Any]]:
+    return [
+        {
+            "key": "defect-config",
+            "module_code": "work_items",
+            "title": "缺陷工作流与字段配置",
+            "route": "/defects/config",
+            "permission": "defect:config:view",
+            "order": 50,
+        }
+    ]
+
+
 MODULE_MANIFEST = ModuleManifest(
     code="work_items",
     name="工作项与缺陷管理",
@@ -69,6 +97,8 @@ MODULE_MANIFEST = ModuleManifest(
     register_events=_register_events,
     register_ai_adapters=_register_ai_adapters,
     register_schedulers=_register_schedulers,
+    register_dashboard_providers=_register_dashboard_providers,
+    register_config_sections=_register_config_sections,
 )
 
 __all__ = ["MODULE_MANIFEST"]

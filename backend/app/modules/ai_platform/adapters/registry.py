@@ -99,6 +99,12 @@ class DomainRegistry:
         self._draft_handlers: dict[str, DraftResourceHandler] = {}
         self._kb_providers: dict[str, KnowledgeSourceProvider] = {}
 
+    def clear(self) -> None:
+        self._entity_providers.clear()
+        self._entity_aliases.clear()
+        self._draft_handlers.clear()
+        self._kb_providers.clear()
+
     def register_entity_provider(self, provider: EntityContextProvider) -> None:
         canonical = provider.entity_type.strip().lower()
         self._entity_providers[canonical] = provider
@@ -137,6 +143,9 @@ class DomainRegistry:
 
     def list_draft_handlers(self) -> list[DraftResourceHandler]:
         return list(self._draft_handlers.values())
+
+    def get_kb_provider(self, source_type: str) -> KnowledgeSourceProvider | None:
+        return self._kb_providers.get(str(source_type or "").strip().lower())
 
     def list_kb_providers(self) -> list[KnowledgeSourceProvider]:
         return list(self._kb_providers.values())

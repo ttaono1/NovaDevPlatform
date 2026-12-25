@@ -380,14 +380,12 @@ class TestFacadeWriteConsistencyAndLinks(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_backward_compatible_shims_match_canonical_objects(self):
-        from app.api.v1 import defect_config as legacy_cfg_api, defects as legacy_defects_api
         from app.domains.ai_adapters import defect_adapter as legacy_defect_adapter
         from app.domains.ai_adapters import kb_providers as legacy_kb
         from app.models import api_test_integration_config as legacy_feishu_cfg
         from app.models import defect as legacy_defect_models
         from app.modules.config_center import models as canonical_cfg_models
         from app.modules.work_items import ai_adapter as canonical_ai_adapter
-        from app.modules.work_items.defects import api as canonical_defect_api
         from app.modules.work_items.defects import models as canonical_defect_models
         from app.modules.work_items.defects import schemas as canonical_defect_schemas
         from app.schemas import defect as legacy_defect_schemas
@@ -401,8 +399,6 @@ class TestFacadeWriteConsistencyAndLinks(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(legacy_defect_adapter.DEFECT_PROVIDER, canonical_ai_adapter.DEFECT_PROVIDER)
         self.assertIs(legacy_kb.DEFECT_KB_PROVIDER, canonical_ai_adapter.DEFECT_KB_PROVIDER)
-        self.assertIs(legacy_defects_api.router, canonical_defect_api.defects_router)
-        self.assertIs(legacy_cfg_api.router, canonical_defect_api.config_router)
 
 
 if __name__ == "__main__":

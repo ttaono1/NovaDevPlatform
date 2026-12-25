@@ -27,6 +27,45 @@ from app.modules.iam.token_store import clear_login_failures, revoke_all_user_to
 logger = logging.getLogger(__name__)
 
 VALID_USER_STATUSES = {"active", "disabled", "locked", "offboarded"}
+_PROTECTED_UPDATE_FIELDS = frozenset({
+    "id",
+    "tenant_id",
+    "hashed_password",
+    "is_deleted",
+    "deleted_at",
+    "group_ids",
+    "direct_permission_ids",
+})
+
+
+def _assert_can_manage_target(actor: UserModel, target: UserModel, action_desc: str) -> None:
+    """严防非超管对超级管理员或内置 admin 执行改密/踢下线/编辑/离职/删除操作"""
+    if (bool(target.is_superuser) or target.username == "admin") and not bool(actor.is_superuser):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"仅超级管理员可{action_desc}超级管理员账号",
+        )
+
+
+async def _assert_department_in_tenant(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    department_id: uuid.UUID | None,
+) -> None:
+    """校验部门存在且归属当前租户，禁止跨租户绑定部门"""
+    if department_id is None:
+        return
+    dept = (
+        await db.execute(
+            select(IAMDepartment).where(
+                IAMDepartment.id == department_id,
+                IAMDepartment.tenant_id == tenant_id,
+            )
+        )
+    ).scalars().first()
+    if dept is None:
+        raise HTTPException(status_code=400, detail="指定部门不存在或不属于当前租户")
 
 
 async def record_auth_audit(
@@ -127,10 +166,13 @@ async def create_tenant_user(
     group_ids: list[uuid.UUID] | None = None,
     direct_permission_ids: list[uuid.UUID] | None = None,
 ) -> UserModel:
+    if is_superuser and not bool(actor.is_superuser):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅超级管理员可创建超级管理员账号")
     if (await db.execute(select(UserModel).where(UserModel.username == username))).scalars().first():
         raise HTTPException(status_code=400, detail="用户名已存在")
     if (await db.execute(select(UserModel).where(UserModel.email == email))).scalars().first():
         raise HTTPException(status_code=400, detail="邮箱已注册")
+    await _assert_department_in_tenant(db, tenant_id=actor.tenant_id, department_id=department_id)
 
     resolved_status = status_val if status_val in VALID_USER_STATUSES else ("active" if is_active else "disabled")
     user = UserModel(
@@ -180,7 +222,24 @@ async def update_tenant_user(
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
 
+    _assert_can_manage_target(actor, user, "编辑")
+
     data = dict(update_data)
+    if "is_superuser" in data:
+        req_super = bool(data["is_superuser"])
+        if not bool(actor.is_superuser):
+            if req_super or req_super != bool(user.is_superuser):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="仅超级管理员可授予或修改超级管理员身份",
+                )
+            data.pop("is_superuser", None)
+        elif user.username == "admin" and not req_super:
+            raise HTTPException(status_code=400, detail="不能取消内置超级管理员身份")
+
+    if "department_id" in data and data["department_id"] is not None:
+        await _assert_department_in_tenant(db, tenant_id=actor.tenant_id, department_id=data["department_id"])
+
     should_revoke = False
 
     if "password" in data:
@@ -193,6 +252,8 @@ async def update_tenant_user(
         new_st = str(data["status"])
         if new_st not in VALID_USER_STATUSES:
             raise HTTPException(status_code=400, detail=f"非法账号状态: {new_st}")
+        if user.username == "admin" and new_st != "active":
+            raise HTTPException(status_code=400, detail="不能停用内置超级管理员账号")
         user.status = new_st
         user.is_active = new_st == "active"
         if new_st != "active":
@@ -203,6 +264,8 @@ async def update_tenant_user(
         data.pop("is_active", None)
     elif "is_active" in data and data["is_active"] is not None:
         active_flag = bool(data.pop("is_active"))
+        if user.username == "admin" and not active_flag:
+            raise HTTPException(status_code=400, detail="不能停用内置超级管理员账号")
         user.is_active = active_flag
         user.status = "active" if active_flag else ("offboarded" if user.status == "offboarded" else "disabled")
         if not active_flag:
@@ -211,7 +274,7 @@ async def update_tenant_user(
             await clear_login_failures(user.username)
 
     for field, value in data.items():
-        if field not in ("group_ids", "direct_permission_ids") and hasattr(user, field):
+        if field not in _PROTECTED_UPDATE_FIELDS and hasattr(user, field):
             setattr(user, field, value)
 
     if group_ids is not None:
@@ -247,6 +310,7 @@ async def reset_user_password(
     user = await get_tenant_user(db, tenant_id=actor.tenant_id, user_id=user_id, include_permissions=True)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
+    _assert_can_manage_target(actor, user, "重置密码")
     if len(new_password or "") < 6:
         raise HTTPException(status_code=400, detail="新密码长度至少为 6 位")
 
@@ -281,6 +345,7 @@ async def force_logout_user(
     user = await get_tenant_user(db, tenant_id=actor.tenant_id, user_id=user_id, include_permissions=False)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
+    _assert_can_manage_target(actor, user, "强制踢下线")
     revoked = await revoke_all_user_tokens(user.id)
     await record_auth_audit(
         db,
@@ -315,6 +380,7 @@ async def offboard_user(
     user = await get_tenant_user(db, tenant_id=actor.tenant_id, user_id=user_id, include_permissions=False)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
+    _assert_can_manage_target(actor, user, "办理离职")
     if user.username == "admin":
         raise HTTPException(status_code=400, detail="不能对内置超级管理员执行离职处理")
     if user.id == actor.id:
@@ -386,6 +452,7 @@ async def delete_tenant_user(
     user = await get_tenant_user(db, tenant_id=actor.tenant_id, user_id=user_id, include_permissions=False)
     if user is None:
         raise HTTPException(status_code=404, detail="用户不存在")
+    _assert_can_manage_target(actor, user, "删除")
     if user.username == "admin":
         raise HTTPException(status_code=400, detail="不能删除内置管理员")
     await revoke_all_user_tokens(user.id)
@@ -465,8 +532,10 @@ async def update_department(
         new_parent_id = update_data["parent_id"]
         if new_parent_id == dept.id:
             raise HTTPException(status_code=400, detail="不能将部门自身设为上级部门")
-        # 环路检测：向上遍历祖先链，防止形成循环引用
+        # 环路与租户归属检测：验证上级部门存在且属于当前租户，并防止形成循环引用
         all_depts = {d.id: d.parent_id for d in await list_departments(db, tenant_id=tenant_id)}
+        if new_parent_id not in all_depts:
+            raise HTTPException(status_code=400, detail="上级部门不存在或不属于当前租户")
         cur = new_parent_id
         visited: set[uuid.UUID] = {dept.id}
         while cur is not None:

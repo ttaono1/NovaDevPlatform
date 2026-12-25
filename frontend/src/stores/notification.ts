@@ -2,7 +2,7 @@
  * 站内通知 Pinia Store
  */
 import { defineStore } from 'pinia'
-import { notificationApi, type Notification } from '@/api/notificationApi'
+import { notificationApi, type Notification } from '@/modules/notification-center/api/notificationApi'
 
 interface ToastItem extends Notification {
   _timerId?: ReturnType<typeof setTimeout>

@@ -18,7 +18,14 @@ import './styles/global.less'
 import { registerNovadevAi } from './bootstrap/registerNovadevAi'
 import { initModuleRegistry } from './core/moduleRegistry'
 import './modules/iam/manifest'
+import './modules/config-center/manifest'
+import './modules/projects/manifest'
 import './modules/work-items/manifest'
+import './modules/test-management/manifest'
+import './modules/api-testing/manifest'
+import './modules/specialized-testing/manifest'
+import './modules/ui-testing/manifest'
+import './modules/ai-platform/manifest'
 
 registerNovadevAi()
 initModuleRegistry()

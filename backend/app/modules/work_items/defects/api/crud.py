@@ -90,7 +90,7 @@ async def list_defects(
 
 async def create_defect(
     data: DefectCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     try:
@@ -105,7 +105,7 @@ async def create_defect(
 @static_router.post("/batch-update", response_model=DefectBatchUpdateResult)
 async def batch_update_defects(
     data: DefectBatchUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     try:
@@ -118,7 +118,7 @@ async def batch_update_defects(
 @static_router.post("/upload")
 async def upload_defect_attachment(
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
 ) -> Any:
     os.makedirs(ATTACHMENT_DIR, exist_ok=True)
     month_dir = os.path.join(ATTACHMENT_DIR, datetime.now().strftime("%Y-%m"))
@@ -238,7 +238,7 @@ async def get_defect(
 async def update_defect(
     defect_id: uuid.UUID,
     data: DefectUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     try:
@@ -257,7 +257,7 @@ async def update_defect(
 @item_router.delete("/{defect_id}")
 async def delete_defect(
     defect_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:delete")),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     try:

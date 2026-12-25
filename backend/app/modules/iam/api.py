@@ -4,14 +4,18 @@ IAM 模块路由（/api/v1/iam/*）：个人中心、树形部门、外部身份
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import check_permission, get_current_active_user
 from app.core.database import get_async_session
@@ -368,3 +372,57 @@ async def list_tenant_login_audits(
         )
     ).scalars().all()
     return LoginAuditListResponse(items=[LoginAuditRead.model_validate(r) for r in rows], total=total)
+
+
+# ============== 账号批量导出（CSV，租户隔离） ==============
+
+
+@router.get("/users/export")
+async def export_tenant_users_csv(
+    db: AsyncSession = Depends(get_async_session),
+    current_user: UserModel = Depends(check_permission("sys:user:view")),
+) -> StreamingResponse:
+    """导出当前租户全部成员清单（UTF-8 BOM CSV，可直接用 Excel 打开）"""
+    dept_rows = (
+        await db.execute(select(IAMDepartment).where(IAMDepartment.tenant_id == current_user.tenant_id))
+    ).scalars().all()
+    dept_map = {d.id: d.name for d in dept_rows}
+
+    users = (
+        await db.execute(
+            select(UserModel)
+            .where(UserModel.tenant_id == current_user.tenant_id, UserModel.is_deleted == False)  # noqa: E712
+            .options(selectinload(UserModel.groups))
+            .order_by(UserModel.created_at.desc())
+        )
+    ).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["用户名", "姓名", "邮箱", "手机号", "所属部门", "岗位职衔", "职能团队", "账号状态", "超级管理员", "最近登录", "创建时间"]
+    )
+    for u in users:
+        groups_str = ", ".join(g.name for g in (u.groups or []))
+        writer.writerow(
+            [
+                u.username,
+                u.full_name or "",
+                u.email,
+                u.mobile or "",
+                dept_map.get(u.department_id, "") if u.department_id else "",
+                u.job_title or "",
+                groups_str,
+                u.status or ("active" if u.is_active else "disabled"),
+                "是" if u.is_superuser else "否",
+                u.last_login.isoformat() if u.last_login else "",
+                u.created_at.isoformat() if u.created_at else "",
+            ]
+        )
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="novadev_users.csv"'},
+    )

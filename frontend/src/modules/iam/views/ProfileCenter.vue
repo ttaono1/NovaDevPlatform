@@ -200,7 +200,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { userApi } from '@/api'
-import { notificationApi } from '@/api/notificationApi'
+import { notificationApi } from '@/modules/notification-center/api/notificationApi'
 import { iamApi, type IAMIdentity, type IAMLoginAudit, type ProfileData } from '../api/iamApi'
 
 const loading = ref(false)

@@ -53,36 +53,48 @@ export function getRegisteredFrontendRoutes(): RouteRecordRaw[] {
   return Object.values(state.frontendManifests).flatMap((m) => m.routes)
 }
 
+let inFlightPromise: Promise<void> | null = null
+
 export async function refreshModuleRegistry(): Promise<void> {
-  if (state.loading) return
+  if (inFlightPromise) return inFlightPromise
   state.loading = true
-  try {
-    const token =
-      typeof window !== 'undefined'
-        ? localStorage.getItem('token') || localStorage.getItem('access_token')
-        : null
-    const headers: Record<string, string> = {}
-    if (token) {
-      headers.Authorization = `Bearer ${token}`
+  inFlightPromise = (async () => {
+    try {
+      const token =
+        typeof window !== 'undefined'
+          ? localStorage.getItem('token') || localStorage.getItem('access_token')
+          : null
+      const headers: Record<string, string> = {}
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
+      const resp = await axios.get<{
+        modules?: BackendModuleInfo[]
+        enabled_codes?: string[]
+      }>('/api/v1/system/modules', {
+        headers,
+        timeout: 5000,
+      })
+      const payload = resp.data
+      if (payload && Array.isArray(payload.enabled_codes)) {
+        state.enabledCodes = new Set(payload.enabled_codes)
+        state.modules = Array.isArray(payload.modules) ? payload.modules : []
+        state.loaded = true
+      }
+    } catch {
+      // 后端未升级或短暂不可达时保持 fail-open，不影响现有界面使用
+    } finally {
+      state.loading = false
+      inFlightPromise = null
     }
-    const resp = await axios.get<{
-      modules?: BackendModuleInfo[]
-      enabled_codes?: string[]
-    }>('/api/v1/system/modules', {
-      headers,
-      timeout: 5000,
-    })
-    const payload = resp.data
-    if (payload && Array.isArray(payload.enabled_codes)) {
-      state.enabledCodes = new Set(payload.enabled_codes)
-      state.modules = Array.isArray(payload.modules) ? payload.modules : []
-      state.loaded = true
-    }
-  } catch {
-    // 后端未升级或短暂不可达时保持 fail-open，不影响现有界面使用
-  } finally {
-    state.loading = false
-  }
+  })()
+  return inFlightPromise
+}
+
+/** 路由守卫冷启动专用：确保首次模块清单拉取完成后再做 isModuleEnabled 判定 */
+export async function ensureModuleRegistryLoaded(): Promise<void> {
+  if (state.loaded) return
+  await refreshModuleRegistry()
 }
 
 export function initModuleRegistry(): void {

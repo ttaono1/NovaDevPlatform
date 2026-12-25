@@ -5,11 +5,12 @@
 """
 
 import uuid
+from datetime import datetime
 from enum import Enum
-from sqlalchemy import ForeignKey, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.models.base import BaseModel, SoftDeleteMixin
 
@@ -117,24 +118,86 @@ class TestCase(BaseModel, SoftDeleteMixin):
     
     status: Mapped[str] = mapped_column(
         String(50),
+        default="active",
         nullable=False,
-        comment="用例状态 (关联配置表)",
+        comment="用例生命周期状态: active / deprecated（兼容历史中文值）",
     )
-    
+
     module: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
-        comment="所属模块 (关联配置表)",
+        comment="所属模块名称展示缓存（与 module_id 同步）",
     )
 
-    case_type: Mapped[str] = mapped_column(
-        String(50),
-        default="功能测试",
+    module_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("case_module_configs.id", ondelete="SET NULL"),
         nullable=True,
-        comment="用例类型 (功能测试/异常测试/安全测试/性能测试)",
+        index=True,
+        comment="所属树形模块节点 ID",
     )
 
-    case_type: Mapped[str] = mapped_column(
+    review_status: Mapped[str] = mapped_column(
+        String(20),
+        default="pending",
+        nullable=False,
+        index=True,
+        comment="评审状态: pending / approved / rejected",
+    )
+
+    review_comment: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="最近一次评审意见/驳回原因",
+    )
+
+    reviewed_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="最近一次评审人 ID",
+    )
+
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="最近一次评审时间",
+    )
+
+    steps_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="结构化分步 [{step_no, action, expected}]，经 CaseStepsCodec 与 steps/expected_result 同步",
+    )
+
+    platforms: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=lambda: ["web"],
+        nullable=False,
+        comment="适用端多选标签: web / android / ios / api",
+    )
+
+    tags: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+        comment="通用标签数组",
+    )
+
+    applicable_version: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="适用版本",
+    )
+
+    source_defect_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="来源缺陷 ID（从缺陷反哺生成的回归用例）",
+    )
+
+    case_type: Mapped[str | None] = mapped_column(
         String(50),
         default="功能测试",
         nullable=True,
@@ -170,6 +233,11 @@ class TestCase(BaseModel, SoftDeleteMixin):
     updated_by: Mapped["User"] = relationship(
         "User",
         foreign_keys=[updated_by_id],
+    )
+
+    reviewed_by: Mapped["User | None"] = relationship(
+        "User",
+        foreign_keys=[reviewed_by_id],
     )
     
     requirement_document: Mapped["RequirementDocument"] = relationship(

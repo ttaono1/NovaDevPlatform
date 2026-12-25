@@ -12,7 +12,7 @@ stepForm 组件，不影响本组件对外的 approve/verify 接口调用方式�
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { selfHealingApi } from '@/api/apiTestApi'
+import { selfHealingApi } from '@/modules/api-testing/api/apiTestApi'
 import AiParseFallbackModal from '@/components/api-test/AiParseFallbackModal.vue'
 
 const props = defineProps<{

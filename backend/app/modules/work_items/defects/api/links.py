@@ -8,7 +8,7 @@ from typing import Any, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import check_permission, get_current_user
 from app.core.database import get_async_session
 from app.models.user import User
 from app.modules.projects.facade import assert_project_access, get_visible_project_ids
@@ -47,7 +47,7 @@ async def list_defect_links(
 async def create_defect_link(
     defect_id: uuid.UUID,
     data: WorkItemLinkCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     defect = await db.get(DefectModel, defect_id)
@@ -79,7 +79,7 @@ async def create_defect_link(
 async def remove_defect_link(
     defect_id: uuid.UUID,
     link_id: uuid.UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_permission("defect:list:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> None:
     defect = await db.get(DefectModel, defect_id)
@@ -89,6 +89,13 @@ async def remove_defect_link(
         await assert_project_access(db, current_user, defect.project_id, module="work_items", action="write")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
-    deleted = await delete_link(db, tenant_id=current_user.tenant_id, link_id=link_id, auto_commit=True)
+    deleted = await delete_link(
+        db,
+        tenant_id=current_user.tenant_id,
+        link_id=link_id,
+        entity_type="defect",
+        entity_id=defect.id,
+        auto_commit=True,
+    )
     if not deleted:
         raise HTTPException(status_code=404, detail="关联记录不存在")

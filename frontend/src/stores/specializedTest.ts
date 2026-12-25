@@ -16,7 +16,7 @@
 
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import { specializedTestApi } from '@/api/specializedTestApi'
+import { specializedTestApi } from '@/modules/specialized-testing/api/specializedTestApi'
 
 export type SpecializedTestStatus = 'idle' | 'running' | 'success' | 'failed' | 'stopped'
 

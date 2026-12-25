@@ -15,7 +15,7 @@ import {
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons-vue'
-import { aiPlatformApi } from '@/api/aiPlatformApi'
+import { aiPlatformApi } from '@/modules/ai-platform/api/aiPlatformApi'
 import http from '@/api/index'
 
 const router = useRouter()

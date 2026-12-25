@@ -11,7 +11,7 @@
 <script setup lang="ts">
 import { ref, watch, onMounted } from 'vue'
 import { GlobalOutlined } from '@ant-design/icons-vue'
-import { environmentApi } from '@/api/apiTestApi'
+import { environmentApi } from '@/modules/api-testing/api/apiTestApi'
 
 interface EnvironmentVariable {
   key: string

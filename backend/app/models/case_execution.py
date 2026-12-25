@@ -10,7 +10,7 @@ from datetime import datetime
 from sqlalchemy import ForeignKey, String, Integer, Text, DateTime
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.models.base import BaseModel
 
@@ -64,15 +64,30 @@ class CaseExecutionRecord(BaseModel):
         comment="所属测试套件 ID",
     )
     
-    case_id: Mapped[uuid.UUID] = mapped_column(
+    case_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("test_cases.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("test_cases.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
-        comment="测试用例 ID",
+        comment="测试用例 ID（删用例置空保留审计流水）",
     )
-    
-    result: Mapped[ExecutionResult] = mapped_column(
+
+    suite_case_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("suite_cases.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="关联套件执行项 ID",
+    )
+
+    snap_case_number: Mapped[str | None] = mapped_column(String(50), nullable=True, comment="执行时用例编号快照")
+    snap_title: Mapped[str | None] = mapped_column(String(200), nullable=True, comment="执行时用例标题快照")
+    from_status: Mapped[str | None] = mapped_column(String(20), nullable=True, comment="变更前状态")
+    to_status: Mapped[str | None] = mapped_column(String(20), nullable=True, comment="变更后状态")
+    step_results_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True, comment="逐步骤打标结果")
+    env_label: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="执行环境/端型标签")
+
+    result: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
         comment="执行结果",
@@ -104,11 +119,11 @@ class CaseExecutionRecord(BaseModel):
         comment="备注说明",
     )
     
-    attachments: Mapped[dict | None] = mapped_column(
+    attachments: Mapped[list[Any] | dict[str, Any] | None] = mapped_column(
         JSONB,
         nullable=True,
-        default=dict,
-        comment="附件信息(截图、日志文件路径等)",
+        default=list,
+        comment="附件信息(截图、日志文件路径等，兼容历史 dict 与新 list)",
     )
     
     # 关联关系
@@ -129,7 +144,9 @@ class CaseExecutionRecord(BaseModel):
     
     @property
     def case_title(self) -> str:
-        return self.case.title if self.case else "Unknown Case"
+        if self.snap_title:
+            return self.snap_title
+        return self.case.title if self.case else "已删除用例"
         
     @property
     def executor_name(self) -> str:

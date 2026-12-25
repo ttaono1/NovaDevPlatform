@@ -45,10 +45,13 @@ const http: AxiosInstance = axios.create({
 
 http.interceptors.request.use(
     (config) => {
-        // 添加 Token
-        const token = localStorage.getItem('token')
-        if (token) {
-            config.headers.Authorization = `Bearer ${token}`
+        // 若调用方已显式携带 Authorization（如登出吊销旧 Token），则保留之；否则读取 localStorage
+        const hasAuth = Boolean(config.headers && (config.headers as any).Authorization)
+        if (!hasAuth) {
+            const token = localStorage.getItem('token')
+            if (token) {
+                config.headers.Authorization = `Bearer ${token}`
+            }
         }
         return config
     },
@@ -92,11 +95,20 @@ async function tryRefreshAccessToken(): Promise<string | null> {
             .then((resp) => {
                 const data = resp.data || {}
                 if (data.access_token) {
-                    localStorage.setItem('token', data.access_token)
-                    if (data.refresh_token) {
-                        localStorage.setItem('refresh_token', data.refresh_token)
+                    const nextAccess = String(data.access_token)
+                    const nextRefresh = data.refresh_token ? String(data.refresh_token) : null
+                    localStorage.setItem('token', nextAccess)
+                    if (nextRefresh) {
+                        localStorage.setItem('refresh_token', nextRefresh)
                     }
-                    return String(data.access_token)
+                    // 同步回 Pinia userStore，避免内存 token/refreshToken 与 localStorage 漂移
+                    void import('@/stores/user')
+                        .then(({ useUserStore }) => {
+                            const store = useUserStore()
+                            store.setToken(nextAccess, nextRefresh)
+                        })
+                        .catch(() => {})
+                    return nextAccess
                 }
                 return null
             })
@@ -313,9 +325,9 @@ export const suiteApi = {
 export const executionApi = {
     ...createCrudApi<TestExecution>('/executions'),
 
-    // Get execution records for a suite execution
-    getRecords: (executionId: string): Promise<ExecutionRecord[]> =>
-        http.get(`/executions/${executionId}/records`),
+    // Get execution records for a suite execution (aligned to /execution-suites/{id}/records)
+    getRecords: (suiteId: string): Promise<ExecutionRecord[]> =>
+        http.get(`/execution-suites/${suiteId}/records`),
 
     // Start execution (custom)
     start: (scenarioId?: string, planId?: string, environmentId?: string, variables: any = {}, refreshToken = false) =>
@@ -587,11 +599,15 @@ export const authApi = {
     refresh: (refreshToken: string) =>
         http.post('/auth/refresh', { refresh_token: refreshToken }, { skipAuthRedirect: true } as any),
 
-    logout: (refreshToken?: string | null) =>
+    logout: (refreshToken?: string | null, accessToken?: string | null) =>
         http.post(
             '/auth/logout',
             refreshToken ? { refresh_token: refreshToken } : {},
-            { skipAuthRedirect: true, skipErrorMessage: true } as any
+            {
+                headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : undefined,
+                skipAuthRedirect: true,
+                skipErrorMessage: true,
+            } as any
         ),
 
     me: (): Promise<User> =>

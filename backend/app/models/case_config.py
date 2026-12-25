@@ -94,12 +94,12 @@ class CaseModuleConfig(BaseModel):
     
     __tablename__ = "case_module_configs"
     
-    project_id: Mapped[uuid.UUID] = mapped_column(
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
-        comment="所属项目 ID",
+        comment="所属项目 ID（为空表示公共/跨项目模块树）",
     )
     
     module_name: Mapped[str] = mapped_column(

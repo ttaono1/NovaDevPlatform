@@ -128,8 +128,9 @@ class ModuleRegistry:
         ]
 
     def bootstrap_api(self, api_router: APIRouter) -> None:
-        """API 进程装配：仅对已启用模块注册路由、事件订阅与 AI 适配器"""
+        """API 进程装配：仅对已启用模块注册路由、事件订阅、AI 适配器、仪表盘卡片与配置中心分区"""
         from app.core.event_bus import event_bus
+        from app.modules.config_center.section_registry import register_config_sections
 
         for mf in self.get_enabled_manifests():
             if mf.register_routes is not None:
@@ -138,6 +139,12 @@ class ModuleRegistry:
                 mf.register_events(event_bus)
             if mf.register_ai_adapters is not None:
                 mf.register_ai_adapters()
+            if mf.register_dashboard_providers is not None:
+                mf.register_dashboard_providers()
+            if mf.register_config_sections is not None:
+                sections = mf.register_config_sections() or []
+                if sections:
+                    register_config_sections(sections)
 
     def bootstrap_schedulers(self, scheduler_svc: Any) -> None:
         """调度器装配：仅对已启用模块注册定时任务"""

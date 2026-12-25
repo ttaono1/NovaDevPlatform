@@ -65,7 +65,7 @@ from app.core.executor.runners import (
     get_runner,
 )
 from app.models.test_step import StepType
-from app.modules.ui_automation.agent_service import AgentService, get_agent_registry
+from app.modules.ui_testing.automation.agent_service import AgentService, get_agent_registry
 
 
 # ============== 结果数据类 ==============

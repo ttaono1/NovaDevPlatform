@@ -80,6 +80,9 @@
                 <a-menu-item key="notify" @click="handleManualNotify">
                   <BellOutlined /> 提醒当前责任人
                 </a-menu-item>
+                <a-menu-item v-if="canCreateRegressionCase" key="to-case" @click="handleCreateRegressionCase">
+                  <FileAddOutlined /> 沉淀为回归用例
+                </a-menu-item>
                 <a-menu-divider v-if="canDelete" />
                 <a-menu-item v-if="canDelete" key="delete" danger @click="confirmDeleteDefect">
                   <DeleteOutlined /> 删除缺陷
@@ -694,6 +697,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   ArrowLeftOutlined,
@@ -706,6 +710,7 @@ import {
   EditOutlined,
   EllipsisOutlined,
   ExpandOutlined,
+  FileAddOutlined,
   FileExclamationOutlined,
   FileFilled,
   LeftOutlined,
@@ -739,6 +744,7 @@ import {
 import { projectApi, userApi, versionApi } from '@/api'
 import { useUserStore } from '@/stores/user'
 import { useModuleEnabled } from '@/core/moduleRegistry'
+import { tmCaseApi } from '@/api/testManagementApi'
 import MentionEditor, { type MentionUser } from '@/components/MentionEditor.vue'
 import DefectForm from './DefectForm.vue'
 import EntityAiPanel from '@/components/ai/EntityAiPanel.vue'
@@ -748,7 +754,9 @@ import DefectPropsSidePanel from './DefectPropsSidePanel.vue'
 import DefectActivityStream from './DefectActivityStream.vue'
 import { sanitizeHtml } from '@/utils/safeHtml'
 
+const router = useRouter()
 const aiPlatformEnabled = useModuleEnabled('ai_platform')
+const testMgmtEnabled = useModuleEnabled('test_management')
 
 export interface DefectSharedLookups {
   states: DefectState[]
@@ -1713,6 +1721,31 @@ async function handleManualNotify() {
     message.success('已发送提醒给当前责任人')
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '发送提醒失败')
+  }
+}
+
+const canCreateRegressionCase = computed(
+  () => testMgmtEnabled.value && userStore.hasPermission('case:list:edit')
+)
+
+async function handleCreateRegressionCase() {
+  if (!displayDefect.value?.id) return
+  try {
+    const created = await tmCaseApi.createFromDefect({
+      defect_id: displayDefect.value.id,
+      project_id: displayDefect.value.project_id || null,
+    })
+    Modal.confirm({
+      title: '已成功沉淀为回归测试用例',
+      content: `编号：${created.case_number} · ${created.title}（已自动关联至本缺陷）`,
+      okText: '前往用例库查看',
+      cancelText: '留在当前页',
+      onOk: () => {
+        router.push({ path: '/cases/list', query: { caseId: created.id } })
+      },
+    })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '沉淀回归用例失败')
   }
 }
 

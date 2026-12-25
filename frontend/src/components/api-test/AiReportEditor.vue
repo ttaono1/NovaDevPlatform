@@ -9,7 +9,7 @@ AI 报告在线编辑弹窗。
 <script setup lang="ts">
 import { ref, watch, onBeforeUnmount } from 'vue'
 import { message, Modal } from 'ant-design-vue'
-import { aiReportApi } from '@/api/apiTestApi'
+import { aiReportApi } from '@/modules/api-testing/api/apiTestApi'
 import MonacoEditor from '@/components/common/MonacoEditor.vue'
 
 const props = defineProps<{

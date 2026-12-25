@@ -664,9 +664,18 @@ async def handle_defect_batch_in_app(event: DefectBatchAssignedEvent) -> None:
 
 
 async def handle_defect_batch_external(event: DefectBatchAssignedEvent) -> None:
-    assigned_ids = [str(item.defect_id) for item in event.items if item.assignee_changed and item.assignee_ids]
-    if not assigned_ids:
+    assigned_items = [item for item in event.items if item.assignee_changed and item.assignee_ids]
+    if not assigned_items:
         return
+    assigned_ids = [str(item.defect_id) for item in assigned_items]
+    recipient_ids: list[uuid.UUID] = []
+    seen_recipients: set[uuid.UUID] = set()
+    for item in assigned_items:
+        for uid in item.assignee_ids:
+            if uid not in seen_recipients:
+                seen_recipients.add(uid)
+                recipient_ids.append(uid)
+
     async with async_session_factory() as db:
         await notification_center.send(
             db,
@@ -674,11 +683,11 @@ async def handle_defect_batch_external(event: DefectBatchAssignedEvent) -> None:
                 tenant_id=event.tenant_id,
                 source="defect",
                 event_type="defect_batch_assign",
-                recipients=[],
+                recipients=recipient_ids,
                 actor_id=event.actor_id,
                 channels=("feishu_dm",),
                 title=f"批量缺陷指派（{len(assigned_ids)} 条）",
-                summary=event.action_label,
+                summary=f"{event.actor_name} 执行了{event.action_label}，涉及 {len(assigned_ids)} 条缺陷，请及时跟进处理。",
                 link_type="defect",
                 channel_overrides={
                     "feishu_dm_mode": "defect_batch",

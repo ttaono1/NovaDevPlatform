@@ -1595,7 +1595,7 @@ def get_runner(step_type: str) -> BaseRunner:
         from app.services.ui.runner import get_ui_runner
         return get_ui_runner()
     elif step_type == "ui_action":
-        from app.modules.ui_automation.runner import UIActionRunner
+        from app.modules.ui_testing.automation.runner import UIActionRunner
         return UIActionRunner()
     else:
         raise ValueError(f"Unknown step type: {step_type}")

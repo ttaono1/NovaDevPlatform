@@ -1002,7 +1002,7 @@ async def run_ai_auto_test(
         nonlocal last_token_refresh_ts
         if not env_has_auth_config or user_id is None:
             return False, "当前环境未配置自动登录 auth_config"
-        from app.api.v1.environments import generate_token
+        from app.modules.api_testing.api.environments import generate_token
         from app.core.database import async_session_factory
         from app.models.user import User
 

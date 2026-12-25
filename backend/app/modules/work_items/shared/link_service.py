@@ -26,6 +26,7 @@ VALID_RELATION_TYPES = {
     "relates_to",
     "generated_from",
     "fixes",
+    "automated_by",
 }
 
 
@@ -108,19 +109,18 @@ async def create_link(
         target_meta=dict(target_meta or {}),
         created_by_id=created_by_id,
     )
-    db.add(link)
     try:
-        if auto_commit:
-            await db.commit()
-            await db.refresh(link)
-        else:
+        async with db.begin_nested():
+            db.add(link)
             await db.flush()
     except IntegrityError:
-        await db.rollback()
         existing = (await db.execute(existing_stmt)).scalars().first()
         if existing is not None:
             return existing
         raise
+    if auto_commit:
+        await db.commit()
+        await db.refresh(link)
     return link
 
 
@@ -208,16 +208,24 @@ async def delete_link(
     *,
     tenant_id: uuid.UUID,
     link_id: uuid.UUID,
+    entity_type: str | None = None,
+    entity_id: str | uuid.UUID | None = None,
     auto_commit: bool = True,
 ) -> bool:
-    link = (
-        await db.execute(
-            select(WorkItemLink).where(
-                WorkItemLink.id == link_id,
-                WorkItemLink.tenant_id == tenant_id,
+    stmt = select(WorkItemLink).where(
+        WorkItemLink.id == link_id,
+        WorkItemLink.tenant_id == tenant_id,
+    )
+    if entity_type is not None and entity_id is not None:
+        etype = entity_type.strip().lower()
+        eid = normalize_entity_id(entity_id)
+        stmt = stmt.where(
+            or_(
+                and_(WorkItemLink.source_type == etype, WorkItemLink.source_id == eid),
+                and_(WorkItemLink.target_type == etype, WorkItemLink.target_id == eid),
             )
         )
-    ).scalars().first()
+    link = (await db.execute(stmt)).scalars().first()
     if link is None:
         return False
     await db.delete(link)

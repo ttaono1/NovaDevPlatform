@@ -78,11 +78,20 @@ from app.models.defect import (
     UserDefectView,
 )
 from app.modules.work_items.shared.link_models import WorkItemLink
+from app.modules.test_management.models import (
+    TMTestPlan,
+    TMCaseSet,
+    TMTestDevice,
+    TMSelfTest,
+    TMSelfTestItem,
+    TMTestReport,
+)
 from app.modules.iam.models import IAMDepartment, IAMUserIdentity, IAMLoginAudit
+from app.modules.config_center.kv_models import ConfigKVSetting, ConfigDictionary
 from app.modules.notification_center.models import NotificationDeliveryLog
 from app.models.notification import InAppNotification, UserNotificationSetting
 from app.models.specialized_test import SpecializedTestRun
-from app.modules.ui_automation.models import UIAgentInstance, UIModelFamilyRule, UIDevice
+from app.modules.ui_testing.automation.models import UIAgentInstance, UIModelFamilyRule, UIDevice
 from app.modules.ai_platform.models.gateway import (
     AIGatewayProvider,
     AIGatewayModelRoute,
@@ -239,6 +248,12 @@ __all__ = [
     "DefectHistory",
     "DefectComment",
     "WorkItemLink",
+    "TMTestPlan",
+    "TMCaseSet",
+    "TMTestDevice",
+    "TMSelfTest",
+    "TMSelfTestItem",
+    "TMTestReport",
     "IAMDepartment",
     "IAMUserIdentity",
     "IAMLoginAudit",

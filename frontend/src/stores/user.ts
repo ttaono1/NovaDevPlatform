@@ -45,7 +45,7 @@ export const useUserStore = defineStore('user', {
                 this.userInfo = res
                 this.permissions = res.all_permissions || []
                 this.role = res.role ?? null
-                void refreshModuleRegistry()
+                await refreshModuleRegistry()
                 return res
             } catch (error) {
                 console.error('DEBUG STORE: fetchUserInfo error:', error)
@@ -58,8 +58,8 @@ export const useUserStore = defineStore('user', {
             const oldToken = this.token || localStorage.getItem('token')
             const oldRefresh = this.refreshToken || localStorage.getItem('refresh_token')
             if (oldToken || oldRefresh) {
-                // 尽力通知后端在 Redis 吊销当前 Access + Refresh Token
-                void authApi.logout(oldRefresh).catch(() => {})
+                // 显式透传 oldToken 至 Authorization 头，避免下方清空 localStorage 后请求拦截器丢掉 Access Token 导致 Redis 未吊销
+                void authApi.logout(oldRefresh, oldToken).catch(() => {})
             }
             this.userInfo = null
             this.token = null

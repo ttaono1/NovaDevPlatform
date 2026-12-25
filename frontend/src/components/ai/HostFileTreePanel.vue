@@ -22,7 +22,7 @@ import {
   ScissorOutlined,
   UploadOutlined,
 } from '@ant-design/icons-vue'
-import { aiPlatformApi } from '@/api/aiPlatformApi'
+import { aiPlatformApi } from '@/modules/ai-platform/api/aiPlatformApi'
 
 export interface HostFileEntry {
   name: string

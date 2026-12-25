@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Iterable
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -201,6 +201,34 @@ def apply_project_scope_filter(
     return stmt.where(or_(*clauses))
 
 
+async def get_project_dashboard_stats(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+) -> dict[str, int]:
+    """获取当前租户项目数与版本数（供 infra 仪表盘插件聚合，零越界查询）"""
+    project_count = (
+        await db.execute(
+            select(func.count(Project.id)).where(
+                Project.tenant_id == tenant_id,
+                Project.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar() or 0
+    version_count = (
+        await db.execute(
+            select(func.count(Version.id)).where(
+                Version.tenant_id == tenant_id,
+                Version.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar() or 0
+    return {
+        "project_count": int(project_count),
+        "version_count": int(version_count),
+    }
+
+
 __all__ = [
     "ProjectBrief",
     "VersionBrief",
@@ -209,6 +237,7 @@ __all__ = [
     "get_projects_map",
     "get_versions_map",
     "get_project_default_roles",
+    "get_project_dashboard_stats",
     "get_visible_project_ids",
     "assert_project_access",
     "apply_project_scope_filter",
