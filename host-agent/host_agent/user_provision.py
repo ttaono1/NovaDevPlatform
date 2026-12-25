@@ -198,6 +198,14 @@ async def provision_linux_user(payload: dict[str, Any]) -> dict[str, Any]:
     env_map.setdefault("CLAUDE_CODE_INLINE_TOOLS", "false")
     env_map["DISABLE_AUTOUPDATER"] = "1"
     existing_cfg["env"] = env_map
+    if existing_cfg.get("model") == "default":
+        existing_cfg.pop("model", None)
+    if isinstance(payload.get("permissions"), dict):
+        perms = payload["permissions"]
+        existing_cfg["permissions"] = {
+            "allow": [str(x).strip() for x in (perms.get("allow") or []) if str(x).strip()],
+            "deny": [str(x).strip() for x in (perms.get("deny") or []) if str(x).strip()],
+        }
 
     # 写入 Claude Code 原生 statusLine 脚本：常驻展示当前模型名、上下文使用率、本步与总会话 Token 统计
     statusline_path = claude_dir / "statusline.py"

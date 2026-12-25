@@ -920,6 +920,94 @@ async def sync_tenant_default_model_to_hosts(db: AsyncSession, tenant_id: uuid.U
     return synced
 
 
+def build_claude_permissions_from_policy(policy: Any | None) -> dict[str, list[str]]:
+    """将平台 AIUserPolicy 三态策略转换为 Claude Code settings.json 的 permissions.allow / deny 规则"""
+    from app.modules.ai_platform.governance.policy_engine import SYSTEM_HARD_DENY_BASH_PREFIXES
+
+    allow_rules: list[str] = []
+    deny_rules: list[str] = [f"Bash({p}:*)" for p in SYSTEM_HARD_DENY_BASH_PREFIXES]
+
+    if policy is not None:
+        for tool_name, decision in (getattr(policy, "builtin_tool_policies", None) or {}).items():
+            t = str(tool_name or "").strip()
+            if not t:
+                continue
+            if decision == "allow":
+                allow_rules.append(t)
+            elif decision == "deny":
+                deny_rules.append(t)
+
+        for prefix, decision in (getattr(policy, "bash_prefix_policies", None) or {}).items():
+            p = str(prefix or "").strip()
+            if not p:
+                continue
+            rule = f"Bash({p}:*)"
+            if decision == "allow":
+                allow_rules.append(rule)
+            elif decision == "deny":
+                deny_rules.append(rule)
+
+        for mcp_tool, decision in (getattr(policy, "platform_mcp_policies", None) or {}).items():
+            m = str(mcp_tool or "").strip()
+            if not m:
+                continue
+            rule = m if m.startswith("mcp__") else f"mcp__novadev__{m}"
+            if decision == "allow":
+                allow_rules.append(rule)
+            elif decision == "deny":
+                deny_rules.append(rule)
+
+    return {
+        "allow": list(dict.fromkeys(allow_rules)),
+        "deny": list(dict.fromkeys(deny_rules)),
+    }
+
+
+async def sync_user_policy_to_hosts(db: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID) -> int:
+    """将指定用户的 AIUserPolicy 放行/禁止规则同步写入在线宿主机的 ~/.claude/settings.json"""
+    from app.modules.ai_platform.models.governance import AIUserPolicy
+
+    policy = (
+        await db.execute(
+            select(AIUserPolicy).where(
+                AIUserPolicy.tenant_id == tenant_id,
+                AIUserPolicy.user_id == user_id,
+            )
+        )
+    ).scalars().first()
+    permissions = build_claude_permissions_from_policy(policy)
+
+    mappings = (
+        await db.execute(
+            select(AIUserHostMapping).where(
+                AIUserHostMapping.tenant_id == tenant_id,
+                AIUserHostMapping.user_id == user_id,
+                AIUserHostMapping.status == "active",
+            )
+        )
+    ).scalars().all()
+
+    synced = 0
+    for m in mappings:
+        if not await host_agent_hub.is_online_async(m.server_id):
+            continue
+        try:
+            await host_agent_hub.send_rpc(
+                m.server_id,
+                "user.create",
+                {
+                    "linux_username": m.linux_username,
+                    "home_dir": m.home_dir,
+                    "permissions": permissions,
+                },
+                timeout=15.0,
+            )
+            synced += 1
+        except Exception as exc:
+            logger.warning("同步权限策略到宿主机用户 %s 失败: %s", m.linux_username, exc)
+    return synced
+
+
 async def _auto_provision_user_on_server(
     db: AsyncSession,
     target_user: User,
@@ -995,6 +1083,17 @@ async def _auto_provision_user_on_server(
     initial_password = secrets.token_urlsafe(14)
     base_url = settings.public_base_url.rstrip("/")
     default_model = await _resolve_tenant_default_model(db, target_user.tenant_id)
+    from app.modules.ai_platform.models.governance import AIUserPolicy
+
+    user_policy = (
+        await db.execute(
+            select(AIUserPolicy).where(
+                AIUserPolicy.tenant_id == target_user.tenant_id,
+                AIUserPolicy.user_id == target_user.id,
+            )
+        )
+    ).scalars().first()
+    permissions = build_claude_permissions_from_policy(user_policy)
 
     await host_agent_hub.send_rpc(
         srv.id,
@@ -1006,6 +1105,7 @@ async def _auto_provision_user_on_server(
             "anthropic_base_url": f"{base_url}/gw",
             "anthropic_auth_token": gw_raw,
             "default_model": default_model,
+            "permissions": permissions,
             "mcp_url": f"{base_url}/api/v1/mcp",
             "mcp_token": mcp_raw,
         },
@@ -1270,6 +1370,17 @@ async def provision_user_isolated_environment(
     # 3. 调度在线 Host Agent 创建系统用户与 0700 个人目录（离线时仅保存映射并提示待同步）
     agent_provisioned = False
     default_model = await _resolve_tenant_default_model(db, current_user.tenant_id)
+    from app.modules.ai_platform.models.governance import AIUserPolicy
+
+    user_policy = (
+        await db.execute(
+            select(AIUserPolicy).where(
+                AIUserPolicy.tenant_id == current_user.tenant_id,
+                AIUserPolicy.user_id == target_user.id,
+            )
+        )
+    ).scalars().first()
+    permissions = build_claude_permissions_from_policy(user_policy)
     if await host_agent_hub.is_online_async(srv.id):
         rpc_res = await host_agent_hub.send_rpc(
             srv.id,
@@ -1281,6 +1392,7 @@ async def provision_user_isolated_environment(
                 "anthropic_base_url": f"{settings.public_base_url.rstrip('/')}/gw",
                 "anthropic_auth_token": gw_raw,
                 "default_model": default_model,
+                "permissions": permissions,
                 "mcp_url": f"{settings.public_base_url.rstrip('/')}/api/v1/mcp",
                 "mcp_token": mcp_raw,
             },

@@ -194,6 +194,13 @@ async def upsert_user_policy(
         await broadcast_user_policy_to_active_sessions(db, current_user.tenant_id, target_user_id)
     except Exception:
         pass
+    # 同步将权限放行/禁止规则写入宿主机 ~/.claude/settings.json，使终端 claude（含 auto 模式）同步生效
+    try:
+        from app.modules.ai_platform.host.api import sync_user_policy_to_hosts
+
+        await sync_user_policy_to_hosts(db, current_user.tenant_id, target_user_id)
+    except Exception:
+        pass
     return row.to_dict()
 
 
