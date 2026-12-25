@@ -26,7 +26,7 @@ from app.core.crypto import (
     mask_secret,
 )
 from app.core.database import async_session_factory, get_async_session
-from app.models.api_test_integration_config import FeishuIntegrationConfig
+from app.modules.config_center.models import FeishuIntegrationConfig
 from app.models.user import User
 from app.modules.ai_platform.im.feishu_client import (
     FeishuAppClient,

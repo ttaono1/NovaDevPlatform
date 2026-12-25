@@ -25,6 +25,7 @@ import {
 import { defaultAiPlatformClient, type AiPlatformClient } from '@/sdk/aiPlatformClient'
 import { getDraftTypeMeta } from '@/components/ai/draftSchemas'
 import { defectApi, defectConfigApi } from '@/api/defectApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 import { projectApi, userApi, versionApi } from '@/api'
 import { environmentApi } from '@/api/apiTestApi'
 
@@ -307,14 +308,16 @@ async function ensureLookupOptions() {
   }
   loadingMeta.value = true
   try {
+    const workItemsOn = isModuleEnabled('work_items')
+    const apiTestingOn = isModuleEnabled('api_testing')
     const [projs, sevs, mods, sts, vers, users, envs] = await Promise.allSettled([
       projectApi.list({ limit: 200 }),
-      defectConfigApi.getSeverities(),
-      defectConfigApi.getModules(),
-      defectConfigApi.getStates(),
+      workItemsOn ? defectConfigApi.getSeverities() : Promise.resolve([]),
+      workItemsOn ? defectConfigApi.getModules() : Promise.resolve([]),
+      workItemsOn ? defectConfigApi.getStates() : Promise.resolve([]),
       versionApi.list({ limit: 200 }),
       userApi.list(),
-      environmentApi.list({ limit: 200 }),
+      apiTestingOn ? environmentApi.list({ limit: 200 }) : Promise.resolve([]),
     ])
     const toArr = (r: PromiseSettledResult<any>) => {
       if (r.status !== 'fulfilled') return []
@@ -468,6 +471,10 @@ function triggerFilePick() {
 async function uploadFiles(files: FileList | File[]) {
   const list = Array.from(files)
   if (!list.length) return
+  if (!isModuleEnabled('work_items')) {
+    message.warning('缺陷模块未启用，暂不支持附件上传')
+    return
+  }
   uploadingAtt.value = true
   try {
     const added: string[] = []

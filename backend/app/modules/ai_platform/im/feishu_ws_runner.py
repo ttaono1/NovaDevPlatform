@@ -22,7 +22,7 @@ from sqlalchemy import select
 
 from app.core.database import async_session_factory
 from app.core.redis import redis_client
-from app.models.api_test_integration_config import FeishuIntegrationConfig
+from app.modules.config_center.models import FeishuIntegrationConfig
 from app.modules.ai_platform.im.feishu_client import load_tenant_feishu_client
 from app.modules.ai_platform.im.inbound_router import (
     dispatch_feishu_card_action,

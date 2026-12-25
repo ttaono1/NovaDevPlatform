@@ -29,7 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import build_aad, decrypt_secret, encrypt_secret, is_encrypted
-from app.models.api_test_integration_config import FeishuIntegrationConfig
+from app.modules.config_center.models import FeishuIntegrationConfig
 from app.modules.ai_platform.models.im import AIFeishuUserToken
 
 logger = logging.getLogger(__name__)

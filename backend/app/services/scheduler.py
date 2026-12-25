@@ -35,15 +35,11 @@ class SchedulerService:
         
         # 加载活跃任务
         await self.load_all_tasks()
-        
-        # 注册系统内部定时任务：缺陷待办汇总检查 (每分钟执行)
-        self.scheduler.add_job(
-            self._check_and_send_defect_summaries,
-            trigger='cron',
-            minute='*',
-            id='system_defect_todo_check',
-            replace_existing=True
-        )
+
+        # 按 ENABLED_MODULES 委托各已启用模块自注册其定时任务（如 work_items 的 system_defect_todo_check）
+        from app.core.module_registry import module_registry
+
+        module_registry.bootstrap_schedulers(self)
 
         # 注册系统内部定时任务：清理 30 天前的已读站内通知 (每天凌晨 3 点)
         self.scheduler.add_job(
@@ -192,64 +188,10 @@ class SchedulerService:
             logger.info(f"✅ [LOCKED] Task {task_id} execution started (Execution ID: {execution.id})")
 
     async def _check_and_send_defect_summaries(self):
-        """
-        系统定时任务：每分钟检查一次各租户是否到了发送待办汇总的时间
-        """
-        from datetime import datetime
-        import pytz
-        from app.models.defect import DefectNotificationConfig
-        from app.services.notification_service import notification_service
-        
-        # 获取当前 HH:mm (显式使用 Asia/Shanghai 时区，防止 Docker/云服务器系统时区为 UTC 导致的比对失败)
-        tz = pytz.timezone("Asia/Shanghai")
-        now = datetime.now(tz)
-        current_time_str = now.strftime("%H:%M")
-        
-        # 分布式锁：确保多 worker 环境下每分钟只有一个进程执行检查
-        lock_key = f"scheduler:lock:defect_summary:{current_time_str}"
-        try:
-            # ex=60 确保一分钟后自动释放锁定，下个周期不受影响
-            # nx=True 只有在键不存在时才设置成功
-            is_locked = await redis_client.set(lock_key, "1", ex=60, nx=True)
-            if not is_locked:
-                logger.debug(f"⏭️ Skipping defect summary check at {current_time_str} (lock held by another worker)")
-                return
-        except Exception as e:
-            logger.error(f"❌ Redis lock failed in scheduler: {str(e)}")
-            # 降级处理：使用本地文件系统级同步锁 (适用于单服务器部署下的 Gunicorn 多 worker)
-            import os
-            import tempfile
-            fallback_lock_dir = os.path.join(tempfile.gettempdir(), f"aitestops_summary_lock_{current_time_str.replace(':', '')}")
-            try:
-                os.makedirs(fallback_lock_dir)
-            except FileExistsError:
-                logger.debug(f"⏭️ Skipping (fallback file lock held by another worker)")
-                return
-            except Exception:
-                pass # 如果遇到其他不可预知导致加锁失败（如权限问题），允许继续执行以保证业务
-        
-        logger.info(f"🔔 [LOCKED] System Defect Todo Check at {current_time_str}")
-        
-        async with async_session_factory() as db:
-            # 查找所有启用了 todo_reminder 的配置
-            stmt = select(DefectNotificationConfig).where(
-                DefectNotificationConfig.event_type == "todo_reminder",
-                DefectNotificationConfig.enabled == True
-            )
-            res = await db.execute(stmt)
-            configs = res.scalars().all()
-            
-            for config in configs:
-                extra = config.extra_config or {}
-                scheduled_time = extra.get("time", "09:00")
-                
-                logger.info(f"Checking tenant {config.tenant_id}: scheduled at {scheduled_time}, current is {current_time_str}")
-                
-                if scheduled_time == current_time_str:
-                    logger.info(f"🔔 Triggering Daily Defect Summary for tenant {config.tenant_id}")
-                    # 触发汇总发送 (不传递当前 db，让其内部创建新 session)
-                    import asyncio
-                    asyncio.create_task(notification_service.send_tenant_todo_summaries(tenant_id=config.tenant_id))
+        """过渡期兼容代理：已迁由 work_items 模块通过 register_schedulers 自注册"""
+        from app.modules.work_items.defects.notifications import check_and_send_defect_summaries_job
+
+        await check_and_send_defect_summaries_job()
 
     async def _cleanup_old_notifications(self):
         """系统定时任务：清理 30 天前已读的站内通知"""

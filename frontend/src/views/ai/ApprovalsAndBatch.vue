@@ -17,6 +17,7 @@ import {
 } from '@ant-design/icons-vue'
 import { aiPlatformApi } from '@/api/aiPlatformApi'
 import { defectConfigApi } from '@/api/defectApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 import { projectApi, userApi, versionApi } from '@/api'
 import { environmentApi } from '@/api/apiTestApi'
 import DraftItemPanel, { type DraftLookupOptions } from '@/components/ai/DraftItemPanel.vue'
@@ -119,14 +120,16 @@ function formatTime(iso?: string | null): string {
 }
 
 async function loadLookupOptions() {
+  const workItemsOn = isModuleEnabled('work_items')
+  const apiTestingOn = isModuleEnabled('api_testing')
   const [projs, sevs, mods, sts, vers, users, envs] = await Promise.allSettled([
     projectApi.list({ limit: 200 }),
-    defectConfigApi.getSeverities(),
-    defectConfigApi.getModules(),
-    defectConfigApi.getStates(),
+    workItemsOn ? defectConfigApi.getSeverities() : Promise.resolve([]),
+    workItemsOn ? defectConfigApi.getModules() : Promise.resolve([]),
+    workItemsOn ? defectConfigApi.getStates() : Promise.resolve([]),
     versionApi.list({ limit: 200 }),
     userApi.list(),
-    environmentApi.list({ limit: 200 }),
+    apiTestingOn ? environmentApi.list({ limit: 200 }) : Promise.resolve([]),
   ])
   const toArr = (r: PromiseSettledResult<any>) => {
     if (r.status !== 'fulfilled') return []

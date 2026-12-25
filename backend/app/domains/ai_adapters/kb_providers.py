@@ -23,10 +23,10 @@ from typing import Any
 from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.defect import Defect
 from app.models.requirement_document import RequirementDocument
 from app.models.user import User
 from app.modules.ai_platform.adapters.registry import KnowledgeSourceProvider
+from app.modules.work_items.ai_adapter import DEFECT_KB_PROVIDER
 from app.modules.ai_platform.adapters.testops_tools import get_visible_projects
 from app.modules.ai_platform.code_repo.service import (
     get_code_repo_dir,
@@ -173,122 +173,8 @@ REQUIREMENT_KB_PROVIDER = KnowledgeSourceProvider(
 )
 
 
-# --------------------- 2. 缺陷经验库知识源 ---------------------
-
-
-async def _fetch_defect_docs(db: AsyncSession, tenant_id: uuid.UUID) -> list[dict[str, Any]]:
-    rows = (
-        await db.execute(
-            select(Defect)
-            .where(Defect.tenant_id == tenant_id, Defect.is_deleted == False)
-            .order_by(desc(Defect.updated_at))
-            .limit(200)
-        )
-    ).scalars().all()
-    return [
-        {
-            "entity_id": str(d.id),
-            "project_id": str(d.project_id),
-            "title": f"[{d.defect_num or str(d.id)[:8]}] {d.title}",
-            "body": "\n".join(filter(None, [d.description, d.root_cause, d.fix_suggestion])),
-            "url_path": f"/defects/{d.id}",
-        }
-        for d in rows
-    ]
-
-
-async def _filter_visible_defects(db: AsyncSession, user: User, ids: list[str]) -> set[str]:
-    uuids = []
-    for raw in ids:
-        try:
-            uuids.append(uuid.UUID(raw))
-        except ValueError:
-            continue
-    if not uuids:
-        return set()
-    rows = (
-        await db.execute(
-            select(Defect.id, Defect.project_id).where(
-                Defect.tenant_id == user.tenant_id,
-                Defect.is_deleted == False,
-                Defect.id.in_(uuids),
-            )
-        )
-    ).all()
-    if user.is_superuser:
-        return {str(r[0]) for r in rows}
-    vis_pids = await _visible_project_id_set(db, user)
-    return {str(r[0]) for r in rows if r[1] in vis_pids}
-
-
-async def _search_defects(
-    db: AsyncSession,
-    user: User,
-    query: str,
-    project_id: uuid.UUID | None,
-    limit: int,
-) -> list[dict[str, Any]]:
-    terms = _extract_query_terms(query)
-    if not terms:
-        return []
-    conds = []
-    for t in terms:
-        like = f"%{t}%"
-        conds.extend(
-            [
-                Defect.title.ilike(like),
-                Defect.defect_num.ilike(like),
-                Defect.description.ilike(like),
-                Defect.root_cause.ilike(like),
-                Defect.fix_suggestion.ilike(like),
-            ]
-        )
-    stmt = select(Defect).where(
-        Defect.tenant_id == user.tenant_id,
-        Defect.is_deleted == False,
-        or_(*conds),
-    )
-    if project_id is not None:
-        stmt = stmt.where(Defect.project_id == project_id)
-    rows = (await db.execute(stmt.order_by(desc(Defect.updated_at)).limit(limit * 3))).scalars().all()
-    out: list[dict[str, Any]] = []
-    for d in rows:
-        body = " ".join(filter(None, [d.root_cause, d.fix_suggestion, d.description]))
-        sc = _score_text_fields(terms, title=d.title or "", code=d.defect_num or "", body=body)
-        if d.root_cause:
-            sc += 0.8  # 有根因沉淀的缺陷经验权重更高
-        if sc <= 0:
-            continue
-        snippet_parts = [f"状态：{d.status} | 严重度：{d.severity}"]
-        if d.root_cause:
-            snippet_parts.append(f"根因：{d.root_cause[:140]}")
-        elif d.description:
-            snippet_parts.append(d.description[:140])
-        if d.fix_suggestion:
-            snippet_parts.append(f"修复建议：{d.fix_suggestion[:120]}")
-        out.append(
-            {
-                "entity_id": str(d.id),
-                "project_id": d.project_id,
-                "title": f"[{d.defect_num or str(d.id)[:8]}] {d.title}",
-                "snippet": " | ".join(snippet_parts),
-                "url_path": f"/defects/{d.id}",
-                "score": sc,
-                "updated_at": d.updated_at.isoformat() if d.updated_at else None,
-            }
-        )
-    out.sort(key=lambda x: x["score"], reverse=True)
-    return out[:limit]
-
-
-DEFECT_KB_PROVIDER = KnowledgeSourceProvider(
-    source_type="defect",
-    display_label="缺陷经验库",
-    description="历史缺陷单、根因分析与修复建议沉淀",
-    fetch_documents=_fetch_defect_docs,
-    filter_visible_ids=_filter_visible_defects,
-    search_documents=_search_defects,
-)
+# --------------------- 2. 缺陷经验库知识源（已迁入 app.modules.work_items.ai_adapter） ---------------------
+# DEFECT_KB_PROVIDER 从 app.modules.work_items.ai_adapter 统一导入，避免双份实现与重复维护
 
 
 # --------------------- 3. 项目长期记忆知识源 ---------------------

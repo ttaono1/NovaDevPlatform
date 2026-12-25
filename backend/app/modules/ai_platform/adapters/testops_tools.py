@@ -1279,21 +1279,20 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
     p = intent.action_payload or {}
     projs = await get_visible_projects(db, user)
     visible_pids = {pr.id for pr in projs}
+    pending_domain_events: list[Any] = []
 
     if intent.intent_type == "create_defect":
+        from app.modules.work_items.defects.schemas import DefectCreate
+        from app.modules.work_items.facade import create_defect as facade_create_defect
+
         pid = uuid.UUID(str(p["project_id"]))
         if not user.is_superuser and pid not in visible_pids:
             raise PermissionError("您没有目标项目的写缺陷权限")
-        import time as _t
-
-        num = f"DTS{datetime.now(SHANGHAI_TZ).strftime('%Y%m%d')}{int(_t.time()) % 10000:04d}"
         mod_id = _parse_optional_uuid(p.get("module_id"))
         ver_id = _parse_optional_uuid(p.get("affected_version_id"))
         due_dt = parse_defect_due_datetime(p.get("due_date")) if p.get("due_date") else None
 
-        d = Defect(
-            tenant_id=user.tenant_id,
-            defect_num=num,
+        create_payload = DefectCreate(
             project_id=pid,
             module_id=mod_id,
             affected_version_id=ver_id,
@@ -1301,73 +1300,49 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
             description=p.get("description") or "",
             severity=p.get("severity") or "P2",
             status="新建",
-            reporter_id=user.id,
             root_cause=p.get("root_cause") or None,
             fix_suggestion=p.get("fix_suggestion") or None,
             due_date=due_dt,
             attachments=list(p.get("attachments") or []),
+            assignee_ids=_parse_uuid_list(p.get("assignee_ids")),
+            developer_ids=_parse_uuid_list(p.get("developer_ids")),
+            tester_ids=_parse_uuid_list(p.get("tester_ids")),
         )
-
-        # 绑定多选人员（责任人/开发/测试）
-        for field_key, attr_name in (
-            ("assignee_ids", "assignees"),
-            ("developer_ids", "developers"),
-            ("tester_ids", "testers"),
-        ):
-            uids = _parse_uuid_list(p.get(field_key))
-            if uids:
-                users_found = list(
-                    (
-                        await db.execute(
-                            select(User).where(User.id.in_(uids), User.tenant_id == user.tenant_id)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                setattr(d, attr_name, users_found)
-
-        db.add(d)
-        await db.flush()
-        db.add(
-            DefectHistory(
-                defect_id=d.id,
-                operator_id=user.id,
-                from_status=None,
-                to_status="新建",
-                comment="由 AI 草稿确认创建",
-            )
+        d, evs = await facade_create_defect(
+            db,
+            user,
+            create_payload,
+            history_comment="由 AI 草稿确认创建",
+            auto_commit=False,
         )
-        res = {"defect_id": str(d.id), "defect_num": num, "title": d.title}
+        pending_domain_events.extend(evs)
+        res = {"defect_id": str(d.id), "defect_num": d.defect_num, "title": d.title}
 
     elif intent.intent_type == "transition_defect":
+        from app.modules.work_items.facade import transition_defect as facade_transition_defect
+
         did = uuid.UUID(str(p["defect_id"]))
-        d = (
+        existing_d = (
             await db.execute(select(Defect).where(Defect.id == did, Defect.tenant_id == user.tenant_id))
         ).scalars().first()
-        if not d:
+        if not existing_d:
             raise ValueError("缺陷不存在")
-        old_st = d.status
+        old_st = existing_d.status
         target_st = str(p["target_status"]).strip()
         comment_text = str(p.get("comment") or "").strip()
-        d.status = target_st
-        db.add(
-            DefectHistory(
-                defect_id=d.id,
-                operator_id=user.id,
-                from_status=old_st,
-                to_status=d.status,
-                comment=comment_text or "由 AI 草稿确认流转状态",
-            )
+
+        d, evs = await facade_transition_defect(
+            db,
+            user,
+            did,
+            target_st,
+            comment=comment_text or "由 AI 草稿确认流转状态",
+            add_comment_record=bool(comment_text),
+            auto_commit=False,
         )
-        if comment_text:
-            db.add(
-                DefectComment(
-                    defect_id=d.id,
-                    user_id=user.id,
-                    content=comment_text,
-                )
-            )
+        if d is None:
+            raise ValueError("缺陷不存在")
+        pending_domain_events.extend(evs)
         res = {"defect_id": str(d.id), "defect_num": d.defect_num, "old_status": old_st, "new_status": d.status}
 
     elif intent.intent_type == "propose_scope_memory":
@@ -1470,6 +1445,10 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
     intent.confirmed_by_id = user.id
     intent.executed_result = res
     await db.commit()
+    if pending_domain_events:
+        from app.modules.work_items.facade import publish_pending_events
+
+        await publish_pending_events(pending_domain_events)
     return res
 
 

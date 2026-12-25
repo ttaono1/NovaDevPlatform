@@ -48,6 +48,7 @@ const route = useRoute()
 const router = useRouter()
 
 import { useUserStore } from '@/stores/user'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 
 const userStore = useUserStore()
 
@@ -401,8 +402,11 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
         
-        <!-- 缺陷管理 -->
-        <a-sub-menu key="defects" v-if="userStore.hasPermission('defect:list:view') || userStore.hasPermission('defect:metrics:view') || userStore.hasPermission('defect:config:view')">
+        <!-- 缺陷管理（work_items 模块开关守卫） -->
+        <a-sub-menu
+          key="defects"
+          v-if="isModuleEnabled('work_items') && (userStore.hasPermission('defect:list:view') || userStore.hasPermission('defect:metrics:view') || userStore.hasPermission('defect:config:view'))"
+        >
           <template #icon><BugOutlined /></template>
           <template #title>缺陷管理</template>
           <a-menu-item key="defect-list" v-if="userStore.hasPermission('defect:list:view')">
@@ -419,8 +423,8 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
         
-        <!-- AI 工作台（7 大核心入口） -->
-        <a-sub-menu key="ai-platform">
+        <!-- AI 工作台（ai_platform 模块开关守卫） -->
+        <a-sub-menu key="ai-platform" v-if="isModuleEnabled('ai_platform')">
           <template #icon><RobotOutlined /></template>
           <template #title>AI 工作台</template>
           <a-menu-item key="ai-terminal">
@@ -614,15 +618,15 @@ const handleUpdatePwd = async () => {
             <RobotOutlined />
             <span>AI模型配置</span>
           </a-menu-item>
-          <a-menu-item key="settings-ai-gateway" v-if="userStore.hasPermission('config:ai:view')">
+          <a-menu-item key="settings-ai-gateway" v-if="isModuleEnabled('ai_platform') && userStore.hasPermission('config:ai:view')">
             <ApiOutlined />
             <span>LLM 网关管理</span>
           </a-menu-item>
-          <a-menu-item key="settings-ai-skills" v-if="userStore.hasPermission('config:ai:view')">
+          <a-menu-item key="settings-ai-skills" v-if="isModuleEnabled('ai_platform') && userStore.hasPermission('config:ai:view')">
             <ExperimentOutlined />
             <span>Skill与Agent配置</span>
           </a-menu-item>
-          <a-menu-item key="settings-ai-servers" v-if="userStore.hasPermission('config:ai:view')">
+          <a-menu-item key="settings-ai-servers" v-if="isModuleEnabled('ai_platform') && userStore.hasPermission('config:ai:view')">
             <DesktopOutlined />
             <span>执行服务器与审计</span>
           </a-menu-item>
@@ -673,8 +677,15 @@ const handleUpdatePwd = async () => {
         </div>
         
         <div class="header-right">
-          <!-- 快速唤起悬浮 AI 助手抽屉 -->
-          <a-button type="primary" ghost size="small" @click="openGlobalAiDrawer" style="margin-right: 8px">
+          <!-- 快速唤起悬浮 AI 助手抽屉（ai_platform 启用时展示） -->
+          <a-button
+            v-if="isModuleEnabled('ai_platform')"
+            type="primary"
+            ghost
+            size="small"
+            @click="openGlobalAiDrawer"
+            style="margin-right: 8px"
+          >
             <RobotOutlined /> AI 助手
           </a-button>
           <!-- 站内通知铃铛 -->
@@ -711,7 +722,7 @@ const handleUpdatePwd = async () => {
       <!-- 全局 Toast 弹窗 -->
       <NotificationToast />
       <!-- 上下文感知悬浮 AI 助手抽屉 -->
-      <AiChatDrawer v-model:open="aiDrawerOpen" />
+      <AiChatDrawer v-if="isModuleEnabled('ai_platform')" v-model:open="aiDrawerOpen" />
       
       <!-- 修改密码弹窗 -->
       <a-modal

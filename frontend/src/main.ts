@@ -16,7 +16,11 @@ import './styles/global.less'
 
 // 宿主业务域向纯 AI 中台注册默认适配器（IoC 依赖反转）
 import { registerNovadevAi } from './bootstrap/registerNovadevAi'
+import { initModuleRegistry } from './core/moduleRegistry'
+import './modules/work-items/manifest'
+
 registerNovadevAi()
+initModuleRegistry()
 
 const app = createApp(App)
 

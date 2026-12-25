@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { authApi } from '@/api'
+import { refreshModuleRegistry } from '@/core/moduleRegistry'
 import type { User } from '@/types'
 
 interface UserState {
@@ -38,6 +39,7 @@ export const useUserStore = defineStore('user', {
                 this.userInfo = res
                 this.permissions = res.all_permissions || []
                 this.role = res.role ?? null
+                void refreshModuleRegistry()
                 return res
             } catch (error) {
                 console.error('DEBUG STORE: fetchUserInfo error:', error)
@@ -52,6 +54,7 @@ export const useUserStore = defineStore('user', {
             this.permissions = []
             this.role = null
             localStorage.removeItem('token')
+            void refreshModuleRegistry()
             import('./space').then(({ useSpaceStore }) => {
                 useSpaceStore().reset()
             }).catch(() => {})

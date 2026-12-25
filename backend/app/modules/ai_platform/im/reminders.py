@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import async_session_factory
-from app.models.api_test_integration_config import FeishuIntegrationConfig
+from app.modules.config_center.models import FeishuIntegrationConfig
+from app.modules.notification_center.facade import notification_center
 from app.models.defect import Defect
 from app.models.execution_suite import ExecutionSuite
 from app.models.project import Project
@@ -315,9 +316,13 @@ async def notify_self_healing_verified_private(
 
 
 async def run_due_reminders_scan() -> int:
-    """每 15 分钟扫描临近到期与逾期缺陷，点对点私聊责任人（幂等不重发）"""
+    """每 15 分钟经 ReminderSourceProvider 扫描各启用业务域临近到期与逾期条目，点对点私聊责任人（幂等不重发）"""
     sent_total = 0
     now = datetime.now(timezone.utc)
+    sources = notification_center.list_reminder_sources()
+    if not sources:
+        return 0
+
     async with async_session_factory() as db:
         cfgs = (
             await db.execute(
@@ -330,52 +335,60 @@ async def run_due_reminders_scan() -> int:
 
         for cfg in cfgs:
             base_url = resolve_frontend_base_url(cfg.frontend_url)
-            stmt = (
-                select(Defect)
-                .where(Defect.tenant_id == cfg.tenant_id)
-                .options(
-                    selectinload(Defect.assignees),
-                    selectinload(Defect.developers),
-                    selectinload(Defect.testers),
-                )
-            )
-            defects = (await db.execute(stmt)).scalars().all()
-            for defect in defects:
-                if (defect.status or "").strip().lower() in CLOSED_DEFECT_STATES or (defect.status or "").strip() in CLOSED_DEFECT_STATES:
+            for source in sources:
+                if source.fetch_due_items is None:
                     continue
-                due_dt = parse_defect_due_datetime(defect)
-                stage = classify_due_stage_east8(due_dt, now_utc=now)
-                if stage not in ("pre", "overdue") or due_dt is None:
+                try:
+                    due_items = await source.fetch_due_items(db, cfg.tenant_id)
+                except Exception as exc:
+                    logger.warning("ReminderSourceProvider %s fetch_due_items failed: %s", source.source_code, exc)
                     continue
 
-                recipients = await RecipientResolver.resolve_defect_recipients(db, defect)
-                if not recipients:
-                    continue
+                for item in due_items:
+                    stage = classify_due_stage_east8(item.due_at, now_utc=now)
+                    if stage not in ("pre", "overdue") or item.due_at is None:
+                        continue
+                    if not item.recipient_user_ids:
+                        continue
+                    recipients = list(
+                        (
+                            await db.execute(
+                                select(User).where(
+                                    User.id.in_(item.recipient_user_ids),
+                                    User.tenant_id == cfg.tenant_id,
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    if not recipients:
+                        continue
 
-                due_str = due_dt.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
-                card = build_due_reminder_card(
-                    stage=stage,
-                    title=defect.title,
-                    status_label=defect.status,
-                    priority=defect.severity,
-                    due_str=due_str,
-                    detail_url=f"{base_url}/defects/{defect.id}",
-                )
-                msg_ids = await send_targeted_private_notification(
-                    db,
-                    tenant_id=cfg.tenant_id,
-                    recipients=recipients,
-                    actor_id=None,
-                    event_category=f"due_{stage}",
-                    title=f"{'任务已逾期' if stage == 'overdue' else '任务临近到期'}: {defect.title}",
-                    summary_text=f"截止时间: {due_str} | 当前状态: {defect.status}",
-                    card=card,
-                    ref_type="defect",
-                    ref_id=str(defect.id),
-                    dedup_key_prefix=f"due:defect:{defect.id}:{stage}",
-                    skip_actor=False,
-                )
-                sent_total += len(msg_ids)
+                    due_str = item.due_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
+                    card = build_due_reminder_card(
+                        stage=stage,
+                        title=item.title,
+                        status_label=item.status,
+                        priority=item.priority,
+                        due_str=due_str,
+                        detail_url=f"{base_url}{item.detail_path}",
+                    )
+                    msg_ids = await send_targeted_private_notification(
+                        db,
+                        tenant_id=cfg.tenant_id,
+                        recipients=recipients,
+                        actor_id=None,
+                        event_category=f"due_{stage}",
+                        title=f"{'任务已逾期' if stage == 'overdue' else '任务临近到期'}: {item.title}",
+                        summary_text=f"截止时间: {due_str} | 当前状态: {item.status}",
+                        card=card,
+                        ref_type=item.entity_type,
+                        ref_id=item.entity_id,
+                        dedup_key_prefix=f"due:{item.entity_type}:{item.entity_id}:{stage}",
+                        skip_actor=False,
+                    )
+                    sent_total += len(msg_ids)
 
     return sent_total
 
@@ -383,13 +396,14 @@ async def run_due_reminders_scan() -> int:
 async def run_daily_personal_digest(force: bool = False) -> int:
     """
     每日个人任务状态 1v1 私聊汇总（默认东八区 09:00）：
-    按人独立统计未完成缺陷与测试执行套件，无待办绝不打扰，当天严格去重。
+    通过已注册的 ReminderSourceProvider 动态聚合各启用模块待办（关闭 work_items 时绝不扫描缺陷表），无待办不打扰。
     """
     sent_total = 0
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(SHANGHAI_TZ)
     current_hhmm = now_local.strftime("%H:%M")
     today_key = now_local.strftime("%Y-%m-%d")
+    sources = notification_center.list_reminder_sources()
 
     async with async_session_factory() as db:
         cfgs = (
@@ -418,20 +432,15 @@ async def run_daily_personal_digest(force: bool = False) -> int:
                 )
             ).scalars().all()
 
-            # 预加载租户内未关闭缺陷与套件
-            all_defects = (
-                await db.execute(
-                    select(Defect)
-                    .where(Defect.tenant_id == cfg.tenant_id)
-                    .options(selectinload(Defect.assignees))
-                )
-            ).scalars().all()
-            open_defects = [
-                d
-                for d in all_defects
-                if (d.status or "").strip() not in CLOSED_DEFECT_STATES
-                and (d.status or "").strip().lower() not in CLOSED_DEFECT_STATES
-            ]
+            # 经 ReminderSourceProvider 拉取启用模块的开放待办（如 work_items.defects）
+            provider_items = []
+            for source in sources:
+                if source.fetch_open_digest_items is None:
+                    continue
+                try:
+                    provider_items.extend(await source.fetch_open_digest_items(db, cfg.tenant_id))
+                except Exception as exc:
+                    logger.warning("ReminderSourceProvider %s fetch_open_digest_items failed: %s", source.source_code, exc)
 
             all_suites = (
                 await db.execute(select(ExecutionSuite).where(ExecutionSuite.tenant_id == cfg.tenant_id))
@@ -456,7 +465,7 @@ async def run_daily_personal_digest(force: bool = False) -> int:
                 if exists:
                     continue
 
-                my_defects = [d for d in open_defects if any(a.id == user.id for a in (d.assignees or []))]
+                my_provider_items = [it for it in provider_items if user.id in it.assignee_user_ids]
                 my_suites = [
                     s
                     for s in all_suites
@@ -464,24 +473,22 @@ async def run_daily_personal_digest(force: bool = False) -> int:
                     and str(getattr(s, "status", "") or "").lower() not in CLOSED_SUITE_STATES
                 ]
 
-                total_open = len(my_defects) + len(my_suites)
+                total_open = len(my_provider_items) + len(my_suites)
                 if total_open == 0:
-                    continue  # 无未完成项不打扰
+                    continue
 
                 status_counter: Counter[str] = Counter()
                 overdue_items: list[dict[str, str]] = []
                 upcoming_items: list[dict[str, str]] = []
 
-                for d in my_defects:
-                    status_counter[d.status or "待处理"] += 1
-                    due_dt = parse_defect_due_datetime(d)
-                    if due_dt:
-                        due_local = due_dt.astimezone(SHANGHAI_TZ)
-                        code = d.defect_num or f"DEF-{str(d.id)[:6]}"
+                for it in my_provider_items:
+                    status_counter[it.status or "待处理"] += 1
+                    if it.due_at:
+                        due_local = it.due_at.astimezone(SHANGHAI_TZ)
                         item_info = {
-                            "title": d.title[:48],
-                            "code": code,
-                            "status": d.status,
+                            "title": it.title[:48],
+                            "code": it.code,
+                            "status": it.status,
                             "due": due_local.strftime("%m-%d"),
                         }
                         if now_local.date() > due_local.date():

@@ -2,11 +2,10 @@
 独立单实例后台守护进程（`ai-worker`）
 启动方式：`python -m app.worker_main`（对应 `AI_WORKER_ROLE=worker`）
 
-承载所有必须全局单实例运行的常驻任务：
-1. 飞书自建应用 WebSocket 长连接守护（`feishu_ws_manager` + Redis 租约锁）
-2. 每 15 分钟临近到期与逾期任务 1v1 私聊扫描（`run_due_reminders_scan`）
-3. 每分钟检查东八区 `daily_digest_time` 推送每日个人任务状态私聊汇总（`run_daily_personal_digest`）
-4. 可扩展后台协程注册表（供 Step 5 Claude 会话台 批量任务 `BatchWatcher` 无缝挂载）
+与 `main.py` 共用同一套 `ModuleRegistry`，按 `ENABLED_MODULES` 装配：
+- 仅运行已启用模块的后台常驻协程（`register_worker_loops`）、事件订阅与定时调度器；
+- 关闭 `work_items` 时，Worker 不注册缺陷 `ReminderSourceProvider` 与缺陷定时汇总任务，绝不扫描缺陷表；
+- 停机时优雅关闭调度器、飞书 WS 与 `EventBus` 在途任务。
 """
 
 from __future__ import annotations
@@ -16,24 +15,20 @@ import logging
 import signal
 from typing import Awaitable, Callable
 
+import app.models  # noqa: F401  ORM 元数据始终全量注册
 from app.core.config import settings
 from app.core.crypto import install_log_redaction
 from app.core.database import init_db
+from app.core.event_bus import event_bus
+from app.core.module_registry import module_registry
 from app.core.redis import redis_manager
-from app.modules.ai_platform.im.feishu_ws_runner import feishu_ws_manager
-from app.modules.ai_platform.im.reminders import (
-    run_daily_personal_digest,
-    run_due_reminders_scan,
-)
+from app.modules.registry_bootstrap import register_all_modules
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - [novadev-worker] - %(name)s - %(levelname)s - %(message)s",
 )
 install_log_redaction()
-from app.domains.ai_adapters import register_novadev_ai_domains
-
-register_novadev_ai_domains()
 logger = logging.getLogger(__name__)
 
 _EXTRA_WORKER_LOOPS: list[Callable[[asyncio.Event], Awaitable[None]]] = []
@@ -43,32 +38,10 @@ def register_background_worker_loop(fn: Callable[[asyncio.Event], Awaitable[None
     _EXTRA_WORKER_LOOPS.append(fn)
 
 
-async def _due_reminder_loop(stop_event: asyncio.Event) -> None:
-    while not stop_event.is_set():
-        try:
-            sent = await run_due_reminders_scan()
-            if sent:
-                logger.info("📌 本轮临近到期/逾期 1v1 私聊推送完成: %d 条", sent)
-        except Exception as exc:
-            logger.warning("逾期提醒扫描异常: %s", exc)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=900.0)  # 15 分钟
-        except asyncio.TimeoutError:
-            pass
-
-
-async def _daily_digest_loop(stop_event: asyncio.Event) -> None:
-    while not stop_event.is_set():
-        try:
-            sent = await run_daily_personal_digest(force=False)
-            if sent:
-                logger.info("📊 今日个人任务状态私聊汇总推送完成: %d 人", sent)
-        except Exception as exc:
-            logger.warning("每日汇总巡检异常: %s", exc)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=60.0)  # 每分钟校准 HH:MM
-        except asyncio.TimeoutError:
-            pass
+def bootstrap_worker_loops(*, enabled_modules: str | None = None, reset_registry: bool = False):
+    """装配 Worker 运行时并返回应启动的常驻协程列表（便于单测直接验证开关隔离）"""
+    register_all_modules(enabled_modules=enabled_modules, reset=reset_registry)
+    return module_registry.bootstrap_worker()
 
 
 async def main() -> None:
@@ -83,12 +56,7 @@ async def main() -> None:
         except NotImplementedError:
             pass
 
-    # 显式注册飞书 /ai、/cc 路由及卡片审批回调处理器，并启动平台定时调度器
-    try:
-        import app.modules.ai_platform.assistant.engine  # noqa: F401
-        import app.modules.ai_platform.claude.runtime  # noqa: F401
-    except Exception as exc:
-        logger.warning("飞书 AI 处理器模块注册失败: %s", exc)
+    registered_loops = bootstrap_worker_loops()
 
     from app.services.scheduler import scheduler_service
 
@@ -98,43 +66,23 @@ async def main() -> None:
     except Exception as exc:
         logger.warning("APScheduler 启动异常: %s", exc)
 
-    # 显式挂载 Claude批量派发后台 Watcher（避免 python -m app.worker_main 的 __main__ 双模块导入导致注册丢失）
-    tasks = [
-        asyncio.create_task(feishu_ws_manager.run_forever(), name="feishu_ws"),
-        asyncio.create_task(_due_reminder_loop(stop_event), name="due_reminders"),
-        asyncio.create_task(_daily_digest_loop(stop_event), name="daily_digest"),
-    ]
-    try:
-        from app.modules.ai_platform.claude.batch_watcher import batch_watcher_loop
-
-        tasks.append(asyncio.create_task(batch_watcher_loop(stop_event), name="claude_batch_watcher"))
-    except Exception as exc:
-        logger.warning("Claude BatchWatcher 挂载失败: %s", exc)
-    try:
-        from app.modules.ai_platform.governance.cli_audit_sync import terminal_cli_audit_sync_loop
-
-        tasks.append(asyncio.create_task(terminal_cli_audit_sync_loop(stop_event), name="terminal_cli_audit_sync"))
-    except Exception as exc:
-        logger.warning("终端 CLI 审计同步协程挂载失败: %s", exc)
-    try:
-        from app.modules.ai_platform.claude.runtime import expire_stale_claude_approvals_loop
-
-        tasks.append(asyncio.create_task(expire_stale_claude_approvals_loop(stop_event), name="approval_expiry_guard"))
-    except Exception as exc:
-        logger.warning("审批超时兜底协程挂载失败: %s", exc)
-    try:
-        from app.modules.ai_platform.claude.reconcile import claude_reconcile_loop
-
-        tasks.append(asyncio.create_task(claude_reconcile_loop(stop_event), name="claude_reconcile_loop"))
-    except Exception as exc:
-        logger.warning("Claude 崩溃对账协程挂载失败: %s", exc)
+    tasks: list[asyncio.Task] = []
+    for name, loop_fn in registered_loops:
+        tasks.append(asyncio.create_task(loop_fn(stop_event), name=name))
     for idx, extra_fn in enumerate(_EXTRA_WORKER_LOOPS):
         tasks.append(asyncio.create_task(extra_fn(stop_event), name=f"extra_worker_{idx}"))
 
     await stop_event.wait()
     logger.info("👋 Stopping ai-worker...")
+    await event_bus.drain(timeout=5.0)
     await scheduler_service.shutdown()
-    await feishu_ws_manager.shutdown()
+    if module_registry.is_enabled("ai_platform"):
+        try:
+            from app.modules.ai_platform.im.feishu_ws_runner import feishu_ws_manager
+
+            await feishu_ws_manager.shutdown()
+        except Exception as exc:
+            logger.warning("Feishu WS shutdown error: %s", exc)
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

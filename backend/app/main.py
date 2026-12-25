@@ -1,20 +1,26 @@
 """
 NovaDev Backend Application
 
-FastAPI 应用入口文件
+FastAPI 应用入口文件（统一经由 ModuleRegistry 按 ENABLED_MODULES 装配）
 """
 
 from contextlib import asynccontextmanager
+import logging
+import os
 from typing import AsyncGenerator
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api.router import api_v1_router
+import app.models  # noqa: F401  ORM 元数据始终全量注册，避免关闭模块时双向 relationship 报错
+from app.api.router import build_legacy_api_v1_router
 from app.core.config import settings
 from app.core.crypto import install_log_redaction
-from app.modules.ai_platform.router import gateway_protocol_router
-import logging
+from app.core.event_bus import event_bus
+from app.core.module_registry import module_registry
+from app.modules.registry_bootstrap import register_all_modules
 
 # Configure logging & install sensitive credential redaction filter
 logging.basicConfig(
@@ -24,60 +30,50 @@ logging.basicConfig(
 install_log_redaction()
 logger = logging.getLogger(__name__)
 
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """
-    应用生命周期管理
-    
-    - 启动时：初始化数据库连接、缓存等
-    - 关闭时：清理资源
-    """
-    # 启动时执行
+    """应用生命周期管理（启动 DB/调度器；停机时优雅等待 EventBus 后台任务）"""
     print(f"🚀 Starting {settings.app_name} v{settings.app_version}")
     print(f"📦 Environment: {settings.environment}")
-    
-    # 初始化数据库连接与数据
+
     from app.core.database import async_session_factory, init_db
     from app.core.init_db import init_data
     from app.services.scheduler import scheduler_service
-    
-    # 确保数据库表已创建 (加固启动：捕获初始化异常以防进程崩溃)
+
     try:
         await init_db()
         async with async_session_factory() as db:
             await init_data(db)
-        # 仅在单节点(all)或后台守护(worker)角色下启动调度器，防止多 API Worker 重复触发
         if settings.ai_worker_role in ("all", "worker"):
             await scheduler_service.start()
         print("✅ DB and Scheduler initialized.")
     except Exception as e:
         print(f"⚠️ Startup error (Database/Scheduler): {e}")
         print("🚀 Server starting in degraded mode without DB/Scheduler.")
-    
+
     yield
-    
-    # 关闭时执行
+
     print(f"👋 Shutting down {settings.app_name}")
-    from app.services.scheduler import scheduler_service
     from app.core.redis import redis_manager
+    from app.services.scheduler import scheduler_service
+
+    await event_bus.drain(timeout=5.0)
     await scheduler_service.shutdown()
     await redis_manager.close()
 
 
-def create_app() -> FastAPI:
+def create_app(*, enabled_modules: str | None = None, reset_registry: bool = False) -> FastAPI:
     """
-    创建 FastAPI 应用实例
-    
-    Returns:
-        配置好的 FastAPI 应用
+    创建 FastAPI 应用实例：
+    - `enabled_modules` 默认为 None（读取 settings.enabled_modules）；单测可传入显式模块串验证关停隔离。
     """
     import mimetypes
-    mimetypes.add_type('video/mp4', '.dt')
-    mimetypes.add_type('video/mp4', '.qt')
+
+    mimetypes.add_type("video/mp4", ".dt")
+    mimetypes.add_type("video/mp4", ".qt")
+
+    register_all_modules(enabled_modules=enabled_modules, reset=reset_registry)
 
     app = FastAPI(
         title=settings.app_name,
@@ -87,8 +83,7 @@ def create_app() -> FastAPI:
         openapi_url="/openapi.json" if settings.debug else None,
         lifespan=lifespan,
     )
-    
-    # 配置 CORS
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"] if settings.debug else [settings.frontend_url],
@@ -96,28 +91,27 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    
-    # 宿主业务域向 AI 中台注册默认适配器（IoC 依赖反转，不写死在 ai_platform 核心）
-    from app.domains.ai_adapters import register_novadev_ai_domains
 
-    register_novadev_ai_domains()
+    # 统一装配传统路由 + 已启用模块化路由 / 事件订阅 / AI 适配器
+    v1_router = build_legacy_api_v1_router()
+    module_registry.bootstrap_api(v1_router)
+    app.include_router(v1_router)
 
-    # 注册路由（含统一 LLM 网关协议入口 /gw/v1/*）
-    app.include_router(api_v1_router)
-    app.include_router(gateway_protocol_router, prefix="/gw")
-    
-    # 静态文件服务 (用于 UI 测试截图和视频)
+    if module_registry.is_enabled("ai_platform"):
+        from app.modules.ai_platform.router import gateway_protocol_router
+
+        app.include_router(gateway_protocol_router, prefix="/gw")
+
     from fastapi.staticfiles import StaticFiles
-    import os
+
     if not os.path.exists("static"):
         os.makedirs("static")
     app.mount("/static", StaticFiles(directory="static"), name="static")
 
-    # 缺陷附件独立目录服务
     if not os.path.exists("media"):
         os.makedirs("media")
     app.mount("/media", StaticFiles(directory="media"), name="media")
-    
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc):
         print(f"❌ Validation Error at {request.url.path}: {exc.errors()}")
@@ -125,8 +119,7 @@ def create_app() -> FastAPI:
             status_code=422,
             content={"detail": exc.errors(), "body": str(exc.body)[:1000]},
         )
-    
-    # 根路由
+
     @app.get("/")
     async def root() -> dict:
         return {
@@ -134,7 +127,7 @@ def create_app() -> FastAPI:
             "version": settings.app_version,
             "docs": "/docs" if settings.debug else "Disabled in production",
         }
-    
+
     return app
 
 
@@ -144,7 +137,7 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    
+
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",

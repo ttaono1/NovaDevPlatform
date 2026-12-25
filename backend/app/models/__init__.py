@@ -72,10 +72,12 @@ from app.models.defect import (
     DefectTemplate,
     Defect,
     DefectHistory,
+    DefectComment,
     DefectNotificationConfig,
     UserDefectPreference,
     UserDefectView,
 )
+from app.modules.work_items.shared.link_models import WorkItemLink
 from app.models.notification import InAppNotification, UserNotificationSetting
 from app.models.specialized_test import SpecializedTestRun
 from app.modules.ui_automation.models import UIAgentInstance, UIModelFamilyRule, UIDevice
@@ -233,6 +235,8 @@ __all__ = [
     "DefectTemplate",
     "Defect",
     "DefectHistory",
+    "DefectComment",
+    "WorkItemLink",
     "DefectNotificationConfig",
     "UserDefectPreference",
     "UserDefectView",

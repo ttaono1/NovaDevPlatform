@@ -252,18 +252,25 @@ async def _handle_defect_transition_card(
     if not user.is_superuser and user.id not in allowed_ids:
         return {"toast": {"type": "error", "content": "无权限操作：您不是该缺陷的当前责任人或干系人"}}
 
-    old_status = defect.status
-    defect.status = target_status
-    db.add(
-        DefectHistory(
-            tenant_id=user.tenant_id,
-            defect_id=defect.id,
-            operator_id=user.id,
-            field_name="status",
-            old_value=old_status,
-            new_value=target_status,
+    from app.modules.work_items.defects.workflow import WorkflowValidationError
+    from app.modules.work_items.facade import publish_pending_events, transition_defect as facade_transition_defect
+
+    try:
+        updated_defect, pending_events = await facade_transition_defect(
+            db,
+            user,
+            defect.id,
+            target_status,
+            comment=f"{user.full_name or user.username} 在飞书卡片流转状态至「{target_status}」",
+            auto_commit=False,
         )
-    )
+    except WorkflowValidationError as exc:
+        return {"toast": {"type": "error", "content": exc.message}}
+    except PermissionError as exc:
+        return {"toast": {"type": "error", "content": str(exc)}}
+
+    if updated_defect is None:
+        return {"toast": {"type": "error", "content": "目标缺陷不存在"}}
 
     deliv = (
         await db.execute(
@@ -272,11 +279,11 @@ async def _handle_defect_transition_card(
     ).scalars().first()
     ctx = dict((deliv.card_context if deliv else None) or {})
     ctx.setdefault("entity_type", "defect")
-    ctx.setdefault("entity_id", str(defect.id))
-    ctx.setdefault("display_num", defect.defect_num or str(defect.id)[:8])
-    ctx.setdefault("title", defect.title)
+    ctx.setdefault("entity_id", str(updated_defect.id))
+    ctx.setdefault("display_num", updated_defect.defect_num or str(updated_defect.id)[:8])
+    ctx.setdefault("title", updated_defect.title)
     ctx["status_label"] = target_status
-    ctx.setdefault("priority", defect.severity)
+    ctx.setdefault("priority", updated_defect.severity)
     note = f"{user.full_name or user.username} 已在飞书变更为「{target_status}」"
     updated_card = build_task_assigned_card(**ctx, actioned_note=note)
 
@@ -284,6 +291,7 @@ async def _handle_defect_transition_card(
         deliv.status = "actioned"
         deliv.card_context = ctx
     await db.commit()
+    await publish_pending_events(pending_events)
 
     client = await load_tenant_feishu_client(db, user.tenant_id)
     if client and open_message_id:

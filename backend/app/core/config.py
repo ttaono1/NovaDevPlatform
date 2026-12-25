@@ -187,6 +187,10 @@ class Settings(BaseSettings):
         default="",
         description="允许通过 /embed/ai/* 嵌入 NovaDev AI 中台的外部宿主 Origin 白名单（逗号分隔，如 https://ops.example.com,https://pm.example.com）"
     )
+    enabled_modules: str = Field(
+        default="*",
+        description="启用的业务模块列表（'*' 全量启用，或逗号分隔模块码，如 infra,iam,config_center,notification_center,projects,work_items,ai_platform）"
+    )
 
 
 @lru_cache

@@ -14,6 +14,8 @@
 import { h } from 'vue'
 import { createRouter, createWebHistory, RouteRecordRaw, RouterView } from 'vue-router'
 import MainLayout from '@/layouts/MainLayout.vue'
+import { isModuleEnabled } from '@/core/moduleRegistry'
+import { workItemsModuleManifest } from '@/modules/work-items/manifest'
 
 const routes: RouteRecordRaw[] = [
     {
@@ -72,55 +74,55 @@ const routes: RouteRecordRaw[] = [
                 path: 'ai/terminal',
                 name: 'AITerminalWorkbench',
                 component: () => import('@/views/ai/TerminalWorkbench.vue'),
-                meta: { title: '终端' }
+                meta: { title: '终端', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/my-servers',
                 name: 'AIMyServersWorkbench',
                 component: () => import('@/views/ai/MyServersWorkbench.vue'),
-                meta: { title: '我的服务器' }
+                meta: { title: '我的服务器', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/files',
                 name: 'AIFileManagerWorkbench',
                 component: () => import('@/views/ai/FileManagerWorkbench.vue'),
-                meta: { title: '文件' }
+                meta: { title: '文件', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/usage',
                 name: 'AIUsageAndKeys',
                 component: () => import('@/views/ai/UsageAndKeys.vue'),
-                meta: { title: 'Token 用量' }
+                meta: { title: 'Token 用量', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/assistant',
                 name: 'AIAssistantWorkbench',
                 component: () => import('@/views/ai/AssistantWorkbench.vue'),
-                meta: { title: '智能助手' }
+                meta: { title: '智能助手', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/claude',
                 name: 'AIClaudeWorkbench',
                 component: () => import('@/views/ai/ClaudeWorkbench.vue'),
-                meta: { title: 'Claude 会话台' }
+                meta: { title: 'Claude 会话台', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/batch',
                 name: 'AIBatchDispatchWorkbench',
                 component: () => import('@/views/ai/BatchDispatchWorkbench.vue'),
-                meta: { title: '批量执行' }
+                meta: { title: '批量执行', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/approvals',
                 name: 'AIApprovalsAndBatch',
                 component: () => import('@/views/ai/ApprovalsAndBatch.vue'),
-                meta: { title: '草稿箱与审批' }
+                meta: { title: '草稿箱与审批', moduleCode: 'ai_platform' }
             },
             {
                 path: 'ai/audit-reports',
                 name: 'AIAuditReports',
                 component: () => import('@/views/settings/AIAuditAndReports.vue'),
-                meta: { title: 'AI 审计与报表', permission: 'config:ai:view' }
+                meta: { title: 'AI 审计与报表', permission: 'config:ai:view', moduleCode: 'ai_platform' }
             },
 
             // ==================== 2. 测试用例库 ====================
@@ -334,19 +336,19 @@ const routes: RouteRecordRaw[] = [
                 path: 'settings/ai-gateway',
                 name: 'SettingsAIGateway',
                 component: () => import('@/views/settings/AIGatewayAdmin.vue'),
-                meta: { title: 'LLM 网关管理', permission: 'config:ai:view' }
+                meta: { title: 'LLM 网关管理', permission: 'config:ai:view', moduleCode: 'ai_platform' }
             },
             {
                 path: 'settings/ai-skills',
                 name: 'SettingsAISkills',
                 component: () => import('@/views/settings/AISkillsAndAgents.vue'),
-                meta: { title: 'Skill 与 Agent 配置', permission: 'config:ai:view' }
+                meta: { title: 'Skill 与 Agent 配置', permission: 'config:ai:view', moduleCode: 'ai_platform' }
             },
             {
                 path: 'settings/ai-servers',
                 name: 'SettingsAIServers',
                 component: () => import('@/views/settings/AIHostAndUsers.vue'),
-                meta: { title: '执行服务器与审计', permission: 'config:ai:view' }
+                meta: { title: '执行服务器与审计', permission: 'config:ai:view', moduleCode: 'ai_platform' }
             },
             {
                 path: 'settings/ai-audit-reports',
@@ -385,31 +387,8 @@ const routes: RouteRecordRaw[] = [
                 meta: { title: '版本管理', permission: 'mgmt:version:view' }
             },
 
-            // ==================== 8. 缺陷管理 ====================
-            {
-                path: 'defects',
-                name: 'defect-list',
-                component: () => import('@/views/defects/DefectList.vue'),
-                meta: { title: '缺陷管理', permission: 'defect:list:view' }
-            },
-            {
-                path: 'defects/:id',
-                name: 'defect-detail',
-                component: () => import('@/views/defects/DefectDetail.vue'),
-                meta: { title: '缺陷详情', permission: 'defect:list:view' }
-            },
-            {
-                path: 'defects/config',
-                name: 'defect-config',
-                component: () => import('@/views/defects/DefectConfig.vue'),
-                meta: { title: '缺陷配置', permission: 'defect:config:view' }
-            },
-            {
-                path: 'defects/metrics',
-                name: 'defect-metrics',
-                component: () => import('@/views/defects/DefectMetrics.vue'),
-                meta: { title: '缺陷度量', permission: 'defect:metrics:view' }
-            },
+            // ==================== 8. 工作项域（一期：缺陷管理，由 work_items 模块清单声明） ====================
+            ...workItemsModuleManifest.routes,
         ]
     },
 
@@ -466,16 +445,16 @@ const router = createRouter({
 })
 
 // 展展所有子路由的完整列表，按优先级排序用于智能跳转
-const ORDERED_PERMISSION_ROUTES = [
+const ORDERED_PERMISSION_ROUTES: Array<{ path: string; permission?: string; moduleCode?: string }> = [
     { path: '/dashboard', permission: 'dashboard:view' },
-    { path: '/defects', permission: 'defect:list:view' },
-    { path: '/cases', permission: 'case:list:view' },
-    { path: '/ai', permission: 'ai:generate:view' },
-    { path: '/api-test', permission: 'api:scenario:view' },
-    { path: '/api-test/specialized-test', permission: 'specialized:test:view' },
-    { path: '/ui-test', permission: 'uitest:task:view' },
+    { path: '/defects', permission: 'defect:list:view', moduleCode: 'work_items' },
+    { path: '/cases', permission: 'case:list:view', moduleCode: 'test_management' },
+    { path: '/ai', permission: 'ai:generate:view', moduleCode: 'test_management' },
+    { path: '/api-test', permission: 'api:scenario:view', moduleCode: 'api_testing' },
+    { path: '/api-test/specialized-test', permission: 'specialized:test:view', moduleCode: 'specialized_testing' },
+    { path: '/ui-test', permission: 'uitest:task:view', moduleCode: 'ui_testing' },
     { path: '/tools', permission: 'tools:view' },
-    { path: '/management/projects', permission: 'mgmt:project:view' },
+    { path: '/management/projects', permission: 'mgmt:project:view', moduleCode: 'projects' },
     { path: '/settings/ai-models', permission: 'config:ai:view' },
     { path: '/settings/groups', permission: 'sys:group:view' },
 ]
@@ -533,9 +512,10 @@ router.beforeEach(async (to, _from, next) => {
             }
             return next()
         }
-        // 没有仪表盘权限，尝试找到第一个有权限的路由
+        // 没有仪表盘权限，尝试找到第一个有权限且模块已启用的路由
         const firstAccessible = ORDERED_PERMISSION_ROUTES.find(r =>
-            !r.permission || userStore.hasPermission(r.permission)
+            (!r.moduleCode || isModuleEnabled(r.moduleCode)) &&
+            (!r.permission || userStore.hasPermission(r.permission))
         )
         if (firstAccessible) {
             return next(firstAccessible.path)
@@ -550,12 +530,28 @@ router.beforeEach(async (to, _from, next) => {
         useSpaceStore().initForCurrentRoute()
     }
 
+    // 4.5 模块启用态守卫（未启用模块拒绝直达并回退到首个可用模块）
+    const routeModuleCode = to.meta.moduleCode as string | undefined
+    if (routeModuleCode && !isModuleEnabled(routeModuleCode)) {
+        const firstAccessible = ORDERED_PERMISSION_ROUTES.find(r =>
+            r.path !== to.path &&
+            (!r.moduleCode || isModuleEnabled(r.moduleCode)) &&
+            (!r.permission || userStore.hasPermission(r.permission))
+        )
+        if (firstAccessible) {
+            return next(firstAccessible.path)
+        }
+        return next('/404')
+    }
+
     // 5. 权限校验
     const requiredPermission = to.meta.permission as string
     if (requiredPermission && !userStore.hasPermission(requiredPermission)) {
-        // 尝试找到第一个有权限的路由
+        // 尝试找到第一个有权限且模块已启用的路由
         const firstAccessible = ORDERED_PERMISSION_ROUTES.find(r =>
-            r.path !== to.path && (!r.permission || userStore.hasPermission(r.permission))
+            r.path !== to.path &&
+            (!r.moduleCode || isModuleEnabled(r.moduleCode)) &&
+            (!r.permission || userStore.hasPermission(r.permission))
         )
         if (firstAccessible) {
             return next(firstAccessible.path)
