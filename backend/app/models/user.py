@@ -124,6 +124,46 @@ class User(BaseModel, SoftDeleteMixin):
         comment="最后登录时间",
     )
 
+    last_login_ip: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="最后登录 IP",
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="active",
+        nullable=False,
+        comment="账号生命周期状态: active | disabled | locked | offboarded",
+    )
+
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+        comment="下次登录是否强制修改密码",
+    )
+
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("iam_departments.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属部门 ID",
+    )
+
+    job_title: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="岗位/职衔",
+    )
+
+    offboarded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="离职处理时间",
+    )
+
     # ============== 空间角色(接口测试模块) ==============
     role: Mapped[str | None] = mapped_column(
         String(20),

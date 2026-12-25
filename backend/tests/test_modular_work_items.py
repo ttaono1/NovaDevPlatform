@@ -184,8 +184,11 @@ class TestDualEntrypointAndModuleToggle(unittest.IsolatedAsyncioTestCase):
         self.assertIn("work_items", sys_info.enabled_codes)
         self.assertNotIn("ai_platform", sys_info.enabled_codes)
 
-        # 关闭 ai_platform 后 feishu_dm 通道未注册，且发送时安全降级零报错
-        self.assertFalse(notification_center.has_channel_provider("feishu_dm"))
+        # Phase 2A 升级：飞书 1v1 通道已下沉至 L0 原生提供（关闭 ai_platform 时仍独立可用），未知通道安全降级跳过
+        from app.modules.notification_center.channels.feishu_dm import NativeFeishuDmChannelProvider
+
+        self.assertTrue(notification_center.has_channel_provider("feishu_dm"))
+        self.assertIsInstance(notification_center._providers["feishu_dm"], NativeFeishuDmChannelProvider)
         res = await notification_center.send(
             AsyncMock(),
             NotificationMessage(
@@ -195,10 +198,10 @@ class TestDualEntrypointAndModuleToggle(unittest.IsolatedAsyncioTestCase):
                 title="test",
                 summary="safe fallback",
                 recipients=(uuid.uuid4(),),
-                channels=("feishu_dm",),
+                channels=("unregistered_custom_channel",),
             ),
         )
-        self.assertTrue(res["feishu_dm"]["skipped"])
+        self.assertTrue(res["unregistered_custom_channel"]["skipped"])
 
         # work_items 仍正常注册调度任务与提醒源
         fake_sched = _FakeSchedulerService()

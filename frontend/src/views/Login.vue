@@ -71,21 +71,28 @@ async function handleLogin() {
       localStorage.removeItem('remembered_user')
     }
 
-    // 同步到 Store 和 LocalStorage
+    // 同步到 Store 和 LocalStorage（同时保存 Access + Refresh Token）
     const { useUserStore } = await import('@/stores/user')
     const userStore = useUserStore()
-    userStore.setToken(response.access_token)
+    userStore.setToken(response.access_token, response.refresh_token)
     
-    message.success('登录成功')
-    router.push('/dashboard')
+    if (response.must_change_password) {
+      message.warning('管理员已重置您的密码，请先修改个人密码')
+      router.push('/profile')
+    } else {
+      message.success('登录成功')
+      router.push('/dashboard')
+    }
   } catch (e: any) {
     console.error(e)
     const status = e.response?.status
     const detail = e.response?.data?.detail || e.message || ''
-    if (status === 401) {
+    if (status === 429) {
+      loginError.value = detail || '连续输错密码次数过多，账号已临时锁定，请稍后再试'
+    } else if (status === 401) {
       loginError.value = '账号或密码错误，请重新输入'
-    } else if (status === 400 && detail.includes('未激活')) {
-      loginError.value = '该账号已被禁用，请联系管理员'
+    } else if (status === 400) {
+      loginError.value = detail || '该账号已被禁用，请联系管理员'
     } else {
       loginError.value = '登录失败' + (detail ? '：' + detail : '，请稍后重试')
     }

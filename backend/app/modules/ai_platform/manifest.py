@@ -20,11 +20,58 @@ def _register_routes(api_router: APIRouter) -> None:
     api_router.include_router(mcp_rpc_router)
 
 
-def _register_events(_bus: Any) -> None:
-    """IoC 反向向 L0 通知中心注册飞书 1v1 私聊通道（严守 L0 零导入 L2 红线）"""
+async def _on_user_offboarded_revoke_ai_credentials(event: Any) -> None:
+    """订阅 IAM UserOffboardedEvent：独立短事务吊销离职人员的网关 API Key 与 MCP Token"""
+    from sqlalchemy import update
+
+    from app.core.database import async_session_factory
+    from app.modules.ai_platform.models.assistant import AIMcpToken
+    from app.modules.ai_platform.models.gateway import AIGatewayKey
+
+    async with async_session_factory() as db:
+        gw_res = await db.execute(
+            update(AIGatewayKey)
+            .where(
+                AIGatewayKey.tenant_id == event.tenant_id,
+                AIGatewayKey.user_id == event.user_id,
+                AIGatewayKey.is_active == True,  # noqa: E712
+            )
+            .values(is_active=False)
+        )
+        mcp_res = await db.execute(
+            update(AIMcpToken)
+            .where(
+                AIMcpToken.tenant_id == event.tenant_id,
+                AIMcpToken.user_id == event.user_id,
+                AIMcpToken.is_active == True,  # noqa: E712
+            )
+            .values(is_active=False)
+        )
+        await db.commit()
+        logger.info(
+            "Revoked AI credentials for offboarded user %s: gateway_keys=%s, mcp_tokens=%s",
+            event.username,
+            gw_res.rowcount,
+            mcp_res.rowcount,
+        )
+
+
+def _register_events(bus: Any) -> None:
+    """
+    注册 AI 中台事件订阅与增强通道：
+    - 订阅 IAM UserOffboardedEvent 自动回收 API Key 与 MCP Token；
+    - 覆盖增强飞书 1v1 交互卡片通道（L0 notification_center 已内置原生 feishu_dm 兜底）。
+    """
     from app.modules.ai_platform.im.channel_provider import register_ai_platform_notification_channels
+    from app.modules.iam.events import UserOffboardedEvent
 
     register_ai_platform_notification_channels()
+    bus.subscribe(
+        UserOffboardedEvent,
+        _on_user_offboarded_revoke_ai_credentials,
+        background=False,
+        module_code="ai_platform",
+    )
 
 
 def _register_ai_adapters() -> None:

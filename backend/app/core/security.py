@@ -32,42 +32,71 @@ def get_password_hash(password: str) -> str:
 def create_access_token(
     subject: str | Any,
     expires_delta: timedelta | None = None,
+    *,
+    tenant_id: str | Any | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """
-    创建 JWT 访问令牌
-    
-    Args:
-        subject: 令牌主题（通常是用户 ID）
-        expires_delta: 过期时间增量
-    
-    Returns:
-        编码后的 JWT 令牌
+    创建 JWT 访问令牌（带唯一 jti、iat、typ='access' 及可选 tid 租户上下文）
     """
+    import uuid
+
+    now = datetime.now(timezone.utc)
     if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
+        expire = now + expires_delta
     else:
-        expire = datetime.now(timezone.utc) + timedelta(
-            minutes=720 # 12 hours
-        )
-    
-    to_encode = {"exp": expire, "sub": str(subject)}
-    encoded_jwt = jwt.encode(
+        expire = now + timedelta(minutes=720)  # 12 hours
+
+    to_encode: dict[str, Any] = {
+        "exp": expire,
+        "iat": int(now.timestamp()),
+        "jti": uuid.uuid4().hex,
+        "typ": "access",
+        "sub": str(subject),
+    }
+    if tenant_id is not None:
+        to_encode["tid"] = str(tenant_id)
+    if extra_claims:
+        to_encode.update(extra_claims)
+    return jwt.encode(
         to_encode,
         settings.secret_key,
         algorithm=settings.algorithm,
     )
-    return encoded_jwt
 
 
-def decode_access_token(token: str) -> dict[str, Any] | None:
+def create_refresh_token(
+    subject: str | Any,
+    expires_delta: timedelta | None = None,
+    *,
+    tenant_id: str | Any | None = None,
+) -> str:
+    """创建 JWT 刷新令牌（typ='refresh'，严禁当作 access token 访问业务接口）"""
+    import uuid
+
+    now = datetime.now(timezone.utc)
+    expire = now + (expires_delta or timedelta(days=settings.refresh_token_expire_days))
+    to_encode: dict[str, Any] = {
+        "exp": expire,
+        "iat": int(now.timestamp()),
+        "jti": uuid.uuid4().hex,
+        "typ": "refresh",
+        "sub": str(subject),
+    }
+    if tenant_id is not None:
+        to_encode["tid"] = str(tenant_id)
+    return jwt.encode(
+        to_encode,
+        settings.secret_key,
+        algorithm=settings.algorithm,
+    )
+
+
+def decode_token(token: str, *, expected_type: str | None = None) -> dict[str, Any] | None:
     """
-    解码 JWT 访问令牌
-    
-    Args:
-        token: JWT 令牌字符串
-    
-    Returns:
-        解码后的 payload，验证失败返回 None
+    解码并校验 JWT 令牌类型：
+    - expected_type='access'：允许存量无 typ 字段的旧令牌平滑过渡，拒绝 typ='refresh'；
+    - expected_type='refresh'：严格要求 typ == 'refresh'。
     """
     try:
         payload = jwt.decode(
@@ -75,9 +104,22 @@ def decode_access_token(token: str) -> dict[str, Any] | None:
             settings.secret_key,
             algorithms=[settings.algorithm],
         )
-        return payload
     except jwt.JWTError:
         return None
+
+    tok_type = payload.get("typ")
+    if expected_type == "access":
+        if tok_type is not None and tok_type != "access":
+            return None
+    elif expected_type == "refresh":
+        if tok_type != "refresh":
+            return None
+    return payload
+
+
+def decode_access_token(token: str) -> dict[str, Any] | None:
+    """解码 JWT 访问令牌（兼容旧调用签名，自动拒收 refresh token）"""
+    return decode_token(token, expected_type="access")
 
 
 # ============== 证书加密 ==============

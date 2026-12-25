@@ -25,7 +25,6 @@ from app.api.v1 import (
     execution_suites,
     generation_config_rules,
     health,
-    notifications,
     project_generation_config,
     projects,
     public,
@@ -104,7 +103,6 @@ def build_legacy_api_v1_router() -> APIRouter:
     router.include_router(environments.router, prefix="/environments", tags=["Environments"])
     router.include_router(execution_suites.router, prefix="/execution-suites", tags=["Execution Suites"])
     router.include_router(scheduled_tasks.router, prefix="/scheduled-tasks", tags=["Scheduled Tasks"])
-    router.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
     router.include_router(public.router, prefix="/public", tags=["Public"])
 
     return router

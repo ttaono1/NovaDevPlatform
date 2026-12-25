@@ -15,6 +15,7 @@ import { h } from 'vue'
 import { createRouter, createWebHistory, RouteRecordRaw, RouterView } from 'vue-router'
 import MainLayout from '@/layouts/MainLayout.vue'
 import { isModuleEnabled } from '@/core/moduleRegistry'
+import { iamModuleManifest } from '@/modules/iam/manifest'
 import { workItemsModuleManifest } from '@/modules/work-items/manifest'
 
 const routes: RouteRecordRaw[] = [
@@ -389,6 +390,9 @@ const routes: RouteRecordRaw[] = [
 
             // ==================== 8. 工作项域（一期：缺陷管理，由 work_items 模块清单声明） ====================
             ...workItemsModuleManifest.routes,
+
+            // ==================== 9. 租户账号与个人中心（由 iam 模块清单声明） ====================
+            ...iamModuleManifest.routes,
         ]
     },
 

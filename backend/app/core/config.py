@@ -38,7 +38,11 @@ class Settings(BaseSettings):
         description="JWT 签名密钥，生产环境必须更换"
     )
     access_token_expire_minutes: int = 60 * 24  # 24 小时
+    refresh_token_expire_days: int = 7          # Refresh Token 有效期 7 天
     algorithm: str = "HS256"
+    auth_registration_mode: Literal["open", "closed"] = "open"
+    auth_max_login_failures: int = 5
+    auth_lockout_minutes: int = 15
     
     # ============== 证书加密密钥 ==============
     certificate_encryption_key: str = Field(

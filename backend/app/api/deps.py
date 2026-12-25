@@ -100,27 +100,36 @@ async def get_current_user(
             print(f"DEBUG AUTH: Failed to fetch mock admin user in debug mode: {e}")
 
     user_id_str: str | None = None
+    jwt_payload: dict | None = None
     if token is not None:
         try:
             payload = decode_access_token(token)
             if payload is not None:
+                jwt_payload = payload
                 user_id_str = payload.get("sub")
         except (JWTError, ValidationError) as e:
             print(f"DEBUG AUTH: JWT/Validation error: {e}")
             user_id_str = None
 
     if user_id_str is not None:
-        # 原有 JWT 分支，查询用户, 预加载角色组及其权限以及直接权限——逻辑不动
+        # 校验多 Worker 共享 Redis 吊销清单（单个 JTI 吊销 + 用户全量踢下线水位）
+        from app.modules.iam.token_store import is_jti_revoked, is_user_token_revoked
+
+        if jwt_payload:
+            if await is_jti_revoked(jwt_payload.get("jti")):
+                raise credentials_exception
+            if await is_user_token_revoked(user_id_str, jwt_payload.get("iat")):
+                raise credentials_exception
+
+        # 原有 JWT 分支，查询用户, 预加载角色组及其权限以及直接权限
         try:
             from sqlalchemy.orm import selectinload
             from app.models.sys_admin import Group  # Import Group for nested selectinload
 
-            # 确保使用 UUID 对象进行查询
             user_id = uuid.UUID(user_id_str)
-            # 预加载 groups -> permissions 和 direct_permissions
             stmt = (
                 select(User)
-                .where(User.id == user_id)
+                .where(User.id == user_id, User.is_deleted == False)  # noqa: E712
                 .options(
                     selectinload(User.groups).selectinload(Group.permissions),
                     selectinload(User.direct_permissions)
@@ -132,9 +141,17 @@ async def get_current_user(
             if user is None:
                 print(f"DEBUG AUTH: User not found in DB for ID: {user_id}")
                 raise credentials_exception
+            if not user.is_active or getattr(user, "status", "active") in ("disabled", "locked", "offboarded"):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="账号已停用、锁定或已离职",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
             return user
-        except ValueError as e:
+        except HTTPException:
+            raise
+        except ValueError:
             print(f"DEBUG AUTH: Invalid UUID format: {user_id_str}")
             raise credentials_exception
         except Exception as e:
@@ -197,8 +214,8 @@ async def get_current_active_user(
     """
     获取当前激活用户
     """
-    if not current_user.is_active:
-        raise HTTPException(status_code=400, detail="Inactive user")
+    if not current_user.is_active or getattr(current_user, "status", "active") in ("disabled", "locked", "offboarded"):
+        raise HTTPException(status_code=401, detail="账号未激活或已停用")
     return current_user
 
 

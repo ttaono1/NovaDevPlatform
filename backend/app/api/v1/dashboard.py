@@ -1,18 +1,20 @@
 """
-Dashboard 统计 API
+Dashboard 统计 API（Phase 2A 补齐登录鉴权与 tenant_id 强制隔离，归属 infra 聚合壳）
 """
 
-from uuid import UUID
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
 from app.models.project import Project
 from app.models.test_case import TestCase
-from app.models.test_execution import TestExecution, ExecutionStatus
+from app.models.test_execution import ExecutionStatus, TestExecution
+from app.models.user import User
 
 router = APIRouter()
 
@@ -35,42 +37,51 @@ class RecentExecution(BaseModel):
 @router.get("/stats", response_model=DashboardStats)
 async def get_dashboard_stats(
     db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
 ):
-    """获取仪表盘统计数据"""
+    """获取当前租户仪表盘统计数据"""
     try:
-        # 项目数
+        tid = current_user.tenant_id
+
         result = await db.execute(
-            select(func.count(Project.id)).where(Project.is_deleted == False)
+            select(func.count(Project.id)).where(
+                Project.tenant_id == tid,
+                Project.is_deleted == False,  # noqa: E712
+            )
         )
         project_count = result.scalar() or 0
 
-        # 用例数
         result = await db.execute(
-            select(func.count(TestCase.id)).where(TestCase.is_deleted == False)
+            select(func.count(TestCase.id)).where(
+                TestCase.tenant_id == tid,
+                TestCase.is_deleted == False,  # noqa: E712
+            )
         )
         case_count = result.scalar() or 0
 
-        # 今日执行数
-        from datetime import datetime, timezone
         today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         result = await db.execute(
-            select(func.count(TestExecution.id))
-            .where(TestExecution.created_at >= today_start)
+            select(func.count(TestExecution.id)).where(
+                TestExecution.tenant_id == tid,
+                TestExecution.created_at >= today_start,
+            )
         )
         execution_today = result.scalar() or 0
 
-        # 通过率 (计算所有已完成记录中，结果为 'passed' 的比例)
         total_finished = await db.execute(
-            select(func.count(TestExecution.id))
-            .where(TestExecution.status.in_([ExecutionStatus.PASSED, ExecutionStatus.FAILED]))
+            select(func.count(TestExecution.id)).where(
+                TestExecution.tenant_id == tid,
+                TestExecution.status.in_([ExecutionStatus.PASSED, ExecutionStatus.FAILED]),
+            )
         )
         total = total_finished.scalar() or 0
         if total > 0:
             passed = await db.execute(
-                select(func.count(TestExecution.id))
-                .where(TestExecution.status == ExecutionStatus.PASSED)
+                select(func.count(TestExecution.id)).where(
+                    TestExecution.tenant_id == tid,
+                    TestExecution.status == ExecutionStatus.PASSED,
+                )
             )
-            # 只有 status 为 PASSED 才被认为是通过
             pass_rate = round((passed.scalar() or 0) / total * 100, 1)
         else:
             pass_rate = 0.0
@@ -81,9 +92,10 @@ async def get_dashboard_stats(
             execution_today=execution_today,
             pass_rate=pass_rate,
         )
-    except Exception as e:
+    except Exception as exc:
         import logging
-        logging.getLogger(__name__).error(f"Dashboard stats error: {e}")
+
+        logging.getLogger(__name__).error("Dashboard stats error: %s", exc)
         return DashboardStats()
 
 
@@ -91,13 +103,15 @@ async def get_dashboard_stats(
 async def get_recent_executions(
     limit: int = 10,
     db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
 ):
-    """获取最近的执行记录"""
+    """获取当前租户最近的执行记录"""
     try:
         result = await db.execute(
             select(TestExecution)
+            .where(TestExecution.tenant_id == current_user.tenant_id)
             .order_by(TestExecution.created_at.desc())
-            .limit(limit)
+            .limit(min(max(limit, 1), 100))
         )
         executions = result.scalars().all()
         return [

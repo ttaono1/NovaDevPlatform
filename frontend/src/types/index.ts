@@ -48,14 +48,22 @@ export interface User extends BaseEntity {
     username: string
     email: string
     full_name?: string
+    mobile?: string
+    job_title?: string
+    department_id?: string | null
+    status?: 'active' | 'disabled' | 'locked' | 'offboarded' | string
+    must_change_password?: boolean
     is_active: boolean
     is_superuser: boolean
     last_login?: string
+    last_login_ip?: string
+    offboarded_at?: string | null
     groups?: Group[]
     direct_permissions?: Permission[]
     all_permissions?: string[]
     role?: 'admin' | 'dev' | 'test' | null
     avatar?: string
+    avatar_url?: string
 }
 
 export interface Permission extends BaseEntity {

@@ -36,6 +36,20 @@ export interface FeatureConfig {
   description?: string
 }
 
+export interface NotificationDeliveryLog {
+  id: string
+  channel: string
+  source: string
+  event_type: string
+  title: string
+  recipient_count: number
+  status: 'sent' | 'failed' | 'skipped' | 'deduped' | string
+  dedup_key?: string | null
+  error_message?: string | null
+  latency_ms: number
+  created_at: string
+}
+
 export const notificationApi = {
   /** 获取未读数量（轮询用，极轻量）*/
   getUnreadCount: (): Promise<UnreadCountResponse> =>
@@ -85,4 +99,18 @@ export const notificationApi = {
   /** 更新消息中心全局开关（管理员） */
   updateFeatureConfig: (enabled: boolean): Promise<FeatureConfig> =>
     http.put('/notifications/feature-config', { enabled }),
+
+  /** 获取通知中心已支持的通道列表 */
+  listSupportedChannels: (): Promise<{ channels: { code: string; label: string }[] }> =>
+    http.get('/notifications/channels/supported'),
+
+  /** 分页查询全通道投递审计日志 */
+  listDeliveries: (params?: {
+    channel?: string
+    status?: string
+    source?: string
+    skip?: number
+    limit?: number
+  }): Promise<{ items: NotificationDeliveryLog[]; total: number }> =>
+    http.get('/notifications/deliveries', { params }),
 }

@@ -70,7 +70,7 @@ def register_all_modules(*, enabled_modules: str | None = None, reset: bool = Fa
         module_registry.clear()
         event_bus.clear()
         notification_center.clear_reminder_sources()
-        notification_center.unregister_channel_provider("feishu_dm")
+        notification_center.reset_default_providers()
     for mf in ALL_BUILTIN_MANIFESTS:
         module_registry.register(mf)
     return module_registry.configure(enabled_modules)

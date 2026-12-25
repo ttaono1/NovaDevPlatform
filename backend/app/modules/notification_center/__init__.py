@@ -1,4 +1,8 @@
-"""独立通知中心模块（L0-C）"""
+"""L0-C 独立通知中心（严守零反向导入 ai_platform / L1 业务域红线）"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter
 
 from app.core.module_registry import ModuleManifest
 from app.modules.notification_center.facade import (
@@ -7,12 +11,20 @@ from app.modules.notification_center.facade import (
     register_reminder_source,
 )
 
+
+def _register_routes(api_router: APIRouter) -> None:
+    from app.modules.notification_center.api import router as notif_router
+
+    api_router.include_router(notif_router, prefix="/notifications", tags=["Notifications"])
+
+
 MODULE_MANIFEST = ModuleManifest(
     code="notification_center",
     name="通知中心",
     version="1.0.0",
     required=True,
     depends_on=("infra", "iam", "config_center"),
+    register_routes=_register_routes,
 )
 
 __all__ = [

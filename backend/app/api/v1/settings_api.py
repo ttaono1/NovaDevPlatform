@@ -14,9 +14,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete
 
+from app.api.deps import check_permission, get_current_active_user
 from app.core.database import get_async_session
 from app.models.config import AIModelConfig, NotificationChannel
 from app.models.prompt import PromptTemplate
+from app.models.user import User
 
 router = APIRouter()
 
@@ -54,18 +56,26 @@ class AIModelConfigCreate(BaseModel):
 
 
 @router.get("/ai-models", response_model=list[AIModelConfigItem])
-async def list_ai_models(db: AsyncSession = Depends(get_async_session)):
-    # Sort: 按创建时间倒序（用户创建的数据，新的在前）
+async def list_ai_models(
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    # Sort: 按创建时间倒序（仅返回当前租户配置）
     result = await db.execute(
         select(AIModelConfig)
+        .where(AIModelConfig.tenant_id == current_user.tenant_id)
         .order_by(AIModelConfig.created_at.desc())
     )
     return result.scalars().all()
 
 
 @router.post("/ai-models", response_model=AIModelConfigItem, status_code=201)
-async def create_ai_model(data: AIModelConfigCreate, db: AsyncSession = Depends(get_async_session)):
-    item = AIModelConfig(**data.model_dump())
+async def create_ai_model(
+    data: AIModelConfigCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    item = AIModelConfig(tenant_id=current_user.tenant_id, **data.model_dump())
     db.add(item)
     await db.commit()
     await db.refresh(item)
@@ -73,8 +83,20 @@ async def create_ai_model(data: AIModelConfigCreate, db: AsyncSession = Depends(
 
 
 @router.put("/ai-models/{model_id}", response_model=AIModelConfigItem)
-async def update_ai_model(model_id: str, data: AIModelConfigCreate, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(AIModelConfig, uuid.UUID(model_id))
+async def update_ai_model(
+    model_id: str,
+    data: AIModelConfigCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    item = (
+        await db.execute(
+            select(AIModelConfig).where(
+                AIModelConfig.id == uuid.UUID(model_id),
+                AIModelConfig.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "模型配置不存在")
     
@@ -87,8 +109,19 @@ async def update_ai_model(model_id: str, data: AIModelConfigCreate, db: AsyncSes
 
 
 @router.delete("/ai-models/{model_id}")
-async def delete_ai_model(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(AIModelConfig, uuid.UUID(model_id))
+async def delete_ai_model(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    item = (
+        await db.execute(
+            select(AIModelConfig).where(
+                AIModelConfig.id == uuid.UUID(model_id),
+                AIModelConfig.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "模型配置不存在")
     
@@ -98,8 +131,19 @@ async def delete_ai_model(model_id: str, db: AsyncSession = Depends(get_async_se
 
 
 @router.post("/ai-models/{model_id}/test")
-async def test_ai_model(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(AIModelConfig, uuid.UUID(model_id))
+async def test_ai_model(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    item = (
+        await db.execute(
+            select(AIModelConfig).where(
+                AIModelConfig.id == uuid.UUID(model_id),
+                AIModelConfig.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "模型配置不存在")
     
@@ -160,41 +204,81 @@ async def test_ai_model(model_id: str, db: AsyncSession = Depends(get_async_sess
 
 
 @router.put("/ai-models/{model_id}/set-default-generate")
-async def set_default_generate(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    # 取消其他默认
-    await db.execute(update(AIModelConfig).values(is_default_generate=False))
-    # 设置当前为默认
-    await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_generate=True))
+async def set_default_generate(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_generate=False)
+    )
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.id == uuid.UUID(model_id), AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_generate=True)
+    )
     await db.commit()
     return {"message": "已设为默认生成模型"}
 
 
 @router.put("/ai-models/{model_id}/set-default-review")
-async def set_default_review(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    # 取消其他默认
-    await db.execute(update(AIModelConfig).values(is_default_review=False))
-    # 设置当前为默认
-    await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_review=True))
+async def set_default_review(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_review=False)
+    )
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.id == uuid.UUID(model_id), AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_review=True)
+    )
     await db.commit()
     return {"message": "已设为默认评审模型"}
 
 
 @router.put("/ai-models/{model_id}/set-default-ui")
-async def set_default_ui(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    # 取消其他默认
-    await db.execute(update(AIModelConfig).values(is_default_ui_automation=False))
-    # 设置当前为默认
-    await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_ui_automation=True))
+async def set_default_ui(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_ui_automation=False)
+    )
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.id == uuid.UUID(model_id), AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_ui_automation=True)
+    )
     await db.commit()
     return {"message": "已设为默认UI自动化模型"}
 
 
 @router.put("/ai-models/{model_id}/set-default-global")
-async def set_default_global(model_id: str, db: AsyncSession = Depends(get_async_session)):
-    # 取消其他全局默认
-    await db.execute(update(AIModelConfig).values(is_default_global=False))
-    # 设置当前为全局默认
-    await db.execute(update(AIModelConfig).where(AIModelConfig.id == uuid.UUID(model_id)).values(is_default_global=True))
+async def set_default_global(
+    model_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:ai:edit")),
+):
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_global=False)
+    )
+    await db.execute(
+        update(AIModelConfig)
+        .where(AIModelConfig.id == uuid.UUID(model_id), AIModelConfig.tenant_id == current_user.tenant_id)
+        .values(is_default_global=True)
+    )
     await db.commit()
     return {"message": "已设为全局默认模型"}
 
@@ -223,10 +307,13 @@ class PromptTemplateCreate(BaseModel):
 
 
 @router.get("/prompts", response_model=list[PromptTemplateItem])
-async def list_prompts(db: AsyncSession = Depends(get_async_session)):
-    # Sort: 系统默认模板优先，然后用户创建按创建时间倒序
+async def list_prompts(
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
     result = await db.execute(
         select(PromptTemplate)
+        .where(PromptTemplate.is_deleted == False)  # noqa: E712
         .order_by(
             PromptTemplate.is_system.desc(),
             PromptTemplate.created_at.desc()
@@ -236,7 +323,11 @@ async def list_prompts(db: AsyncSession = Depends(get_async_session)):
 
 
 @router.post("/prompts", response_model=PromptTemplateItem, status_code=201)
-async def create_prompt(data: PromptTemplateCreate, db: AsyncSession = Depends(get_async_session)):
+async def create_prompt(
+    data: PromptTemplateCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:prompt:edit")),
+):
     item = PromptTemplate(**data.model_dump())
     db.add(item)
     await db.commit()
@@ -245,14 +336,12 @@ async def create_prompt(data: PromptTemplateCreate, db: AsyncSession = Depends(g
 
 
 @router.put("/prompts/{prompt_id}", response_model=PromptTemplateItem)
-async def update_prompt(prompt_id: str, data: PromptTemplateCreate, db: AsyncSession = Depends(get_async_session)):
-    """
-    系统提示词现在也允许编辑名称/内容/分类了(之前整体403拒绝,导致这些接口测试相关的
-    系统提示词只能靠开发者手动跑脚本改库,用户在界面上完全够不着)。但 type 对系统提示词
-    保持不可变——代码里各处(self_healing.py/generator.py等)是按精确type字符串查询默认
-    提示词的,改了type会让原本的功能查不到默认提示词,静默改回原值而不是报错拒绝整个请求,
-    这样前端只是disable了type选择框,用户不会感知到"部分字段被拒绝"的割裂体验。
-    """
+async def update_prompt(
+    prompt_id: str,
+    data: PromptTemplateCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:prompt:edit")),
+):
     item = await db.get(PromptTemplate, uuid.UUID(prompt_id))
     if not item:
         raise HTTPException(404, "提示词不存在")
@@ -270,13 +359,11 @@ async def update_prompt(prompt_id: str, data: PromptTemplateCreate, db: AsyncSes
 
 
 @router.delete("/prompts/{prompt_id}")
-async def delete_prompt(prompt_id: str, db: AsyncSession = Depends(get_async_session)):
-    """
-    系统提示词现在也允许删除了(之前硬403拒绝)。删除系统默认提示词后,对应功能
-    (self_healing.py/generator.py等按type查询is_default的地方)会退回代码里硬编码的
-    兜底文案,不会报错崩掉,但AI效果会跟当前这条精心调过的提示词不一样——这个风险交给
-    前端"二次确认要求输入type字符串"来把关,后端不再做强制拦截。
-    """
+async def delete_prompt(
+    prompt_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:prompt:delete")),
+):
     item = await db.get(PromptTemplate, uuid.UUID(prompt_id))
     if not item:
         raise HTTPException(404, "提示词不存在")
@@ -287,20 +374,22 @@ async def delete_prompt(prompt_id: str, db: AsyncSession = Depends(get_async_ses
 
 
 @router.post("/prompts/{prompt_id}/set-default")
-async def set_default_prompt(prompt_id: str, db: AsyncSession = Depends(get_async_session)):
+async def set_default_prompt(
+    prompt_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:prompt:edit")),
+):
     """设置为默认提示词（根据类型自动清除同类型的其他默认）"""
     item = await db.get(PromptTemplate, uuid.UUID(prompt_id))
     if not item:
         raise HTTPException(404, "提示词不存在")
     
-    # 清除同类型的其他默认
     await db.execute(
         update(PromptTemplate)
         .where(PromptTemplate.type == item.type)
         .values(is_default=False)
     )
     
-    # 设置当前为默认
     item.is_default = True
     await db.commit()
     await db.refresh(item)
@@ -332,14 +421,25 @@ class NotificationChannelCreate(BaseModel):
 
 
 @router.get("/notifications", response_model=list[NotificationChannelItem])
-async def list_notifications(db: AsyncSession = Depends(get_async_session)):
-    result = await db.execute(select(NotificationChannel).order_by(NotificationChannel.created_at.desc()))
+async def list_notifications(
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:notify:view")),
+):
+    result = await db.execute(
+        select(NotificationChannel)
+        .where(NotificationChannel.tenant_id == current_user.tenant_id)
+        .order_by(NotificationChannel.created_at.desc())
+    )
     return result.scalars().all()
 
 
 @router.post("/notifications", response_model=NotificationChannelItem, status_code=201)
-async def create_notification(data: NotificationChannelCreate, db: AsyncSession = Depends(get_async_session)):
-    item = NotificationChannel(**data.model_dump())
+async def create_notification(
+    data: NotificationChannelCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:notify:edit")),
+):
+    item = NotificationChannel(tenant_id=current_user.tenant_id, **data.model_dump())
     db.add(item)
     await db.commit()
     await db.refresh(item)
@@ -347,8 +447,20 @@ async def create_notification(data: NotificationChannelCreate, db: AsyncSession 
 
 
 @router.put("/notifications/{channel_id}", response_model=NotificationChannelItem)
-async def update_notification(channel_id: str, data: NotificationChannelCreate, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(NotificationChannel, uuid.UUID(channel_id))
+async def update_notification(
+    channel_id: str,
+    data: NotificationChannelCreate,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:notify:edit")),
+):
+    item = (
+        await db.execute(
+            select(NotificationChannel).where(
+                NotificationChannel.id == uuid.UUID(channel_id),
+                NotificationChannel.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "通知渠道不存在")
     
@@ -361,8 +473,19 @@ async def update_notification(channel_id: str, data: NotificationChannelCreate, 
 
 
 @router.delete("/notifications/{channel_id}")
-async def delete_notification(channel_id: str, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(NotificationChannel, uuid.UUID(channel_id))
+async def delete_notification(
+    channel_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:notify:edit")),
+):
+    item = (
+        await db.execute(
+            select(NotificationChannel).where(
+                NotificationChannel.id == uuid.UUID(channel_id),
+                NotificationChannel.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "通知渠道不存在")
     
@@ -372,12 +495,32 @@ async def delete_notification(channel_id: str, db: AsyncSession = Depends(get_as
 
 
 @router.post("/notifications/{channel_id}/test")
-async def test_notification(channel_id: str, db: AsyncSession = Depends(get_async_session)):
-    item = await db.get(NotificationChannel, uuid.UUID(channel_id))
+async def test_notification(
+    channel_id: str,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(check_permission("config:notify:edit")),
+):
+    """通过 L0 notification_center 真实发送一条测试消息并落库投递审计"""
+    from app.modules.notification_center.facade import notification_center
+
+    item = (
+        await db.execute(
+            select(NotificationChannel).where(
+                NotificationChannel.id == uuid.UUID(channel_id),
+                NotificationChannel.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalars().first()
     if not item:
         raise HTTPException(404, "通知渠道不存在")
-    # TODO: 实际发送测试消息
-    return {"message": f"测试消息已发送到 {item.name}"}
+    try:
+        return await notification_center.test_channel(
+            db,
+            item,
+            test_recipient_email=current_user.email,
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"渠道连通性测试失败: {exc}") from exc
 
 
 # Helper functions for other services

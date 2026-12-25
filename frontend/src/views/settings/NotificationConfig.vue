@@ -15,7 +15,7 @@ import {
   GlobalOutlined,
 } from '@ant-design/icons-vue'
 import { settingsApi } from '@/api'
-import { notificationApi } from '@/api/notificationApi'
+import { notificationApi, type NotificationDeliveryLog } from '@/api/notificationApi'
 import { useUserStore } from '@/stores/user'
 import { userApi } from '@/api'
 
@@ -24,7 +24,7 @@ const userStore = useUserStore()
 interface NotificationChannel {
   id: string
   name: string
-  type: 'feishu' | 'wechat' | 'dingtalk'
+  type: 'feishu' | 'wechat' | 'dingtalk' | 'email'
   webhook: string
   secret: string
   enabled: boolean
@@ -33,6 +33,51 @@ interface NotificationChannel {
 
 const channels = ref<NotificationChannel[]>([])
 const loading = ref(false)
+const smtpPlaceholder = '{"host":"smtp.example.com","port":465,"username":"bot@ex.com","use_ssl":true}'
+const deliveryLogs = ref<NotificationDeliveryLog[]>([])
+const deliveryLoading = ref(false)
+const deliveryFilter = ref<{ channel?: string; status?: string }>({})
+
+const deliveryColumns = [
+  { title: '通道', key: 'channel', width: 130 },
+  { title: '来源 / 事件', key: 'source', width: 170 },
+  { title: '标题', dataIndex: 'title', key: 'title' },
+  { title: '状态', key: 'status', width: 90 },
+  { title: '耗时', key: 'latency_ms', width: 85 },
+  { title: '错误信息', dataIndex: 'error_message', key: 'error_message', ellipsis: true },
+  { title: '时间', key: 'created_at', width: 165 },
+]
+
+async function fetchDeliveryLogs() {
+  deliveryLoading.value = true
+  try {
+    const res = await notificationApi.listDeliveries({
+      channel: deliveryFilter.value.channel || undefined,
+      status: deliveryFilter.value.status || undefined,
+      limit: 50,
+    })
+    deliveryLogs.value = res.items || []
+  } catch {
+    deliveryLogs.value = []
+  } finally {
+    deliveryLoading.value = false
+  }
+}
+
+function formatDeliveryTime(iso?: string) {
+  if (!iso) return '-'
+  return iso.replace('T', ' ').slice(0, 19)
+}
+
+function deliveryStatusColor(st: string) {
+  const map: Record<string, string> = {
+    sent: 'green',
+    failed: 'red',
+    deduped: 'gold',
+    skipped: 'default',
+  }
+  return map[st] || 'default'
+}
 
 // ============== 消息中心全局开关 ==============
 const featureEnabled = ref(true)
@@ -99,9 +144,10 @@ async function handleSendSystemNotif() {
 
 // ============== 原有通知渠道逻辑 ==============
 const typeLabels: Record<string, { label: string; color: string }> = {
-  feishu: { label: '飞书', color: '#3370ff' },
+  feishu: { label: '飞书群', color: '#3370ff' },
   wechat: { label: '企业微信', color: '#07c160' },
-  dingtalk: { label: '钉钉', color: '#0082ef' },
+  dingtalk: { label: '钉钉群', color: '#0082ef' },
+  email: { label: 'SMTP 邮件', color: '#fa8c16' },
 }
 
 const eventOptions = [
@@ -144,6 +190,7 @@ async function fetchChannels() {
 
 onMounted(() => {
   fetchChannels()
+  fetchDeliveryLogs()
   if (userStore.userInfo?.is_superuser) {
     fetchFeatureConfig()
     fetchAllUsers()
@@ -175,13 +222,16 @@ async function handleDeleteChannel(id: string) {
 }
 
 async function handleTestChannel(channel: NotificationChannel) {
-  if (!channel.webhook) { message.warning('请先配置 Webhook 地址'); return }
+  if (!channel.webhook) { message.warning(channel.type === 'email' ? '请先配置 SMTP 连接 JSON / URI' : '请先配置 Webhook 地址'); return }
   if (channel.id.startsWith('new-')) { message.warning('请先保存渠道配置'); return }
 
   try {
-    await settingsApi.testNotification(channel.id)
-    message.success(`测试消息已发送到「${channel.name}」`)
-  } catch (err) {}
+    const res: any = await settingsApi.testNotification(channel.id)
+    message.success(res?.message || `测试消息已发送到「${channel.name}」`)
+    void fetchDeliveryLogs()
+  } catch {
+    void fetchDeliveryLogs()
+  }
 }
 
 async function handleSaveAll() {
@@ -285,12 +335,17 @@ function handleDeleteReminder(id: string) {
 
           <a-row :gutter="16" style="margin-top: 8px">
             <a-col :span="14">
-              <a-form-item label="Webhook URL" style="margin-bottom: 8px">
-                <a-input v-model:value="channel.webhook" size="small" placeholder="Webhook 地址" style="font-family: monospace; font-size: 12px" />
+              <a-form-item :label="channel.type === 'email' ? 'SMTP 配置 (JSON 或 smtps://)' : 'Webhook URL'" style="margin-bottom: 8px">
+                <a-input
+                  v-model:value="channel.webhook"
+                  size="small"
+                  :placeholder="channel.type === 'email' ? smtpPlaceholder : 'Webhook 地址'"
+                  style="font-family: monospace; font-size: 12px"
+                />
               </a-form-item>
             </a-col>
             <a-col :span="10">
-              <a-form-item label="Secret / Token" style="margin-bottom: 8px">
+              <a-form-item :label="channel.type === 'email' ? 'SMTP 密码 / 授权码' : 'Secret / Token'" style="margin-bottom: 8px">
                 <a-input-password v-model:value="channel.secret" size="small" placeholder="可选" />
               </a-form-item>
             </a-col>
@@ -304,6 +359,70 @@ function handleDeleteReminder(id: string) {
         <a-empty v-if="!channels.length" description="暂无通知渠道" />
       </a-card>
     </a-spin>
+
+    <!-- 全通道统一投递审计日志 -->
+    <a-card title="📋 多通道投递审计日志" class="section-card" style="margin-top: 16px">
+      <template #extra>
+        <a-space>
+          <a-select
+            v-model:value="deliveryFilter.channel"
+            size="small"
+            allow-clear
+            placeholder="全部通道"
+            style="width: 130px"
+            @change="fetchDeliveryLogs"
+          >
+            <a-select-option value="in_app">站内信</a-select-option>
+            <a-select-option value="feishu_webhook">飞书群</a-select-option>
+            <a-select-option value="feishu_dm">飞书私聊</a-select-option>
+            <a-select-option value="wechat_webhook">企业微信</a-select-option>
+            <a-select-option value="dingtalk_webhook">钉钉群</a-select-option>
+            <a-select-option value="email">SMTP 邮件</a-select-option>
+          </a-select>
+          <a-select
+            v-model:value="deliveryFilter.status"
+            size="small"
+            allow-clear
+            placeholder="全部状态"
+            style="width: 110px"
+            @change="fetchDeliveryLogs"
+          >
+            <a-select-option value="sent">已送达</a-select-option>
+            <a-select-option value="failed">失败</a-select-option>
+            <a-select-option value="deduped">已去重</a-select-option>
+            <a-select-option value="skipped">已跳过</a-select-option>
+          </a-select>
+          <a-button size="small" @click="fetchDeliveryLogs">刷新</a-button>
+        </a-space>
+      </template>
+
+      <a-table
+        size="small"
+        :columns="deliveryColumns"
+        :data-source="deliveryLogs"
+        :loading="deliveryLoading"
+        :pagination="{ pageSize: 10 }"
+        row-key="id"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'channel'">
+            <a-tag color="blue">{{ record.channel }}</a-tag>
+          </template>
+          <template v-else-if="column.key === 'source'">
+            <span>{{ record.source }} / {{ record.event_type }}</span>
+          </template>
+          <template v-else-if="column.key === 'status'">
+            <a-tag :color="deliveryStatusColor(record.status)">{{ record.status }}</a-tag>
+          </template>
+          <template v-else-if="column.key === 'latency_ms'">
+            {{ record.latency_ms }} ms
+          </template>
+          <template v-else-if="column.key === 'created_at'">
+            {{ formatDeliveryTime(record.created_at) }}
+          </template>
+        </template>
+      </a-table>
+    </a-card>
 
     <!-- 定时提醒 -->
     <a-card title="⏰ 定时提醒" class="section-card" style="margin-top: 16px">

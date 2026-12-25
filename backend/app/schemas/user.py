@@ -46,7 +46,12 @@ class UserRead(UserBase, IDMixin, TimestampMixin):
     """用户读取"""
     is_active: bool
     is_superuser: bool
+    status: str = "active"
+    must_change_password: bool = False
     tenant_id: UUID | None = None
+    department_id: UUID | None = None
+    mobile: str | None = None
+    job_title: str | None = None
     avatar_url: str | None = None
     groups: list[GroupSimple] = []  # Added for frontend role-based filtering
 

@@ -700,7 +700,7 @@ const handleUpdatePwd = async () => {
             </a-button>
             <template #overlay>
               <a-menu>
-                <a-menu-item key="profile">
+                <a-menu-item key="profile" @click="router.push('/profile')">
                   <UserOutlined />
                   <span style="margin-left: 8px">个人中心</span>
                 </a-menu-item>

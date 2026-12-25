@@ -80,18 +80,40 @@ function formatDetail(detail: unknown): string | undefined {
     return String(detail)
 }
 
+// 单飞 Refresh Token 共享 Promise，防止并发 401 触发刷新风暴
+let refreshingTokenPromise: Promise<string | null> | null = null
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+    const refreshToken = localStorage.getItem('refresh_token')
+    if (!refreshToken) return null
+    if (!refreshingTokenPromise) {
+        refreshingTokenPromise = axios
+            .post('/api/v1/auth/refresh', { refresh_token: refreshToken }, { timeout: 10000 })
+            .then((resp) => {
+                const data = resp.data || {}
+                if (data.access_token) {
+                    localStorage.setItem('token', data.access_token)
+                    if (data.refresh_token) {
+                        localStorage.setItem('refresh_token', data.refresh_token)
+                    }
+                    return String(data.access_token)
+                }
+                return null
+            })
+            .catch(() => null)
+            .finally(() => {
+                refreshingTokenPromise = null
+            })
+    }
+    return refreshingTokenPromise
+}
+
 http.interceptors.response.use(
     (response: AxiosResponse) => {
         return response.data
     },
-    (error: AxiosError<any>) => {
+    async (error: AxiosError<any>) => {
         const status = error.response?.status
-        // 真实bug复盘:后端/网关有时会返回纯文本响应体(比如 gunicorn/nginx 兜底的
-        // "Internal Server Error"，不是 FastAPI 自己格式化的 JSON 错误)，这时候
-        // error.response.data 是个字符串。字符串是不可变的基本类型，不能加属性，
-        // 下面这行 .detail = ... 会直接抛 TypeError，把真正的报错原因埋掉，页面上
-        // 只会看到"Cannot create property 'detail' on string ..."这种更让人摸不着
-        // 头脑的二次错误。只在 data 真的是对象时才尝试格式化 detail 字段。
         const responseData = error.response?.data
         if (responseData && typeof responseData === 'object') {
             responseData.detail = formatDetail(responseData.detail)
@@ -100,10 +122,29 @@ http.interceptors.response.use(
             (responseData && typeof responseData === 'object' ? responseData.detail || responseData.message : undefined)
             || (typeof responseData === 'string' && responseData.trim() ? responseData : undefined)
             || error.message
-        // skipAuthRedirect: 登录接口标记不走全局 401 跳转
-        const skipRedirect = (error.config as any)?.skipAuthRedirect
+        const originalConfig = error.config as any
+        // skipAuthRedirect: 登录/刷新/登出接口标记不走全局 401 跳转
+        const skipRedirect = originalConfig?.skipAuthRedirect
         // skipErrorMessage: 由调用方自行捕获并弹窗提示，不走全局 message.error，避免双重提示
-        const skipErrorMessage = (error.config as any)?.skipErrorMessage || (error.config as any)?.skipToast
+        const skipErrorMessage = originalConfig?.skipErrorMessage || originalConfig?.skipToast
+
+        // 401 时优先尝试 Refresh Token 无感续期并重放原请求
+        if (
+            status === 401 &&
+            !skipRedirect &&
+            originalConfig &&
+            !originalConfig._retriedWithRefresh &&
+            !String(originalConfig.url || '').includes('/auth/refresh') &&
+            !String(originalConfig.url || '').includes('/auth/login')
+        ) {
+            originalConfig._retriedWithRefresh = true
+            const newToken = await tryRefreshAccessToken()
+            if (newToken) {
+                originalConfig.headers = originalConfig.headers || {}
+                originalConfig.headers.Authorization = `Bearer ${newToken}`
+                return http(originalConfig)
+            }
+        }
 
         console.error(`DEBUG INTERCEPTOR: Request failed [${error.config?.url}]`, {
             status,
@@ -116,6 +157,7 @@ http.interceptors.response.use(
                 if (!skipRedirect) {
                     message.error('登录已过期，请重新登录')
                     localStorage.removeItem('token')
+                    localStorage.removeItem('refresh_token')
                     window.location.href = '/login'
                 }
                 break
@@ -542,11 +584,15 @@ export const authApi = {
     register: (data: any) =>
         http.post('/auth/register', data),
 
-    refresh: () =>
-        http.post('/auth/refresh'),
+    refresh: (refreshToken: string) =>
+        http.post('/auth/refresh', { refresh_token: refreshToken }, { skipAuthRedirect: true } as any),
 
-    logout: () =>
-        http.post('/auth/logout'),
+    logout: (refreshToken?: string | null) =>
+        http.post(
+            '/auth/logout',
+            refreshToken ? { refresh_token: refreshToken } : {},
+            { skipAuthRedirect: true, skipErrorMessage: true } as any
+        ),
 
     me: (): Promise<User> =>
         http.get('/users/me'),

@@ -53,6 +53,12 @@ class UserBase(BaseModel):
     username: str
     email: str
     full_name: Optional[str] = None
+    mobile: Optional[str] = None
+    job_title: Optional[str] = None
+    department_id: Optional[UUID] = None
+    avatar_url: Optional[str] = None
+    status: str = "active"
+    must_change_password: bool = False
     is_active: bool = True
     is_superuser: bool = False
 
@@ -65,6 +71,12 @@ class UserUpdate(BaseModel):
     username: Optional[str] = None
     email: Optional[str] = None
     full_name: Optional[str] = None
+    mobile: Optional[str] = None
+    job_title: Optional[str] = None
+    department_id: Optional[UUID] = None
+    avatar_url: Optional[str] = None
+    status: Optional[str] = None
+    must_change_password: Optional[bool] = None
     is_active: Optional[bool] = None
     is_superuser: Optional[bool] = None
     password: Optional[str] = None
@@ -74,6 +86,8 @@ class UserUpdate(BaseModel):
 class User(UserBase):
     id: UUID
     last_login: Optional[datetime] = None
+    last_login_ip: Optional[str] = None
+    offboarded_at: Optional[datetime] = None
     groups: List[Group] = []
     direct_permissions: List[Permission] = []
     
