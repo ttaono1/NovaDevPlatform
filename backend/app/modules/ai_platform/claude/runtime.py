@@ -389,6 +389,14 @@ async def open_or_attach_claude_session(
     disallowed_tools = [k for k, v in (sess.tool_policy_overrides or {}).items() if v == "deny"]
     runtime_policy = await collect_session_runtime_policy(db, sess)
 
+    effective_model = (sess.model or "").strip()
+    if not effective_model or effective_model == "default":
+        from app.modules.ai_platform.host.api import _resolve_tenant_default_model
+
+        resolved_default = await _resolve_tenant_default_model(db, owner.tenant_id)
+        if resolved_default and resolved_default != "default":
+            effective_model = resolved_default
+
     res = await host_agent_hub.send_rpc(
         sess.server_id,
         "exec.open",
@@ -403,7 +411,7 @@ async def open_or_attach_claude_session(
             "writable_dirs": runtime_policy["writable_dirs"],
             "policy_deny_tools": runtime_policy["policy_deny_tools"],
             "session_disallowed_tools": runtime_policy["session_disallowed_tools"],
-            "model": sess.model or "",
+            "model": effective_model,
             "subagent_view": sess.subagent_view or "text",
             "project_config_mode": sess.project_config_mode or "off",
             "selected_config_items": selected_local,

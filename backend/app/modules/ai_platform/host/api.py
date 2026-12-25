@@ -884,6 +884,42 @@ async def _resolve_tenant_default_model(db: AsyncSession, tenant_id: uuid.UUID) 
     return (rt.alias if rt else "") or "default"
 
 
+async def sync_tenant_default_model_to_hosts(db: AsyncSession, tenant_id: uuid.UUID) -> int:
+    """将租户最新默认模型同步推送到所有在线宿主机的已开通用户 ~/.claude/settings.json"""
+    default_model = await _resolve_tenant_default_model(db, tenant_id)
+    if not default_model or default_model == "default":
+        return 0
+
+    mappings = (
+        await db.execute(
+            select(AIUserHostMapping).where(
+                AIUserHostMapping.tenant_id == tenant_id,
+                AIUserHostMapping.status == "active",
+            )
+        )
+    ).scalars().all()
+
+    synced = 0
+    for m in mappings:
+        if not await host_agent_hub.is_online_async(m.server_id):
+            continue
+        try:
+            await host_agent_hub.send_rpc(
+                m.server_id,
+                "user.create",
+                {
+                    "linux_username": m.linux_username,
+                    "home_dir": m.home_dir,
+                    "default_model": default_model,
+                },
+                timeout=15.0,
+            )
+            synced += 1
+        except Exception as exc:
+            logger.warning("同步默认模型到宿主机用户 %s 失败: %s", m.linux_username, exc)
+    return synced
+
+
 async def _auto_provision_user_on_server(
     db: AsyncSession,
     target_user: User,

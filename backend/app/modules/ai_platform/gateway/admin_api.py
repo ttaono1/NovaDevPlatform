@@ -546,6 +546,10 @@ async def update_provider(
     )
     await db.commit()
     await db.refresh(prov)
+    if req.default_model is not None:
+        from app.modules.ai_platform.host.api import sync_tenant_default_model_to_hosts
+
+        await sync_tenant_default_model_to_hosts(db, current_user.tenant_id)
     return _serialize_provider(prov)
 
 
@@ -823,6 +827,10 @@ async def upsert_model_route(
     row.enabled = req.enabled
     await db.commit()
     await db.refresh(row)
+    if row.is_default_chat and row.enabled:
+        from app.modules.ai_platform.host.api import sync_tenant_default_model_to_hosts
+
+        await sync_tenant_default_model_to_hosts(db, current_user.tenant_id)
     return row.to_dict()
 
 

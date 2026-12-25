@@ -550,7 +550,9 @@ class GatewayEngine:
                 raise HTTPException(status_code=resp.status_code, detail=_safe_json_or_text(resp))
 
             circuit_manager.record_success(prov.id)
-            anth_resp, usage = openai_to_anthropic_response(resp.json(), requested_model=requested_model)
+            anth_resp, usage = openai_to_anthropic_response(
+                resp.json(), requested_model=up_model or requested_model
+            )
             if usage.input_tokens == 0:
                 usage.input_tokens = est_in_tokens
             latency_ms = int((time.perf_counter_ns() - start_ns) / 1_000_000)
@@ -606,7 +608,7 @@ class GatewayEngine:
 
         circuit_manager.record_success(prov.id)
         translator = OpenAIToAnthropicStreamTranslator(
-            requested_model=requested_model, estimated_input_tokens=est_in_tokens
+            requested_model=up_model or requested_model, estimated_input_tokens=est_in_tokens
         )
 
         async def _translated_stream() -> AsyncIterator[bytes]:
