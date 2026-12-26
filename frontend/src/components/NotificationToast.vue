@@ -39,6 +39,11 @@ function handleClick(toast: any) {
   notifStore.dismissToast(toast.id)
   notifStore.markAsRead(toast.id)
 
+  const actionUrl = toast.action_url || toast.extra_data?.action_url
+  if (typeof actionUrl === 'string' && actionUrl.startsWith('/')) {
+    router.push(actionUrl)
+    return
+  }
   // 跳转
   if (toast.link_type && toast.link_id) {
     const linkMap: Record<string, (id: string) => string> = {

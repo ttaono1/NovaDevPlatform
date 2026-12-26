@@ -38,7 +38,7 @@ const metaInfo = computed(() => {
         <a-space>
           <a-button type="primary" @click="router.push('/testing/overview')">返回测试概览</a-button>
           <a-button @click="router.push('/cases/list')">前往用例库</a-button>
-          <a-button @click="router.push('/testing/plans')">前往测试计划与套件</a-button>
+          <a-button @click="router.push('/testing/plans')">前往测试计划</a-button>
         </a-space>
       </template>
     </a-result>

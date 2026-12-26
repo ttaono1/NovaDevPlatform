@@ -292,12 +292,30 @@ BUILTIN_SKILLS: list[dict[str, Any]] = [
         "surfaces": ["claude", "terminal"],
         "triggers": ["安卓", "Android", "真机", "APP测试", "UI自动化"],
         "triggers_all": [],
-        "gated_tools": ["record_ai_test_result", "get_defect_stats_and_list"],
+        "gated_tools": ["get_suite_cases_for_ai", "record_ai_test_result", "upload_test_evidence", "get_defect_stats_and_list"],
         "body_md": (
             "## Android 真机执行规程\n"
             "1. 先确认目标设备在线（`adb devices`）与被测 App 包名/版本；\n"
             "2. 优先通过控件树/无障碍定位元素执行操作，每次关键动作后校验界面状态，严禁盲猜坐标；\n"
-            "3. 失败时立刻留存截图与 `logcat` 报错片段，敏感信息脱敏后归档，并经 `record_ai_test_result` 记录待复核结果。"
+            "3. 失败时立刻留存截图与 `logcat` 报错片段，敏感信息脱敏后经 `upload_test_evidence` 归档，并经 `record_ai_test_result` 记录待复核结果。"
+        ),
+    },
+    {
+        "code": "testing-ios-run",
+        "name": "iOS 真机/模拟器 WDA 自动化与证据留存",
+        "description": "在 iOS 真机或模拟器通过 WDA/tidevice 执行用例并留存截图与日志",
+        "when_to_use": "在 iOS 真机或模拟器执行 App 测试、WDA 交互或抓崩溃日志时",
+        "priority": 82,
+        "claude_enabled": True,
+        "surfaces": ["claude", "terminal"],
+        "triggers": ["iOS", "苹果", "iPhone", "iPad", "WDA", "tidevice", "TestFlight", "IPA"],
+        "triggers_all": [],
+        "gated_tools": ["get_suite_cases_for_ai", "record_ai_test_result", "upload_test_evidence", "get_defect_stats_and_list"],
+        "body_md": (
+            "## iOS 真机/模拟器执行规程\n"
+            "1. **前置探测**：先确认本机或远程 WDA endpoint 可达（`tidevice list` / `xcrun simctl list booted` / WDA `/status`），核对目标 Bundle ID 与构建版本；\n"
+            "2. **元素定位与交互**：优先基于 Accessibility ID / label 通过 WDA 或 idb 操作控件，每步关键断言后校验界面状态；无法定位或遇到系统弹窗/FaceID/支付等物理交互时，调用 `record_ai_test_result(..., result='unrunnable', ai_skip_reason='...')` 转人工接管；\n"
+            "3. **证据留存与回调**：截图通过 WDA `/screenshot` 或 `xcrun simctl io booted screenshot` 落盘，异常时抓取 `tidevice syslog` / 崩溃日志并脱敏，调用 `upload_test_evidence` 归档后，通过 `record_ai_test_result` 写入待人工复核记录（严禁代人工确认）。"
         ),
     },
     {

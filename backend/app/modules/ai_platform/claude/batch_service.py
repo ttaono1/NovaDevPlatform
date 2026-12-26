@@ -42,10 +42,17 @@ async def render_batch_prompt(
     items: list[AIClaudeBatchItem],
     extra_prompt: str = "",
 ) -> str:
-    blocks: list[str] = [
-        "## NovaDev 派发执行任务",
-        "请逐项分析以下平台工作项，结合代码仓库定位根因、制定或实施修复方案，并在最后按条目编号汇总处理结论：\n",
-    ]
+    is_suite_exec = bool(items) and all(it.entity_type == "suite" for it in items)
+    if is_suite_exec:
+        blocks: list[str] = [
+            "## NovaDev 测试轮次自动化执行任务",
+            "你当前扮演自动化测试执行工程师（**不要修改业务代码仓库**）。请严格按照下方用例与测试环境逐条执行验证、上传真实截图/日志证据、并通过平台 MCP 工具逐条写回待人工复核结果；最后输出简洁的执行汇总报告：\n",
+        ]
+    else:
+        blocks = [
+            "## NovaDev 派发执行任务",
+            "请逐项分析以下平台工作项，结合代码仓库定位根因、制定或实施修复方案，并在最后按条目编号汇总处理结论：\n",
+        ]
     for idx, it in enumerate(items, 1):
         _, blk = await _render_entity_brief(db, tenant_id, it.entity_type, it.entity_id)
         blocks.append(f"#### ({idx}) {blk}")

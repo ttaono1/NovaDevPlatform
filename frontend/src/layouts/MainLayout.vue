@@ -509,7 +509,7 @@ const handleUpdatePwd = async () => {
             v-if="isModuleEnabled('test_management') && (userStore.hasPermission('case:suite:view') || userStore.hasPermission('case:plan:view'))"
           >
             <BlockOutlined />
-            <span>测试计划与套件</span>
+            <span>测试计划</span>
           </a-menu-item>
           <a-menu-item
             key="tm-devices"

@@ -39,6 +39,12 @@ def _register_ai_adapters() -> None:
     register_test_management_ai_adapters()
 
 
+def _register_events(bus) -> None:
+    from app.modules.test_management.events import register_test_management_events
+
+    register_test_management_events(bus)
+
+
 MODULE_MANIFEST = ModuleManifest(
     code="test_management",
     name="测试管理",
@@ -47,6 +53,7 @@ MODULE_MANIFEST = ModuleManifest(
     depends_on=("infra", "iam"),
     optional_depends_on=("projects", "work_items", "ai_platform"),
     register_routes=_register_routes,
+    register_events=_register_events,
     register_ai_adapters=_register_ai_adapters,
     register_dashboard_providers=_register_dashboard_providers,
 )

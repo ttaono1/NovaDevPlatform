@@ -494,6 +494,299 @@ async def get_open_high_severity_counts_by_project(
     return out
 
 
+RESOLVED_DEFECT_STATE_NAMES = {
+    "已完成",
+    "已解决",
+    "待验证",
+    "已修复",
+    "已关闭",
+    "关闭",
+    "closed",
+    "resolved",
+    "已拒绝",
+    "rejected",
+    "已取消",
+    "cancelled",
+}
+
+
+async def get_defect_resolution_map(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    defect_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """批量查询缺陷当前状态及是否已解决/已关闭（供 test_management 多缺陷待复测判断与报告消费）"""
+    if not defect_ids:
+        return {}
+    closed_states = set(
+        (
+            await db.execute(
+                select(DefectStateModel.name).where(
+                    DefectStateModel.tenant_id == tenant_id,
+                    DefectStateModel.is_closed.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rows = (
+        await db.execute(
+            select(DefectModel)
+            .where(DefectModel.tenant_id == tenant_id, DefectModel.id.in_(list(defect_ids)))
+            .options(selectinload(DefectModel.assignees))
+        )
+    ).scalars().all()
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+    for d in rows:
+        st = (d.status or "").strip()
+        is_closed = st in closed_states or st.lower() in CLOSED_DEFECT_STATE_NAMES
+        is_resolved = is_closed or st in RESOLVED_DEFECT_STATE_NAMES or st.lower() in RESOLVED_DEFECT_STATE_NAMES
+        out[d.id] = {
+            "id": str(d.id),
+            "defect_num": d.defect_num or str(d.id)[:8],
+            "title": d.title,
+            "severity": d.severity,
+            "status": d.status,
+            "is_resolved": is_resolved,
+            "is_closed": is_closed,
+            "project_id": str(d.project_id) if d.project_id else None,
+            "commit_records": getattr(d, "commit_records", None),
+            "reopen_count": int(getattr(d, "reopen_count", 0) or 0),
+            "root_cause": getattr(d, "root_cause", None) or (d.custom_data or {}).get("root_cause"),
+            "assignees": [
+                {"id": str(u.id), "username": u.username, "full_name": u.full_name}
+                for u in (d.assignees or [])
+            ],
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+            "resolved_at": d.resolved_at.isoformat() if d.resolved_at else None,
+        }
+    return out
+
+
+async def get_defect_report_stats(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    defect_ids: Sequence[uuid.UUID],
+    project_id: uuid.UUID | None = None,
+    version_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """供发布质量报告中心消费的全链路缺陷统计与高危遗留清单（经 Facade 严格跨模块隔离）"""
+    closed_states = set(
+        (
+            await db.execute(
+                select(DefectStateModel.name).where(
+                    DefectStateModel.tenant_id == tenant_id,
+                    DefectStateModel.is_closed.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    ids_set = {d for d in defect_ids if d}
+    rows: list[DefectModel] = []
+    if ids_set:
+        rows = list(
+            (
+                await db.execute(
+                    select(DefectModel)
+                    .where(DefectModel.tenant_id == tenant_id, DefectModel.id.in_(list(ids_set)))
+                    .options(selectinload(DefectModel.assignees))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    elif project_id or version_id:
+        from sqlalchemy import or_
+
+        stmt = (
+            select(DefectModel)
+            .where(DefectModel.tenant_id == tenant_id)
+            .options(selectinload(DefectModel.assignees))
+        )
+        if project_id:
+            stmt = stmt.where(DefectModel.project_id == project_id)
+        if version_id:
+            stmt = stmt.where(
+                or_(
+                    DefectModel.affected_version_id == version_id,
+                    DefectModel.fix_version_id == version_id,
+                )
+            )
+        rows = list((await db.execute(stmt.order_by(DefectModel.created_at.desc()).limit(300))).scalars().all())
+
+    # 基于 DefectHistory 统计真实重开次数（从已关闭/已解决态回到开放态的流转记录）
+    reopen_map: dict[uuid.UUID, int] = {}
+    if rows:
+        from app.modules.work_items.defects.models import DefectHistory as DefectHistoryModel
+
+        d_ids = [d.id for d in rows]
+        hist_rows = (
+            await db.execute(
+                select(
+                    DefectHistoryModel.defect_id,
+                    DefectHistoryModel.from_status,
+                    DefectHistoryModel.to_status,
+                ).where(DefectHistoryModel.defect_id.in_(d_ids))
+            )
+        ).all()
+        resolved_all = closed_states | CLOSED_DEFECT_STATE_NAMES | RESOLVED_DEFECT_STATE_NAMES
+        for did_h, f_st, t_st in hist_rows:
+            fs = (f_st or "").strip()
+            ts = (t_st or "").strip()
+            if (fs in resolved_all or fs.lower() in resolved_all) and not (
+                ts in resolved_all or ts.lower() in resolved_all
+            ):
+                reopen_map[did_h] = reopen_map.get(did_h, 0) + 1
+
+    by_severity: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    by_root_cause: dict[str, int] = {}
+    open_high_defects: list[dict[str, Any]] = []
+    all_defects: list[dict[str, Any]] = []
+    open_p0 = 0
+    open_p1 = 0
+    open_total = 0
+    closed_total = 0
+    reopened_total = 0
+
+    for d in rows:
+        st = (d.status or "未知").strip()
+        sev = (d.severity or "P2").strip()
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        by_status[st] = by_status.get(st, 0) + 1
+        rc = getattr(d, "root_cause", None) or (d.custom_data or {}).get("root_cause") or "未分类"
+        by_root_cause[str(rc)] = by_root_cause.get(str(rc), 0) + 1
+
+        reopen_cnt = int(reopen_map.get(d.id, 0) or 0)
+        if reopen_cnt > 0:
+            reopened_total += 1
+
+        is_closed = st in closed_states or st.lower() in CLOSED_DEFECT_STATE_NAMES
+        is_resolved = is_closed or st in RESOLVED_DEFECT_STATE_NAMES or st.lower() in RESOLVED_DEFECT_STATE_NAMES
+        item_dict = {
+            "id": str(d.id),
+            "defect_num": d.defect_num or str(d.id)[:8],
+            "title": d.title,
+            "severity": sev,
+            "status": st,
+            "is_closed": is_closed,
+            "is_resolved": is_resolved,
+            "reopen_count": reopen_cnt,
+            "commit_records": getattr(d, "commit_records", None) or "",
+            "assignees": [u.full_name or u.username for u in (d.assignees or [])],
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        }
+        all_defects.append(item_dict)
+
+        if is_closed:
+            closed_total += 1
+        else:
+            open_total += 1
+            sev_up = sev.upper()
+            if sev_up in ("P0", "CRITICAL", "致命", "阻塞"):
+                open_p0 += 1
+                open_high_defects.append(item_dict)
+            elif sev_up in ("P1", "HIGH", "严重"):
+                open_p1 += 1
+                open_high_defects.append(item_dict)
+
+    total = len(rows)
+    return {
+        "total": total,
+        "open_total": open_total,
+        "closed_total": closed_total,
+        "open_p0": open_p0,
+        "open_p1": open_p1,
+        "reopen_rate": round((reopened_total / total) * 100, 1) if total > 0 else 0.0,
+        "by_severity": by_severity,
+        "by_status": by_status,
+        "by_root_cause": by_root_cause,
+        "open_high_defects": open_high_defects,
+        "defects": all_defects,
+    }
+
+
+async def get_linked_entity_ids_batch(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    entity_type: str,
+    entity_ids: Sequence[str | uuid.UUID],
+    other_type: str,
+) -> dict[str, list[str]]:
+    """
+    批量查询指定实体集合关联到的另一类实体 ID 映射（严格模块边界 Facade，消除调用方直查 WorkItemLink & N+1）。
+    返回: {entity_id_lower: [other_id_lower, ...]}
+    """
+    from sqlalchemy import and_, or_
+
+    id_strs = list({str(x).lower() for x in entity_ids if x})
+    if not id_strs:
+        return {}
+    links = (
+        await db.execute(
+            select(WorkItemLink).where(
+                WorkItemLink.tenant_id == tenant_id,
+                or_(
+                    and_(
+                        WorkItemLink.source_type == entity_type,
+                        WorkItemLink.source_id.in_(id_strs),
+                        WorkItemLink.target_type == other_type,
+                    ),
+                    and_(
+                        WorkItemLink.target_type == entity_type,
+                        WorkItemLink.target_id.in_(id_strs),
+                        WorkItemLink.source_type == other_type,
+                    ),
+                ),
+            )
+        )
+    ).scalars().all()
+    out: dict[str, list[str]] = {}
+    for lk in links:
+        if lk.source_type == entity_type:
+            k = (lk.source_id or "").lower()
+            v = (lk.target_id or "").lower()
+        else:
+            k = (lk.target_id or "").lower()
+            v = (lk.source_id or "").lower()
+        if k and v:
+            lst = out.setdefault(k, [])
+            if v not in lst:
+                lst.append(v)
+    return out
+
+
+async def count_linked_sources(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    source_type: str,
+    relation_type: str,
+    source_ids: Sequence[str | uuid.UUID] | None = None,
+) -> int:
+    """按 source_type + relation_type 统计已建立关联的去重源实体数量（严格经由 work_items.facade）"""
+    conds = [
+        WorkItemLink.tenant_id == tenant_id,
+        WorkItemLink.source_type == source_type,
+        WorkItemLink.relation_type == relation_type,
+    ]
+    if source_ids is not None:
+        id_strs = [str(x).lower() for x in source_ids if x]
+        if not id_strs:
+            return 0
+        conds.append(WorkItemLink.source_id.in_(id_strs))
+    return int(
+        (await db.scalar(select(func.count(func.distinct(WorkItemLink.source_id))).where(*conds)))
+        or 0
+    )
+
+
 __all__ = [
     "DefectBrief",
     "LinkCreateSpec",
@@ -506,6 +799,10 @@ __all__ = [
     "delete_defect",
     "get_defect_brief",
     "get_defect_briefs_map",
+    "get_defect_resolution_map",
+    "get_defect_report_stats",
+    "get_linked_entity_ids_batch",
+    "count_linked_sources",
     "list_open_defects_for_user",
     "get_open_high_severity_counts_by_project",
     "list_by_links",

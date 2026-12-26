@@ -67,6 +67,11 @@ class SoftDeleteMixin:
         nullable=True,
         comment="删除时间",
     )
+
+    def soft_delete(self) -> None:
+        """统一软删除方法（避免不同模块重复手写或缺失调用报错）"""
+        self.is_deleted = True
+        self.deleted_at = datetime.now(timezone.utc)
 class UserTrackingMixin:
     """
     用户追踪 Mixin

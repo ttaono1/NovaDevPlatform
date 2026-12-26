@@ -493,23 +493,29 @@ async def get_overview_insights(
         or 0
     )
 
-    # 3. 自动化转化率（通过 work_item_links relation_type='automated_by' 统计）
+    # 3. 自动化转化率（经由 work_items.facade 统计 relation_type='automated_by'）
     automated_count = 0
     if module_registry.is_enabled("work_items"):
         try:
-            from app.modules.work_items.shared.link_models import WorkItemLink
+            from app.modules.work_items.facade import count_linked_sources
 
-            automated_count = int(
-                (
-                    await db.scalar(
-                        select(func.count(func.distinct(WorkItemLink.source_id))).where(
-                            WorkItemLink.tenant_id == tid,
-                            WorkItemLink.source_type == "test_case",
-                            WorkItemLink.relation_type == "automated_by",
+            scoped_case_ids = None
+            if project_id:
+                scoped_case_ids = list(
+                    (
+                        await db.execute(
+                            select(TestCase.id).where(and_(*tc_conds, TestCase.status != "deprecated"))
                         )
                     )
+                    .scalars()
+                    .all()
                 )
-                or 0
+            automated_count = await count_linked_sources(
+                db,
+                tenant_id=tid,
+                source_type="test_case",
+                relation_type="automated_by",
+                source_ids=scoped_case_ids,
             )
         except Exception:
             pass

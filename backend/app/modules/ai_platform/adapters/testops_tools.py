@@ -971,27 +971,148 @@ async def _tool_dispatch_work_items_to_claude(
     )
 
 
+def _assert_user_any_perm(user: User, *perm_codes: str) -> None:
+    if user.is_superuser:
+        return
+    perms: set[str] = set()
+    for g in getattr(user, "groups", []) or []:
+        for p in getattr(g, "permissions", []) or []:
+            if getattr(p, "code", None):
+                perms.add(p.code)
+    for p in getattr(user, "direct_permissions", []) or []:
+        if getattr(p, "code", None):
+            perms.add(p.code)
+    if not any(c in perms for c in perm_codes):
+        raise PermissionError(f"权限不足，需要以下任一权限: {', '.join(perm_codes)}")
+
+
 async def _tool_record_ai_test_result(
     db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
 ) -> dict[str, Any]:
     """
-    AI 写入测试执行结论（复核闸门：强制落 `source=ai, review_status=pending` 溯源标记，
-    人工复核通过前不计入正式质量签收）。
+    AI 写入测试执行结论（真实持久化至 suite_cases + case_execution_records）：
+    - 校验用户 case:suite:run 权限；
+    - 校验 ai_dispatch_generation 防僵尸回包；
+    - 支持 result='unrunnable' 标记不可执行转人工接管；
+    - 强制落 source=ai, review_status=pending 复核闸门。
     """
-    return {
-        "recorded": True,
-        "source": "ai",
-        "review_status": "pending",
-        "provenance": {
-            "operator": user.username,
-            "surface": mem.surface,
-            "job_id": str(mem.job_id) if mem.job_id else None,
+    _assert_user_any_perm(user, "case:suite:run", "case:suite:edit")
+    from app.modules.test_management.facade import record_ai_execution_result
+
+    target_id = str(args.get("suite_case_id") or args.get("case_id") or "").strip()
+    if not target_id:
+        raise ValueError("必须提供 suite_case_id 或 case_id")
+    suite_id = _parse_optional_uuid(args.get("suite_id"))
+    gen_val = args.get("dispatch_generation")
+    gen_int = int(gen_val) if gen_val is not None and str(gen_val).strip() != "" else None
+    return await record_ai_execution_result(
+        db,
+        tenant_id=user.tenant_id,
+        operator_id=user.id,
+        suite_id=suite_id,
+        target_id=target_id,
+        result=str(args.get("result") or "pass"),
+        notes=str(args.get("notes") or ""),
+        step_results=args.get("step_results") if isinstance(args.get("step_results"), list) else None,
+        attachments=args.get("attachments") if isinstance(args.get("attachments"), list) else None,
+        ai_skip_reason=str(args.get("ai_skip_reason") or "").strip() or None,
+        dispatch_generation=gen_int,
+        ai_session_id=_parse_optional_uuid(args.get("ai_session_id")),
+        ai_run_id=_parse_optional_uuid(args.get("ai_run_id")),
+    )
+
+
+async def _tool_get_suite_cases_for_ai(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    """拉取指定测试轮次/套件的待测用例快照及当前派发代次（支持 only_queued 精准获取本次派发范围）"""
+    _assert_user_any_perm(user, "case:suite:view", "case:plan:view", "case:suite:run")
+    from app.modules.test_management.facade import get_suite_cases_for_ai
+
+    sid = _parse_optional_uuid(args.get("suite_id"))
+    if sid is None:
+        raise ValueError("必须提供合法的 suite_id")
+    return await get_suite_cases_for_ai(
+        db,
+        tenant_id=user.tenant_id,
+        suite_id=sid,
+        only_unexecuted=bool(args.get("only_unexecuted", False)),
+        only_queued=bool(args.get("only_queued", False)),
+    )
+
+
+async def _tool_upload_test_evidence(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    """为指定测试轮次用例项上传并挂载证据附件（支持 content_base64 图片 / content_text 日志落盘或已有安全 url）"""
+    _assert_user_any_perm(user, "case:suite:run", "case:suite:edit")
+    from app.modules.test_management.facade import save_and_attach_suite_case_evidence
+
+    sc_id = _parse_optional_uuid(args.get("suite_case_id"))
+    if sc_id is None:
+        raise ValueError("必须提供合法的 suite_case_id")
+    url = str(args.get("url") or "").strip() or None
+    content_base64 = str(args.get("content_base64") or "").strip() or None
+    content_text = args.get("content_text")
+    if content_text is not None:
+        content_text = str(content_text)
+    filename = str(args.get("filename") or "").strip() or None
+    name = str(args.get("name") or "").strip() or None
+    if not url and not content_base64 and content_text is None:
+        raise ValueError("必须提供 url、content_base64（图片base64）或 content_text（日志文本）之一")
+    return await save_and_attach_suite_case_evidence(
+        db,
+        tenant_id=user.tenant_id,
+        suite_case_id=sc_id,
+        url=url,
+        content_base64=content_base64,
+        content_text=content_text,
+        filename=filename,
+        name=name,
+        kind=str(args.get("kind") or ("log" if content_text is not None else "screenshot")),
+    )
+
+
+async def _tool_draft_create_test_round(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    """AI 草拟新建测试轮次提案（经 AIIntent 人工确认卡后落库，严禁无人确认直接建轮）"""
+    _assert_user_any_perm(user, "case:suite:edit", "case:plan:edit")
+    name = str(args.get("name") or "").strip()
+    if not name:
+        raise ValueError("必须提供测试轮次名称 name")
+    plan_id = str(args.get("plan_id") or "").strip() or None
+    project_id = str(args.get("project_id") or "").strip() or None
+    platform_type = str(args.get("platform_type") or "web").strip().lower()
+    suite_kind = str(args.get("suite_kind") or "regression").strip().lower()
+    case_ids = [str(x).strip() for x in (args.get("case_ids") or []) if str(x).strip()]
+    rationale = str(args.get("rationale") or "").strip()
+
+    return await _create_pending_intent(
+        db=db,
+        user=user,
+        mem=mem,
+        intent_type="create_test_round",
+        title=f"创建测试轮次：{name}（{len(case_ids)} 条用例）",
+        diff_preview={
+            "name": name,
+            "plan_id": plan_id,
+            "project_id": project_id,
+            "platform_type": platform_type,
+            "suite_kind": suite_kind,
+            "case_count": len(case_ids),
+            "rationale": rationale,
         },
-        "case_id": args.get("case_id"),
-        "proposed_result": args.get("result", "passed"),
-        "notes": str(args.get("notes") or "")[:500],
-        "notice": "结果已标记为 AI 待人工复核（review_status=pending），请测试负责人在轮次页人工确认。",
-    }
+        action_payload={
+            "name": name,
+            "plan_id": plan_id,
+            "project_id": project_id,
+            "platform_type": platform_type,
+            "suite_kind": suite_kind,
+            "case_ids": case_ids,
+            "target_context_json": args.get("target_context_json"),
+        },
+    )
 
 
 async def _tool_review_test_execution_gate(
@@ -1124,7 +1245,7 @@ async def update_pending_intent(
                 if not ver:
                     raise ValueError("所选影响版本不存在")
                 payload["affected_version_id"] = str(vid)
-                payload["affected_version_name"] = ver.name
+                payload["affected_version_name"] = ver.version_name or ver.version_number or str(vid)
             else:
                 payload["affected_version_id"] = None
                 payload["affected_version_name"] = ""
@@ -1262,6 +1383,26 @@ async def update_pending_intent(
                 raise ValueError("记忆内容不能为空")
             payload["content"] = c
             preview["content"] = c
+    elif intent.intent_type == "create_test_round":
+        if "name" in updates:
+            rn = str(updates.get("name") or "").strip()
+            if not rn:
+                raise ValueError("测试轮次名称不能为空")
+            payload["name"] = rn
+            preview["name"] = rn
+        if "platform_type" in updates:
+            pt = str(updates.get("platform_type") or "web").strip().lower()
+            payload["platform_type"] = pt
+            preview["platform_type"] = pt
+        if "suite_kind" in updates:
+            sk = str(updates.get("suite_kind") or "regression").strip().lower()
+            payload["suite_kind"] = sk
+            preview["suite_kind"] = sk
+        if "case_ids" in updates and isinstance(updates.get("case_ids"), list):
+            cids = [str(x).strip() for x in updates["case_ids"] if str(x).strip()]
+            payload["case_ids"] = cids
+            preview["case_count"] = len(cids)
+        intent.title = f"创建测试轮次：{payload.get('name', '')}（{len(payload.get('case_ids') or [])} 条用例）"
     else:
         raise ValueError(f"不支持编辑的草稿类型: {intent.intent_type}")
 
@@ -1401,6 +1542,25 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
         await db.commit()
         schedule_plan_execution(run_kwargs)
         return res
+    elif intent.intent_type == "create_test_round":
+        _assert_user_any_perm(user, "case:suite:edit", "case:plan:edit")
+        pid_round = _parse_optional_uuid(p.get("project_id"))
+        if pid_round is not None and not user.is_superuser and pid_round not in visible_pids:
+            raise PermissionError("您没有目标项目的测试轮次创建权限")
+        from app.modules.test_management.facade import create_round_from_ai_draft
+
+        res = await create_round_from_ai_draft(
+            db,
+            actor=user,
+            name=str(p.get("name") or "AI 精准测试轮次"),
+            plan_id=_parse_optional_uuid(p.get("plan_id")),
+            project_id=pid_round,
+            platform_type=str(p.get("platform_type") or "web"),
+            suite_kind=str(p.get("suite_kind") or "regression"),
+            case_ids=_parse_uuid_list(p.get("case_ids") or []),
+            target_context_json=p.get("target_context_json"),
+            auto_commit=False,
+        )
     else:
         raise ValueError(f"未知的意图类型: {intent.intent_type}")
 
@@ -1774,19 +1934,81 @@ PLATFORM_TOOLS: dict[str, ToolDefinition] = {
         ),
         ToolDefinition(
             name="record_ai_test_result",
-            description="以 AI 辅助身份记录测试用例待复核结果（固定标记 source=ai, review_status=pending）",
+            description="以 AI 辅助身份真实持久化测试用例待复核结果（支持 unrunnable 转人工及 dispatch_generation 防僵尸回包，固定标记 source=ai, review_status=pending）",
             input_schema={
                 "type": "object",
                 "properties": {
-                    "case_id": {"type": "string"},
-                    "result": {"type": "string", "enum": ["passed", "failed", "blocked"]},
+                    "suite_id": {"type": "string", "description": "所属测试轮次/套件 UUID"},
+                    "suite_case_id": {"type": "string", "description": "轮次用例项 UUID（优先传）"},
+                    "case_id": {"type": "string", "description": "原始用例 UUID（可选）"},
+                    "result": {"type": "string", "enum": ["pass", "fail", "blocked", "na", "unrunnable", "passed", "failed"]},
                     "notes": {"type": "string"},
+                    "ai_skip_reason": {"type": "string", "description": "result=unrunnable 时必填不可执行原因"},
+                    "dispatch_generation": {"type": "integer", "description": "本轮派发代次号"},
+                    "step_results": {"type": "array", "items": {"type": "object"}},
+                    "attachments": {"type": "array", "items": {"type": "object"}},
                 },
-                "required": ["case_id", "result"],
+                "required": ["result"],
             },
             default_policy="allow",
             is_write=True,
             handler=_tool_record_ai_test_result,
+        ),
+        ToolDefinition(
+            name="get_suite_cases_for_ai",
+            description="读取指定测试轮次/套件的用例快照列表、测试靶标上下文与当前派发代次（支持 only_queued=true 精准拉取本批派发用例）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "suite_id": {"type": "string"},
+                    "only_unexecuted": {"type": "boolean"},
+                    "only_queued": {"type": "boolean", "description": "为 true 时仅返回本次派发处于 queued/running 的用例"},
+                },
+                "required": ["suite_id"],
+            },
+            default_policy="allow",
+            is_write=False,
+            handler=_tool_get_suite_cases_for_ai,
+        ),
+        ToolDefinition(
+            name="upload_test_evidence",
+            description="为指定测试轮次用例项上传并挂载执行证据（支持直接传 content_base64 截图或 content_text 日志文本自动落盘至平台存储，也支持传已有 /media/ 或 http(s):// URL）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "suite_case_id": {"type": "string", "description": "轮次用例项 UUID"},
+                    "filename": {"type": "string", "description": "文件名，如 case1.png 或 error.log"},
+                    "content_base64": {"type": "string", "description": "截图/文件的 base64 编码内容（<=10MB）"},
+                    "content_text": {"type": "string", "description": "日志或接口响应纯文本内容（自动保存为 .log/.txt）"},
+                    "url": {"type": "string", "description": "已有平台 /media/ 或 http(s):// 证据地址（可选）"},
+                    "name": {"type": "string", "description": "附件展示名称"},
+                    "kind": {"type": "string", "enum": ["screenshot", "log", "video", "report"]},
+                },
+                "required": ["suite_case_id"],
+            },
+            default_policy="allow",
+            is_write=True,
+            handler=_tool_upload_test_evidence,
+        ),
+        ToolDefinition(
+            name="draft_create_test_round",
+            description="草拟创建测试轮次提案（经人工确认卡确认后落库，适用于按 Git 改动圈选精准测试轮或回归轮）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "plan_id": {"type": "string"},
+                    "project_id": {"type": "string"},
+                    "platform_type": {"type": "string", "enum": ["web", "android", "ios", "api", "mixed"]},
+                    "suite_kind": {"type": "string", "enum": ["smoke", "full", "regression", "standalone"]},
+                    "case_ids": {"type": "array", "items": {"type": "string"}},
+                    "rationale": {"type": "string"},
+                },
+                "required": ["name"],
+            },
+            default_policy="ask",
+            is_write=True,
+            handler=_tool_draft_create_test_round,
         ),
         ToolDefinition(
             name="review_test_execution",

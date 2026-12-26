@@ -149,11 +149,24 @@ def normalize_review_status(raw: str | None) -> str:
     return "pending"
 
 
+ALLOWED_ATOMIC_SEQUENCES: frozenset[str] = frozenset(
+    {
+        "seq_tm_case_number",
+        "seq_tm_test_plans_seq",
+        "seq_tm_self_tests_seq",
+        "seq_tm_test_reports_seq",
+        "seq_execution_suites_suite_id",
+    }
+)
+
+
 async def next_atomic_seq(db: AsyncSession, seq_name: str, fallback_query=None) -> int:
-    """使用 PostgreSQL Sequence 原子递增；在 SQLite/无序列测试环境下自动安全兜底"""
+    """使用 PostgreSQL Sequence 原子递增（严格白名单 + 绑定参数防 SQL 注入）；无序列环境自动兜底"""
+    if seq_name not in ALLOWED_ATOMIC_SEQUENCES:
+        raise ValueError(f"非法的序列名称: {seq_name}")
     try:
         async with db.begin_nested():
-            val = (await db.execute(text(f"SELECT nextval('{seq_name}')"))).scalar()
+            val = (await db.execute(text("SELECT nextval(:seq)"), {"seq": seq_name})).scalar()
             if val is not None:
                 return int(val)
     except Exception:

@@ -226,6 +226,12 @@ const selectedItem = ref<Notification | null>(null)
 
 async function handleItemClick(item: Notification) {
   if (!item.is_read) await notifStore.markAsRead(item.id)
+  const actionUrl = (item as any).action_url || (item as any).extra_data?.action_url
+  if (typeof actionUrl === 'string' && actionUrl.startsWith('/')) {
+    notifStore.closePopover()
+    router.push(actionUrl)
+    return
+  }
   // 跳转
   if (item.link_type && item.link_id) {
     const linkMap: Record<string, (id: string) => string> = {

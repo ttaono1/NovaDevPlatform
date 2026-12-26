@@ -303,10 +303,20 @@ async def _render_suite_dispatch(db: AsyncSession, tenant_id: uuid.UUID, entity_
     title = getattr(su, "name", None) or f"套件 {str(su.id)[:8]}"
     plat = getattr(su, "platform_type", "web") or "web"
     gen = int(getattr(su, "ai_dispatch_generation", 0) or 0)
+    ctx = getattr(su, "target_context_json", None) or {}
+    ctx_lines = []
+    if isinstance(ctx, dict):
+        if ctx.get("url"):
+            ctx_lines.append(f"- 被测地址/包路径：`{ctx['url']}`")
+        if ctx.get("build_ref"):
+            ctx_lines.append(f"- 构建版本/分支：`{ctx['build_ref']}`")
+        if ctx.get("test_account"):
+            ctx_lines.append(f"- 测试账号/凭据：`{ctx['test_account']}`")
     block = (
         f"### 测试轮次/套件 {title} (`{su.id}`)\n"
         f"- 端类型：`{plat}` | 派发代次：`{gen}`\n"
-        f"- 请先做可执行性分拣：可自动执行的用例执行后调用 `mcp__novadev__record_ai_test_result` 写回待复核结果（附证据与代次 `{gen}`）；无法自动执行的用例标为 `unrunnable` 并写明原因转人工接管。\n"
+        + ("\n".join(ctx_lines) + "\n" if ctx_lines else "")
+        + f"- 请先调用 `mcp__novadev__get_suite_cases_for_ai(suite_id='{su.id}', only_queued=True)` 获取本次待执行用例，逐条真实测试并经 `mcp__novadev__upload_test_evidence` 上传截图/日志证据，再调用 `mcp__novadev__record_ai_test_result` 写回待人工复核结果（务必携带 `dispatch_generation={gen}`）；无法自动执行的用例请标 `unrunnable` 并写明原因。\n"
     )
     return title, block
 
@@ -420,12 +430,30 @@ async def _render_test_case_dispatch(db: AsyncSession, tenant_id: uuid.UUID, ent
     )
 
 
+async def _on_suite_dispatch_finished(
+    db: AsyncSession,
+    _creator_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    entity_id: str,
+    _summary: str,
+) -> None:
+    """Claude 轮次派发终态回调：释放统一物理真机锁并收敛未回报的 queued/running 用例"""
+    try:
+        sid = uuid.UUID(str(entity_id))
+    except ValueError:
+        return
+    from app.modules.test_management.facade import release_suite_ai_dispatch_resources
+
+    await release_suite_ai_dispatch_resources(db, tenant_id=tenant_id, suite_id=sid)
+
+
 SUITE_PROVIDER = EntityContextProvider(
     entity_type="suite",
     display_label="测试轮次/套件",
     aliases=("execution_suite",),
     get_snapshot=_get_suite_snapshot,
     render_dispatch_prompt=_render_suite_dispatch,
+    on_dispatch_finished=_on_suite_dispatch_finished,
     url_path=lambda eid: f"/testing/suites/{eid}",
 )
 

@@ -333,7 +333,11 @@ async function refreshAll() {
     createForm.value.server_id = servers.value[0].server_id
     createForm.value.work_dir = servers.value[0].default_work_dir || servers.value[0].home_dir || ''
   }
-  if (!activeSessionId.value && sessions.value.length > 0) {
+  const querySessId = typeof route.query.sessionId === 'string' ? route.query.sessionId : ''
+  const matchedQuerySess = querySessId ? sessions.value.find((s) => String(s.id) === querySessId) : null
+  if (matchedQuerySess && activeSessionId.value !== matchedQuerySess.id) {
+    await selectSession(matchedQuerySess.id)
+  } else if (!activeSessionId.value && sessions.value.length > 0) {
     await selectSession(sessions.value[0].id)
   } else if (activeSessionId.value) {
     syncSettingsFormFromSession()

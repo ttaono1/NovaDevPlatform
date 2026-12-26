@@ -8,6 +8,13 @@ import { suiteApi, caseApi, userApi, versionApi, requirementDocApi, projectApi }
 import type { TestSuite, TestCase, User, RequirementDocument, Project } from '@/types'
 import SuiteExecution from './SuiteExecution.vue'
 
+const props = withDefaults(
+  defineProps<{
+    standaloneOnly?: boolean
+  }>(),
+  { standaloneOnly: false }
+)
+
 const { useToken } = theme
 const { token } = useToken()
 
@@ -115,6 +122,9 @@ async function fetchSuites() {
         version_id: searchVersion.value,
         responsible_person_id: searchOwner.value, // Map owner filter to responsible person for now, or add separate
     }
+    if (props.standaloneOnly) {
+        params.standalone_only = true
+    }
 
     // Apply sidebar filters
     if (selectedTaskType.value !== 'all') {
@@ -122,9 +132,9 @@ async function fetchSuites() {
         if (currentUser) {
              params.responsible_person_id = currentUser.id
              if (selectedTaskType.value === 'my_todo') params.status = 'pending' // Mapping 'todo' to 'pending'
-             if (selectedTaskType.value === 'my_inprogress') params.status = 'running' // Mapping 'inprogress'
+             if (selectedTaskType.value === 'my_inprogress') params.status = 'in_progress'
              if (selectedTaskType.value === 'my_planned') params.status = 'planned'
-             if (selectedTaskType.value === 'my_completed') params.status = 'completed'
+             if (selectedTaskType.value === 'my_completed') params.status = 'closed'
         }
     }
 
@@ -215,9 +225,9 @@ function handleSidebarSelect(type: string) {
     // creating a mapping for status when clicking sidebar
     if (type === 'all') searchStatus.value = undefined
     else if (type === 'my_todo') searchStatus.value = 'pending'
-    else if (type === 'my_inprogress') searchStatus.value = 'running'
+    else if (type === 'my_inprogress') searchStatus.value = 'in_progress'
     else if (type === 'my_planned') searchStatus.value = 'planned'
-    else if (type === 'my_completed') searchStatus.value = 'completed'
+    else if (type === 'my_completed') searchStatus.value = 'closed'
     
     fetchSuites()
 }
@@ -518,16 +528,22 @@ function handleDelete(record: TestSuite) {
 
 // Status Map
 const statusMap: Record<string, string> = {
+    'waiting_build': 'warning',
     'planned': 'default',
     'pending': 'processing',
+    'in_progress': 'warning',
     'running': 'warning',
+    'closed': 'success',
     'completed': 'success',
     'archived': 'error'
 }
 const statusTextMap: Record<string, string> = {
+    'waiting_build': '待提测',
     'planned': '计划中',
     'pending': '待执行',
+    'in_progress': '进行中',
     'running': '进行中',
+    'closed': '已结轮',
     'completed': '已完成',
     'archived': '已归档'
 }
@@ -619,10 +635,10 @@ const statusTextMap: Record<string, string> = {
                     @change="fetchSuites"
                     class="dark-select"
                 >
-                    <a-select-option value="planned">计划中</a-select-option>
+                    <a-select-option value="waiting_build">待提测</a-select-option>
                     <a-select-option value="pending">待执行</a-select-option>
-                    <a-select-option value="running">进行中</a-select-option>
-                    <a-select-option value="completed">已完成</a-select-option>
+                    <a-select-option value="in_progress">进行中</a-select-option>
+                    <a-select-option value="closed">已结轮</a-select-option>
                 </a-select>
 
                 <a-select 

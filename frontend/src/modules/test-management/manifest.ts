@@ -6,8 +6,17 @@
  */
 
 import { h } from 'vue'
-import { RouterView } from 'vue-router'
+import { RouterView, type RouteRecordRaw } from 'vue-router'
 import { registerFrontendModule, type FrontendModuleManifest } from '@/core/moduleRegistry'
+
+export const testManagementStandaloneRoutes: RouteRecordRaw[] = [
+  {
+    path: '/share/report/:token',
+    name: 'PublicReportShare',
+    component: () => import('@/modules/test-management/views/reports/PublicReportShare.vue'),
+    meta: { title: '发布质量报告分享' },
+  },
+]
 
 export const testManagementModuleManifest: FrontendModuleManifest = {
   code: 'test_management',
@@ -24,32 +33,50 @@ export const testManagementModuleManifest: FrontendModuleManifest = {
     {
       path: 'testing/plans',
       name: 'TestingPlans',
-      component: () => import('@/modules/test-management/views/cases/TestSuites.vue'),
-      meta: { title: '测试计划与套件', permission: 'case:suite:view', moduleCode: 'test_management' },
+      component: () => import('@/modules/test-management/views/plans/TestPlanList.vue'),
+      meta: { title: '测试计划', permissions: ['case:plan:view', 'case:suite:view'], moduleCode: 'test_management' },
+    },
+    {
+      path: 'testing/plans/:id',
+      name: 'TestingPlanDetail',
+      component: () => import('@/modules/test-management/views/plans/TestPlanDetail.vue'),
+      meta: { title: '测试计划详情', permissions: ['case:plan:view', 'case:suite:view'], moduleCode: 'test_management' },
     },
     {
       path: 'testing/suites/:id',
       name: 'TestingSuiteWorkbench',
       component: () => import('@/modules/test-management/views/cases/SuiteExecution.vue'),
-      meta: { title: '专注执行工作台', permission: 'case:suite:run', moduleCode: 'test_management' },
+      meta: { title: '专注执行工作台', permissions: ['case:suite:view', 'case:suite:run', 'case:plan:view'], moduleCode: 'test_management' },
     },
     {
       path: 'testing/devices',
       name: 'TestingDevices',
-      component: () => import('@/modules/test-management/views/TestingModuleRoadmapPlaceholder.vue'),
-      meta: { title: '测试设备', moduleCode: 'test_management' },
+      component: () => import('@/modules/test-management/views/devices/TestDevices.vue'),
+      meta: { title: '测试设备', permissions: ['case:device:view', 'case:suite:view'], moduleCode: 'test_management' },
     },
     {
       path: 'testing/self-tests',
       name: 'TestingSelfTests',
-      component: () => import('@/modules/test-management/views/TestingModuleRoadmapPlaceholder.vue'),
+      component: () => import('@/modules/test-management/views/self-tests/SelfTestList.vue'),
       meta: { title: '开发自测', moduleCode: 'test_management' },
+    },
+    {
+      path: 'testing/self-tests/:id',
+      name: 'TestingSelfTestDetail',
+      component: () => import('@/modules/test-management/views/self-tests/SelfTestDetail.vue'),
+      meta: { title: '开发自测详情', moduleCode: 'test_management' },
     },
     {
       path: 'testing/reports',
       name: 'TestingReports',
-      component: () => import('@/modules/test-management/views/TestingModuleRoadmapPlaceholder.vue'),
-      meta: { title: '质量报告', moduleCode: 'test_management' },
+      component: () => import('@/modules/test-management/views/reports/TestReportList.vue'),
+      meta: { title: '质量报告', permissions: ['case:report:view', 'case:suite:view'], moduleCode: 'test_management' },
+    },
+    {
+      path: 'testing/reports/:id',
+      name: 'TestingReportDetail',
+      component: () => import('@/modules/test-management/views/reports/TestReportDetail.vue'),
+      meta: { title: '质量报告详情', permissions: ['case:report:view', 'case:suite:view'], moduleCode: 'test_management' },
     },
     {
       path: 'testing/ai-studio',

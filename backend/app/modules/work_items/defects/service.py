@@ -805,6 +805,11 @@ async def transition_defect_status_service(
     if add_comment_record and comment and comment.strip():
         db.add(DefectCommentModel(defect_id=obj.id, user_id=actor.id, content=comment.strip()))
 
+    _is_closed = bool(target_state.is_closed) if target_state else False
+    _resolved_names = {"已完成", "已解决", "待验证", "已修复", "已关闭", "关闭", "resolved", "closed", "done", "fixed"}
+    _is_resolved = bool(
+        _is_closed or to_status in _resolved_names or to_status.strip().lower() in _resolved_names
+    )
     pending_events: list[Any] = [
         DefectStatusChangedEvent(
             tenant_id=actor.tenant_id,
@@ -820,6 +825,8 @@ async def transition_defect_status_service(
             assignee_ids=tuple(u.id for u in (obj.assignees or [])),
             assignee_changed=(old_assignee_ids != new_assignee_ids),
             notify=notify,
+            is_resolved=_is_resolved,
+            is_closed=_is_closed,
         )
     ]
 
@@ -904,6 +911,8 @@ async def batch_update_defects_service(
     succeeded_ids: list[uuid.UUID] = []
     failed: list[DefectBatchFailedItem] = []
     batch_notify_items: list[DefectBatchItemSnapshot] = []
+    batch_status_events: list[DefectStatusChangedEvent] = []
+    _batch_resolved_names = {"已完成", "已解决", "待验证", "已修复", "已关闭", "关闭", "resolved", "closed", "done", "fixed"}
 
     for did in unique_ids:
         obj = defect_map.get(did)
@@ -997,6 +1006,31 @@ async def batch_update_defects_service(
             )
 
         succeeded_ids.append(obj.id)
+        if status_will_change:
+            _b_closed = bool(target_state.is_closed) if target_state else False
+            _b_resolved = bool(
+                _b_closed or obj.status in _batch_resolved_names or obj.status.strip().lower() in _batch_resolved_names
+            )
+            if _b_resolved:
+                batch_status_events.append(
+                    DefectStatusChangedEvent(
+                        tenant_id=actor.tenant_id,
+                        defect_id=obj.id,
+                        defect_num=obj.defect_num or str(obj.id)[:8],
+                        title=obj.title,
+                        severity=obj.severity,
+                        old_status=old_status,
+                        new_status=obj.status,
+                        project_id=obj.project_id,
+                        actor_id=actor.id,
+                        actor_name=actor.full_name or actor.username,
+                        assignee_ids=tuple(u.id for u in (obj.assignees or [])),
+                        assignee_changed=assignee_changed,
+                        notify=False,
+                        is_resolved=_b_resolved,
+                        is_closed=_b_closed,
+                    )
+                )
         if data.notify and (assignee_changed or status_will_change):
             skip_notify = (
                 status_will_change
@@ -1020,7 +1054,7 @@ async def batch_update_defects_service(
                     )
                 )
 
-    pending_events: list[Any] = []
+    pending_events: list[Any] = list(batch_status_events)
     if batch_notify_items:
         action_label = "批量流转并指派" if data.status is not None and data.assignee_ids is None else "批量指派"
         pending_events.append(

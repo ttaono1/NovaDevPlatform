@@ -18,7 +18,7 @@ import { iamModuleManifest } from '@/modules/iam/manifest'
 import { configCenterModuleManifest } from '@/modules/config-center/manifest'
 import { projectsModuleManifest } from '@/modules/projects/manifest'
 import { workItemsModuleManifest } from '@/modules/work-items/manifest'
-import { testManagementModuleManifest } from '@/modules/test-management/manifest'
+import { testManagementModuleManifest, testManagementStandaloneRoutes } from '@/modules/test-management/manifest'
 import { apiTestingModuleManifest } from '@/modules/api-testing/manifest'
 import { specializedTestingModuleManifest } from '@/modules/specialized-testing/manifest'
 import { uiTestingModuleManifest } from '@/modules/ui-testing/manifest'
@@ -84,6 +84,8 @@ const routes: RouteRecordRaw[] = [
 
     // AI 独立嵌入页与个人文件外链公开访问页（由 ai_platform 清单声明）
     ...aiPlatformStandaloneRoutes,
+    // 测试管理受控脱敏发布质量报告公开访问页
+    ...testManagementStandaloneRoutes,
 
     // 登录
     {
@@ -228,9 +230,13 @@ router.beforeEach(async (to, _from, next) => {
         return next('/404')
     }
 
-    // 5. 权限校验
-    const requiredPermission = to.meta.permission as string
-    if (requiredPermission && !userStore.hasPermission(requiredPermission)) {
+    // 5. 权限校验（同时支持单权限 meta.permission 与多权限 OR 集合 meta.permissions）
+    const requiredPermission = to.meta.permission as string | undefined
+    const requiredAnyPermissions = to.meta.permissions as string[] | undefined
+    const hasAccess =
+        (!requiredPermission || userStore.hasPermission(requiredPermission)) &&
+        (!requiredAnyPermissions?.length || requiredAnyPermissions.some(p => userStore.hasPermission(p)))
+    if (!hasAccess) {
         // 尝试找到第一个有权限且模块已启用的路由
         const firstAccessible = ORDERED_PERMISSION_ROUTES.find(r =>
             r.path !== to.path &&

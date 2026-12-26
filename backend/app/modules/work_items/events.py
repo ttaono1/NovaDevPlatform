@@ -59,6 +59,8 @@ class DefectStatusChangedEvent:
     assignee_ids: tuple[uuid.UUID, ...] = ()
     assignee_changed: bool = False
     notify: bool = True
+    is_resolved: bool = False
+    is_closed: bool = False
 
 
 @dataclass(frozen=True)

@@ -192,7 +192,7 @@ const platformLabel: Record<string, string> = {
           <PlusOutlined /> 极速建用例
         </a-button>
         <a-button @click="router.push('/testing/plans')">
-          <PlayCircleOutlined /> 测试计划与套件
+          <PlayCircleOutlined /> 测试计划
         </a-button>
         <a-button type="primary" @click="router.push({ path: '/cases/list', query: { reviewMode: '1' } })">
           <AuditOutlined /> 连续评审
@@ -274,7 +274,7 @@ const platformLabel: Record<string, string> = {
                     v-for="it in actionQueue.retest_and_manual.items.slice(0, 3)"
                     :key="it.suite_case_id"
                     class="mini-item"
-                    @click.stop="router.push(`/cases/suites/${it.suite_id}/execute`)"
+                    @click.stop="router.push({ path: `/testing/suites/${it.suite_id}`, query: { filter: it.kind === 'unrunnable' ? 'unrunnable' : 'retest', suiteCaseId: it.suite_case_id } })"
                   >
                     <span class="truncate">{{ it.case_number || '用例' }} · {{ it.title }}</span>
                     <a-tag size="small" :color="it.kind === 'unrunnable' ? 'warning' : 'error'">
@@ -298,7 +298,7 @@ const platformLabel: Record<string, string> = {
                     v-for="it in actionQueue.pending_execution.items.slice(0, 3)"
                     :key="it.suite_case_id"
                     class="mini-item"
-                    @click.stop="router.push(`/cases/suites/${it.suite_id}/execute`)"
+                    @click.stop="router.push({ path: `/testing/suites/${it.suite_id}`, query: { filter: 'not_executed', suiteCaseId: it.suite_case_id } })"
                   >
                     <span class="truncate">{{ it.case_number }} · {{ it.title }}</span>
                     <a-tag size="small">{{ it.priority }}</a-tag>
@@ -316,7 +316,12 @@ const platformLabel: Record<string, string> = {
                 </div>
                 <div class="card-sub-meta">已提测待验收 / 关联我的自测单</div>
                 <div v-if="actionQueue.self_tests.items.length" class="card-list">
-                  <div v-for="st in actionQueue.self_tests.items.slice(0, 3)" :key="st.id" class="mini-item">
+                  <div
+                    v-for="st in actionQueue.self_tests.items.slice(0, 3)"
+                    :key="st.id"
+                    class="mini-item"
+                    @click.stop="router.push(`/testing/self-tests/${st.id}`)"
+                  >
                     <span class="truncate">{{ st.code }} · {{ st.name }}</span>
                     <a-tag size="small" color="processing">{{ st.status }}</a-tag>
                   </div>
@@ -354,10 +359,10 @@ const platformLabel: Record<string, string> = {
           <h3>活跃版本质量交付雷达</h3>
           <div class="auto-pills">
             <a-tag v-if="deliveryRadar.automation_summary?.api_testing" color="cyan">
-              <ThunderboltOutlined /> 近 7 天接口自动化执行：{{ deliveryRadar.automation_summary.api_testing.total_runs ?? 0 }} 次
+              <ThunderboltOutlined /> 近 7 天接口自动化执行：{{ deliveryRadar.automation_summary.api_testing.total ?? 0 }} 次
             </a-tag>
             <a-tag v-if="deliveryRadar.automation_summary?.ui_testing" color="purple">
-              近 7 天 UI 自动化执行：{{ deliveryRadar.automation_summary.ui_testing.total_runs ?? 0 }} 次
+              近 7 天 UI 自动化执行：{{ (deliveryRadar.automation_summary.ui_testing.ui_tasks?.total ?? 0) + (deliveryRadar.automation_summary.ui_testing.ui_comparisons?.total ?? 0) }} 次
             </a-tag>
           </div>
         </div>
@@ -396,9 +401,9 @@ const platformLabel: Record<string, string> = {
                       size="small"
                       type="primary"
                       ghost
-                      @click="router.push(card.kind === 'suite' ? `/cases/suites/${card.id}/execute` : '/testing/plans')"
+                      @click="router.push(card.kind === 'suite' ? `/testing/suites/${card.id}` : `/testing/plans/${card.id}`)"
                     >
-                      进入执行台
+                      {{ card.kind === 'suite' ? '进入执行台' : '进入计划' }}
                     </a-button>
                     <a-button size="small" @click="router.push('/testing/reports')">质量报告</a-button>
                   </a-space>
@@ -466,14 +471,20 @@ const platformLabel: Record<string, string> = {
                   <span><FileTextOutlined style="color: #52c41a" /> 近期已发布质量报告</span>
                 </div>
                 <div v-if="insights.recent_reports.length" class="card-list">
-                  <div v-for="r in insights.recent_reports" :key="r.id" class="mini-item">
+                  <div
+                    v-for="r in insights.recent_reports"
+                    :key="r.id"
+                    class="mini-item"
+                    style="cursor: pointer"
+                    @click="router.push(`/testing/reports/${r.id}`)"
+                  >
                     <span class="truncate">{{ r.code }} · {{ r.title }}</span>
                     <a-tag size="small" :color="r.release_decision === 'go' ? 'success' : r.release_decision === 'no_go' ? 'error' : 'warning'">
                       {{ r.release_decision }}
                     </a-tag>
                   </div>
                 </div>
-                <div v-else class="card-empty">暂无已发布的质量报告（M3 上线报告发布闭环）</div>
+                <div v-else class="card-empty">暂无已发布的质量报告，可前往「质量报告」生成</div>
               </div>
             </a-col>
           </a-row>
@@ -486,6 +497,10 @@ const platformLabel: Record<string, string> = {
 <style scoped>
 .tm-overview-page {
   padding: 16px 20px;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
 }
 .overview-topbar {
   display: flex;

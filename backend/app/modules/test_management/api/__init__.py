@@ -21,16 +21,26 @@ def register_test_management_routes(api_router: APIRouter) -> None:
     from app.modules.test_management.api import (
         ai_generate,
         ai_review,
+        devices,
         documents,
         execution_suites,
         overview,
         requirement_docs,
+        self_tests,
         test_cases,
+        test_plans,
         test_report_ai,
+        test_reports,
     )
 
     api_router.include_router(test_cases.router, prefix="/test-cases", tags=["Test Cases"])
     api_router.include_router(execution_suites.router, prefix="/execution-suites", tags=["Execution Suites"])
+    api_router.include_router(execution_suites.router, prefix="/tm/suites", tags=["Test Suites (v2)"])
+    api_router.include_router(test_plans.router, prefix="/tm/plans", tags=["Test Plans"])
+    api_router.include_router(devices.router, prefix="/tm/devices", tags=["Test Devices"])
+    api_router.include_router(self_tests.router, prefix="/tm/self-tests", tags=["Self Tests"])
+    api_router.include_router(test_reports.router, prefix="/tm/reports", tags=["Test Reports"])
+    api_router.include_router(test_reports.public_router, prefix="/public/share/reports", tags=["Public Shared Reports"])
     api_router.include_router(overview.router, prefix="/tm/overview", tags=["Test Management Overview"])
     api_router.include_router(requirement_docs.router, prefix="/requirement-docs", tags=["Requirement Documents"])
     api_router.include_router(documents.router, prefix="/documents", tags=["Documents"])
