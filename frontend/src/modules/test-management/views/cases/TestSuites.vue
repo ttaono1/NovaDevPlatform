@@ -63,6 +63,10 @@ const initialColumns = [
   { title: '关联版本', key: 'versions', width: 200, resizable: true },
   { title: '用例数', dataIndex: ['statistics', 'total'], key: 'case_count', width: 80, resizable: true },
   { title: '执行进度', key: 'execution_stats', width: 220, resizable: true },
+  { title: '计划开始时间', key: 'start_at', width: 150, resizable: true },
+  { title: '计划结束时间', key: 'end_at', width: 150, resizable: true },
+  { title: '实际开始时间', key: 'actual_start_at', width: 150, resizable: true },
+  { title: '实际结束时间', key: 'actual_end_at', width: 150, resizable: true },
   { title: '创建人', dataIndex: ['created_by', 'username'], key: 'created_by', width: 120, resizable: true },
   { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 160, resizable: true },
   { title: '操作', key: 'action', width: 220, fixed: 'right' as const },
@@ -676,7 +680,7 @@ const statusTextMap: Record<string, string> = {
                     v-model:pagination="pagination"
                     @change="handleTableChange"
                     @resizeColumn="handleResizeColumn"
-                    :scroll="{ x: 1800, y: 'calc(100vh - 300px)' }"
+                    :scroll="{ x: 2400, y: 'calc(100vh - 300px)' }"
                     sticky
                 >
                     <template #bodyCell="{ column, record, index }">
@@ -742,6 +746,18 @@ const statusTextMap: Record<string, string> = {
                                     {{ v.version_name }} ({{ v.version_number }})
                                 </a-tag>
                             </a-space>
+                        </template>
+                        <template v-if="column.key === 'start_at'">
+                            {{ record.start_at ? String(record.start_at).slice(0, 16).replace('T', ' ') : '-' }}
+                        </template>
+                        <template v-if="column.key === 'end_at'">
+                            {{ record.end_at ? String(record.end_at).slice(0, 16).replace('T', ' ') : '-' }}
+                        </template>
+                        <template v-if="column.key === 'actual_start_at'">
+                            {{ record.actual_start_at ? String(record.actual_start_at).slice(0, 16).replace('T', ' ') : '-' }}
+                        </template>
+                        <template v-if="column.key === 'actual_end_at'">
+                            {{ record.actual_end_at ? String(record.actual_end_at).slice(0, 16).replace('T', ' ') : '-' }}
                         </template>
                         <template v-if="column.key === 'created_at'">
                             {{ new Date(record.created_at).toLocaleString() }}

@@ -66,6 +66,8 @@ const createForm = reactive({
   initial_round_platforms: ['web'] as string[],
   initial_round_split_by_platform: false,
   initial_round_kind: 'full',
+  start_at: undefined as string | undefined,
+  end_at: undefined as string | undefined,
   initial_target_url: '',
   initial_build_ref: '',
   initial_case_ids: [] as string[],
@@ -157,6 +159,8 @@ function openCreateModal() {
   createForm.initial_round_platforms = ['web']
   createForm.initial_round_split_by_platform = false
   createForm.initial_round_kind = 'full'
+  createForm.start_at = undefined
+  createForm.end_at = undefined
   createForm.initial_target_url = ''
   createForm.initial_build_ref = ''
   createForm.initial_case_ids = []
@@ -196,6 +200,8 @@ async function handleCreatePlan() {
       version_ids: createForm.version_ids,
       owner_id: createForm.owner_id,
       require_self_test: createForm.require_self_test,
+      start_at: createForm.start_at || undefined,
+      end_at: createForm.end_at || undefined,
       entry_criteria: createForm.entry_criteria,
       exit_criteria: createForm.exit_criteria,
       create_initial_round: createForm.create_initial_round,
@@ -321,7 +327,7 @@ onMounted(() => {
             row-key="id"
             size="middle"
             :pagination="{ pageSize: 20, showSizeChanger: true, showTotal: (t: number) => `共 ${t} 条` }"
-            :scroll="{ x: 1180 }"
+            :scroll="{ x: 1740 }"
           >
             <a-table-column title="编号" data-index="plan_code" :width="105">
               <template #default="{ text }">
@@ -391,6 +397,26 @@ onMounted(() => {
             <a-table-column title="负责人" :width="110" :ellipsis="true">
               <template #default="{ record }">
                 {{ record.owner?.full_name || record.owner?.username || '未指定' }}
+              </template>
+            </a-table-column>
+            <a-table-column title="计划开始时间" :width="140">
+              <template #default="{ record }">
+                <span class="hint-text">{{ formatDateTime(record.start_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="计划结束时间" :width="140">
+              <template #default="{ record }">
+                <span class="hint-text">{{ formatDateTime(record.end_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="实际开始时间" :width="140">
+              <template #default="{ record }">
+                <span class="hint-text">{{ formatDateTime(record.actual_start_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="实际结束时间" :width="140">
+              <template #default="{ record }">
+                <span class="hint-text">{{ formatDateTime(record.actual_end_at) }}</span>
               </template>
             </a-table-column>
             <a-table-column title="更新时间" :width="145">
@@ -479,6 +505,10 @@ onMounted(() => {
                   <PlayCircleOutlined /> 进入计划
                 </a-button>
               </div>
+              <div class="card-times">
+                <span>计划：{{ formatDateTime(plan.start_at) }} ~ {{ formatDateTime(plan.end_at) }}</span>
+                <span>实际：{{ formatDateTime(plan.actual_start_at) }} ~ {{ formatDateTime(plan.actual_end_at) }}</span>
+              </div>
             </div>
           </div>
         </a-spin>
@@ -542,6 +572,27 @@ onMounted(() => {
                 {{ v.version_name || v.version_number }} ({{ v.version_number }})
               </a-select-option>
             </a-select>
+          </a-form-item>
+        </div>
+
+        <div class="form-row-2">
+          <a-form-item label="计划开始时间">
+            <a-date-picker
+              v-model:value="createForm.start_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              placeholder="选择计划开始时间"
+              style="width: 100%"
+            />
+          </a-form-item>
+          <a-form-item label="计划结束时间">
+            <a-date-picker
+              v-model:value="createForm.end_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              placeholder="选择计划结束时间"
+              style="width: 100%"
+            />
           </a-form-item>
         </div>
 
@@ -806,6 +857,13 @@ onMounted(() => {
   opacity: 0.8;
   border-top: 1px solid rgba(140, 149, 159, 0.16);
   padding-top: 8px;
+}
+.card-times {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  opacity: 0.65;
 }
 .form-row-2 {
   display: grid;

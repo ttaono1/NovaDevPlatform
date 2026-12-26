@@ -90,8 +90,10 @@ class TMTestPlan(BaseModel, SoftDeleteMixin):
         nullable=True,
         comment="相对 config_center tm.quality_gate.default 的差异覆盖项（为空自动继承）",
     )
-    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="计划开始时间")
+    end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="计划结束时间")
+    actual_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="实际开始时间")
+    actual_end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="实际结束时间")
     entry_criteria: Mapped[str | None] = mapped_column(Text, nullable=True, comment="准入标准")
     exit_criteria: Mapped[str | None] = mapped_column(Text, nullable=True, comment="准出标准")
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(

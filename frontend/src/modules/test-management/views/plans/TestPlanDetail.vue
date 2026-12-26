@@ -21,7 +21,7 @@ import {
   EditOutlined,
   DeleteOutlined,
 } from '@ant-design/icons-vue'
-import { suiteApi } from '@/api'
+import { suiteApi, userApi } from '@/api'
 import { tmPlanApi, tmReportApi, tmSuiteApi } from '@/api/testManagementApi'
 import CasePickerModal from '@/modules/test-management/components/CasePickerModal.vue'
 import SuiteCompareDrawer from '@/modules/test-management/components/SuiteCompareDrawer.vue'
@@ -32,6 +32,7 @@ const router = useRouter()
 const planId = computed(() => String(route.params.id || ''))
 const loading = ref(false)
 const detail = ref<any>(null)
+const users = ref<Array<{ id: string; username: string; full_name?: string }>>([])
 const platformTab = ref<string>('all')
 const ROUND_VIEW_KEY = 'novadev_tm_round_view_mode_v1'
 const roundViewMode = ref<'table' | 'card'>(
@@ -40,6 +41,11 @@ const roundViewMode = ref<'table' | 'card'>(
 watch(roundViewMode, (val) => {
   localStorage.setItem(ROUND_VIEW_KEY, val)
 })
+
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '-'
+  return String(iso).slice(0, 16).replace('T', ' ')
+}
 
 // 新增轮次弹窗（支持单端或多端综合混合轮，名称可留空自动按端生成）
 const roundModalOpen = ref(false)
@@ -50,6 +56,9 @@ const roundForm = reactive({
   description: '',
   platforms: ['web'] as string[],
   suite_kind: 'full',
+  responsible_person_id: undefined as string | undefined,
+  start_at: undefined as string | undefined,
+  end_at: undefined as string | undefined,
   case_ids: [] as string[],
   case_set_id: undefined as string | undefined,
   target_url: '',
@@ -79,6 +88,9 @@ const editRoundForm = reactive({
   id: '',
   name: '',
   status: 'pending',
+  responsible_person_id: undefined as string | undefined,
+  start_at: undefined as string | undefined,
+  end_at: undefined as string | undefined,
   target_url: '',
   build_ref: '',
   raw_ctx: {} as Record<string, any>,
@@ -170,6 +182,9 @@ function openNewRoundModal() {
       ? [platformTab.value]
       : ['web']
   roundForm.suite_kind = 'full'
+  roundForm.responsible_person_id = undefined
+  roundForm.start_at = undefined
+  roundForm.end_at = undefined
   roundForm.case_ids = []
   roundForm.case_set_id = undefined
   roundForm.target_url = ''
@@ -203,6 +218,9 @@ async function handleCreateRound() {
       platform_type: roundForm.platforms.length === 1 ? roundForm.platforms[0] : 'mixed',
       platforms: roundForm.platforms,
       suite_kind: roundForm.suite_kind,
+      responsible_person_id: roundForm.responsible_person_id || undefined,
+      start_at: roundForm.start_at || undefined,
+      end_at: roundForm.end_at || undefined,
       case_ids: roundForm.case_ids,
       case_set_id: roundForm.case_set_id,
       target_context_json: Object.keys(target_context_json).length ? target_context_json : undefined,
@@ -260,6 +278,9 @@ function openEditRound(r: any) {
   editRoundForm.id = r.id
   editRoundForm.name = r.name || ''
   editRoundForm.status = r.status || 'pending'
+  editRoundForm.responsible_person_id = r.responsible_person_id || r.responsible_person?.id || undefined
+  editRoundForm.start_at = r.start_at || undefined
+  editRoundForm.end_at = r.end_at || undefined
   editRoundForm.target_url = ctx.url || ''
   editRoundForm.build_ref = ctx.build_ref || ''
   editRoundForm.raw_ctx = { ...ctx }
@@ -281,6 +302,9 @@ async function handleSaveEditRound() {
     await tmSuiteApi.update(editRoundForm.id, {
       name: editRoundForm.name.trim(),
       status: editRoundForm.status,
+      responsible_person_id: editRoundForm.responsible_person_id || null,
+      start_at: editRoundForm.start_at || null,
+      end_at: editRoundForm.end_at || null,
       target_context_json: Object.keys(nextCtx).length ? nextCtx : null,
     })
     message.success('轮次信息已更新')
@@ -376,7 +400,12 @@ watch(planId, () => {
   fetchDetail()
 })
 
-onMounted(fetchDetail)
+onMounted(() => {
+  fetchDetail()
+  userApi.list().then((res: any) => {
+    users.value = Array.isArray(res) ? res : (res?.items || [])
+  }).catch(() => {})
+})
 </script>
 
 <template>
@@ -498,7 +527,7 @@ onMounted(fetchDetail)
             row-key="id"
             size="small"
             :pagination="false"
-            :scroll="{ x: 1040 }"
+            :scroll="{ x: 1720 }"
           >
             <a-table-column title="轮次" :width="70" align="center">
               <template #default="{ record }">
@@ -544,6 +573,31 @@ onMounted(fetchDetail)
                   <span class="c-block">阻 {{ record.statistics?.blocked || 0 }}</span>
                   <span v-if="record.statistics?.ai_pending_passed > 0" class="c-ai">AI {{ record.statistics.ai_pending_passed }}</span>
                 </div>
+              </template>
+            </a-table-column>
+            <a-table-column title="测试责任人" :width="115" :ellipsis="true">
+              <template #default="{ record }">
+                {{ record.responsible_person?.full_name || record.responsible_person?.username || record.owner?.full_name || record.owner?.username || '未指定' }}
+              </template>
+            </a-table-column>
+            <a-table-column title="计划开始时间" :width="140">
+              <template #default="{ record }">
+                <span class="round-time-txt">{{ formatDateTime(record.start_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="计划结束时间" :width="140">
+              <template #default="{ record }">
+                <span class="round-time-txt">{{ formatDateTime(record.end_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="实际开始时间" :width="140">
+              <template #default="{ record }">
+                <span class="round-time-txt">{{ formatDateTime(record.actual_start_at) }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="实际结束时间" :width="140">
+              <template #default="{ record }">
+                <span class="round-time-txt">{{ formatDateTime(record.actual_end_at) }}</span>
               </template>
             </a-table-column>
             <a-table-column title="操作" :width="270" fixed="right">
@@ -599,6 +653,12 @@ onMounted(fetchDetail)
                   <span class="c-fail">失败 {{ r.statistics?.failed || 0 }}</span>
                   <span class="c-block">阻塞 {{ r.statistics?.blocked || 0 }}</span>
                 </div>
+              </div>
+
+              <div class="round-card-meta">
+                <span>责任人：{{ r.responsible_person?.full_name || r.responsible_person?.username || r.owner?.full_name || r.owner?.username || '未指定' }}</span>
+                <span>计划：{{ formatDateTime(r.start_at) }} ~ {{ formatDateTime(r.end_at) }}</span>
+                <span>实际：{{ formatDateTime(r.actual_start_at) }} ~ {{ formatDateTime(r.actual_end_at) }}</span>
               </div>
 
               <div class="round-actions">
@@ -715,13 +775,46 @@ onMounted(fetchDetail)
           </a-form-item>
         </div>
         <div class="form-row-2">
+          <a-form-item label="测试责任人">
+            <a-select
+              v-model:value="roundForm.responsible_person_id"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+              placeholder="默认继承计划负责人"
+            >
+              <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                {{ u.full_name || u.username }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
           <a-form-item label="被测地址 / 包路径（可选）">
             <a-input v-model:value="roundForm.target_url" placeholder="https://staging.example.com 或 APK/IPA 路径" />
           </a-form-item>
-          <a-form-item label="构建号 / 分支（可选）">
-            <a-input v-model:value="roundForm.build_ref" placeholder="release/v2.6 #1024" />
+        </div>
+        <div class="form-row-2">
+          <a-form-item label="计划开始时间">
+            <a-date-picker
+              v-model:value="roundForm.start_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              placeholder="默认继承计划"
+              style="width: 100%"
+            />
+          </a-form-item>
+          <a-form-item label="计划结束时间">
+            <a-date-picker
+              v-model:value="roundForm.end_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              placeholder="默认继承计划"
+              style="width: 100%"
+            />
           </a-form-item>
         </div>
+        <a-form-item label="构建号 / 分支（可选）">
+          <a-input v-model:value="roundForm.build_ref" placeholder="release/v2.6 #1024" />
+        </a-form-item>
         <a-form-item label="导入测试用例">
           <a-space>
             <a-button @click="pickerOpen = true">选择用例 / 回归集</a-button>
@@ -787,6 +880,37 @@ onMounted(fetchDetail)
             <a-select-option value="closed">已结轮</a-select-option>
           </a-select>
         </a-form-item>
+        <a-form-item label="测试责任人">
+          <a-select
+            v-model:value="editRoundForm.responsible_person_id"
+            allow-clear
+            show-search
+            option-filter-prop="label"
+            placeholder="选择测试责任人"
+          >
+            <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+              {{ u.full_name || u.username }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+        <div class="form-row-2">
+          <a-form-item label="计划开始时间">
+            <a-date-picker
+              v-model:value="editRoundForm.start_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              style="width: 100%"
+            />
+          </a-form-item>
+          <a-form-item label="计划结束时间">
+            <a-date-picker
+              v-model:value="editRoundForm.end_at"
+              show-time
+              value-format="YYYY-MM-DDTHH:mm:ssZ"
+              style="width: 100%"
+            />
+          </a-form-item>
+        </div>
         <a-form-item label="被测地址 / 包路径">
           <a-input v-model:value="editRoundForm.target_url" placeholder="https://staging.example.com" />
         </a-form-item>
@@ -932,6 +1056,17 @@ onMounted(fetchDetail)
 }
 .round-tbl-link {
   font-weight: 600;
+}
+.round-time-txt {
+  font-size: 12px;
+  opacity: 0.72;
+}
+.round-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  opacity: 0.72;
 }
 .rounds-grid {
   display: grid;

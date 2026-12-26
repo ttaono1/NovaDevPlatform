@@ -31,6 +31,8 @@ class ExecutionSuiteBase(BaseModel):
     parent_suite_id: Optional[UUID] = Field(None, description="复测来源轮次 ID")
     start_at: Optional[datetime] = None
     end_at: Optional[datetime] = None
+    actual_start_at: Optional[datetime] = None
+    actual_end_at: Optional[datetime] = None
 
 
 class ExecutionSuiteCreate(ExecutionSuiteBase):
@@ -57,6 +59,8 @@ class ExecutionSuiteUpdate(BaseModel):
     target_context_json: Optional[dict[str, Any]] = None
     start_at: Optional[datetime] = None
     end_at: Optional[datetime] = None
+    actual_start_at: Optional[datetime] = None
+    actual_end_at: Optional[datetime] = None
 
 
 class SuiteStatistics(BaseModel):

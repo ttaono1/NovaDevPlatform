@@ -142,13 +142,25 @@ class ExecutionSuite(BaseModel, SoftDeleteMixin):
     start_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
-        comment="计划/实际开始时间",
+        comment="计划开始时间",
     )
 
     end_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
-        comment="计划截止时间",
+        comment="计划结束时间",
+    )
+
+    actual_start_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="实际开始时间",
+    )
+
+    actual_end_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="实际结束时间",
     )
 
     closed_at: Mapped[datetime | None] = mapped_column(

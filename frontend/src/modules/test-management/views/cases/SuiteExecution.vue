@@ -171,6 +171,31 @@ function normalizeStatus(raw: string | undefined | null): string {
   return 'not_executed'
 }
 
+function getUserDisplayName(uid?: string | null): string {
+  if (!uid) return '未指派'
+  const u = users.value.find((x) => String(x.id) === String(uid))
+  return u ? (u.full_name || u.username) : '未知成员'
+}
+
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '-'
+  return String(iso).slice(0, 16).replace('T', ' ')
+}
+
+async function updateCaseAssignee(sc: any, assigneeId: string | undefined | null) {
+  if (!sc || isSuiteClosed.value) return
+  try {
+    const updated = await tmSuiteApi.updateSuiteCase(targetSuiteId.value, sc.id, {
+      assignee_id: assigneeId || null,
+    })
+    Object.assign(sc, updated)
+    refreshStatsAndWorkload()
+    message.success('已更新责任人')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '更新责任人失败')
+  }
+}
+
 const isSuiteClosed = computed(() => String(suite.value?.status || '').toLowerCase() === 'closed')
 
 const statusMeta: Record<string, { label: string; color: string }> = {
@@ -989,6 +1014,10 @@ onBeforeUnmount(() => {
               <a-tag v-if="sc.source === 'ai' && sc.review_status === 'pending'" size="small" color="purple">AI 待复核</a-tag>
               <a-tag v-if="sc.ai_exec_status === 'unrunnable'" size="small" color="orange">转人工</a-tag>
             </div>
+            <div class="qi-meta">
+              <span>{{ getUserDisplayName(sc.assignee_id) }}</span>
+              <span>{{ sc.executed_at ? formatDateTime(sc.executed_at) : '未执行' }}</span>
+            </div>
           </div>
         </div>
       </aside>
@@ -1011,6 +1040,27 @@ onBeforeUnmount(() => {
                   上轮结果：{{ statusMeta[normalizeStatus(activeCase.prev_result)]?.label || activeCase.prev_result }}
                 </a-tag>
                 <a-tag v-if="activeCase.needs_retest" color="red">🔥 关联缺陷已修复，请复测</a-tag>
+                <span class="case-assignee-inline">
+                  责任人：
+                  <a-select
+                    :value="activeCase.assignee_id || undefined"
+                    size="small"
+                    style="width: 120px"
+                    allow-clear
+                    show-search
+                    option-filter-prop="label"
+                    placeholder="未指派"
+                    :disabled="isSuiteClosed"
+                    @change="(v: any) => updateCaseAssignee(activeCase, v)"
+                  >
+                    <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                      {{ u.full_name || u.username }}
+                    </a-select-option>
+                  </a-select>
+                </span>
+                <span v-if="activeCase.executed_at" class="case-time-txt">
+                  执行时间：{{ formatDateTime(activeCase.executed_at) }}
+                </span>
               </div>
               <h3 class="case-title">{{ activeCase.snap_title || activeCase.case_info?.title }}</h3>
             </div>
@@ -1199,6 +1249,30 @@ onBeforeUnmount(() => {
               <a-select-option value="na">不适用</a-select-option>
               <a-select-option value="deprecated">已废弃</a-select-option>
             </a-select>
+          </template>
+        </a-table-column>
+        <a-table-column title="责任人" :width="145">
+          <template #default="{ record }">
+            <a-select
+              :value="record.assignee_id || undefined"
+              size="small"
+              style="width: 120px"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+              placeholder="未指派"
+              :disabled="isSuiteClosed"
+              @change="(v: any) => updateCaseAssignee(record, v)"
+            >
+              <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                {{ u.full_name || u.username }}
+              </a-select-option>
+            </a-select>
+          </template>
+        </a-table-column>
+        <a-table-column title="执行时间" :width="145">
+          <template #default="{ record }">
+            <span class="case-time-txt">{{ formatDateTime(record.executed_at) }}</span>
           </template>
         </a-table-column>
         <a-table-column title="备注" data-index="remarks" :ellipsis="true" />
@@ -1612,6 +1686,25 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+.qi-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 6px;
+  font-size: 11.5px;
+  opacity: 0.65;
+}
+.case-assignee-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  opacity: 0.85;
+}
+.case-time-txt {
+  font-size: 12px;
+  opacity: 0.72;
 }
 
 .detail-pane {

@@ -202,9 +202,12 @@ async def execute_suite(
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id)
     _ensure_suite_not_closed(suite)
     if normalize_suite_status(suite.status) in ("waiting_build", "pending"):
+        now = datetime.now(timezone.utc)
         suite.status = "in_progress"
+        if suite.actual_start_at is None:
+            suite.actual_start_at = now
         if suite.start_at is None:
-            suite.start_at = datetime.now(timezone.utc)
+            suite.start_at = now
         suite.updated_by_id = current_user.id
         await db.commit()
     return {"message": "Execution started", "suite_id": suite_id, "status": suite.status}
@@ -389,6 +392,7 @@ async def update_execution_suite(
         if not (is_reopening and is_owner):
             raise HTTPException(status_code=403, detail="已结轮的测试轮次已锁定，仅负责人或管理员可重新打开")
         suite.closed_at = None
+        suite.actual_end_at = None
 
     if suite_data.version_ids is not None:
         vl_result = await db.execute(
@@ -403,8 +407,15 @@ async def update_execution_suite(
     update_data.pop("version_ids", None)
     if "status" in update_data and target_status is not None:
         update_data["status"] = target_status
+        now = datetime.now(timezone.utc)
+        if target_status == "in_progress" and suite.actual_start_at is None and "actual_start_at" not in update_data:
+            suite.actual_start_at = now
         if target_status == "closed":
-            suite.closed_at = datetime.now(timezone.utc)
+            suite.closed_at = now
+            if suite.actual_end_at is None and "actual_end_at" not in update_data:
+                suite.actual_end_at = now
+            if suite.actual_start_at is None and "actual_start_at" not in update_data:
+                suite.actual_start_at = now
 
     for key, value in update_data.items():
         setattr(suite, key, value)
@@ -755,6 +766,8 @@ async def update_suite_case(
             )
         if normalize_suite_status(suite.status) in ("waiting_build", "pending"):
             suite.status = "in_progress"
+            if suite.actual_start_at is None:
+                suite.actual_start_at = datetime.now(timezone.utc)
 
     if update_data.assignee_id is not None:
         sc.assignee_id = update_data.assignee_id
@@ -1376,8 +1389,13 @@ async def close_execution_suite(
                 tc.status = "deprecated"
                 deprecated_written += 1
 
+    now_close = datetime.now(timezone.utc)
     suite.status = "closed"
-    suite.closed_at = datetime.now(timezone.utc)
+    suite.closed_at = now_close
+    if suite.actual_end_at is None:
+        suite.actual_end_at = now_close
+    if suite.actual_start_at is None:
+        suite.actual_start_at = now_close
     if req.reason and req.reason.strip():
         ctx = dict(suite.target_context_json or {})
         ctx["close_reason"] = req.reason.strip()[:1000]
@@ -1899,6 +1917,8 @@ async def dispatch_suite_to_claude(
         suite.ai_batch_task_id = batch.id
         if normalize_suite_status(suite.status) in ("waiting_build", "pending"):
             suite.status = "in_progress"
+            if suite.actual_start_at is None:
+                suite.actual_start_at = datetime.now(timezone.utc)
         await db.commit()
     except HTTPException:
         await db.rollback()

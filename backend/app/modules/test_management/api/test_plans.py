@@ -143,6 +143,8 @@ class TestPlanCreateReq(BaseModel):
     quality_gate_json: Optional[dict[str, Any]] = None
     start_at: Optional[datetime] = None
     end_at: Optional[datetime] = None
+    actual_start_at: Optional[datetime] = None
+    actual_end_at: Optional[datetime] = None
     entry_criteria: Optional[str] = None
     exit_criteria: Optional[str] = None
     # 建计划连建第 1 轮（默认将所选多端合并为 1 个综合测试轮次；也支持勾选按端拆分为独立并行轮次）
@@ -168,6 +170,8 @@ class TestPlanUpdateReq(BaseModel):
     quality_gate_json: Optional[dict[str, Any]] = None
     start_at: Optional[datetime] = None
     end_at: Optional[datetime] = None
+    actual_start_at: Optional[datetime] = None
+    actual_end_at: Optional[datetime] = None
     entry_criteria: Optional[str] = None
     exit_criteria: Optional[str] = None
 
@@ -180,12 +184,15 @@ class PlanRoundCreateReq(BaseModel):
     platforms: list[str] = Field(default_factory=list)
     status: str = Field(default="pending")
     owner_id: Optional[UUID] = None
+    responsible_person_id: Optional[UUID] = None
     target_context_json: Optional[dict[str, Any]] = None
     case_ids: list[UUID] = Field(default_factory=list)
     case_set_id: Optional[UUID] = None
     assignee_id: Optional[UUID] = None
     start_at: Optional[datetime] = None
     end_at: Optional[datetime] = None
+    actual_start_at: Optional[datetime] = None
+    actual_end_at: Optional[datetime] = None
 
 
 class AttachSuiteReq(BaseModel):
@@ -218,6 +225,17 @@ async def _serialize_plan_list_item(
         else:
             plat_set.add(pt)
     platforms = sorted(plat_set)
+    # 实际开始/结束时间：优先取计划自身字段，若为空则从下属轮次自动推导展示
+    derived_actual_start = plan.actual_start_at
+    if derived_actual_start is None:
+        r_starts = [r.actual_start_at for r in rounds if r.actual_start_at is not None]
+        if r_starts:
+            derived_actual_start = min(r_starts)
+    derived_actual_end = plan.actual_end_at
+    if derived_actual_end is None and rounds and all(normalize_suite_status(r.status) == "closed" for r in rounds):
+        r_ends = [r.actual_end_at or r.closed_at for r in rounds if (r.actual_end_at or r.closed_at) is not None]
+        if r_ends:
+            derived_actual_end = max(r_ends)
     return {
         "id": str(plan.id),
         "plan_code": plan.plan_code,
@@ -235,6 +253,8 @@ async def _serialize_plan_list_item(
         "quality_gate_json": plan.quality_gate_json,
         "start_at": plan.start_at.isoformat() if plan.start_at else None,
         "end_at": plan.end_at.isoformat() if plan.end_at else None,
+        "actual_start_at": derived_actual_start.isoformat() if derived_actual_start else None,
+        "actual_end_at": derived_actual_end.isoformat() if derived_actual_end else None,
         "entry_criteria": plan.entry_criteria,
         "exit_criteria": plan.exit_criteria,
         "created_at": plan.created_at.isoformat() if plan.created_at else None,
@@ -586,7 +606,17 @@ async def get_test_plan_detail(
                 for v in vrows
             ]
 
-    owner_ids = list({uid for uid in [plan.owner_id, *[r.owner_id for r in rounds]] if uid})
+    owner_ids = list(
+        {
+            uid
+            for uid in [
+                plan.owner_id,
+                *[r.owner_id for r in rounds],
+                *[r.responsible_person_id for r in rounds],
+            ]
+            if uid
+        }
+    )
     owner_map: dict[UUID, dict[str, Any]] = {}
     if owner_ids:
         urows = (
@@ -650,6 +680,12 @@ async def get_test_plan_detail(
                 "target_context_json": r.target_context_json,
                 "ai_session_id": str(r.ai_session_id) if r.ai_session_id else None,
                 "owner": owner_map.get(r.owner_id) if r.owner_id else None,
+                "responsible_person_id": str(r.responsible_person_id) if r.responsible_person_id else (str(r.owner_id) if r.owner_id else None),
+                "responsible_person": owner_map.get(r.responsible_person_id) if r.responsible_person_id else (owner_map.get(r.owner_id) if r.owner_id else None),
+                "start_at": r.start_at.isoformat() if r.start_at else None,
+                "end_at": r.end_at.isoformat() if r.end_at else None,
+                "actual_start_at": r.actual_start_at.isoformat() if r.actual_start_at else None,
+                "actual_end_at": (r.actual_end_at or r.closed_at).isoformat() if (r.actual_end_at or r.closed_at) else None,
                 "statistics": stats_map.get(r.id, {}),
                 "created_at": r.created_at.isoformat() if r.created_at else None,
                 "closed_at": r.closed_at.isoformat() if r.closed_at else None,
@@ -704,7 +740,15 @@ async def update_test_plan(
         raise HTTPException(status_code=404, detail="测试计划不存在")
     await _ensure_project_in_tenant(db, current_user.tenant_id, req.project_id)
     await _ensure_user_in_tenant(db, current_user.tenant_id, req.owner_id, "负责人")
-    for k, v in req.model_dump(exclude_unset=True).items():
+    upd = req.model_dump(exclude_unset=True)
+    now = datetime.now(timezone.utc)
+    if "status" in upd:
+        st_new = upd["status"]
+        if st_new == "in_progress" and plan.actual_start_at is None and "actual_start_at" not in upd:
+            plan.actual_start_at = now
+        if st_new in ("completed", "archived") and plan.actual_end_at is None and "actual_end_at" not in upd:
+            plan.actual_end_at = now
+    for k, v in upd.items():
         setattr(plan, k, v)
     await db.commit()
     await db.refresh(plan)
@@ -756,6 +800,7 @@ async def create_plan_round(
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
     await _ensure_user_in_tenant(db, tid, req.owner_id, "轮次负责人")
+    await _ensure_user_in_tenant(db, tid, req.responsible_person_id, "测试责任人")
     await _ensure_user_in_tenant(db, tid, req.assignee_id, "默认执行人")
 
     raw_plats = list(dict.fromkeys([p.strip().lower() for p in (req.platforms or []) if str(p or "").strip()]))
@@ -788,10 +833,12 @@ async def create_plan_round(
         platform_type=plat,
         status=normalize_suite_status(req.status),
         owner_id=req.owner_id or plan.owner_id or current_user.id,
-        responsible_person_id=req.owner_id or plan.owner_id or current_user.id,
+        responsible_person_id=req.responsible_person_id or req.owner_id or plan.owner_id or current_user.id,
         target_context_json=ctx_val or None,
         start_at=req.start_at or plan.start_at,
         end_at=req.end_at or plan.end_at,
+        actual_start_at=req.actual_start_at,
+        actual_end_at=req.actual_end_at,
         created_by_id=current_user.id,
     )
     if plan.version_ids:
@@ -820,6 +867,8 @@ async def create_plan_round(
     )
     if plan.status == "planned":
         plan.status = "in_progress"
+        if plan.actual_start_at is None:
+            plan.actual_start_at = datetime.now(timezone.utc)
     await db.commit()
     return {
         "id": str(suite.id),

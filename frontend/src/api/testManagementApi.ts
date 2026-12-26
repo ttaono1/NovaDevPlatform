@@ -90,6 +90,8 @@ export interface TestPlanItem {
   quality_gate_json?: Record<string, any> | null
   start_at?: string | null
   end_at?: string | null
+  actual_start_at?: string | null
+  actual_end_at?: string | null
   entry_criteria?: string | null
   exit_criteria?: string | null
   round_count: number
