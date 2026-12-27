@@ -225,6 +225,9 @@ class DefectBase(BaseModel):
     developer_ids: List[uuid.UUID] = Field(default_factory=list)
     affected_version_id: Optional[uuid.UUID] = None
     fix_version_id: Optional[uuid.UUID] = None
+    sprint_id: Optional[uuid.UUID] = None
+    milestone_id: Optional[uuid.UUID] = None
+    requirement_id: Optional[uuid.UUID] = None
     project_manager_ids: List[uuid.UUID] = Field(default_factory=list)
     product_manager_ids: List[uuid.UUID] = Field(default_factory=list)
     root_cause: Optional[str] = None
@@ -248,6 +251,9 @@ class DefectUpdate(BaseModel):
     developer_ids: Optional[List[uuid.UUID]] = None
     affected_version_id: Optional[uuid.UUID] = None
     fix_version_id: Optional[uuid.UUID] = None
+    sprint_id: Optional[uuid.UUID] = None
+    milestone_id: Optional[uuid.UUID] = None
+    requirement_id: Optional[uuid.UUID] = None
     project_manager_ids: Optional[List[uuid.UUID]] = None
     product_manager_ids: Optional[List[uuid.UUID]] = None
     root_cause: Optional[str] = None

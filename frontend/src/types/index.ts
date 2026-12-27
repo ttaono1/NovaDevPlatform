@@ -107,6 +107,28 @@ export interface Project extends BaseEntity {
     is_reviewed: boolean
     owner_id?: string
     owner?: User
+    // v88 现代项目管理扩展
+    management_mode?: 'scrum' | 'milestone' | 'kanban' | string
+    visibility?: 'open' | 'members_only' | string
+    health_status?: 'green' | 'yellow' | 'red' | string
+    health_override_mode?: 'auto' | 'manual' | string
+    health_reasons_json?: Array<{ level: string; code: string; label: string; target_tab?: string; target_id?: string | null }>
+    health_summary?: string | null
+    metrics_cache_json?: Record<string, any>
+    metrics_refreshed_at?: string | null
+    planned_start_date?: string | null
+    planned_end_date?: string | null
+    baseline_end_date?: string | null
+    baseline_locked_at?: string | null
+    actual_start_date?: string | null
+    actual_end_date?: string | null
+    progress_mode?: string
+    progress_pct?: number
+    template_id?: string | null
+    bound_automation_json?: Record<string, any>
+    automation_config_json?: Record<string, any>
+    is_favorite?: boolean
+    current_user_role?: string | null
 }
 
 // ============== 测试步骤配置 ==============
@@ -387,5 +409,19 @@ export interface Version extends BaseEntity {
     project_id: string
     created_by_id: string
     status: string // new, in_progress, published
+    target_release_date?: string | null
+    baseline_release_date?: string | null
+    actual_release_date?: string | null
+    git_tag?: string | null
+    release_notes?: string | null
+    quality_gate_override?: Record<string, any> | null
+    bound_automation_json?: Record<string, any> | null
+    release_checklist?: Array<{ id: string; title: string; required?: boolean; done?: boolean; checked_by?: string | null; checked_at?: string | null }>
+    release_snapshot_json?: Record<string, any> | null
+    gate_override_json?: Record<string, any> | null
+    pm_id?: string | null
+    po_id?: string | null
+    dev_lead_id?: string | null
+    test_lead_id?: string | null
 }
 

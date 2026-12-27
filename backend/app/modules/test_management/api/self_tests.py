@@ -473,8 +473,19 @@ async def list_self_tests(
         or "case:suite:view" in perms
     )
     tid = current_user.tenant_id
+    from app.modules.projects.facade import get_visible_project_ids
+
+    visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conds = [TMSelfTest.tenant_id == tid, TMSelfTest.is_deleted == False]  # noqa: E712
+    if visible_pids is not None:
+        conds.append(
+            (TMSelfTest.project_id.is_(None)) | (TMSelfTest.project_id.in_(visible_pids))
+            if visible_pids
+            else TMSelfTest.project_id.is_(None)
+        )
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            return {"items": [], "total": 0}
         conds.append(TMSelfTest.project_id == project_id)
     if plan_id:
         conds.append(TMSelfTest.plan_id == plan_id)

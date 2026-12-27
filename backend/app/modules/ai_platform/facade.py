@@ -415,4 +415,70 @@ class AIServiceFacade:
         return await notify_self_healing_verified_private(db=db, attempt=attempt)
 
 
+async def list_project_code_repos_activity(
+    db: Any,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> list[dict[str, Any]]:
+    """跨模块只读门面：读取项目关联代码仓的缓存活跃快照（严禁同步执行 git，亦消除 projects 直查 AICodeRepo ORM）"""
+    from app.modules.ai_platform.models.code_repo import AICodeRepo
+
+    repos = list(
+        (
+            await db.execute(
+                select(AICodeRepo)
+                .where(
+                    AICodeRepo.tenant_id == tenant_id,
+                    AICodeRepo.project_id == project_id,
+                    AICodeRepo.enabled.is_(True),
+                )
+                .order_by(AICodeRepo.updated_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": str(r.id),
+            "name": r.name,
+            "branch": r.branch,
+            "git_url": r.git_url,
+            "last_commit_sha": r.last_commit_sha,
+            "last_synced_at": r.last_synced_at.isoformat() if r.last_synced_at else None,
+            "activity_snapshot": dict(r.activity_snapshot_json or {}),
+        }
+        for r in repos
+    ]
+
+
+async def reconcile_code_repos_activity_job() -> None:
+    """后台周期巡检：仅针对已克隆到本地且已启用的代码仓刷新近 7 天活跃度快照（不阻塞任何 HTTP 接口）"""
+    import asyncio
+    from app.modules.ai_platform.code_repo.service import _compute_repo_activity_snapshot, get_code_repo_dir
+    from app.modules.ai_platform.models.code_repo import AICodeRepo
+
+    try:
+        async with async_session_factory() as db:
+            repos = list(
+                (await db.execute(select(AICodeRepo).where(AICodeRepo.enabled.is_(True)))).scalars().all()
+            )
+            changed = 0
+            for r in repos:
+                repo_dir = get_code_repo_dir(r.id)
+                if not (repo_dir / ".git").is_dir():
+                    continue
+                try:
+                    snap = await asyncio.to_thread(_compute_repo_activity_snapshot, repo_dir)
+                    r.activity_snapshot_json = snap
+                    changed += 1
+                except Exception as exc:
+                    logger.debug("跳过刷新代码仓 %s 快照: %s", r.id, exc)
+            if changed:
+                await db.commit()
+    except Exception as exc:
+        logger.warning("周期刷新代码仓活跃快照任务失败: %s", exc)
+
+
 ai_service = AIServiceFacade()

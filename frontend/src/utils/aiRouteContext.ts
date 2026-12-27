@@ -40,14 +40,19 @@ export function resolveRouteAiContext(route: RouteLocationNormalizedLoaded): Res
   } else if (name === 'PlanDetail' || /^\/api-test\/plans\/[^/]+$/.test(path)) {
     entityType = 'test_plan'
     entityId = paramId
-  } else if (name === 'ProjectDetail' || /^\/projects\/[^/]+$/.test(path)) {
+  } else if (
+    name === 'ProjectWorkspace' ||
+    name === 'ProjectDetail' ||
+    /^\/management\/projects\/[^/]+$/.test(path) ||
+    /^\/projects\/[^/]+$/.test(path)
+  ) {
     entityType = 'project'
     entityId = paramId
     projectId = paramId || projectId
-  } else if (name === 'SuiteExecution' || /^\/cases\/suites\/[^/]+\/execute$/.test(path)) {
+  } else if (name === 'SuiteExecution' || /^\/cases\/suites\/[^/]+\/execute$/.test(path) || /^\/testing\/suites\/[^/]+$/.test(path)) {
     entityType = 'suite'
     entityId = paramId
-  } else if (name === 'AIDocuments' || path.startsWith('/ai/documents')) {
+  } else if (name === 'AIDocuments' || path.startsWith('/ai/documents') || path.startsWith('/requirements')) {
     entityType = 'requirement'
   } else if (name === 'defect-list' || path.startsWith('/defects')) {
     entityType = 'defect'

@@ -35,6 +35,18 @@ export const workItemsModuleManifest: FrontendModuleManifest = {
       component: () => import('@/modules/work-items/defects/views/DefectDetail.vue'),
       meta: { title: '缺陷详情', permission: 'defect:list:view', moduleCode: 'work_items' },
     },
+    {
+      path: 'requirements',
+      name: 'requirement-list',
+      component: () => import('@/modules/work-items/requirements/views/RequirementList.vue'),
+      meta: { title: '需求池', moduleCode: 'work_items' },
+    },
+    {
+      path: 'tasks',
+      name: 'task-list',
+      component: () => import('@/modules/work-items/tasks/views/TaskList.vue'),
+      meta: { title: '研发任务', moduleCode: 'work_items' },
+    },
   ],
 }
 

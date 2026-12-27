@@ -264,6 +264,68 @@ def get_code_repo_dir(repo_id: uuid.UUID | str) -> Path:
     return CODE_REPOS_ROOT / str(repo_id)
 
 
+def _compute_repo_activity_snapshot(repo_dir: Path) -> dict[str, Any]:
+    """在仓库克隆/拉取同步时异步顺手计算近 7 天提交活跃快照（只读消费，不阻塞项目查询）"""
+    now = datetime.now(timezone.utc)
+    since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+    rc_7, out_7, _ = _run_git_sync(
+        [
+            "-C",
+            str(repo_dir),
+            "log",
+            f"--since={since_7d}",
+            "--max-count=100",
+            "--pretty=format:%h%x1f%aI%x1f%an%x1f%s",
+        ],
+        timeout=20,
+    )
+    commits_7d = 0
+    authors_7d: set[str] = set()
+    recent_commits: list[dict[str, str]] = []
+    last_commit_at: str | None = None
+    if rc_7 == 0 and out_7.strip():
+        lines = [ln for ln in out_7.splitlines() if ln.strip()]
+        commits_7d = len(lines)
+        for idx, ln in enumerate(lines):
+            parts = ln.split("\x1f")
+            if len(parts) >= 4:
+                if idx == 0:
+                    last_commit_at = parts[1]
+                authors_7d.add(parts[2])
+                if len(recent_commits) < 5:
+                    recent_commits.append(
+                        {"sha": parts[0], "date": parts[1], "author": parts[2], "subject": parts[3][:160]}
+                    )
+    if not last_commit_at:
+        rc_last, out_last, _ = _run_git_sync(
+            [
+                "-C",
+                str(repo_dir),
+                "log",
+                "--max-count=5",
+                "--pretty=format:%h%x1f%aI%x1f%an%x1f%s",
+            ],
+            timeout=15,
+        )
+        if rc_last == 0 and out_last.strip():
+            for idx, ln in enumerate(out_last.splitlines()):
+                parts = ln.split("\x1f")
+                if len(parts) >= 4:
+                    if idx == 0:
+                        last_commit_at = parts[1]
+                    if len(recent_commits) < 5:
+                        recent_commits.append(
+                            {"sha": parts[0], "date": parts[1], "author": parts[2], "subject": parts[3][:160]}
+                        )
+    return {
+        "commits_7d": commits_7d,
+        "last_commit_at": last_commit_at,
+        "active_authors_7d": sorted(authors_7d)[:20],
+        "recent_commits": recent_commits,
+        "captured_at": now.isoformat(),
+    }
+
+
 async def ensure_repo_cloned(
     db: AsyncSession,
     user: User,
@@ -309,6 +371,10 @@ async def ensure_repo_cloned(
                     repo.last_sync_error = None
                     if rc_sha == 0 and sha_out.strip():
                         repo.last_commit_sha = sha_out.strip()[:40]
+                    try:
+                        repo.activity_snapshot_json = await asyncio.to_thread(_compute_repo_activity_snapshot, target_dir)
+                    except Exception as snap_exc:
+                        logger.warning("计算代码仓活跃快照失败 repo=%s: %s", repo.id, snap_exc)
                     await db.commit()
                 else:
                     repo.last_sync_error = (err or "git fetch 失败")[:480]
@@ -345,6 +411,10 @@ async def ensure_repo_cloned(
             repo.last_sync_error = None
             if rc_sha == 0 and sha_out.strip():
                 repo.last_commit_sha = sha_out.strip()[:40]
+            try:
+                repo.activity_snapshot_json = await asyncio.to_thread(_compute_repo_activity_snapshot, target_dir)
+            except Exception as snap_exc:
+                logger.warning("计算代码仓活跃快照失败 repo=%s: %s", repo.id, snap_exc)
             await db.commit()
             return target_dir
         finally:

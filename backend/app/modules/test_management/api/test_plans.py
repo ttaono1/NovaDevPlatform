@@ -352,9 +352,16 @@ async def list_test_plans(
 ):
     """获取测试计划列表（含多端轮次聚合统计）"""
     _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
+    from app.modules.projects.facade import get_visible_project_ids
+
     tid = current_user.tenant_id
+    visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conds = [TMTestPlan.tenant_id == tid, TMTestPlan.is_deleted == False]  # noqa: E712
+    if visible_pids is not None:
+        conds.append((TMTestPlan.project_id.is_(None)) | (TMTestPlan.project_id.in_(visible_pids)) if visible_pids else TMTestPlan.project_id.is_(None))
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            return {"items": [], "total": 0}
         conds.append(TMTestPlan.project_id == project_id)
     if status:
         conds.append(TMTestPlan.status == status)
@@ -561,6 +568,12 @@ async def get_test_plan_detail(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
 
     rounds = list(
         (
@@ -738,6 +751,12 @@ async def update_test_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     await _ensure_project_in_tenant(db, current_user.tenant_id, req.project_id)
     await _ensure_user_in_tenant(db, current_user.tenant_id, req.owner_id, "负责人")
     upd = req.model_dump(exclude_unset=True)
@@ -773,6 +792,12 @@ async def delete_test_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     plan.is_deleted = True
     plan.deleted_at = datetime.now(timezone.utc)
     await db.commit()
@@ -799,6 +824,12 @@ async def create_plan_round(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     await _ensure_user_in_tenant(db, tid, req.owner_id, "轮次负责人")
     await _ensure_user_in_tenant(db, tid, req.responsible_person_id, "测试责任人")
     await _ensure_user_in_tenant(db, tid, req.assignee_id, "默认执行人")
@@ -901,6 +932,12 @@ async def attach_standalone_suite_to_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     suite = (
         await db.execute(
             select(ExecutionSuite).where(

@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import BaseModel
@@ -42,6 +42,12 @@ class AICodeRepo(BaseModel):
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_sync_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    activity_snapshot_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=dict,
+        comment="异步 Worker 缓存近 7 天提交活跃快照 {commits_7d, last_commit_at, active_authors_7d, recent_commits}",
+    )
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

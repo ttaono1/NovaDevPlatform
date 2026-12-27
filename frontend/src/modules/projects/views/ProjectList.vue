@@ -1,740 +1,875 @@
 <script setup lang="ts">
 /**
- * 项目管理页面 (简化版)
+ * 现代项目管理列表与红黑榜视图（ProjectList.vue）
+ *
+ * 升级亮点：
+ * - 表格视图（默认，支持行内快捷编辑状态/优先级）+ 卡片红黑榜视图双切（持久化 localStorage）
+ * - 快捷视角芯片：全部 / 星标置顶 / 我参与的 / 进行中 / 红黄灯风险 / 已归档
+ * - 多段彩色微进度条 + 红黄灯可点击原因胶囊（直达工作台对应 Tab）+ 可见性徽章
+ * - 开箱模板向导新建项目 + 软删除资产影响确认
  */
-import { ref, onMounted, onActivated, computed } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { message, Modal } from 'ant-design-vue'
+import {
+  AppstoreOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  LockOutlined,
+  PlusOutlined,
+  RobotOutlined,
+  SearchOutlined,
+  StarFilled,
+  StarOutlined,
+  TableOutlined,
+} from '@ant-design/icons-vue'
+import dayjs from 'dayjs'
 import { useProjectStore } from '@/stores/project'
 import { useUserStore } from '@/stores/user'
-import { PlusOutlined, EditOutlined, DeleteOutlined, SearchOutlined, RobotOutlined } from '@ant-design/icons-vue'
-import { message, Modal } from 'ant-design-vue'
-import { ProjectStatus, ProjectPriority } from '@/types'
+import { ProjectPriority, ProjectStatus, type Project } from '@/types'
+import { projectWorkspaceApi, type ProjectTemplateItem } from '@/modules/projects/api/projectApi'
 import EntityAiPanel from '@/components/ai/EntityAiPanel.vue'
-import dayjs from 'dayjs'
+import PortfolioViewsPanel from '@/modules/projects/components/PortfolioViewsPanel.vue'
 
-const aiProject = ref<any>(null)
-const aiProjectDrawerOpen = ref(false)
-function openProjectAi(record: any) {
-  aiProject.value = record
-  aiProjectDrawerOpen.value = true
-}
-
+const router = useRouter()
 const projectStore = useProjectStore()
 const userStore = useUserStore()
 
-const pagination = ref({
-  current: 1,
-  pageSize: 10,
-  showSizeChanger: true,
-  showQuickJumper: true,
-})
+const loading = ref(false)
+const projects = ref<Project[]>([])
+const templates = ref<ProjectTemplateItem[]>([])
 
-function handleTableChange(pag: any) {
-  pagination.value.current = pag.current
-  pagination.value.pageSize = pag.pageSize
-}
+const viewMode = ref<'table' | 'card' | 'roadmap' | 'workload'>(
+  (localStorage.getItem('novadev_project_list_view') as 'table' | 'card' | 'roadmap' | 'workload') || 'table'
+)
+const scopeFilter = ref<string>('all')
+const searchKeyword = ref('')
+const savedViews = ref<any[]>([])
+const saveViewOpen = ref(false)
+const saveViewName = ref('')
+const saveViewShared = ref(false)
 
+// AI 抽屉
+const aiProject = ref<Project | null>(null)
+const aiDrawerOpen = ref(false)
+
+// 新建/编辑项目弹窗
 const modalVisible = ref(false)
 const isEditing = ref(false)
-const isReadOnly = ref(false)
-const formRef = ref()
-const formModel = ref({
+const originalEditStatus = ref<string>('')
+const originalBaselineEnd = ref<string | null>(null)
+const saving = ref(false)
+const formModel = ref<any>({
   id: '',
   name: '',
   code: '',
   description: '',
   status: ProjectStatus.NEW,
   priority: ProjectPriority.P2,
+  management_mode: 'scrum',
+  visibility: 'open',
+  template_id: undefined as string | undefined,
+  apply_template_milestones: true,
   product_module: '',
   product_category: '',
-  related_requirements: '',
   project_manager_ids: [] as string[],
   product_owner_ids: [] as string[],
   dev_lead_ids: [] as string[],
   test_lead_ids: [] as string[],
-  duration: undefined,
-  start_date: '',
-  end_date: '',
+  planned_start_date: '',
+  planned_end_date: '',
+  schedule_change_reason: '',
   is_reviewed: true,
 })
 
-onMounted(() => {
-  projectStore.fetchProjects()
-  projectStore.fetchUsers()
-})
+function setViewMode(m: 'table' | 'card' | 'roadmap' | 'workload') {
+  viewMode.value = m
+  localStorage.setItem('novadev_project_list_view', m)
+}
 
-onActivated(() => {
-  projectStore.fetchProjects()
+async function loadSavedViews() {
+  try {
+    savedViews.value = await projectWorkspaceApi.listSavedViews('project_list')
+  } catch {
+    savedViews.value = []
+  }
+}
+
+function applySavedView(v: any) {
+  const f = v.filters_json || {}
+  if (f.scope) scopeFilter.value = f.scope
+  if (f.keyword !== undefined) searchKeyword.value = f.keyword
+  if (f.viewMode) setViewMode(f.viewMode)
+  fetchList()
+}
+
+async function handleSaveCurrentView() {
+  if (!saveViewName.value.trim()) {
+    message.warning('请输入视图名称')
+    return
+  }
+  await projectWorkspaceApi.createSavedView({
+    scope: 'project_list',
+    name: saveViewName.value.trim(),
+    is_shared: saveViewShared.value,
+    filters_json: { scope: scopeFilter.value, keyword: searchKeyword.value, viewMode: viewMode.value },
+  })
+  message.success('自定义视图已保存')
+  saveViewOpen.value = false
+  saveViewName.value = ''
+  await loadSavedViews()
+}
+
+async function handleDeleteSavedView(id: string) {
+  await projectWorkspaceApi.deleteSavedView(id)
+  message.success('视图已删除')
+  await loadSavedViews()
+}
+
+async function fetchList() {
+  loading.value = true
+  try {
+    projects.value = await projectWorkspaceApi.listProjects({
+      scope: scopeFilter.value === 'all' ? undefined : scopeFilter.value,
+      keyword: searchKeyword.value.trim() || undefined,
+      include_archived: scopeFilter.value === 'archived' || scopeFilter.value === 'all',
+    })
+    if (scopeFilter.value === 'all' && !searchKeyword.value.trim()) {
+      projectStore.projects = projects.value
+    }
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '获取项目列表失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadTemplates() {
+  try {
+    templates.value = await projectWorkspaceApi.listTemplates()
+  } catch {
+    templates.value = []
+  }
+}
+
+onMounted(async () => {
+  await Promise.all([fetchList(), loadTemplates(), loadSavedViews(), projectStore.fetchUsers()])
 })
+onActivated(fetchList)
+
+function canManageProject(p: Project): boolean {
+  if (userStore.userInfo?.is_superuser) return true
+  const r = p.current_user_role
+  return r === 'superuser' || r === 'project_owner' || r === 'project_admin'
+}
+
+function canOwnerProject(p: Project): boolean {
+  if (userStore.userInfo?.is_superuser) return true
+  const r = p.current_user_role
+  return r === 'superuser' || r === 'project_owner'
+}
+
+function openWorkspace(p: Project, tab = 'overview', extraQuery?: Record<string, string>) {
+  router.push({ path: `/management/projects/${p.id}`, query: { tab, ...(extraQuery || {}) } })
+}
+
+async function handleToggleFavorite(p: Project) {
+  try {
+    const res = await projectWorkspaceApi.toggleFavorite(p.id)
+    p.is_favorite = res.is_favorite
+    projects.value = [...projects.value].sort((a, b) => (a.is_favorite ? 0 : 1) - (b.is_favorite ? 0 : 1))
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '操作失败')
+  }
+}
+
+async function handleInlineStatus(p: Project, nextStatus: ProjectStatus) {
+  try {
+    await projectWorkspaceApi.updateProject(p.id, { status: nextStatus })
+    p.status = nextStatus
+    message.success('状态已更新')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '更新失败（仅项目管理员及以上可操作）')
+  }
+}
 
 function handleCreate() {
   isEditing.value = false
-  isReadOnly.value = false
-  formModel.value = { 
-    id: '', name: '', code: '', description: '', 
-    status: ProjectStatus.NEW, priority: ProjectPriority.P2,
-    product_module: '', product_category: '', related_requirements: '',
-    project_manager_ids: [], product_owner_ids: [], 
-    dev_lead_ids: [], test_lead_ids: [], duration: undefined, 
-    start_date: '', end_date: '', is_reviewed: true 
+  originalEditStatus.value = ''
+  originalBaselineEnd.value = null
+  formModel.value = {
+    id: '',
+    name: '',
+    code: '',
+    description: '',
+    status: ProjectStatus.IN_PROGRESS,
+    priority: ProjectPriority.P2,
+    management_mode: 'scrum',
+    visibility: 'open',
+    template_id: templates.value[0]?.id,
+    apply_template_milestones: true,
+    product_module: '',
+    product_category: '',
+    project_manager_ids: [],
+    product_owner_ids: [],
+    dev_lead_ids: [],
+    test_lead_ids: [],
+    planned_start_date: dayjs().format('YYYY-MM-DD'),
+    planned_end_date: dayjs().add(28, 'day').format('YYYY-MM-DD'),
+    schedule_change_reason: '',
+    is_reviewed: true,
   }
   modalVisible.value = true
 }
 
-function handleEdit(record: any) {
+function handleEdit(record: Project) {
   isEditing.value = true
-  isReadOnly.value = false
-  formModel.value = { 
-    ...record,
-    project_manager_ids: record.project_managers?.map((u: any) => u.id) || [],
-    product_owner_ids: record.product_owners?.map((u: any) => u.id) || [],
-    dev_lead_ids: record.dev_leads?.map((u: any) => u.id) || [],
-    test_lead_ids: record.test_leads?.map((u: any) => u.id) || [],
+  originalEditStatus.value = String(record.status || '')
+  originalBaselineEnd.value = record.baseline_end_date || null
+  formModel.value = {
+    id: record.id,
+    name: record.name,
+    code: record.code,
+    description: record.description || '',
+    status: record.status,
+    priority: record.priority || ProjectPriority.P2,
+    management_mode: record.management_mode || 'scrum',
+    visibility: record.visibility || 'open',
+    product_module: record.product_module || '',
+    product_category: record.product_category || '',
+    planned_start_date: record.planned_start_date || record.start_date || '',
+    planned_end_date: record.planned_end_date || record.end_date || '',
+    project_manager_ids: record.project_managers?.map((u) => u.id) || [],
+    product_owner_ids: record.product_owners?.map((u) => u.id) || [],
+    dev_lead_ids: record.dev_leads?.map((u) => u.id) || [],
+    test_lead_ids: record.test_leads?.map((u) => u.id) || [],
+    schedule_change_reason: '',
+    is_reviewed: record.is_reviewed ?? true,
   }
   modalVisible.value = true
 }
 
-function handleView(record: any) {
-  isEditing.value = false
-  isReadOnly.value = true
-  formModel.value = { 
-    ...record, 
-    project_manager_ids: record.project_managers?.map((u: any) => u.id) || [],
-    product_owner_ids: record.product_owners?.map((u: any) => u.id) || [],
-    dev_lead_ids: record.dev_leads?.map((u: any) => u.id) || [],
-    test_lead_ids: record.test_leads?.map((u: any) => u.id) || [],
-  }
-  modalVisible.value = true
-}
+const isExtendingOverBaseline = computed(() => {
+  if (!isEditing.value || !originalBaselineEnd.value || !formModel.value.planned_end_date) return false
+  return dayjs(formModel.value.planned_end_date).isAfter(dayjs(originalBaselineEnd.value))
+})
 
-async function handleOk() {
-  if (isReadOnly.value) {
-    modalVisible.value = false
+async function handleSave() {
+  if (!formModel.value.name?.trim() || !formModel.value.code?.trim()) {
+    message.warning('请填写项目名称和项目编码')
     return
   }
+  if (isExtendingOverBaseline.value && !formModel.value.schedule_change_reason?.trim()) {
+    message.warning(`计划结束日期超出锁定基线 ${originalBaselineEnd.value}，请填写排期变更原因`)
+    return
+  }
+  saving.value = true
   try {
-    await formRef.value.validate()
     if (isEditing.value) {
-      await projectStore.updateProject(formModel.value.id, formModel.value)
+      const payload: Record<string, any> = {
+        name: formModel.value.name.trim(),
+        code: formModel.value.code.trim(),
+        description: formModel.value.description,
+        priority: formModel.value.priority,
+        management_mode: formModel.value.management_mode,
+        product_module: formModel.value.product_module || null,
+        product_category: formModel.value.product_category || null,
+        project_manager_ids: formModel.value.project_manager_ids || [],
+        product_owner_ids: formModel.value.product_owner_ids || [],
+        dev_lead_ids: formModel.value.dev_lead_ids || [],
+        test_lead_ids: formModel.value.test_lead_ids || [],
+        planned_start_date: formModel.value.planned_start_date || null,
+        planned_end_date: formModel.value.planned_end_date || null,
+        start_date: formModel.value.planned_start_date || null,
+        end_date: formModel.value.planned_end_date || null,
+      }
+      if (formModel.value.status && formModel.value.status !== originalEditStatus.value) {
+        payload.status = formModel.value.status
+      }
+      if (formModel.value.schedule_change_reason?.trim()) {
+        payload.schedule_change_reason = formModel.value.schedule_change_reason.trim()
+      }
+      await projectWorkspaceApi.updateProject(formModel.value.id, payload)
+      message.success('项目已更新')
     } else {
-      await projectStore.createProject(formModel.value)
-    }
-    modalVisible.value = false
-    message.success(`${isEditing.value ? '更新' : '创建'}成功`)
-  } catch (error: any) {
-    if (error.errorFields) {
-      // 表单验证错误，不显示消息（已在表单中显示）
+      const payload = {
+        name: formModel.value.name.trim(),
+        code: formModel.value.code.trim(),
+        description: formModel.value.description,
+        status: formModel.value.status,
+        priority: formModel.value.priority,
+        management_mode: formModel.value.management_mode,
+        visibility: formModel.value.visibility,
+        template_id: formModel.value.template_id || null,
+        apply_template_milestones: formModel.value.apply_template_milestones,
+        product_module: formModel.value.product_module || null,
+        product_category: formModel.value.product_category || null,
+        project_manager_ids: formModel.value.project_manager_ids || [],
+        product_owner_ids: formModel.value.product_owner_ids || [],
+        dev_lead_ids: formModel.value.dev_lead_ids || [],
+        test_lead_ids: formModel.value.test_lead_ids || [],
+        planned_start_date: formModel.value.planned_start_date || null,
+        planned_end_date: formModel.value.planned_end_date || null,
+        start_date: formModel.value.planned_start_date || null,
+        end_date: formModel.value.planned_end_date || null,
+        is_reviewed: formModel.value.is_reviewed,
+      }
+      const created = await projectWorkspaceApi.createProject(payload)
+      message.success('项目已创建')
+      modalVisible.value = false
+      await fetchList()
+      openWorkspace(created)
       return
     }
-    message.error(error.message || '操作失败')
+    modalVisible.value = false
+    await fetchList()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '保存失败')
+  } finally {
+    saving.value = false
   }
 }
 
-async function handleDelete(id: string) {
-  Modal.confirm({
-    title: '确认删除',
-    content: '确定要删除该项目吗？此操作不可恢复。',
-    okText: '确认',
-    cancelText: '取消',
-    async onOk() {
-        try {
-            await projectStore.deleteProject(id)
-            message.success('删除成功')
-        } catch (error: any) {
-            message.error(error.message || '删除失败')
-        }
-    }
-  })
-}
-
-async function handleStatusChange(record: any, newStatus: string) {
+async function handleDelete(record: Project) {
   try {
-    await projectStore.updateProject(record.id, { status: newStatus as ProjectStatus })
-    message.success('状态更新成功')
-    projectStore.fetchProjects() // Refresh to update view
-  } catch (error: any) {
-    message.error(error.message || '状态更新失败')
+    const check = await projectWorkspaceApi.deleteCheck(record.id)
+    Modal.confirm({
+      title: `确认软删除项目「${record.name}」？`,
+      content: `该项目关联 ${check.milestones_count} 个里程碑、${check.versions_count} 个版本、${check.requirements_count ?? 0} 条需求、${check.tasks_count ?? 0} 条研发任务、${check.open_defects_count} 个未关缺陷、${check.test_plans_count} 个测试计划。${check.soft_delete_note}`,
+      okType: 'danger',
+      onOk: async () => {
+        await projectWorkspaceApi.deleteProject(record.id)
+        message.success('项目已软删除')
+        await fetchList()
+      },
+    })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '无权删除该项目（仅项目所有者或超管可删除）')
   }
 }
 
-const formRules = {
-  name: [
-    { required: true, message: '请输入项目名称', trigger: 'blur' },
-    { min: 1, max: 100, message: '项目名称长度应在1-100之间', trigger: 'blur' }
-  ],
-  code: [
-    { required: true, message: '请输入项目代码', trigger: 'blur' },
-    { 
-      pattern: /^[a-zA-Z][a-zA-Z0-9_-]*$/, 
-      message: '项目代码必须以字母开头，只能包含字母、数字、下划线和连字符', 
-      trigger: 'blur' 
-    },
-    { min: 2, max: 50, message: '项目代码长度应在2-50之间', trigger: 'blur' }
-  ]
-}
-
-const columns = computed(() => [
-  { title: '序号', key: 'serial_number', width: 80, fixed: 'left' },
-  { 
-    title: '项目名称', 
-    dataIndex: 'name', 
-    key: 'name', 
-    width: 180, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.name?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '代码', 
-    dataIndex: 'code', 
-    key: 'code', 
-    width: 100, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.code?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '优先级', 
-    dataIndex: 'priority', 
-    key: 'priority', 
-    width: 100, 
-    resizable: true,
-    filters: priorityOptions.map(opt => ({ text: opt.label, value: opt.value })),
-    onFilter: (value: string, record: any) => record.priority === value
-  },
-  { 
-    title: '分类', 
-    dataIndex: 'product_category', 
-    key: 'product_category', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.product_category?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '关联产品', 
-    dataIndex: 'product_module', 
-    key: 'product_module', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.product_module?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '状态', 
-    dataIndex: 'status', 
-    key: 'status', 
-    width: 120, 
-    resizable: true,
-    filters: statusOptions.map(opt => ({ text: opt.label, value: opt.value })),
-    onFilter: (value: string, record: any) => record.status === value
-  },
-  { 
-    title: '项目经理', 
-    key: 'project_managers', 
-    width: 150, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.project_managers?.some((u: any) => 
-        (u.full_name || u.username || '').toLowerCase().includes(value.toLowerCase())
-      )
-  },
-  { title: '工期 (天)', dataIndex: 'duration', key: 'duration', width: 100, resizable: true },
-  { 
-    title: '开发责任人', 
-    key: 'dev_leads', 
-    width: 150, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.dev_leads?.some((u: any) => 
-        (u.full_name || u.username || '').toLowerCase().includes(value.toLowerCase())
-      )
-  },
-  { 
-    title: '测试责任人', 
-    key: 'test_leads', 
-    width: 150, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: any) => 
-      record.test_leads?.some((u: any) => 
-        (u.full_name || u.username || '').toLowerCase().includes(value.toLowerCase())
-      )
-  },
-  { title: '开始时间', dataIndex: 'start_date', key: 'start_date', width: 120, resizable: true },
-  { title: '结束时间', dataIndex: 'end_date', key: 'end_date', width: 120, resizable: true },
-  { 
-    title: '评审', 
-    dataIndex: 'is_reviewed', 
-    key: 'is_reviewed', 
-    width: 80, 
-    resizable: true,
-    filters: [
-      { text: '已通过', value: true },
-      { text: '未通过', value: false }
-    ],
-    onFilter: (value: boolean, record: any) => record.is_reviewed === value
-  },
-  { title: '创建人', dataIndex: ['created_by', 'username'], key: 'created_by', width: 100, resizable: true },
-  { title: '备注', dataIndex: 'description', key: 'description' },
-  { title: '操作', key: 'action', width: 150, fixed: 'right' },
-])
-
-function handleResizeColumn(w: number, col: any) {
-  col.width = w
-}
-
-const onResizeStart = (e: MouseEvent, column: any) => {
-  const startX = e.pageX
-  const startWidth = column.width || 100
-  
-  const onMouseMove = (moveEvent: MouseEvent) => {
-    const deltaX = moveEvent.pageX - startX
-    column.width = Math.max(startWidth + deltaX, 50)
+function getSegments(p: Project) {
+  const ms = p.metrics_cache_json?.milestones || { total: 0, completed: 0, in_progress: 0, delayed: 0 }
+  const total = Math.max(ms.total || 0, 1)
+  return {
+    done: Math.round(((ms.completed || 0) / total) * 100),
+    active: Math.round(((ms.in_progress || 0) / total) * 100),
+    delayed: Math.round(((ms.delayed || 0) / total) * 100),
   }
-  
-  const onMouseUp = () => {
-    document.removeEventListener('mousemove', onMouseMove)
-    document.removeEventListener('mouseup', onMouseUp)
-    document.body.style.cursor = ''
-  }
-  
-  document.addEventListener('mousemove', onMouseMove)
-  document.addEventListener('mouseup', onMouseUp)
-  document.body.style.cursor = 'col-resize'
 }
 
 const statusOptions = [
-  { label: '新建', value: 'new', color: 'blue' },
-  { label: '规划中', value: 'planned', color: 'cyan' },
-  { label: '进行中', value: 'in_progress', color: 'processing' },
-  { label: '已发布', value: 'published', color: 'success' },
-  { label: '暂停', value: 'suspended', color: 'warning' },
-  { label: '终止', value: 'terminated', color: 'error' },
-  { label: '已归档', value: 'archived', color: 'default' },
+  { value: ProjectStatus.NEW, label: '新建' },
+  { value: ProjectStatus.PLANNED, label: '规划中' },
+  { value: ProjectStatus.IN_PROGRESS, label: '进行中' },
+  { value: ProjectStatus.PUBLISHED, label: '已发布' },
+  { value: ProjectStatus.SUSPENDED, label: '已暂停' },
+  { value: ProjectStatus.ARCHIVED, label: '已归档' },
 ]
 
-function getStatusLabel(value: string) {
-  return statusOptions.find(opt => opt.value === value)?.label || value
-}
-
-const priorityOptions = [
-  { label: 'P0', value: 'P0', color: '#ff4d4f' },
-  { label: 'P1', value: 'P1', color: '#fa8c16' },
-  { label: 'P2', value: 'P2', color: '#1890ff' },
-  { label: 'P3', value: 'P3', color: '#52c41a' },
+const columns = [
+  { title: '', key: 'fav', width: 42 },
+  { title: '项目名称 / 编码', key: 'name', width: 240 },
+  { title: '健康灯与根因', key: 'health', width: 210 },
+  { title: '多段综合进度', key: 'progress', width: 170 },
+  { title: '状态（行内可改）', key: 'status', width: 125 },
+  { title: '未关缺陷', key: 'defects', width: 120 },
+  { title: '测试通过率', key: 'testing', width: 110 },
+  { title: '计划 / 基线结束日', key: 'dates', width: 155 },
+  { title: '操作', key: 'action', width: 190, fixed: 'right' as const },
 ]
 
-function getPriorityColor(value: string) {
-  return priorityOptions.find(opt => opt.value === value)?.color || 'default'
-}
-
-function getStatusColor(value: string) {
-  return statusOptions.find(opt => opt.value === value)?.color || 'default'
-}
-
-function formatDate(date: string) {
-  if (!date) return ''
-  return dayjs(date).format('YYYY-MM-DD HH:mm:ss')
-}
-
-// ============== 角色过滤逻辑 ==============
-const pmUsers = computed(() => {
-  const currentIds = formModel.value.project_manager_ids || []
-  return projectStore.users.filter(u => currentIds.includes(u.id) || u.groups?.some((g: any) => g.group_code === 'PM'))
-})
-const baUsers = computed(() => {
-  const currentIds = formModel.value.product_owner_ids || []
-  return projectStore.users.filter(u => currentIds.includes(u.id) || u.groups?.some((g: any) => g.group_code === 'BA'))
-})
-const devUsers = computed(() => {
-  const currentIds = formModel.value.dev_lead_ids || []
-  return projectStore.users.filter(u => currentIds.includes(u.id) || u.groups?.some((g: any) => g.group_code === 'DEV'))
-})
-const qaUsers = computed(() => {
-  const currentIds = formModel.value.test_lead_ids || []
-  return projectStore.users.filter(u => currentIds.includes(u.id) || u.groups?.some((g: any) => g.group_code === 'QA'))
-})
+const healthSummaryCounts = computed(() => ({
+  red: projects.value.filter((p) => p.health_status === 'red').length,
+  yellow: projects.value.filter((p) => p.health_status === 'yellow').length,
+  green: projects.value.filter((p) => !p.health_status || p.health_status === 'green').length,
+}))
 </script>
 
 <template>
-  <div class="project-management">
-    <div class="page-header">
-      <div class="header-info">
-        <h2>项目管理</h2>
-        <span class="subtitle">管理系统中的所有项目及其基本信息</span>
+  <div class="proj-list-root">
+    <!-- 顶部栏 -->
+    <div class="pl-header">
+      <div class="pl-left">
+        <h2 class="pl-title">项目管理</h2>
+        <div class="health-summary-pills">
+          <a-tag color="red">🔴 风险 {{ healthSummaryCounts.red }}</a-tag>
+          <a-tag color="orange">🟡 关注 {{ healthSummaryCounts.yellow }}</a-tag>
+          <a-tag color="green">🟢 正常 {{ healthSummaryCounts.green }}</a-tag>
+        </div>
       </div>
-      <a-button type="primary" @click="handleCreate" v-if="userStore.hasPermission('mgmt:project:edit')">
-        <PlusOutlined />
-        新建项目
-      </a-button>
-    </div>
-    
-    <a-card :bordered="false" class="table-card">
-        <a-table 
-          :columns="columns" 
-          :data-source="projectStore.projects"
-          :loading="projectStore.loading"
-          row-key="id"
-          :pagination="pagination"
-          @change="handleTableChange"
-          @resizeColumn="handleResizeColumn"
-          :scroll="{ x: 'max-content', y: 'calc(100vh - 280px)' }"
-          :customRow="(record: any) => ({
-            onDblclick: () => handleView(record)
-          })"
+      <div class="pl-right">
+        <a-input
+          v-model:value="searchKeyword"
+          placeholder="搜索项目名/编码"
+          allow-clear
+          style="width: 200px"
+          @press-enter="fetchList"
+          @change="!searchKeyword && fetchList()"
         >
-          <template #headerCell="{ column }">
-            <template v-if="column.resizable">
-              <div class="header-cell-resizable">
-                <span class="header-cell-text">{{ column.title }}</span>
-                <div class="resize-handle" @mousedown.stop="e => onResizeStart(e, column)"></div>
-              </div>
-            </template>
-          </template>
+          <template #prefix><SearchOutlined /></template>
+        </a-input>
+        <a-radio-group :value="viewMode" button-style="solid" size="middle" @change="(e: any) => setViewMode(e.target.value)">
+          <a-radio-button value="table"><TableOutlined /> 列表</a-radio-button>
+          <a-radio-button value="card"><AppstoreOutlined /> 红黑榜</a-radio-button>
+          <a-radio-button value="roadmap">组合路线图</a-radio-button>
+          <a-radio-button value="workload">人员负载</a-radio-button>
+        </a-radio-group>
+        <a-button
+          v-if="userStore.hasPermission('mgmt:project:edit')"
+          type="primary"
+          @click="handleCreate"
+        >
+          <template #icon><PlusOutlined /></template>新建项目
+        </a-button>
+      </div>
+    </div>
 
-          <template #customFilterDropdown="{ setSelectedKeys, selectedKeys, confirm, clearFilters, column }">
-            <div style="padding: 8px">
-              <a-input
-                :placeholder="`搜索 ${column.title}`"
-                :value="selectedKeys[0]"
-                style="width: 188px; margin-bottom: 8px; display: block"
-                @change="setSelectedKeys(($event.target as any).value ? [($event.target as any).value] : [])"
-                @pressEnter="confirm()"
-              />
-              <a-space>
-                <a-button
-                  type="primary"
-                  size="small"
-                  style="width: 90px"
-                  @click="confirm()"
-                >
-                  <template #icon><SearchOutlined /></template>
-                  确定
-                </a-button>
-                <a-button
-                  size="small"
-                  style="width: 90px"
-                  @click="clearFilters({ confirm: true })"
-                >
-                  重置
-                </a-button>
-              </a-space>
+    <!-- 快捷视角芯片 + 自定义保存视图（路线图与负载视图由子面板管理活跃项目范围） -->
+    <div v-if="viewMode === 'table' || viewMode === 'card'" class="scope-bar" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+      <a-radio-group v-model:value="scopeFilter" size="small" @change="fetchList">
+        <a-radio-button value="all">全部项目</a-radio-button>
+        <a-radio-button value="favorite">⭐ 星标置顶</a-radio-button>
+        <a-radio-button value="mine">我参与的</a-radio-button>
+        <a-radio-button value="active">进行中</a-radio-button>
+        <a-radio-button value="risk">红黄灯预警</a-radio-button>
+        <a-radio-button value="archived">已归档</a-radio-button>
+      </a-radio-group>
+      <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+        <a-tag
+          v-for="sv in savedViews"
+          :key="sv.id"
+          :color="sv.is_shared ? 'purple' : 'blue'"
+          :closable="sv.is_mine"
+          style="cursor: pointer; margin: 0"
+          @click="applySavedView(sv)"
+          @close.prevent="handleDeleteSavedView(sv.id)"
+        >
+          {{ sv.is_shared ? '团队·' : '' }}{{ sv.name }}
+        </a-tag>
+        <a-button size="small" type="dashed" @click="saveViewOpen = true">保存当前视图</a-button>
+      </div>
+    </div>
+
+    <!-- 主列表 / 卡片 / 组合路线图 / 人员负载热力图区 -->
+    <div class="pl-body">
+      <PortfolioViewsPanel v-if="viewMode === 'roadmap'" mode="roadmap" />
+      <PortfolioViewsPanel v-else-if="viewMode === 'workload'" mode="workload" />
+      <a-table
+        v-else-if="viewMode === 'table'"
+        :columns="columns"
+        :data-source="projects"
+        :loading="loading"
+        row-key="id"
+        size="middle"
+        :scroll="{ x: 1320 }"
+        :pagination="{ pageSize: 15, showSizeChanger: true, showTotal: (t: number) => `共 ${t} 个项目` }"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'fav'">
+            <a-button type="text" size="small" @click.stop="handleToggleFavorite(record)">
+              <StarFilled v-if="record.is_favorite" style="color: #f59e0b" />
+              <StarOutlined v-else style="color: #cbd5e1" />
+            </a-button>
+          </template>
+          <template v-else-if="column.key === 'name'">
+            <div class="proj-name-cell" @click="openWorkspace(record)">
+              <div class="pn-main">
+                <a class="pn-link">{{ record.name }}</a>
+                <a-tag v-if="record.visibility === 'members_only'" color="volcano" size="small" style="margin: 0">
+                  <LockOutlined /> 私密
+                </a-tag>
+              </div>
+              <div class="pn-sub">
+                <span>{{ record.code }}</span>
+                <span>·</span>
+                <span>{{ record.management_mode || 'scrum' }}</span>
+                <span v-if="record.product_module">· {{ record.product_module }}</span>
+              </div>
             </div>
           </template>
-
-          <template #filterIcon="{ filtered }">
-            <SearchOutlined :style="{ color: filtered ? '#1890ff' : undefined }" />
-          </template>
-
-          <template #bodyCell="{ column, record, index }">
-            <template v-if="column.key === 'serial_number'">
-              {{ (pagination.current - 1) * pagination.pageSize + index + 1 }}
-            </template>
-            <template v-else-if="column.key === 'project_managers'">
-              {{ record.project_managers?.map((u: any) => u.full_name || u.username).join(', ') }}
-            </template>
-            <template v-else-if="column.key === 'dev_leads'">
-              {{ record.dev_leads?.map((u: any) => u.full_name || u.username).join(', ') }}
-            </template>
-            <template v-else-if="column.key === 'test_leads'">
-              {{ record.test_leads?.map((u: any) => u.full_name || u.username).join(', ') }}
-            </template>
-            <template v-else-if="column.key === 'product_owners'">
-              {{ record.product_owners?.map((u: any) => u.full_name || u.username).join(', ') }}
-            </template>
-            <template v-else-if="column.key === 'priority'">
-              <a-tag :color="getPriorityColor(record.priority)">
-                {{ record.priority }}
+          <template v-else-if="column.key === 'health'">
+            <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
+              <a-tag :color="record.health_status === 'red' ? 'red' : record.health_status === 'yellow' ? 'orange' : 'green'" style="margin: 0">
+                {{ record.health_status === 'red' ? '🔴 风险' : record.health_status === 'yellow' ? '🟡 关注' : '🟢 正常' }}
               </a-tag>
-            </template>
-            <template v-else-if="column.key === 'status'">
-              <a-popover trigger="click" placement="bottomLeft">
-                <template #content>
-                  <a-radio-group 
-                    :value="record.status" 
-                    @update:value="(val: string) => handleStatusChange(record, val)"
-                    size="small"
-                  >
-                    <a-space direction="vertical">
-                      <a-radio 
-                        v-for="opt in statusOptions" 
-                        :key="opt.value" 
-                        :value="opt.value"
-                        :style="{ color: getStatusColor(opt.value) !== 'default' ? opt.color : 'inherit' }"
-                      >
-                        {{ opt.label }}
-                      </a-radio>
-                    </a-space>
-                  </a-radio-group>
-                </template>
-                <div style="cursor: pointer;">
-                  <a-tag :color="getStatusColor(record.status)">
-                    {{ getStatusLabel(record.status) }} <EditOutlined style="font-size: 10px; margin-left: 4px;" />
-                  </a-tag>
-                </div>
-              </a-popover>
-            </template>
-            <template v-if="column.key === 'is_reviewed'">
-              <a-tag :color="record.is_reviewed ? 'success' : 'error'">
-                {{ record.is_reviewed ? '已通过' : '未通过' }}
+              <a-tag
+                v-for="(r, idx) in (record.health_reasons_json || []).slice(0, 1)"
+                :key="idx"
+                :color="r.level === 'red' ? 'error' : 'warning'"
+                style="cursor: pointer; margin: 0; font-size: 11px"
+                @click.stop="openWorkspace(record, r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+              >
+                {{ r.label }}
               </a-tag>
-            </template>
-            <template v-if="column.key === 'created_at'">
-              {{ formatDate(record.created_at) }}
-            </template>
-            <template v-if="column.key === 'action'">
-              <a-space>
-                <a-button type="link" size="small" @click="openProjectAi(record)">
-                  <RobotOutlined /> AI 助手
-                </a-button>
-                <a-button type="link" size="small" @click="handleEdit(record)" v-if="userStore.hasPermission('mgmt:project:edit')">
-                  <EditOutlined /> 编辑
-                </a-button>
-                <a-button type="link" size="small" danger @click="handleDelete(record.id)" v-if="userStore.hasPermission('mgmt:project:delete')">
-                    <DeleteOutlined /> 删除
-                </a-button>
-              </a-space>
-            </template>
+            </div>
           </template>
-        </a-table>
-    </a-card>
+          <template v-else-if="column.key === 'progress'">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <div class="mini-multi-bar">
+                <div class="mm-done" :style="{ width: `${getSegments(record).done}%` }" />
+                <div class="mm-act" :style="{ width: `${getSegments(record).active}%` }" />
+                <div class="mm-del" :style="{ width: `${getSegments(record).delayed}%` }" />
+              </div>
+              <span v-if="record.metrics_cache_json && record.metrics_cache_json.has_plan === false && !((record.progress_pct ?? 0) > 0)" style="font-size: 11px; color: rgba(255,255,255,0.45)">待排期</span>
+              <span v-else style="font-size: 12px; font-weight: 600; min-width: 34px">{{ record.progress_pct ?? 0 }}%</span>
+            </div>
+          </template>
+          <template v-else-if="column.key === 'status'">
+            <a-select
+              :value="record.status"
+              size="small"
+              style="width: 105px"
+              :disabled="!canManageProject(record)"
+              :options="statusOptions"
+              @change="(v: any) => handleInlineStatus(record, v)"
+            />
+          </template>
+          <template v-else-if="column.key === 'defects'">
+            <span>{{ record.metrics_cache_json?.defects?.open ?? 0 }}</span>
+            <a-tag v-if="(record.metrics_cache_json?.defects?.p0 || 0) > 0" color="red" size="small" style="margin-left: 4px">
+              P0:{{ record.metrics_cache_json.defects.p0 }}
+            </a-tag>
+          </template>
+          <template v-else-if="column.key === 'testing'">
+            <span v-if="(record.metrics_cache_json?.testing?.plan_count || 0) > 0">
+              {{ record.metrics_cache_json.testing.pass_rate }}%
+            </span>
+            <span v-else style="color: #94a3b8">-</span>
+          </template>
+          <template v-else-if="column.key === 'dates'">
+            <div style="font-size: 12px">
+              <div>{{ record.planned_end_date || record.end_date || '未设' }}</div>
+              <div v-if="record.baseline_end_date" style="font-size: 11px; color: #94a3b8">基线 {{ record.baseline_end_date }}</div>
+            </div>
+          </template>
+          <template v-else-if="column.key === 'action'">
+            <a-space size="small">
+              <a-button type="link" size="small" style="padding: 0" @click="openWorkspace(record)">进入工作台</a-button>
+              <a-button type="link" size="small" style="padding: 0" @click="aiProject = record; aiDrawerOpen = true">
+                <RobotOutlined />
+              </a-button>
+              <a-button v-if="userStore.hasPermission('mgmt:project:edit') && canManageProject(record)" type="link" size="small" style="padding: 0" @click="handleEdit(record)">
+                <EditOutlined />
+              </a-button>
+              <a-button v-if="userStore.hasPermission('mgmt:project:delete') && canOwnerProject(record)" type="link" size="small" danger style="padding: 0" @click="handleDelete(record)">
+                <DeleteOutlined />
+              </a-button>
+            </a-space>
+          </template>
+        </template>
+      </a-table>
 
+      <!-- 红黑榜卡片视图 -->
+      <div v-else class="card-grid">
+        <div
+          v-for="p in projects"
+          :key="p.id"
+          class="proj-card"
+          :class="`h-${p.health_status || 'green'}`"
+          @click="openWorkspace(p)"
+        >
+          <div class="pc-top">
+            <div class="pc-name-wrap">
+              <StarFilled v-if="p.is_favorite" style="color: #f59e0b" @click.stop="handleToggleFavorite(p)" />
+              <StarOutlined v-else style="color: #cbd5e1" @click.stop="handleToggleFavorite(p)" />
+              <span class="pc-name">{{ p.name }}</span>
+            </div>
+            <a-tag :color="p.health_status === 'red' ? 'red' : p.health_status === 'yellow' ? 'orange' : 'green'" style="margin: 0">
+              {{ p.health_status === 'red' ? '🔴 风险' : p.health_status === 'yellow' ? '🟡 关注' : '🟢 正常' }}
+            </a-tag>
+          </div>
+          <div class="pc-code">{{ p.code }} · {{ p.management_mode }} · {{ p.visibility === 'members_only' ? '🔒 私密' : '公开' }}</div>
+          <div class="mini-multi-bar" style="width: 100%; height: 8px; margin: 10px 0 6px">
+            <div class="mm-done" :style="{ width: `${getSegments(p).done}%` }" />
+            <div class="mm-act" :style="{ width: `${getSegments(p).active}%` }" />
+            <div class="mm-del" :style="{ width: `${getSegments(p).delayed}%` }" />
+          </div>
+          <div class="pc-metrics">
+            <span>进度 <b>{{ p.metrics_cache_json?.has_plan === false && !((p.progress_pct ?? 0) > 0) ? '待排期' : `${p.progress_pct ?? 0}%` }}</b></span>
+            <span>未关缺陷 <b>{{ p.metrics_cache_json?.defects?.open ?? 0 }}</b></span>
+            <span>通过率 <b>{{ p.metrics_cache_json?.testing?.pass_rate ?? 0 }}%</b></span>
+          </div>
+          <div class="pc-reasons">
+            <a-tag
+              v-for="(r, idx) in (p.health_reasons_json || []).slice(0, 2)"
+              :key="idx"
+              :color="r.level === 'red' ? 'error' : 'warning'"
+              size="small"
+              style="margin: 0; cursor: pointer"
+              @click.stop="openWorkspace(p, r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+            >
+              {{ r.label }}
+            </a-tag>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新建/编辑项目弹窗（含 4 套开箱模板向导） -->
+    <a-modal
+      v-model:open="modalVisible"
+      :title="isEditing ? '编辑项目信息' : '新建项目（支持模板一键初始化里程碑）'"
+      width="680px"
+      :confirm-loading="saving"
+      @ok="handleSave"
+    >
+      <a-form layout="vertical">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <a-form-item label="项目名称" required>
+            <a-input v-model:value="formModel.name" placeholder="如：NovaDev v3.0 融合版本" />
+          </a-form-item>
+          <a-form-item label="项目编码" required>
+            <a-input v-model:value="formModel.code" placeholder="字母开头，如 novadev-v3" />
+          </a-form-item>
+          <a-form-item label="管理模式">
+            <a-select v-model:value="formModel.management_mode">
+              <a-select-option value="scrum">敏捷迭代 + 里程碑（推荐）</a-select-option>
+              <a-select-option value="milestone">阶段节点里程碑（强门禁）</a-select-option>
+              <a-select-option value="kanban">轻量持续流看板</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="数据可见性">
+            <a-select v-model:value="formModel.visibility" :disabled="isEditing">
+              <a-select-option value="open">全租户公开可见（默认）</a-select-option>
+              <a-select-option value="members_only">仅项目成员可见（隔离）</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="计划开始日期">
+            <a-input v-model:value="formModel.planned_start_date" type="date" />
+          </a-form-item>
+          <a-form-item label="计划结束日期">
+            <a-input v-model:value="formModel.planned_end_date" type="date" />
+          </a-form-item>
+          <a-form-item label="项目优先级">
+            <a-select v-model:value="formModel.priority">
+              <a-select-option value="P0">P0</a-select-option>
+              <a-select-option value="P1">P1</a-select-option>
+              <a-select-option value="P2">P2</a-select-option>
+              <a-select-option value="P3">P3</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="归属产品线 / 模块">
+            <a-input v-model:value="formModel.product_module" placeholder="可选产品线" />
+          </a-form-item>
+        </div>
+
+        <a-form-item v-if="isExtendingOverBaseline" label="超出锁定基线排期变更原因（必填）" required>
+          <a-input
+            v-model:value="formModel.schedule_change_reason"
+            :placeholder="`新计划结束日晚于锁定基线 ${originalBaselineEnd}，请填写变更原因`"
+          />
+        </a-form-item>
+
+        <a-form-item v-if="!isEditing" label="选择开箱项目模板（自动生成 DAG 阶段里程碑与检查清单）">
+          <a-select v-model:value="formModel.template_id" allow-clear placeholder="不选模板（空白项目）">
+            <a-select-option v-for="t in templates" :key="t.id" :value="t.id">
+              {{ t.name }}（{{ t.milestones_count }} 个阶段节点）
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <a-form-item label="项目经理 (PM · 自动授管理员权)">
+            <a-select v-model:value="formModel.project_manager_ids" mode="multiple" show-search option-filter-prop="label">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                {{ u.full_name || u.username }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="测试负责人 (TestLead)">
+            <a-select v-model:value="formModel.test_lead_ids" mode="multiple" show-search option-filter-prop="label">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                {{ u.full_name || u.username }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+        </div>
+
+        <a-form-item label="项目目标与简介">
+          <a-textarea v-model:value="formModel.description" :rows="2" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- AI 助手抽屉 -->
     <a-drawer
-      v-model:open="aiProjectDrawerOpen"
-      :title="`项目 AI 助手 · ${aiProject?.name || ''}`"
-      :width="560"
+      v-model:open="aiDrawerOpen"
+      :title="`AI 项目分析 · ${aiProject?.name || ''}`"
+      width="500"
+      :body-style="{ padding: '12px', height: '100%', display: 'flex', flexDirection: 'column' }"
       destroy-on-close
     >
       <EntityAiPanel
-        v-if="aiProjectDrawerOpen && aiProject?.id"
+        v-if="aiProject"
         entity-type="project"
         :entity-id="aiProject.id"
         :entity-title="aiProject.name"
         :project-id="aiProject.id"
-        @draft-executed="projectStore.fetchProjects()"
-        @close-requested="aiProjectDrawerOpen = false"
       />
     </a-drawer>
-
-    <!-- Create/Edit Modal -->
-    <a-modal
-      v-model:open="modalVisible"
-      :title="isReadOnly ? '项目详情' : (isEditing ? '编辑项目' : '新建项目')"
-      @ok="handleOk"
-      :confirmLoading="projectStore.loading"
-      :footer="isReadOnly ? null : undefined"
-      :width="700"
-    >
-      <a-form ref="formRef" :model="formModel" :rules="formRules" layout="vertical">
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="项目名称" name="name">
-              <a-input v-model:value="formModel.name" placeholder="请输入项目名称" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="项目代码" name="code">
-              <a-input 
-                v-model:value="formModel.code" 
-                placeholder="请输入项目代码 (如: TEST01)"
-                :disabled="isEditing || isReadOnly"
-              />
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-row :gutter="16">
-          <a-col :span="8">
-            <a-form-item label="项目优先级" name="priority">
-              <a-select v-model:value="formModel.priority" placeholder="请选择优先级" :disabled="isReadOnly">
-                <a-select-option v-for="opt in priorityOptions" :key="opt.value" :value="opt.value">
-                  <span :style="{ color: opt.color }">{{ opt.label }}</span>
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="项目状态" name="status">
-              <a-select v-model:value="formModel.status" placeholder="请选择状态" :disabled="isReadOnly">
-                <a-select-option v-for="opt in statusOptions" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="是否通过评审" name="is_reviewed">
-              <a-switch v-model:checked="formModel.is_reviewed" checked-children="是" un-checked-children="否" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="关联产品" name="product_module">
-              <a-input v-model:value="formModel.product_module" placeholder="请输入关联产品名称" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="产品分类" name="product_category">
-              <a-input v-model:value="formModel.product_category" placeholder="请输入产品分类" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-form-item label="相关需求" name="related_requirements">
-          <a-textarea v-model:value="formModel.related_requirements" placeholder="请输入相关需求" :rows="2" :disabled="isReadOnly" />
+    <!-- 保存自定义视图弹窗 -->
+    <a-modal v-model:open="saveViewOpen" title="保存当前筛选与视图为快捷入口" @ok="handleSaveCurrentView">
+      <a-form layout="vertical">
+        <a-form-item label="视图名称" required>
+          <a-input v-model:value="saveViewName" placeholder="如：Q4 高风险项目看板" />
         </a-form-item>
-
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="项目经理" name="project_manager_ids">
-              <a-select v-model:value="formModel.project_manager_ids" placeholder="主要责任人" allow-clear show-search
-                mode="multiple"
-                :disabled="isReadOnly"
-                :filter-option="(inp: string, opt: any) => String(opt.children ?? '').toLowerCase().includes(inp.toLowerCase())">
-                <a-select-option v-for="u in pmUsers" :key="u.id" :value="u.id">
-                  {{ u.full_name || u.username }}
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="产品责任人" name="product_owner_ids">
-              <a-select v-model:value="formModel.product_owner_ids" placeholder="主要产品责任人" allow-clear show-search
-                mode="multiple"
-                :disabled="isReadOnly"
-                :filter-option="(inp: string, opt: any) => String(opt.children ?? '').toLowerCase().includes(inp.toLowerCase())">
-                <a-select-option v-for="u in baUsers" :key="u.id" :value="u.id">
-                  {{ u.full_name || u.username }}
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="开发责任人" name="dev_lead_ids">
-              <a-select v-model:value="formModel.dev_lead_ids" placeholder="开发责任人" allow-clear show-search
-                mode="multiple"
-                :disabled="isReadOnly"
-                :filter-option="(inp: string, opt: any) => String(opt.children ?? '').toLowerCase().includes(inp.toLowerCase())">
-                <a-select-option v-for="u in devUsers" :key="u.id" :value="u.id">
-                  {{ u.full_name || u.username }}
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="测试责任人" name="test_lead_ids">
-              <a-select v-model:value="formModel.test_lead_ids" placeholder="测试责任人" allow-clear show-search
-                mode="multiple"
-                :disabled="isReadOnly"
-                :filter-option="(inp: string, opt: any) => String(opt.children ?? '').toLowerCase().includes(inp.toLowerCase())">
-                <a-select-option v-for="u in qaUsers" :key="u.id" :value="u.id">
-                  {{ u.full_name || u.username }}
-                </a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-row :gutter="16">
-          <a-col :span="8">
-            <a-form-item label="开始时间" name="start_date">
-              <a-date-picker v-model:value="formModel.start_date" value-format="YYYY-MM-DD" style="width: 100%" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="结束时间" name="end_date">
-              <a-date-picker v-model:value="formModel.end_date" value-format="YYYY-MM-DD" style="width: 100%" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="工期 (天)" name="duration">
-              <a-input-number v-model:value="formModel.duration" :min="1" style="width: 100%" :disabled="isReadOnly" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-
-        <a-form-item label="备注/描述" name="description">
-          <a-textarea v-model:value="formModel.description" placeholder="请输入项目描述或备注" :rows="3" :disabled="isReadOnly" />
-        </a-form-item>
+        <a-checkbox v-model:checked="saveViewShared">共享给全租户团队成员可见</a-checkbox>
       </a-form>
     </a-modal>
   </div>
 </template>
 
-<style lang="less" scoped>
-.project-management {
+<style scoped>
+.proj-list-root {
+  flex: 1;
+  min-height: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
+  padding: 16px 20px;
+  background: #141414;
   overflow: hidden;
+  gap: 12px;
 }
-
-.page-header {
+.pl-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 24px;
-  flex-shrink: 0;
-  
-  .header-info {
-    h2 {
-      margin: 0;
-      font-size: 24px;
-      font-weight: 600;
-    }
-    .subtitle {
-      color: #8c8c8c;
-      font-size: 14px;
-    }
-  }
+  flex-wrap: wrap;
+  gap: 10px;
 }
-
-.table-card {
+.pl-left,
+.pl-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pl-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+}
+.health-summary-pills {
+  display: flex;
+  gap: 4px;
+}
+.scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.pl-body {
   flex: 1;
   min-height: 0;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
-
-  :deep(.ant-card-body) {
-    height: 100%;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  :deep(.ant-table-wrapper) {
-    height: 100%;
-  }
+  overflow-y: auto;
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  border-radius: 10px;
+  padding: 12px;
 }
-
-  .header-cell-resizable {
-    position: relative;
-    display: flex;
-    align-items: center;
-
-    .resize-handle {
-      position: absolute;
-      right: -12px;
-      top: -8px;
-      bottom: -8px;
-      width: 20px;
-      cursor: col-resize;
-      z-index: 10;
-      
-      &:hover, &:active {
-        border-right: 2px solid #1890ff;
-      }
-    }
-  }
+.proj-name-cell {
+  cursor: pointer;
+}
+.pn-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pn-link {
+  font-weight: 600;
+  color: #60a5fa;
+}
+.pn-sub {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+  display: flex;
+  gap: 4px;
+}
+.mini-multi-bar {
+  width: 96px;
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  display: flex;
+}
+.mm-done {
+  background: #10b981;
+}
+.mm-act {
+  background: #3b82f6;
+}
+.mm-del {
+  background: #ef4444;
+}
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+.proj-card {
+  background: #262626;
+  border: 1px solid #303030;
+  border-top: 4px solid #10b981;
+  border-radius: 10px;
+  padding: 14px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.proj-card.h-red {
+  border-top-color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+}
+.proj-card.h-yellow {
+  border-top-color: #f59e0b;
+}
+.proj-card:hover {
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  border-color: #434343;
+  transform: translateY(-2px);
+}
+.pc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.pc-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pc-name {
+  font-weight: 700;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pc-code {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+  margin-top: 4px;
+}
+.pc-metrics {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+  margin-bottom: 8px;
+}
+.pc-metrics b {
+  color: rgba(255, 255, 255, 0.92);
+}
+.pc-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 22px;
+}
 </style>

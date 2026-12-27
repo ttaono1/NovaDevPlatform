@@ -297,12 +297,144 @@ class ApiExecutionProviderImpl:
 
 api_execution_provider = ApiExecutionProviderImpl()
 
+async def list_selectable_api_plans(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    visible_project_ids: set[uuid.UUID] | None = None,
+) -> list[dict[str, Any]]:
+    """供项目/版本「确定性可选绑定接口测试计划」拉取可选计划列表（适配多小项目共用大接口项目场景）"""
+    stmt = (
+        select(TestPlan)
+        .where(TestPlan.tenant_id == tenant_id, TestPlan.is_deleted == False)  # noqa: E712
+        .order_by(TestPlan.updated_at.desc())
+        .limit(300)
+    )
+    if visible_project_ids is not None:
+        if visible_project_ids:
+            stmt = stmt.where((TestPlan.project_id.is_(None)) | (TestPlan.project_id.in_(visible_project_ids)))
+        else:
+            stmt = stmt.where(TestPlan.project_id.is_(None))
+    plans = list((await db.execute(stmt)).scalars().all())
+    return [
+        {
+            "id": str(p.id),
+            "name": p.name,
+            "project_id": str(p.project_id) if p.project_id else None,
+            "plan_type": p.plan_type.value if hasattr(p.plan_type, "value") else str(p.plan_type),
+            "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+        }
+        for p in plans
+    ]
+
+
+async def get_plans_latest_pass_rate(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    plan_ids: list[str | uuid.UUID],
+) -> dict[str, Any]:
+    """按显式绑定的确定性接口测试计划 ID 精准拉取每个计划最近一次执行结果与综合通过率"""
+    clean_ids: list[uuid.UUID] = []
+    for raw in plan_ids or []:
+        try:
+            clean_ids.append(raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw)))
+        except ValueError:
+            continue
+    if not clean_ids:
+        return {"bound_count": 0, "executed_count": 0, "pass_rate": None, "items": []}
+
+    plans = {
+        p.id: p
+        for p in (
+            await db.execute(
+                select(TestPlan).where(
+                    TestPlan.tenant_id == tenant_id,
+                    TestPlan.is_deleted == False,  # noqa: E712
+                    TestPlan.id.in_(clean_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    items: list[dict[str, Any]] = []
+    total_units = 0
+    passed_units = 0
+    executed_count = 0
+    for pid in clean_ids:
+        plan = plans.get(pid)
+        if not plan:
+            continue
+        latest = (
+            await db.execute(
+                select(TestExecution)
+                .where(
+                    TestExecution.tenant_id == tenant_id,
+                    TestExecution.plan_id == pid,
+                    TestExecution.status.in_(
+                        [ExecutionStatus.PASSED, ExecutionStatus.FAILED, ExecutionStatus.ERROR, ExecutionStatus.TIMEOUT]
+                    ),
+                )
+                .order_by(TestExecution.created_at.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+        if not latest:
+            items.append(
+                {
+                    "plan_id": str(pid),
+                    "plan_name": plan.name,
+                    "status": "never_run",
+                    "pass_rate": None,
+                    "execution_id": None,
+                    "executed_at": None,
+                }
+            )
+            continue
+        executed_count += 1
+        sc_tot = int(latest.total_scenarios or 0)
+        sc_pass = int(latest.passed_scenarios or 0)
+        st_tot = int(latest.total_steps or 0)
+        st_pass = int(latest.passed_steps or 0)
+        if sc_tot > 0:
+            u_tot, u_pass = sc_tot, sc_pass
+        elif st_tot > 0:
+            u_tot, u_pass = st_tot, st_pass
+        else:
+            u_tot = 1
+            u_pass = 1 if (latest.status == ExecutionStatus.PASSED or str(latest.status) == "passed") else 0
+        total_units += u_tot
+        passed_units += u_pass
+        item_rate = round((u_pass / u_tot) * 100, 1) if u_tot > 0 else 0.0
+        items.append(
+            {
+                "plan_id": str(pid),
+                "plan_name": plan.name,
+                "status": latest.status.value if hasattr(latest.status, "value") else str(latest.status),
+                "pass_rate": item_rate,
+                "execution_id": str(latest.id),
+                "executed_at": latest.created_at.isoformat() if latest.created_at else None,
+            }
+        )
+
+    agg_rate = round((passed_units / total_units) * 100, 1) if total_units > 0 else None
+    return {
+        "bound_count": len(items),
+        "executed_count": executed_count,
+        "pass_rate": agg_rate,
+        "items": items,
+    }
+
+
 __all__ = [
     "ExecutionProvider",
     "api_execution_provider",
     "get_today_execution_stats",
     "get_recent_executions",
     "get_api_execution_summary",
+    "list_selectable_api_plans",
+    "get_plans_latest_pass_rate",
     "prepare_plan_execution",
     "schedule_plan_execution",
     "create_defect_from_api_failure",

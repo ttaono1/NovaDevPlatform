@@ -774,9 +774,20 @@ async def list_test_reports(
 ):
     """获取发布质量报告列表"""
     _require_report_perm(current_user, "case:report:view", "case:suite:view")
+    from app.modules.projects.facade import get_visible_project_ids
+
     tid = current_user.tenant_id
+    visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conds = [TMTestReport.tenant_id == tid, TMTestReport.is_deleted == False]  # noqa: E712
+    if visible_pids is not None:
+        conds.append(
+            (TMTestReport.project_id.is_(None)) | (TMTestReport.project_id.in_(visible_pids))
+            if visible_pids
+            else TMTestReport.project_id.is_(None)
+        )
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            return {"items": [], "total": 0}
         conds.append(TMTestReport.project_id == project_id)
     if plan_id:
         conds.append(TMTestReport.plan_id == plan_id)
@@ -882,6 +893,12 @@ async def get_test_report_detail(
     """获取测试报告详情（完整三视角快照）"""
     _require_report_perm(current_user, "case:report:view", "case:suite:view")
     rep = await _get_report_or_404(db, report_id, current_user.tenant_id)
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, rep.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     cmap: dict[UUID, dict[str, Any]] = {}
     if rep.created_by_id:
         u = await db.get(User, rep.created_by_id)

@@ -99,8 +99,14 @@ async def list_plans(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取测试计划列表"""
-    query = select(TestPlan)
+    from app.modules.projects.facade import apply_project_scope_filter, get_visible_project_ids
+
+    visible_pids = await get_visible_project_ids(db, current_user, module="api_testing", action="read")
+    query = select(TestPlan).where(TestPlan.tenant_id == current_user.tenant_id, TestPlan.is_deleted == False)  # noqa: E712
+    query = apply_project_scope_filter(query, TestPlan.project_id, visible_pids)
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            return []
         query = query.where(TestPlan.project_id == project_id)
     if status:
         query = query.where(TestPlan.status == status)
@@ -142,11 +148,25 @@ async def get_plan(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取测试计划详情"""
-    stmt = select(TestPlan).where(TestPlan.id == plan_id).options(selectinload(TestPlan.items))
+    from app.modules.projects.facade import assert_project_access
+
+    stmt = (
+        select(TestPlan)
+        .where(
+            TestPlan.id == plan_id,
+            TestPlan.tenant_id == current_user.tenant_id,
+            TestPlan.is_deleted == False,  # noqa: E712
+        )
+        .options(selectinload(TestPlan.items))
+    )
     result = await db.execute(stmt)
     plan = result.scalar_one_or_none()
     if not plan:
         raise HTTPException(status_code=404, detail="测试计划不存在")
+    try:
+        await assert_project_access(db, current_user, plan.project_id, module="api_testing", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     read = TestPlanRead.model_validate(plan)
     owner_names = await load_owner_names(db, [plan.owner_id])
     read.owner_name = owner_names.get(plan.owner_id)

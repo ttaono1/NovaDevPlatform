@@ -28,6 +28,16 @@ const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 
+const fromProjectId = computed(() => (route.query.from_project ? String(route.query.from_project) : ''))
+function handleBack() {
+  if (fromProjectId.value) {
+    const tab = route.query.tab ? String(route.query.tab) : 'plan'
+    router.push({ path: `/management/projects/${fromProjectId.value}`, query: { tab } })
+  } else {
+    router.push('/testing/self-tests')
+  }
+}
+
 const selfTestId = computed(() => String(route.params.id || ''))
 const loading = ref(false)
 const detail = ref<SelfTestRecord | null>(null)
@@ -341,8 +351,8 @@ onMounted(() => fetchDetail(true))
       <template v-if="detail">
         <div class="detail-head">
           <div>
-            <a-button type="text" @click="router.push('/testing/self-tests')">
-              <ArrowLeftOutlined /> 返回开发自测列表
+            <a-button type="text" @click="handleBack">
+              <ArrowLeftOutlined /> {{ fromProjectId ? '返回项目工作台' : '返回开发自测列表' }}
             </a-button>
             <div class="title-row">
               <a-tag color="purple">{{ detail.self_test_code }}</a-tag>

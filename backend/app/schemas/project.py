@@ -2,7 +2,8 @@
 项目 Schema
 """
 
-from typing import List, Optional
+from datetime import date, datetime
+from typing import Any, List, Optional
 from uuid import UUID
 
 from pydantic import Field
@@ -27,14 +28,21 @@ class ProjectBase(BaseSchema):
     dev_lead_ids: List[UUID] = Field(default_factory=list, description="开发责任人 IDs")
     test_lead_ids: List[UUID] = Field(default_factory=list, description="测试责任人 IDs")
     duration: int | None = Field(None, description="工期 (天)")
-    start_date: str | None = Field(None, description="开始时间")
-    end_date: str | None = Field(None, description="结束时间")
+    start_date: str | None = Field(None, description="开始时间（兼容旧字段）")
+    end_date: str | None = Field(None, description="结束时间（兼容旧字段）")
     is_reviewed: bool = Field(True, description="是否已通过评审")
+    management_mode: str = Field("scrum", description="管理模式: scrum / milestone / kanban")
+    visibility: str = Field("open", description="可见性: open / members_only")
+    planned_start_date: date | None = Field(None, description="计划开始日期")
+    planned_end_date: date | None = Field(None, description="计划结束日期")
+    progress_mode: str = Field("auto_milestone", description="进度计算模式")
+    progress_pct: int = Field(0, ge=0, le=100, description="项目进度")
+    template_id: UUID | None = Field(None, description="来源模板 ID")
 
 
 class ProjectCreate(ProjectBase):
     """创建项目"""
-    pass
+    apply_template_milestones: bool = Field(True, description="按模板自动初始化阶段里程碑")
 
 
 class ProjectUpdate(BaseSchema):
@@ -55,22 +63,26 @@ class ProjectUpdate(BaseSchema):
     start_date: str | None = None
     end_date: str | None = None
     is_reviewed: bool | None = None
+    management_mode: str | None = None
+    planned_start_date: date | None = None
+    planned_end_date: date | None = None
+    actual_start_date: date | None = None
+    actual_end_date: date | None = None
+    progress_mode: str | None = None
+    progress_pct: int | None = Field(None, ge=0, le=100)
+    health_status: str | None = None
+    health_override_mode: str | None = None
+    health_summary: str | None = None
+    bound_automation_json: dict[str, Any] | None = None
+    automation_config_json: dict[str, Any] | None = None
+    schedule_change_reason: str | None = Field(None, description="超出基线调期原因")
 
 
 class ProjectRead(ProjectBase, IDMixin, TimestampMixin):
     """项目读取"""
-    # webtmux 影子同步的项目 code 是从 webtmux 原样同步过来的（见
-    # app/services/webtmux_sync.py），可能包含 ProjectBase.code 那个
-    # pattern=^[a-zA-Z][a-zA-Z0-9_-]*$ 校验不允许的字符——真实事故复盘：webtmux 项目
-    # code 里带点号（notes-v2.2）、中文（AI-美育），数据已经正确落库，但 FastAPI 用
-    # ProjectRead（从 ProjectBase 继承来的这条本来是给"本地新建项目"输入校验用的
-    # 规则）序列化响应时重新校验了一遍，直接 ResponseValidationError 500——把
-    # list_projects 这个所有人共用的接口打挂了，包括完全没碰 widget-token 的独立
-    # 部署 JWT 用户。输出不应该因为已落库数据不满足输入校验规则就报错，这里放宽。
     code: str = Field(..., description="项目编码")
     status: ProjectStatus | None = None
-    owner_id: UUID | None = None  # 改为可空，支持无认证模式
-    # webtmux 影子同步的项目此列非空,本地自建项目为 None(见 app/models/project.py 同名字段)
+    owner_id: UUID | None = None
     webtmux_project_id: str | None = None
     tenant_id: UUID | None = None
     created_by_id: UUID | None = None
@@ -81,3 +93,17 @@ class ProjectRead(ProjectBase, IDMixin, TimestampMixin):
     product_owners: List[UserSimple] = []
     dev_leads: List[UserSimple] = []
     test_leads: List[UserSimple] = []
+    health_status: str = "green"
+    health_override_mode: str = "auto"
+    health_reasons_json: List[dict[str, Any]] = Field(default_factory=list)
+    health_summary: str | None = None
+    metrics_cache_json: dict[str, Any] = Field(default_factory=dict)
+    metrics_refreshed_at: datetime | None = None
+    baseline_end_date: date | None = None
+    baseline_locked_at: datetime | None = None
+    actual_start_date: date | None = None
+    actual_end_date: date | None = None
+    bound_automation_json: dict[str, Any] = Field(default_factory=dict)
+    automation_config_json: dict[str, Any] = Field(default_factory=dict)
+    is_favorite: bool = False
+    current_user_role: str | None = None

@@ -79,7 +79,10 @@ class ToolDefinition:
 
 
 async def get_visible_projects(db: AsyncSession, user: User) -> list[Project]:
-    """实时查询当前用户有权限查看的项目列表（超级管理员可见租户内全量未删除项目）"""
+    """实时查询当前用户有权限查看的项目列表（统一收敛至 projects.facade.get_visible_project_ids）"""
+    from app.modules.projects.facade import apply_project_scope_filter, get_visible_project_ids
+
+    visible_ids = await get_visible_project_ids(db, user, module="ai_platform", action="read")
     stmt = (
         select(Project)
         .where(Project.tenant_id == user.tenant_id)
@@ -92,24 +95,11 @@ async def get_visible_projects(db: AsyncSession, user: User) -> list[Project]:
     )
     if hasattr(Project, "is_deleted"):
         stmt = stmt.where(Project.is_deleted.is_(False))
-    all_projects = list((await db.execute(stmt)).scalars().all())
-    if user.is_superuser:
-        return all_projects
-
-    visible: list[Project] = []
-    for p in all_projects:
-        member_ids = {
-            *(u.id for u in (getattr(p, "project_managers", []) or [])),
-            *(u.id for u in (getattr(p, "product_owners", []) or [])),
-            *(u.id for u in (getattr(p, "dev_leads", []) or [])),
-            *(u.id for u in (getattr(p, "test_leads", []) or [])),
-        }
-        if p.owner_id:
-            member_ids.add(p.owner_id)
-        # 若项目未配置任何成员限制，按平台既有约定同租户成员可读；否则严格校验成员身份
-        if not member_ids or user.id in member_ids:
-            visible.append(p)
-    return visible
+    if visible_ids is not None:
+        if not visible_ids:
+            return []
+        stmt = stmt.where(Project.id.in_(visible_ids))
+    return list((await db.execute(stmt)).scalars().all())
 
 
 def _truncate_to_budget(result_obj: Any) -> str:
@@ -302,8 +292,11 @@ async def _tool_get_execution_summary(
         if pid not in visible_pids:
             raise PermissionError("无权访问该项目测试执行记录")
         stmt = stmt.where(TestExecution.project_id == pid)
-    elif visible_pids and not user.is_superuser:
-        stmt = stmt.where(or_(TestExecution.project_id.in_(visible_pids), TestExecution.project_id.is_(None)))
+    elif not user.is_superuser:
+        if visible_pids:
+            stmt = stmt.where(or_(TestExecution.project_id.in_(visible_pids), TestExecution.project_id.is_(None)))
+        else:
+            stmt = stmt.where(TestExecution.project_id.is_(None))
 
     if args.get("plan_id"):
         stmt = stmt.where(TestExecution.plan_id == uuid.UUID(str(args["plan_id"])))
@@ -342,6 +335,10 @@ async def _tool_get_failed_steps_with_diagnosis(
     ).scalars().first()
     if not exec_row:
         raise ValueError("执行记录不存在")
+    if not user.is_superuser and getattr(exec_row, "project_id", None):
+        vis_pids = {p.id for p in await get_visible_projects(db, user)}
+        if exec_row.project_id not in vis_pids:
+            raise PermissionError("无权查看该私密项目的执行诊断")
 
     attempts = (
         await db.execute(
@@ -394,12 +391,27 @@ async def _tool_get_daily_report_data(
     now_local = datetime.now(timezone.utc).astimezone(SHANGHAI_TZ)
     day_start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
-    filters = [Defect.project_id.in_(visible_pids)] if visible_pids else [Defect.tenant_id == user.tenant_id]
+    if user.is_superuser:
+        filters = [Defect.tenant_id == user.tenant_id]
+    elif visible_pids:
+        filters = [Defect.tenant_id == user.tenant_id, Defect.project_id.in_(visible_pids)]
+    else:
+        return {
+            "date": now_local.strftime("%Y-%m-%d"),
+            "operator": user.full_name or user.username,
+            "created_today_count": 0,
+            "created_today": [],
+            "closed_today_count": 0,
+            "closed_today": [],
+            "open_p0_p1_blockers": [],
+            "overdue_items": [],
+            "executions_today_count": 0,
+        }
     if args.get("project_id"):
         pid = uuid.UUID(str(args["project_id"]))
-        if visible_pids and pid not in visible_pids:
+        if not user.is_superuser and pid not in visible_pids:
             raise PermissionError("无权访问该项目")
-        filters = [Defect.project_id == pid]
+        filters = [Defect.tenant_id == user.tenant_id, Defect.project_id == pid]
 
     defects = (
         await db.execute(select(Defect).where(*filters).options(selectinload(Defect.assignees)))
@@ -463,20 +475,33 @@ async def _tool_list_api_assets_and_scenarios(
     kw = str(args.get("keyword") or "").strip()
 
     asset_stmt = select(ApiAsset).where(ApiAsset.tenant_id == user.tenant_id).limit(20)
+    scen_stmt = select(TestScenario).where(TestScenario.tenant_id == user.tenant_id).limit(15)
+    plan_stmt = select(TestPlan).where(TestPlan.tenant_id == user.tenant_id).limit(15)
     if args.get("project_id"):
         pid = uuid.UUID(str(args["project_id"]))
-        if visible_pids and pid not in visible_pids:
+        if not user.is_superuser and pid not in visible_pids:
             raise PermissionError("无权访问该项目资产")
         asset_stmt = asset_stmt.where(ApiAsset.project_id == pid)
+        if hasattr(TestScenario, "project_id"):
+            scen_stmt = scen_stmt.where(TestScenario.project_id == pid)
+        if hasattr(TestPlan, "project_id"):
+            plan_stmt = plan_stmt.where(TestPlan.project_id == pid)
+    elif not user.is_superuser:
+        if visible_pids:
+            asset_stmt = asset_stmt.where(or_(ApiAsset.project_id.in_(visible_pids), ApiAsset.project_id.is_(None)))
+            if hasattr(TestScenario, "project_id"):
+                scen_stmt = scen_stmt.where(or_(TestScenario.project_id.in_(visible_pids), TestScenario.project_id.is_(None)))
+            if hasattr(TestPlan, "project_id"):
+                plan_stmt = plan_stmt.where(or_(TestPlan.project_id.in_(visible_pids), TestPlan.project_id.is_(None)))
+        else:
+            asset_stmt = asset_stmt.where(ApiAsset.project_id.is_(None))
+            if hasattr(TestScenario, "project_id"):
+                scen_stmt = scen_stmt.where(TestScenario.project_id.is_(None))
+            if hasattr(TestPlan, "project_id"):
+                plan_stmt = plan_stmt.where(TestPlan.project_id.is_(None))
     if kw:
         asset_stmt = asset_stmt.where(ApiAsset.name.ilike(f"%{kw}%"))
-
-    scen_stmt = select(TestScenario).where(TestScenario.tenant_id == user.tenant_id).limit(15)
-    if kw:
         scen_stmt = scen_stmt.where(TestScenario.name.ilike(f"%{kw}%"))
-
-    plan_stmt = select(TestPlan).where(TestPlan.tenant_id == user.tenant_id).limit(15)
-    if kw:
         plan_stmt = plan_stmt.where(TestPlan.name.ilike(f"%{kw}%"))
 
     assets = (await db.execute(asset_stmt)).scalars().all()
@@ -505,7 +530,7 @@ async def _tool_search_knowledge_rag(
     if pid_filter:
         try:
             pid_uuid = uuid.UUID(str(pid_filter))
-            if not user.is_superuser and visible_pids and pid_uuid not in visible_pids:
+            if not user.is_superuser and pid_uuid not in visible_pids:
                 raise PermissionError("无权检索该项目知识库")
         except ValueError:
             pid_uuid = None
@@ -535,6 +560,10 @@ async def _tool_search_scope_memory(
     if not pid_str:
         return {"memories": [], "note": "未指定 project_id"}
     pid = uuid.UUID(pid_str)
+    if not user.is_superuser:
+        visible_pids = {p.id for p in await get_visible_projects(db, user)}
+        if pid not in visible_pids:
+            raise PermissionError("无权读取该私密项目的长期记忆")
     rows = (
         await db.execute(
             select(AIScopeMemory).where(
@@ -1404,7 +1433,14 @@ async def update_pending_intent(
             preview["case_count"] = len(cids)
         intent.title = f"创建测试轮次：{payload.get('name', '')}（{len(payload.get('case_ids') or [])} 条用例）"
     else:
-        raise ValueError(f"不支持编辑的草稿类型: {intent.intent_type}")
+        from app.modules.ai_platform.adapters.registry import domain_registry
+
+        handler = domain_registry.get_draft_handler(intent.intent_type)
+        if handler is None:
+            raise ValueError(f"不支持编辑的草稿类型: {intent.intent_type}")
+        intent = await handler.validate_and_merge(db, user, intent, updates or {})
+        await db.flush()
+        return intent
 
     intent.action_payload = payload
     intent.diff_preview = preview
@@ -1562,7 +1598,12 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
             auto_commit=False,
         )
     else:
-        raise ValueError(f"未知的意图类型: {intent.intent_type}")
+        from app.modules.ai_platform.adapters.registry import domain_registry
+
+        handler = domain_registry.get_draft_handler(intent.intent_type)
+        if handler is None:
+            raise ValueError(f"未知的意图类型: {intent.intent_type}")
+        res = await handler.execute_confirm(db, user, intent)
 
     intent.status = "executed"
     intent.confirmed_by_id = user.id
@@ -1573,6 +1614,353 @@ async def execute_confirmed_intent(db: AsyncSession, user: User, intent: AIInten
 
         await publish_pending_events(pending_domain_events)
     return res
+
+
+# ===================== 现代项目管理域 6 个专属 MCP 工具 =====================
+
+
+async def _resolve_visible_project_for_tool(
+    db: AsyncSession, user: User, project_id_raw: Any, mem: JobWorkingMemory
+) -> Project | None:
+    pid: uuid.UUID | None = None
+    if project_id_raw:
+        try:
+            pid = uuid.UUID(str(project_id_raw))
+        except ValueError:
+            return None
+    elif mem.anchored_project_id:
+        pid = mem.anchored_project_id
+    if not pid:
+        return None
+    projs = await get_visible_projects(db, user)
+    proj = next((p for p in projs if p.id == pid), None)
+    if proj:
+        mem.anchored_project_id = proj.id
+    return proj
+
+
+async def _tool_get_project_executive_brief(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问（请传有效 project_id）"}
+    from app.modules.projects.service import get_project_executive_brief
+
+    res = await get_project_executive_brief(
+        db,
+        project=proj,
+        user=user,
+        force_refresh=bool(args.get("refresh", False)),
+        use_llm=False,
+    )
+    mem.add_citation("project", str(proj.id), proj.name, f"/management/projects/{proj.id}")
+    return res
+
+
+async def _tool_list_project_master_plan(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问（请传有效 project_id）"}
+    from app.modules.projects.service import build_project_master_plan
+
+    plan = await build_project_master_plan(db, project=proj)
+    mem.add_citation("project", str(proj.id), f"{proj.name} 综合计划", f"/management/projects/{proj.id}?tab=plan")
+    return plan
+
+
+async def _tool_list_project_work_items(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问（请传有效 project_id）"}
+    from app.modules.work_items.facade import list_project_work_items_brief
+
+    sp_id = None
+    if args.get("sprint_id"):
+        try:
+            sp_id = uuid.UUID(str(args["sprint_id"]))
+        except ValueError:
+            pass
+    data = await list_project_work_items_brief(
+        db,
+        tenant_id=user.tenant_id,
+        project_id=proj.id,
+        item_type=args.get("item_type"),
+        sprint_id=sp_id,
+        limit=min(50, max(1, int(args.get("limit") or 30))),
+    )
+    mem.add_citation("project", str(proj.id), f"{proj.name} 工作项", f"/management/projects/{proj.id}?tab=work_items")
+    return {"project_id": str(proj.id), "project_name": proj.name, **data}
+
+
+async def _tool_create_project_risk(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问"}
+    title = str(args.get("title") or "").strip()
+    if not title:
+        return {"error": "title 不能为空"}
+
+    from datetime import date as _date
+    from app.modules.projects.models import ProjectRisk
+    from app.modules.projects.scope import assert_project_collaborate
+    from app.modules.projects.service import record_project_activity, refresh_project_metrics_cache
+
+    try:
+        await assert_project_collaborate(db, user, proj)
+    except Exception as exc:
+        return {"error": getattr(exc, "detail", str(exc))}
+
+    item_type = str(args.get("item_type") or "risk")
+    if item_type not in ("risk", "blocker", "decision"):
+        item_type = "risk"
+    level = str(args.get("level") or "high")
+    if level not in ("high", "medium", "low"):
+        level = "medium"
+
+    if bool(args.get("as_draft")) and mem.surface == "assistant":
+        return await _create_pending_intent(
+            db,
+            user,
+            mem,
+            intent_type="project_risk_draft",
+            title=f"登记项目风险：[{level.upper()}] {title[:50]}",
+            action_payload={
+                "project_id": str(proj.id),
+                "item_type": item_type,
+                "level": level,
+                "title": title,
+                "description": args.get("description"),
+                "mitigation_plan": args.get("mitigation_plan"),
+                "due_date": args.get("due_date"),
+            },
+            diff_preview={
+                "project_name": proj.name,
+                "item_type": item_type,
+                "level": level,
+                "title": title,
+                "mitigation_plan": args.get("mitigation_plan"),
+            },
+        )
+
+    due_val = None
+    if args.get("due_date"):
+        try:
+            due_val = _date.fromisoformat(str(args["due_date"])[:10])
+        except ValueError:
+            pass
+    risk = ProjectRisk(
+        tenant_id=user.tenant_id,
+        project_id=proj.id,
+        item_type=item_type,
+        title=title[:240],
+        description=args.get("description"),
+        level=level,
+        status="open",
+        owner_id=user.id,
+        due_date=due_val,
+        mitigation_plan=args.get("mitigation_plan"),
+        created_by_id=user.id,
+    )
+    db.add(risk)
+    await db.flush()
+    await record_project_activity(
+        db,
+        tenant_id=user.tenant_id,
+        project_id=proj.id,
+        actor_id=user.id,
+        action_type="risk_updated",
+        target_type="risk",
+        target_id=risk.id,
+        summary=f"{user.full_name or user.username} 通过 AI 工具登记风险【{risk.title}】",
+    )
+    await refresh_project_metrics_cache(db, tenant_id=user.tenant_id, project_id=proj.id)
+    await db.commit()
+    mem.add_citation("project", str(proj.id), f"{proj.name} 风险台账", f"/management/projects/{proj.id}?tab=docs")
+    return {
+        "status": "created",
+        "risk_id": str(risk.id),
+        "project_id": str(proj.id),
+        "title": risk.title,
+        "level": risk.level,
+        "item_type": risk.item_type,
+    }
+
+
+async def _tool_check_version_release_gate(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    vid_raw = args.get("version_id")
+    if not vid_raw:
+        return {"error": "version_id 不能为空"}
+    try:
+        vid = uuid.UUID(str(vid_raw))
+    except ValueError:
+        return {"error": "version_id 格式无效"}
+    ver = (
+        await db.execute(
+            select(Version).where(
+                Version.id == vid,
+                Version.tenant_id == user.tenant_id,
+                Version.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not ver:
+        return {"error": "版本不存在"}
+    proj = await _resolve_visible_project_for_tool(db, user, ver.project_id, mem)
+    if not proj:
+        return {"error": "无权访问该版本所属项目"}
+    from app.modules.projects.facade import check_release_gate
+
+    res = await check_release_gate(db, tenant_id=user.tenant_id, version_id=ver.id)
+    mem.add_citation("project", str(proj.id), f"{proj.name} 版本 {ver.version_number}", f"/management/projects/{proj.id}?tab=releases")
+    return res
+
+
+async def _tool_create_work_item_requirement_or_task(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问"}
+    item_type = str(args.get("item_type") or "task").strip().lower()
+    if item_type not in ("requirement", "task"):
+        return {"error": "item_type 必须是 requirement 或 task"}
+    title = str(args.get("title") or "").strip()
+    if not title:
+        return {"error": "title 不能为空"}
+
+    def _opt_uuid(v: Any) -> uuid.UUID | None:
+        if not v:
+            return None
+        try:
+            return uuid.UUID(str(v))
+        except ValueError:
+            return None
+
+    from app.modules.work_items.facade import create_requirement_or_task_via_facade
+
+    try:
+        res = await create_requirement_or_task_via_facade(
+            db,
+            actor=user,
+            item_type=item_type,
+            project_id=proj.id,
+            title=title,
+            description=args.get("description"),
+            priority=str(args.get("priority") or "P1"),
+            requirement_id=_opt_uuid(args.get("requirement_id")),
+            sprint_id=_opt_uuid(args.get("sprint_id")),
+            version_id=_opt_uuid(args.get("version_id")),
+            platform_tag=args.get("platform_tag"),
+            story_points=float(args["story_points"]) if args.get("story_points") is not None else 1.0,
+            estimate_hours=float(args["estimate_hours"]) if args.get("estimate_hours") is not None else None,
+            assignee_id=_opt_uuid(args.get("assignee_id")),
+            auto_commit=True,
+        )
+    except Exception as exc:
+        return {"error": getattr(exc, "detail", str(exc))}
+    mem.add_citation("project", str(proj.id), f"{res['code']} {res['title']}", f"/management/projects/{proj.id}?tab=work_items")
+    return {"status": "created", **res}
+
+
+async def _tool_draft_project_plan_bootstrap(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问"}
+    milestones = args.get("milestones") or []
+    if not isinstance(milestones, list) or not milestones:
+        return {"error": "milestones 列表不能为空"}
+    return await _create_pending_intent(
+        db,
+        user,
+        mem,
+        intent_type="project_plan_bootstrap",
+        title=f"初始化项目排期：{proj.name}（{len(milestones)} 个里程碑）",
+        action_payload={
+            "project_id": str(proj.id),
+            "milestones": milestones[:20],
+            "requirements": list(args.get("requirements") or [])[:30],
+            "initial_sprint_name": args.get("initial_sprint_name"),
+            "initial_sprint_goal": args.get("initial_sprint_goal"),
+        },
+        diff_preview={
+            "project_name": proj.name,
+            "milestones_count": len(milestones),
+            "requirements_count": len(args.get("requirements") or []),
+            "sprint_name": args.get("initial_sprint_name"),
+        },
+    )
+
+
+async def _tool_draft_requirement_task_split(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问"}
+    tasks = args.get("tasks") or []
+    if not isinstance(tasks, list) or not tasks:
+        return {"error": "tasks 列表不能为空"}
+    return await _create_pending_intent(
+        db,
+        user,
+        mem,
+        intent_type="requirement_task_split",
+        title=f"需求拆分任务草案：{proj.name}（{len(tasks)} 个子任务）",
+        action_payload={
+            "project_id": str(proj.id),
+            "requirement_id": args.get("requirement_id"),
+            "sprint_id": args.get("sprint_id"),
+            "tasks": tasks[:25],
+        },
+        diff_preview={
+            "project_name": proj.name,
+            "requirement_id": args.get("requirement_id"),
+            "tasks_count": len(tasks),
+            "tasks": tasks[:10],
+        },
+    )
+
+
+async def _tool_draft_project_pulse_update(
+    db: AsyncSession, user: User, args: dict[str, Any], mem: JobWorkingMemory
+) -> dict[str, Any]:
+    proj = await _resolve_visible_project_for_tool(db, user, args.get("project_id"), mem)
+    if not proj:
+        return {"error": "项目不存在或无权访问"}
+    title = str(args.get("title") or f"{proj.name} 本周项目进展").strip()
+    hs = str(args.get("health_status") or "green")
+    if hs not in ("green", "yellow", "red"):
+        hs = "green"
+    return await _create_pending_intent(
+        db,
+        user,
+        mem,
+        intent_type="project_pulse_update",
+        title=f"发布项目脉冲：{title[:60]}",
+        action_payload={
+            "project_id": str(proj.id),
+            "title": title,
+            "health_status": hs,
+            "content_md": str(args.get("content_md") or ""),
+        },
+        diff_preview={
+            "project_name": proj.name,
+            "title": title,
+            "health_status": hs,
+            "content_md": str(args.get("content_md") or "")[:600],
+        },
+    )
 
 
 # ===================== 全局统一工具注册表 =====================
@@ -2021,6 +2409,160 @@ PLATFORM_TOOLS: dict[str, ToolDefinition] = {
             default_policy="allow",
             is_write=True,
             handler=_tool_review_test_execution_gate,
+        ),
+        ToolDefinition(
+            name="get_project_executive_brief",
+            description="获取项目首屏 5 秒 AI 作战简报与确定性事实包（三线计划进度、红黄绿原因、TOP 阻塞与碰撞预警）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "项目 UUID"},
+                    "refresh": {"type": "boolean", "default": False},
+                },
+                "required": ["project_id"],
+            },
+            default_policy="allow",
+            is_write=False,
+            handler=_tool_get_project_executive_brief,
+        ),
+        ToolDefinition(
+            name="list_project_master_plan",
+            description="读取项目三轨树形综合计划（项目里程碑 DAG + 开发迭代/需求/任务 + 只读测试计划/轮次 + 窗口挤压碰撞）",
+            input_schema={
+                "type": "object",
+                "properties": {"project_id": {"type": "string", "description": "项目 UUID"}},
+                "required": ["project_id"],
+            },
+            default_policy="allow",
+            is_write=False,
+            handler=_tool_list_project_master_plan,
+        ),
+        ToolDefinition(
+            name="list_project_work_items",
+            description="查询指定项目下的需求（REQ）、研发任务（TASK）与缺陷（DTS）工作项摘要清单",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ["all", "requirement", "task", "defect"], "default": "all"},
+                    "sprint_id": {"type": "string"},
+                    "limit": {"type": "integer", "default": 30},
+                },
+                "required": ["project_id"],
+            },
+            default_policy="allow",
+            is_write=False,
+            handler=_tool_list_project_work_items,
+        ),
+        ToolDefinition(
+            name="create_project_risk",
+            description="在项目 RAID 风险/阻塞/决策台账中登记一条风险或阻塞项（含审计记录与项目健康重算）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ["risk", "blocker", "decision"], "default": "risk"},
+                    "level": {"type": "string", "enum": ["high", "medium", "low"], "default": "high"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "mitigation_plan": {"type": "string"},
+                    "due_date": {"type": "string", "description": "YYYY-MM-DD"},
+                    "as_draft": {"type": "boolean", "default": False},
+                },
+                "required": ["project_id", "title"],
+            },
+            default_policy="allow",
+            is_write=True,
+            handler=_tool_create_project_risk,
+        ),
+        ToolDefinition(
+            name="check_version_release_gate",
+            description="对指定版本执行统一发布质量门禁体检（融合手工测试、高危缺陷、AI 复核及已显式绑定的接口/UI 自动化通过率）",
+            input_schema={
+                "type": "object",
+                "properties": {"version_id": {"type": "string", "description": "版本 UUID"}},
+                "required": ["version_id"],
+            },
+            default_policy="allow",
+            is_write=False,
+            handler=_tool_check_version_release_gate,
+        ),
+        ToolDefinition(
+            name="create_work_item_requirement_or_task",
+            description="在指定项目下创建一条业务需求（REQ-xxx，基线锁定后自动标记范围变更）或研发执行任务（TASK-xxx）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ["requirement", "task"]},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"], "default": "P1"},
+                    "requirement_id": {"type": "string", "description": "创建 task 时可选归属需求 UUID"},
+                    "sprint_id": {"type": "string"},
+                    "version_id": {"type": "string"},
+                    "platform_tag": {"type": "string"},
+                    "story_points": {"type": "number", "default": 1.0},
+                    "estimate_hours": {"type": "number"},
+                    "assignee_id": {"type": "string"},
+                },
+                "required": ["project_id", "item_type", "title"],
+            },
+            default_policy="allow",
+            is_write=True,
+            handler=_tool_create_work_item_requirement_or_task,
+        ),
+        ToolDefinition(
+            name="draft_project_plan_bootstrap",
+            description="生成项目排期初始化草案卡片（含 DAG 里程碑、初始需求与首个迭代，人工确认后落库）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "milestones": {"type": "array", "items": {"type": "object"}},
+                    "requirements": {"type": "array", "items": {"type": "object"}},
+                    "initial_sprint_name": {"type": "string"},
+                    "initial_sprint_goal": {"type": "string"},
+                },
+                "required": ["project_id", "milestones"],
+            },
+            default_policy="ask",
+            is_write=True,
+            handler=_tool_draft_project_plan_bootstrap,
+        ),
+        ToolDefinition(
+            name="draft_requirement_task_split",
+            description="生成将需求拆分为多端研发子任务的草案卡片（人工确认后落库）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "requirement_id": {"type": "string"},
+                    "sprint_id": {"type": "string"},
+                    "tasks": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["project_id", "tasks"],
+            },
+            default_policy="ask",
+            is_write=True,
+            handler=_tool_draft_requirement_task_split,
+        ),
+        ToolDefinition(
+            name="draft_project_pulse_update",
+            description="生成本周项目健康脉冲草稿卡片（人工确认后冻结指标快照并发布）",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "health_status": {"type": "string", "enum": ["green", "yellow", "red"]},
+                    "content_md": {"type": "string"},
+                },
+                "required": ["project_id", "title", "content_md"],
+            },
+            default_policy="ask",
+            is_write=True,
+            handler=_tool_draft_project_pulse_update,
         ),
     ]
 }

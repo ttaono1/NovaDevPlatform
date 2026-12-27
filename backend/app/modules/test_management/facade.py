@@ -1201,6 +1201,484 @@ async def create_round_from_ai_draft(
     }
 
 
+async def get_version_full_quality_metrics(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    version_id: uuid.UUID,
+) -> dict[str, Any]:
+    """
+    供 projects 版本发布质量门禁与「测试与发布」Tab 消费的完整测试质量聚合：
+    含手工用例执行率/通过率/阻塞/AI待复核、关联测试计划与多端轮次、自测准入单状态、最新已签发测试报告结论。
+    """
+    from sqlalchemy.orm import selectinload
+    from app.models.version import Version
+    from app.modules.test_management.models import TMSelfTest, TMTestPlan, TMTestReport
+
+    ver_str = str(version_id)
+    base = await get_version_test_gate_metrics(db, tenant_id=tenant_id, version_id=version_id)
+
+    # 关联轮次明细与 AI 待复核统计
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite)
+                .where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    ExecutionSuite.versions.any(Version.id == version_id),
+                )
+                .options(selectinload(ExecutionSuite.responsible_person))
+                .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    suite_ids = [s.id for s in suites]
+    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
+    ai_pending_review = sum(int(v.get("ai_pending_passed", 0) or 0) for v in stats_map.values())
+
+    # 关联测试计划（按 version_ids JSONB 命中或轮次反推）
+    plan_ids_from_suites = {s.plan_id for s in suites if getattr(s, "plan_id", None)}
+    all_plans = list(
+        (
+            await db.execute(
+                select(TMTestPlan).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    matched_plans = [
+        p
+        for p in all_plans
+        if (ver_str in [str(x) for x in (p.version_ids or [])]) or (p.id in plan_ids_from_suites)
+    ]
+
+    # 研发自测单状态
+    self_tests = list(
+        (
+            await db.execute(
+                select(TMSelfTest)
+                .where(
+                    TMSelfTest.tenant_id == tenant_id,
+                    TMSelfTest.is_deleted == False,  # noqa: E712
+                    TMSelfTest.version_id == version_id,
+                )
+                .order_by(TMSelfTest.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    self_test_accepted = bool(self_tests) and all(st.status == "accepted" for st in self_tests)
+
+    # 最新已签发测试报告
+    latest_report = (
+        await db.execute(
+            select(TMTestReport)
+            .where(
+                TMTestReport.tenant_id == tenant_id,
+                TMTestReport.is_deleted == False,  # noqa: E712
+                TMTestReport.version_id == version_id,
+                TMTestReport.status == "published",
+            )
+            .order_by(TMTestReport.published_at.desc(), TMTestReport.created_at.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+
+    return {
+        **base,
+        "ai_pending_review": ai_pending_review,
+        "plan_count": len(matched_plans),
+        "plans": [
+            {
+                "id": str(p.id),
+                "plan_code": p.plan_code,
+                "name": p.name,
+                "status": p.status,
+                "start_at": p.start_at.isoformat() if p.start_at else None,
+                "end_at": p.end_at.isoformat() if p.end_at else None,
+                "actual_start_at": p.actual_start_at.isoformat() if p.actual_start_at else None,
+                "actual_end_at": p.actual_end_at.isoformat() if p.actual_end_at else None,
+            }
+            for p in matched_plans
+        ],
+        "suites": [
+            {
+                "id": str(s.id),
+                "plan_id": str(s.plan_id) if getattr(s, "plan_id", None) else None,
+                "name": s.name,
+                "round_no": getattr(s, "round_no", 1),
+                "platform_type": getattr(s, "platform_type", "web"),
+                "status": normalize_suite_status(s.status),
+                "responsible_name": (
+                    (s.responsible_person.full_name or s.responsible_person.username)
+                    if getattr(s, "responsible_person", None)
+                    else None
+                ),
+                "start_at": s.start_at.isoformat() if getattr(s, "start_at", None) else None,
+                "end_at": s.end_at.isoformat() if getattr(s, "end_at", None) else None,
+                "actual_start_at": s.actual_start_at.isoformat() if getattr(s, "actual_start_at", None) else None,
+                "actual_end_at": s.actual_end_at.isoformat() if getattr(s, "actual_end_at", None) else None,
+                "stats": stats_map.get(s.id, {}),
+            }
+            for s in suites
+        ],
+        "self_tests": [
+            {
+                "id": str(st.id),
+                "code": st.self_test_code,
+                "name": st.name,
+                "status": st.status,
+                "platform_type": st.platform_type,
+                "reject_count": st.reject_count,
+            }
+            for st in self_tests
+        ],
+        "self_test_count": len(self_tests),
+        "self_test_accepted": self_test_accepted,
+        "latest_report": (
+            {
+                "id": str(latest_report.id),
+                "report_code": latest_report.report_code,
+                "title": latest_report.title,
+                "release_decision": latest_report.release_decision,
+                "published_at": latest_report.published_at.isoformat() if latest_report.published_at else None,
+            }
+            if latest_report
+            else None
+        ),
+    }
+
+
+async def get_project_master_plan_testing_track(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    version_ids: list[uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """
+    供 projects「综合计划三轨甘特」拉取测试计划轨数据（只读展示）：
+    按 TMTestPlan.project_id == project_id OR version_ids 命中本项目版本联合去重拉取，
+    同时装配每个测试计划下的研发自测单与多端轮次（含计划/实际起止时间、负责人与通过率）。
+    """
+    from sqlalchemy.orm import selectinload
+    from app.models.user import User
+    from app.modules.test_management.models import TMSelfTest, TMTestPlan, TMTestReport
+
+    ver_str_set = {str(v) for v in (version_ids or [])}
+    all_plans = list(
+        (
+            await db.execute(
+                select(TMTestPlan)
+                .where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                )
+                .order_by(TMTestPlan.start_at.asc().nullslast(), TMTestPlan.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    matched_plans = [
+        p
+        for p in all_plans
+        if p.project_id == project_id
+        or (ver_str_set and bool(ver_str_set & {str(x) for x in (p.version_ids or [])}))
+    ]
+    plan_ids = [p.id for p in matched_plans]
+
+    owner_ids = {p.owner_id for p in matched_plans if p.owner_id}
+    owner_map: dict[uuid.UUID, str] = {}
+    if owner_ids:
+        urows = (await db.execute(select(User.id, User.full_name, User.username).where(User.id.in_(owner_ids)))).all()
+        owner_map = {uid: (fn or un) for uid, fn, un in urows}
+
+    suites: list[ExecutionSuite] = []
+    if plan_ids:
+        suites = list(
+            (
+                await db.execute(
+                    select(ExecutionSuite)
+                    .where(
+                        ExecutionSuite.tenant_id == tenant_id,
+                        ExecutionSuite.is_deleted == False,  # noqa: E712
+                        ExecutionSuite.plan_id.in_(plan_ids),
+                    )
+                    .options(selectinload(ExecutionSuite.responsible_person))
+                    .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.created_at.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+    suite_ids = [s.id for s in suites]
+    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
+    suites_by_plan: dict[uuid.UUID, list[ExecutionSuite]] = {}
+    for s in suites:
+        if s.plan_id:
+            suites_by_plan.setdefault(s.plan_id, []).append(s)
+
+    self_tests = list(
+        (
+            await db.execute(
+                select(TMSelfTest).where(
+                    TMSelfTest.tenant_id == tenant_id,
+                    TMSelfTest.is_deleted == False,  # noqa: E712
+                    (TMSelfTest.project_id == project_id)
+                    | (TMSelfTest.plan_id.in_(plan_ids) if plan_ids else False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    st_by_plan: dict[uuid.UUID, list[TMSelfTest]] = {}
+    for st in self_tests:
+        if st.plan_id:
+            st_by_plan.setdefault(st.plan_id, []).append(st)
+
+    reports = list(
+        (
+            await db.execute(
+                select(TMTestReport)
+                .where(
+                    TMTestReport.tenant_id == tenant_id,
+                    TMTestReport.is_deleted == False,  # noqa: E712
+                    (TMTestReport.project_id == project_id)
+                    | (TMTestReport.plan_id.in_(plan_ids) if plan_ids else False),
+                )
+                .order_by(TMTestReport.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    plan_items: list[dict[str, Any]] = []
+    agg_total = 0
+    agg_passed = 0
+    agg_executed = 0
+    agg_eff = 0
+    for p in matched_plans:
+        p_suites = suites_by_plan.get(p.id, [])
+        p_tot = sum(stats_map.get(s.id, {}).get("total", 0) for s in p_suites)
+        p_pass = sum(stats_map.get(s.id, {}).get("passed", 0) for s in p_suites)
+        p_not_exec = sum(stats_map.get(s.id, {}).get("not_executed", 0) for s in p_suites)
+        p_na = sum(stats_map.get(s.id, {}).get("na", 0) for s in p_suites)
+        p_dep = sum(stats_map.get(s.id, {}).get("deprecated", 0) for s in p_suites)
+        p_eff = max(p_tot - p_na - p_dep, 0)
+        agg_total += p_tot
+        agg_passed += p_pass
+        agg_executed += max(p_tot - p_not_exec, 0)
+        agg_eff += p_eff
+
+        p_exec_rate = round(((p_tot - p_not_exec) / p_tot) * 100, 1) if p_tot > 0 else 0.0
+        p_pass_rate = round((p_pass / p_eff) * 100, 1) if p_eff > 0 else 0.0
+
+        # 若计划未填计划/实际起止，按子轮次派生
+        p_start = p.start_at
+        p_end = p.end_at
+        p_act_start = p.actual_start_at
+        p_act_end = p.actual_end_at
+        if not p_start:
+            cands = [s.start_at for s in p_suites if getattr(s, "start_at", None)]
+            if cands:
+                p_start = min(cands)
+        if not p_end:
+            cands = [s.end_at for s in p_suites if getattr(s, "end_at", None)]
+            if cands:
+                p_end = max(cands)
+        if not p_act_start:
+            cands = [s.actual_start_at for s in p_suites if getattr(s, "actual_start_at", None)]
+            if cands:
+                p_act_start = min(cands)
+        if not p_act_end and p_suites and all(normalize_suite_status(s.status) == "closed" for s in p_suites):
+            cands = [s.actual_end_at for s in p_suites if getattr(s, "actual_end_at", None)]
+            if cands:
+                p_act_end = max(cands)
+
+        plan_items.append(
+            {
+                "id": str(p.id),
+                "code": p.plan_code,
+                "name": p.name,
+                "status": p.status,
+                "version_ids": [str(x) for x in (p.version_ids or [])],
+                "owner_id": str(p.owner_id) if p.owner_id else None,
+                "owner_name": owner_map.get(p.owner_id) if p.owner_id else None,
+                "planned_start": p_start.date().isoformat() if p_start else None,
+                "planned_end": p_end.date().isoformat() if p_end else None,
+                "actual_start": p_act_start.date().isoformat() if p_act_start else None,
+                "actual_end": p_act_end.date().isoformat() if p_act_end else None,
+                "execution_rate": p_exec_rate,
+                "pass_rate": p_pass_rate,
+                "total_cases": p_tot,
+                "self_tests": [
+                    {
+                        "id": str(st.id),
+                        "code": st.self_test_code,
+                        "name": st.name,
+                        "status": st.status,
+                        "platform_type": st.platform_type,
+                        "created_at": st.created_at.date().isoformat() if st.created_at else None,
+                        "accepted_at": st.accepted_at.date().isoformat() if st.accepted_at else None,
+                    }
+                    for st in st_by_plan.get(p.id, [])
+                ],
+                "rounds": [
+                    {
+                        "id": str(s.id),
+                        "name": s.name,
+                        "round_no": getattr(s, "round_no", 1),
+                        "platform_type": getattr(s, "platform_type", "web"),
+                        "status": normalize_suite_status(s.status),
+                        "owner_id": str(s.responsible_person_id) if getattr(s, "responsible_person_id", None) else None,
+                        "owner_name": (
+                            (s.responsible_person.full_name or s.responsible_person.username)
+                            if getattr(s, "responsible_person", None)
+                            else None
+                        ),
+                        "planned_start": s.start_at.date().isoformat() if getattr(s, "start_at", None) else None,
+                        "planned_end": s.end_at.date().isoformat() if getattr(s, "end_at", None) else None,
+                        "actual_start": s.actual_start_at.date().isoformat() if getattr(s, "actual_start_at", None) else None,
+                        "actual_end": s.actual_end_at.date().isoformat() if getattr(s, "actual_end_at", None) else None,
+                        "execution_rate": stats_map.get(s.id, {}).get("execution_rate", 0.0),
+                        "pass_rate": stats_map.get(s.id, {}).get("pass_rate", 0.0),
+                        "failed": stats_map.get(s.id, {}).get("failed", 0),
+                        "blocked": stats_map.get(s.id, {}).get("blocked", 0),
+                        "total_cases": stats_map.get(s.id, {}).get("total", 0),
+                    }
+                    for s in p_suites
+                ],
+            }
+        )
+
+    return {
+        "plan_count": len(plan_items),
+        "total_cases": agg_total,
+        "execution_rate": round((agg_executed / agg_total) * 100, 1) if agg_total > 0 else 0.0,
+        "pass_rate": round((agg_passed / agg_eff) * 100, 1) if agg_eff > 0 else 0.0,
+        "plans": plan_items,
+        "reports_count": len(reports),
+        "latest_report": (
+            {
+                "id": str(reports[0].id),
+                "code": reports[0].report_code,
+                "title": reports[0].title,
+                "status": reports[0].status,
+                "release_decision": reports[0].release_decision,
+            }
+            if reports
+            else None
+        ),
+    }
+
+
+async def get_projects_test_summary_batch(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """批量统计多个项目的测试计划数与执行/通过率（供项目列表刷新快照，零 N+1）"""
+    from app.modules.test_management.models import TMTestPlan
+
+    out: dict[uuid.UUID, dict[str, Any]] = {
+        pid: {"plan_count": 0, "execution_rate": 0.0, "pass_rate": 0.0, "total_cases": 0}
+        for pid in project_ids
+    }
+    if not project_ids:
+        return out
+
+    plans = list(
+        (
+            await db.execute(
+                select(TMTestPlan.id, TMTestPlan.project_id).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                    TMTestPlan.project_id.in_(project_ids),
+                )
+            )
+        ).all()
+    )
+    plan_to_proj = {pid_plan: proj_id for pid_plan, proj_id in plans if proj_id}
+    for proj_id in plan_to_proj.values():
+        out[proj_id]["plan_count"] += 1
+
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite.id, ExecutionSuite.project_id, ExecutionSuite.plan_id).where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    ExecutionSuite.project_id.in_(project_ids),
+                )
+            )
+        ).all()
+    )
+    suite_ids = [s[0] for s in suites]
+    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
+    acc: dict[uuid.UUID, dict[str, int]] = {
+        pid: {"total": 0, "passed": 0, "executed": 0, "eff": 0} for pid in project_ids
+    }
+    for sid, s_proj_id, s_plan_id in suites:
+        target_pid = s_proj_id or plan_to_proj.get(s_plan_id)
+        if target_pid not in acc:
+            continue
+        st = stats_map.get(sid)
+        if not st:
+            continue
+        b = acc[target_pid]
+        tot = int(st.get("total", 0) or 0)
+        b["total"] += tot
+        b["passed"] += int(st.get("passed", 0) or 0)
+        b["executed"] += max(tot - int(st.get("not_executed", 0) or 0), 0)
+        b["eff"] += max(tot - int(st.get("na", 0) or 0) - int(st.get("deprecated", 0) or 0), 0)
+
+    for pid, b in acc.items():
+        out[pid]["total_cases"] = b["total"]
+        out[pid]["execution_rate"] = round((b["executed"] / b["total"]) * 100, 1) if b["total"] > 0 else 0.0
+        out[pid]["pass_rate"] = round((b["passed"] / b["eff"]) * 100, 1) if b["eff"] > 0 else 0.0
+    return out
+
+
+async def get_test_report_brief(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    report_id: uuid.UUID,
+) -> dict[str, Any] | None:
+    """跨模块门面：按 report_id 查询测试报告所属项目与标题（供 projects 自动化规则消费，零直查内部表）"""
+    from app.modules.test_management.models import TMTestReport
+
+    rep = (
+        await db.execute(
+            select(TMTestReport).where(
+                TMTestReport.id == report_id,
+                TMTestReport.tenant_id == tenant_id,
+                TMTestReport.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not rep:
+        return None
+    return {
+        "id": str(rep.id),
+        "project_id": rep.project_id,
+        "title": rep.title,
+        "release_decision": rep.release_decision,
+    }
+
+
 __all__ = [
     "normalize_execution_status",
     "normalize_suite_status",
@@ -1208,6 +1686,10 @@ __all__ = [
     "get_test_case_stats",
     "get_plan_quality_summary",
     "get_version_test_gate_metrics",
+    "get_version_full_quality_metrics",
+    "get_project_master_plan_testing_track",
+    "get_projects_test_summary_batch",
+    "get_test_report_brief",
     "QUALITY_GATE_KV_KEY",
     "DEFAULT_QUALITY_GATE",
     "get_quality_gate_config",

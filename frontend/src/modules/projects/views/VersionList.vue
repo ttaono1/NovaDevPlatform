@@ -1,85 +1,136 @@
 <script setup lang="ts">
 /**
- * 版本管理页面
+ * 全局版本管理与跨项目发版日历（VersionList.vue）
+ *
+ * 升级：支持「列表视图」与「跨项目月度发版日历视图（Release Calendar）」双切，
+ * 一眼防范全平台多项目同日撞车上线，并支持直达版本门禁体检与所属项目工作台。
  */
-import { ref, onMounted, computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { message, Modal } from 'ant-design-vue'
+import {
+  CalendarOutlined,
+  CopyOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  LeftOutlined,
+  PlusOutlined,
+  RightOutlined,
+  SafetyCertificateOutlined,
+  TableOutlined,
+} from '@ant-design/icons-vue'
+import dayjs from 'dayjs'
 import { useProjectStore } from '@/stores/project'
 import { useUserStore } from '@/stores/user'
-import { versionApi } from '@/api'
-import { PlusOutlined, EditOutlined, DeleteOutlined, CopyOutlined, SearchOutlined } from '@ant-design/icons-vue'
-import { message, Modal } from 'ant-design-vue'
-import { type Version, ProjectStatus } from '@/types'
-import dayjs from 'dayjs'
+import type { Version } from '@/types'
+import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
 
+const router = useRouter()
 const projectStore = useProjectStore()
 const userStore = useUserStore()
-const versions = ref<Version[]>([])
+
 const loading = ref(false)
+const versions = ref<Version[]>([])
+const calendarItems = ref<any[]>([])
+const viewMode = ref<'table' | 'calendar'>('table')
+const filterProjectId = ref<string | undefined>(undefined)
+const calMonth = ref(dayjs().startOf('month'))
 
-const pagination = ref({
-  current: 1,
-  pageSize: 10,
-  showSizeChanger: true,
-  showQuickJumper: true,
-})
-
-function handleTableChange(pag: any) {
-  pagination.value.current = pag.current
-  pagination.value.pageSize = pag.pageSize
-}
-
+// 新建/编辑弹窗
 const modalVisible = ref(false)
 const isEditing = ref(false)
+const editingWasPublished = ref(false)
 const formModel = ref<any>({
   id: '',
   version_number: '',
   version_name: '',
   project_id: '',
   product_name: '',
-  project_manager: '',
-  product_manager: '',
-  dev_manager: '',
-  test_manager: '',
+  target_release_date: '',
+  git_tag: '',
+  pm_id: undefined,
+  dev_lead_id: undefined,
+  test_lead_id: undefined,
   status: 'new',
 })
 
-const copyModalVisible = ref(false)
-const copyCount = ref(1)
-const sourceVersion = ref<Version | null>(null)
+// 门禁快速体检弹窗
+const gateOpen = ref(false)
+const gateReport = ref<any>(null)
+
+const activeProjects = computed(() =>
+  projectStore.projects.filter((p) => !['archived', 'terminated'].includes(String(p.status || '')))
+)
+
+async function fetchAll() {
+  loading.value = true
+  try {
+    const [vers, cal] = await Promise.all([
+      projectWorkspaceApi.listVersions(filterProjectId.value),
+      projectWorkspaceApi.getReleaseCalendar(filterProjectId.value ? { project_id: filterProjectId.value } : undefined),
+    ])
+    versions.value = vers
+    calendarItems.value = cal
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '获取版本失败')
+  } finally {
+    loading.value = false
+  }
+}
 
 onMounted(async () => {
-    loading.value = true
-    try {
-        await projectStore.fetchProjects()
-        await fetchVersions()
-    } finally {
-        loading.value = false
-    }
+  await Promise.all([projectStore.fetchProjects(), projectStore.fetchUsers()])
+  await fetchAll()
 })
 
-async function fetchVersions() {
-    loading.value = true
-    try {
-        versions.value = await versionApi.list()
-    } catch (e: any) {
-        message.error('获取版本列表失败')
-    } finally {
-        loading.value = false
-    }
-}
+const projectNameMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const p of projectStore.projects) m.set(p.id, p.name)
+  return m
+})
+
+// 生成月历 42 格
+const calendarCells = computed(() => {
+  const firstDay = calMonth.value.startOf('month')
+  const startOffset = firstDay.day() // 0=Sun
+  const gridStart = firstDay.subtract(startOffset, 'day')
+  const byDate = new Map<string, any[]>()
+  for (const it of calendarItems.value) {
+    const k = it.date
+    if (!k) continue
+    const arr = byDate.get(k) || []
+    arr.push(it)
+    byDate.set(k, arr)
+  }
+  const cells = []
+  for (let i = 0; i < 42; i++) {
+    const d = gridStart.add(i, 'day')
+    const iso = d.format('YYYY-MM-DD')
+    cells.push({
+      iso,
+      dayNum: d.date(),
+      inMonth: d.month() === calMonth.value.month(),
+      isToday: iso === dayjs().format('YYYY-MM-DD'),
+      items: byDate.get(iso) || [],
+    })
+  }
+  return cells
+})
 
 function handleCreate() {
   isEditing.value = false
+  editingWasPublished.value = false
   formModel.value = {
     id: '',
     version_number: '',
     version_name: '',
-    project_id: projectStore.currentProjectId || '',
+    project_id: filterProjectId.value || activeProjects.value[0]?.id || projectStore.projects[0]?.id || '',
     product_name: '',
-    project_manager: '',
-    product_manager: '',
-    dev_manager: '',
-    test_manager: '',
+    target_release_date: dayjs().add(14, 'day').format('YYYY-MM-DD'),
+    git_tag: '',
+    pm_id: undefined,
+    dev_lead_id: undefined,
+    test_lead_id: undefined,
     status: 'new',
   }
   modalVisible.value = true
@@ -87,477 +138,416 @@ function handleCreate() {
 
 function handleEdit(record: Version) {
   isEditing.value = true
-  formModel.value = { ...record }
+  editingWasPublished.value = record.status === 'published'
+  formModel.value = {
+    id: record.id,
+    version_number: record.version_number,
+    version_name: record.version_name,
+    project_id: record.project_id,
+    product_name: record.product_name || '',
+    target_release_date: record.target_release_date || '',
+    git_tag: record.git_tag || '',
+    pm_id: record.pm_id || undefined,
+    dev_lead_id: record.dev_lead_id || undefined,
+    test_lead_id: record.test_lead_id || undefined,
+    status: record.status || 'new',
+  }
   modalVisible.value = true
 }
 
 async function handleOk() {
+  if (!formModel.value.version_number || !formModel.value.version_name || !formModel.value.project_id) {
+    message.warning('请填写所属项目、版本号和版本名称')
+    return
+  }
   try {
+    const payload: Record<string, any> = {
+      project_id: formModel.value.project_id,
+      version_number: formModel.value.version_number.trim(),
+      version_name: formModel.value.version_name.trim(),
+      product_name: formModel.value.product_name || null,
+      target_release_date: formModel.value.target_release_date || null,
+      git_tag: formModel.value.git_tag || null,
+      pm_id: formModel.value.pm_id || null,
+      dev_lead_id: formModel.value.dev_lead_id || null,
+      test_lead_id: formModel.value.test_lead_id || null,
+    }
+    if (!editingWasPublished.value && formModel.value.status !== 'published') {
+      payload.status = formModel.value.status
+    }
     if (isEditing.value) {
-      await versionApi.update(formModel.value.id, formModel.value)
-      message.success('更新成功')
+      await projectWorkspaceApi.updateVersion(formModel.value.id, payload)
+      message.success('版本已更新')
     } else {
-      await versionApi.create(formModel.value)
-      message.success('创建成功')
+      await projectWorkspaceApi.createVersion(payload)
+      message.success('版本已创建')
     }
     modalVisible.value = false
-    fetchVersions()
-  } catch (error: any) {
-    message.error(error.message || '操作失败')
+    await fetchAll()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '保存失败')
   }
 }
 
-async function handleStatusChange(record: Version, newStatus: string) {
-  try {
-    await versionApi.update(record.id, { status: newStatus } as any)
-    message.success('状态更新成功')
-    fetchVersions()
-  } catch (error: any) {
-    message.error(error.message || '状态更新失败')
+function handleCalendarItemClick(it: any) {
+  if (it.item_type === 'milestone' || it.type === 'submit_test') {
+    router.push({ path: `/management/projects/${it.project_id}`, query: { tab: 'plan', milestone: it.id } })
+  } else {
+    openQuickGate(it.id)
   }
 }
 
-function handleCopy(record: Version) {
-  sourceVersion.value = record
-  copyCount.value = 1
-  copyModalVisible.value = true
+async function handleCopy(record: Version) {
+  await projectWorkspaceApi.copyVersion(record.id, 1)
+  message.success('已复制新版本')
+  await fetchAll()
 }
 
-async function handleCopyOk() {
-  if (!sourceVersion.value) return
-  try {
-    loading.value = true
-    await versionApi.copy(sourceVersion.value.id, copyCount.value)
-    message.success(`成功复制 ${copyCount.value} 个版本`)
-    copyModalVisible.value = false
-    fetchVersions()
-  } catch (error: any) {
-    message.error(error.message || '复制失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-async function handleDelete(id: string) {
+function handleDelete(record: Version) {
   Modal.confirm({
-    title: '确认删除',
-    content: '确定要删除该版本吗？此操作不可恢复。',
-    okText: '确认',
-    cancelText: '取消',
-    async onOk() {
-        try {
-            await versionApi.delete(id)
-            message.success('删除成功')
-            fetchVersions()
-        } catch (error: any) {
-            message.error(error.message || '删除失败')
-        }
-    }
+    title: `确认软删除版本「${record.version_number}」？`,
+    okType: 'danger',
+    onOk: async () => {
+      await projectWorkspaceApi.deleteVersion(record.id)
+      message.success('已软删除版本')
+      await fetchAll()
+    },
   })
 }
 
-const columns = computed(() => [
-  { title: '序号', key: 'serial_number', width: 80, fixed: 'left' },
-  { 
-    title: '版本号', 
-    dataIndex: 'version_number', 
-    key: 'version_number', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.version_number?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '版本名称', 
-    dataIndex: 'version_name', 
-    key: 'version_name', 
-    width: 200, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.version_name?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '关联项目', 
-    dataIndex: 'project_id', 
-    key: 'project_id', 
-    width: 150, 
-    resizable: true,
-    filters: projectStore.projects.map(p => ({ text: p.name, value: p.id })),
-    onFilter: (value: string, record: Version) => record.project_id === value
-  },
-  { 
-    title: '状态', 
-    dataIndex: 'status', 
-    key: 'status', 
-    width: 120, 
-    resizable: true,
-    filters: statusOptions.map(opt => ({ text: opt.label, value: opt.value })),
-    onFilter: (value: string, record: Version) => record.status === value
-  },
-  { 
-    title: '关联产品', 
-    dataIndex: 'product_name', 
-    key: 'product_name', 
-    width: 150, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.product_name?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '项目经理', 
-    dataIndex: 'project_manager', 
-    key: 'project_manager', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.project_manager?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '产品经理', 
-    dataIndex: 'product_manager', 
-    key: 'product_manager', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.product_manager?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '开发经理', 
-    dataIndex: 'dev_manager', 
-    key: 'dev_manager', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.dev_manager?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { 
-    title: '测试经理', 
-    dataIndex: 'test_manager', 
-    key: 'test_manager', 
-    width: 120, 
-    resizable: true,
-    customFilterDropdown: true,
-    onFilter: (value: string, record: Version) => 
-      record.test_manager?.toString().toLowerCase().includes(value.toLowerCase())
-  },
-  { title: '创建人', dataIndex: ['created_by', 'username'], key: 'created_by', width: 120, resizable: true },
-  { title: '更新人', dataIndex: ['updated_by', 'username'], key: 'updated_by', width: 120, resizable: true },
-  { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 180, resizable: true },
-  { title: '操作', key: 'action', width: 150, fixed: 'right' },
-])
-
-function handleResizeColumn(w: number, col: any) {
-  col.width = w
+async function openQuickGate(versionId: string) {
+  gateOpen.value = true
+  gateReport.value = null
+  try {
+    gateReport.value = await projectWorkspaceApi.getVersionQualityGate(versionId)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '体检失败')
+  }
 }
 
-const onResizeStart = (e: MouseEvent, column: any) => {
-  const startX = e.pageX
-  const startWidth = column.width || 100
-  
-  const onMouseMove = (moveEvent: MouseEvent) => {
-    const deltaX = moveEvent.pageX - startX
-    column.width = Math.max(startWidth + deltaX, 50)
-  }
-  
-  const onMouseUp = () => {
-    document.removeEventListener('mousemove', onMouseMove)
-    document.removeEventListener('mouseup', onMouseUp)
-    document.body.style.cursor = ''
-  }
-  
-  document.addEventListener('mousemove', onMouseMove)
-  document.addEventListener('mouseup', onMouseUp)
-  document.body.style.cursor = 'col-resize'
-}
-
-const statusOptions = [
-  { label: '新建', value: 'new', color: 'blue' },
-  { label: '进行中', value: 'in_progress', color: 'processing' },
-  { label: '已发布', value: 'published', color: 'success' },
-  { label: '已作废', value: 'deprecated', color: 'default' },
+const columns = [
+  { title: '版本号', dataIndex: 'version_number', width: 130 },
+  { title: '版本名称', dataIndex: 'version_name', width: 180 },
+  { title: '所属项目', key: 'project', width: 180 },
+  { title: '状态', dataIndex: 'status', width: 100 },
+  { title: '计划 / 实际发版日', key: 'dates', width: 160 },
+  { title: 'Git Tag', dataIndex: 'git_tag', width: 130 },
+  { title: '负责人 (PM / Dev / QA)', key: 'leads', width: 200 },
+  { title: '操作', key: 'action', width: 220, fixed: 'right' as const },
 ]
-
-function getStatusLabel(value: string) {
-  return statusOptions.find(opt => opt.value === value)?.label || value
-}
-
-function getStatusColor(value: string) {
-  return statusOptions.find(opt => opt.value === value)?.color || 'default'
-}
-
-function getProjectName(id: string) {
-    return projectStore.projects.find(p => p.id === id)?.name || id
-}
-
-function formatDate(date: string) {
-  if (!date) return ''
-  return dayjs(date).format('YYYY-MM-DD HH:mm:ss')
-}
 </script>
 
 <template>
-  <div class="version-management">
-    <div class="page-header">
-      <div class="header-info">
-        <h2>版本管理</h2>
-        <span class="subtitle">管理项目的发布迭代版本及其相关负责人</span>
-      </div>
-      <a-button type="primary" @click="handleCreate" v-if="userStore.hasPermission('mgmt:version:edit')">
-        <PlusOutlined />
-        新建版本
-      </a-button>
-    </div>
-    
-    <a-card :bordered="false" class="table-card">
-        <a-table 
-          :columns="columns" 
-          :data-source="versions"
-          :loading="loading"
-          row-key="id"
-          :pagination="pagination"
-          @change="handleTableChange"
-          @resizeColumn="handleResizeColumn"
-          :scroll="{ x: 'max-content', y: 'calc(100vh - 280px)' }"
+  <div class="ver-list-root">
+    <div class="vl-header">
+      <div class="vl-left">
+        <h2 style="margin: 0; font-size: 18px; font-weight: 700">版本发布中心</h2>
+        <a-select
+          v-model:value="filterProjectId"
+          allow-clear
+          show-search
+          option-filter-prop="label"
+          placeholder="按项目筛选"
+          style="width: 220px"
+          @change="fetchAll"
         >
-          <template #headerCell="{ column }">
-            <template v-if="column.resizable">
-              <div class="header-cell-resizable">
-                <span class="header-cell-text">{{ column.title }}</span>
-                <div class="resize-handle" @mousedown.stop="e => onResizeStart(e, column)"></div>
-              </div>
-            </template>
-          </template>
+          <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">
+            {{ p.name }}
+          </a-select-option>
+        </a-select>
+      </div>
+      <div class="vl-right">
+        <a-radio-group v-model:value="viewMode" button-style="solid">
+          <a-radio-button value="table"><TableOutlined /> 列表</a-radio-button>
+          <a-radio-button value="calendar"><CalendarOutlined /> 跨项目发版日历</a-radio-button>
+        </a-radio-group>
+        <a-button v-if="userStore.hasPermission('mgmt:version:edit')" type="primary" @click="handleCreate">
+          <template #icon><PlusOutlined /></template>新建版本
+        </a-button>
+      </div>
+    </div>
 
-          <template #customFilterDropdown="{ setSelectedKeys, selectedKeys, confirm, clearFilters, column }">
-            <div style="padding: 8px">
-              <a-input
-                :placeholder="`搜索 ${column.title}`"
-                :value="selectedKeys[0]"
-                style="width: 188px; margin-bottom: 8px; display: block"
-                @change="setSelectedKeys(($event.target as any).value ? [($event.target as any).value] : [])"
-                @pressEnter="confirm()"
-              />
-              <a-space>
-                <a-button
-                  type="primary"
-                  size="small"
-                  style="width: 90px"
-                  @click="confirm()"
-                >
-                  <template #icon><SearchOutlined /></template>
-                  确定
-                </a-button>
-                <a-button
-                  size="small"
-                  style="width: 90px"
-                  @click="clearFilters({ confirm: true })"
-                >
-                  重置
-                </a-button>
-              </a-space>
+    <div class="vl-body">
+      <a-table
+        v-if="viewMode === 'table'"
+        :columns="columns"
+        :data-source="versions"
+        :loading="loading"
+        row-key="id"
+        size="middle"
+        :scroll="{ x: 1200 }"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.dataIndex === 'version_number'">
+            <strong style="color: #60a5fa">{{ record.version_number }}</strong>
+          </template>
+          <template v-else-if="column.key === 'project'">
+            <a @click="router.push(`/management/projects/${record.project_id}?tab=releases`)">
+              {{ projectNameMap.get(record.project_id) || '-' }}
+            </a>
+          </template>
+          <template v-else-if="column.dataIndex === 'status'">
+            <a-tag :color="record.status === 'published' ? 'green' : record.status === 'in_progress' ? 'blue' : 'default'">
+              {{ record.status === 'published' ? '已发布' : record.status === 'in_progress' ? '进行中' : '新建' }}
+            </a-tag>
+            <a-tag v-if="record.gate_override_json" color="orange" size="small">特批</a-tag>
+          </template>
+          <template v-else-if="column.key === 'dates'">
+            <div style="font-size: 12px">
+              <div>计划：{{ record.target_release_date || '-' }}</div>
+              <div v-if="record.actual_release_date" style="color: #10b981">实际：{{ record.actual_release_date }}</div>
             </div>
           </template>
-
-          <template #filterIcon="{ filtered }">
-            <SearchOutlined :style="{ color: filtered ? '#1890ff' : undefined }" />
+          <template v-else-if="column.key === 'leads'">
+            <span style="font-size: 12px; color: rgba(255,255,255,0.65)">
+              {{ record.project_manager || '-' }} / {{ record.dev_manager || '-' }} / {{ record.test_manager || '-' }}
+            </span>
           </template>
-
-          <template #bodyCell="{ column, record, text, index }">
-            <template v-if="column.key === 'serial_number'">
-              {{ (pagination.current - 1) * pagination.pageSize + index + 1 }}
-            </template>
-            <template v-if="column.key === 'created_at'">
-              {{ formatDate(record.created_at) }}
-            </template>
-            <template v-if="column.key === 'project_id'">
-                {{ getProjectName(text) }}
-            </template>
-            <template v-if="column.key === 'status'">
-              <a-popover trigger="click" placement="bottomLeft">
-                <template #content>
-                  <a-radio-group 
-                    :value="record.status" 
-                    @update:value="(val: string) => handleStatusChange(record, val)"
-                    size="small"
-                  >
-                    <a-space direction="vertical">
-                      <a-radio 
-                        v-for="opt in statusOptions" 
-                        :key="opt.value" 
-                        :value="opt.value"
-                        :style="{ color: getStatusColor(opt.value) !== 'default' ? opt.color : 'inherit' }"
-                      >
-                        {{ opt.label }}
-                      </a-radio>
-                    </a-space>
-                  </a-radio-group>
-                </template>
-                <div style="cursor: pointer;">
-                  <a-tag :color="getStatusColor(record.status)">
-                    {{ getStatusLabel(record.status) }} <EditOutlined style="font-size: 10px; margin-left: 4px;" />
-                  </a-tag>
-                </div>
-              </a-popover>
-            </template>
-            <template v-if="column.key === 'action'">
-              <a-space divider>
-                <a-button type="link" size="small" @click="handleEdit(record)" v-if="userStore.hasPermission('mgmt:version:edit')">
-                  <EditOutlined /> 编辑
-                </a-button>
-                <a-button type="link" size="small" @click="handleCopy(record)" v-if="userStore.hasPermission('mgmt:version:edit')">
-                  <CopyOutlined /> 复制
-                </a-button>
-                <a-button type="link" size="small" danger @click="handleDelete(record.id)" v-if="userStore.hasPermission('mgmt:version:delete')">
-                    <DeleteOutlined /> 删除
-                </a-button>
-              </a-space>
-            </template>
+          <template v-else-if="column.key === 'action'">
+            <a-space size="small">
+              <a-button type="link" size="small" style="padding: 0" @click="openQuickGate(record.id)">
+                <SafetyCertificateOutlined /> 门禁体检
+              </a-button>
+              <a-button v-if="userStore.hasPermission('mgmt:version:edit')" type="link" size="small" style="padding: 0" @click="handleEdit(record)">
+                <EditOutlined />
+              </a-button>
+              <a-button v-if="userStore.hasPermission('mgmt:version:edit')" type="link" size="small" style="padding: 0" @click="handleCopy(record)">
+                <CopyOutlined />
+              </a-button>
+              <a-button v-if="userStore.hasPermission('mgmt:version:delete')" type="link" size="small" danger style="padding: 0" @click="handleDelete(record)">
+                <DeleteOutlined />
+              </a-button>
+            </a-space>
           </template>
-        </a-table>
-    </a-card>
+        </template>
+      </a-table>
 
-    <!-- Create/Edit Modal -->
-    <a-modal
-      v-model:open="modalVisible"
-      :title="isEditing ? '编辑版本' : '新建版本'"
-      @ok="handleOk"
-      :width="600"
-    >
-      <a-form :model="formModel" layout="horizontal" :label-col="{ span: 6 }" :wrapper-col="{ span: 16 }">
-        <a-form-item label="关联项目" required>
-          <a-select v-model:value="formModel.project_id" placeholder="请选择项目">
-            <a-select-option 
-              v-for="p in projectStore.projects.filter(p => p.status === ProjectStatus.IN_PROGRESS || p.status === ProjectStatus.PUBLISHED)" 
-              :key="p.id" 
-              :value="p.id"
-            >
-              {{ p.name }} ({{ p.code }})
-            </a-select-option>
+      <!-- 跨项目月度发版日历视图 -->
+      <div v-else class="cal-wrap">
+        <div class="cal-nav">
+          <a-button size="small" @click="calMonth = calMonth.subtract(1, 'month')"><LeftOutlined /></a-button>
+          <strong class="cal-title">{{ calMonth.format('YYYY年 M月') }} · 全平台发版日历</strong>
+          <a-button size="small" @click="calMonth = calMonth.add(1, 'month')"><RightOutlined /></a-button>
+          <a-button size="small" @click="calMonth = dayjs().startOf('month')">本月</a-button>
+        </div>
+        <div class="cal-weekdays">
+          <div v-for="w in ['日', '一', '二', '三', '四', '五', '六']" :key="w" class="cw-cell">周{{ w }}</div>
+        </div>
+        <div class="cal-grid">
+          <div
+            v-for="cell in calendarCells"
+            :key="cell.iso"
+            class="cal-cell"
+            :class="{ 'out-month': !cell.inMonth, 'is-today': cell.isToday, 'is-crowded': cell.items.length >= 2 }"
+          >
+            <div class="cc-head">
+              <span>{{ cell.dayNum }}</span>
+              <a-tag v-if="cell.items.length >= 2" color="red" size="small" style="margin: 0; font-size: 10px">
+                同日 {{ cell.items.length }} 发版
+              </a-tag>
+            </div>
+            <div class="cc-items">
+              <div
+                v-for="it in cell.items"
+                :key="`${it.item_type || 'ver'}_${it.id}`"
+                class="cc-pill"
+                :class="[
+                  `st-${it.status}`,
+                  it.item_type === 'milestone' || it.type === 'submit_test' ? 'is-milestone' : '',
+                  it.health_badge ? `hb-${it.health_badge}` : '',
+                ]"
+                @click="handleCalendarItemClick(it)"
+              >
+                <span>{{ it.item_type === 'milestone' || it.type === 'submit_test' ? '🧪 ' : '' }}{{ it.project_name }} · {{ it.version_number || it.title }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新建/编辑弹窗 -->
+    <a-modal v-model:open="modalVisible" :title="isEditing ? '编辑版本' : '新建版本'" width="580px" @ok="handleOk">
+      <a-form layout="vertical">
+        <a-form-item label="所属项目" required>
+          <a-select v-model:value="formModel.project_id" show-search option-filter-prop="label">
+            <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
           </a-select>
         </a-form-item>
-        <a-form-item label="版本号" required>
-          <a-input v-model:value="formModel.version_number" placeholder="例如: v1.0.0" />
-        </a-form-item>
-        <a-form-item label="版本名称" required>
-          <a-input v-model:value="formModel.version_name" placeholder="请输入版本名称" />
-        </a-form-item>
-        <a-form-item label="关联产品">
-          <a-input v-model:value="formModel.product_name" placeholder="请输入产品名称" />
-        </a-form-item>
-        <a-form-item label="项目经理">
-          <a-input v-model:value="formModel.project_manager" placeholder="请输入项目经理姓名" />
-        </a-form-item>
-        <a-form-item label="产品经理">
-          <a-input v-model:value="formModel.product_manager" placeholder="请输入产品经理姓名" />
-        </a-form-item>
-        <a-form-item label="开发经理">
-          <a-input v-model:value="formModel.dev_manager" placeholder="请输入开发经理姓名" />
-        </a-form-item>
-        <a-form-item label="测试经理">
-          <a-input v-model:value="formModel.test_manager" placeholder="请输入测试经理姓名" />
-        </a-form-item>
-        <a-form-item label="版本状态">
-          <a-select v-model:value="formModel.status" placeholder="请选择状态">
-            <a-select-option v-for="opt in statusOptions" :key="opt.value" :value="opt.value">
-              {{ opt.label }}
-            </a-select-option>
-          </a-select>
-        </a-form-item>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <a-form-item label="版本号" required><a-input v-model:value="formModel.version_number" placeholder="v1.0.0" /></a-form-item>
+          <a-form-item label="版本名称" required><a-input v-model:value="formModel.version_name" placeholder="春季大版本" /></a-form-item>
+          <a-form-item label="计划发版日"><a-input v-model:value="formModel.target_release_date" type="date" /></a-form-item>
+          <a-form-item label="Git Tag"><a-input v-model:value="formModel.git_tag" placeholder="release/v1.0.0" /></a-form-item>
+          <a-form-item label="项目经理">
+            <a-select v-model:value="formModel.pm_id" allow-clear show-search option-filter-prop="label">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="研发负责人">
+            <a-select v-model:value="formModel.dev_lead_id" allow-clear show-search option-filter-prop="label">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="测试负责人">
+            <a-select v-model:value="formModel.test_lead_id" allow-clear show-search option-filter-prop="label">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="状态（发版请走门禁体检）">
+            <a-select v-model:value="formModel.status" :disabled="editingWasPublished">
+              <a-select-option value="new">新建</a-select-option>
+              <a-select-option value="in_progress">进行中</a-select-option>
+              <a-select-option v-if="editingWasPublished" value="published">已发布（已锁）</a-select-option>
+            </a-select>
+          </a-form-item>
+        </div>
       </a-form>
     </a-modal>
 
-    <!-- Copy Modal -->
-    <a-modal
-      v-model:open="copyModalVisible"
-      title="批量复制版本"
-      @ok="handleCopyOk"
-      :width="400"
-      :confirmLoading="loading"
-    >
-      <div style="padding: 20px 0;">
-        <p>源版本: <strong>{{ sourceVersion?.version_number }}</strong></p>
-        <a-form layout="vertical">
-          <a-form-item label="复制数量 (1-10)">
-            <a-input-number v-model:value="copyCount" :min="1" :max="10" style="width: 100%" />
-          </a-form-item>
-        </a-form>
-        <p style="font-size: 12px; color: #888; margin-top: 8px;">
-          复制后的版本将根据源版本号尾数自增，并继承基本配置信息。
-        </p>
-      </div>
+    <!-- 快捷门禁体检弹窗 -->
+    <a-modal v-model:open="gateOpen" title="版本发布质量门禁速览" width="600px" :footer="null">
+      <a-spin v-if="!gateReport" style="display: block; margin: 30px auto" />
+      <template v-else>
+        <a-alert
+          :type="gateReport.overall_passed ? 'success' : 'error'"
+          show-icon
+          style="margin-bottom: 12px"
+          :message="`${gateReport.version_number}：${gateReport.overall_passed ? '门禁全绿通过' : `存在 ${gateReport.failed_count} 项门禁未达标`}`"
+        />
+        <div v-for="c in gateReport.checks" :key="c.key" style="display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #303030">
+          <span>
+            <a-tag :color="c.status === 'pass' ? 'green' : c.status === 'fail' ? 'red' : 'default'">{{ c.status }}</a-tag>
+            {{ c.label }}
+          </span>
+          <strong>{{ c.actual }}</strong>
+        </div>
+      </template>
     </a-modal>
   </div>
 </template>
 
-<style lang="less" scoped>
-.version-management {
+<style scoped>
+.ver-list-root {
+  flex: 1;
+  min-height: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
+  padding: 16px 20px;
+  background: #141414;
+  color: rgba(255, 255, 255, 0.9);
+  gap: 12px;
   overflow: hidden;
 }
-
-.page-header {
+.vl-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 24px;
-  flex-shrink: 0;
-  
-  .header-info {
-    h2 {
-      margin: 0;
-      font-size: 24px;
-      font-weight: 600;
-    }
-    .subtitle {
-      color: #8c8c8c;
-      font-size: 14px;
-    }
-  }
+  flex-wrap: wrap;
+  gap: 10px;
 }
-
-.table-card {
+.vl-left,
+.vl-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.vl-body {
   flex: 1;
   min-height: 0;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
-
-  :deep(.ant-card-body) {
-    height: 100%;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  :deep(.ant-table-wrapper) {
-    height: 100%;
-  }
+  overflow-y: auto;
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  border-radius: 10px;
+  padding: 12px;
 }
-
-  .header-cell-resizable {
-    position: relative;
-    display: flex;
-    align-items: center;
-
-    .resize-handle {
-      position: absolute;
-      right: -12px;
-      top: -8px;
-      bottom: -8px;
-      width: 20px;
-      cursor: col-resize;
-      z-index: 10;
-      
-      &:hover, &:active {
-        border-right: 2px solid #1890ff;
-      }
-    }
-  }
+.cal-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cal-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cal-title {
+  font-size: 15px;
+  color: rgba(255, 255, 255, 0.92);
+}
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.65);
+  padding: 6px 0;
+  background: #262626;
+  border: 1px solid #303030;
+  border-radius: 6px 6px 0 0;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  border-left: 1px solid #303030;
+  border-top: 1px solid #303030;
+}
+.cal-cell {
+  min-height: 92px;
+  padding: 6px;
+  border-right: 1px solid #303030;
+  border-bottom: 1px solid #303030;
+  background: #1f1f1f;
+  color: rgba(255, 255, 255, 0.88);
+}
+.cal-cell.out-month {
+  background: #181818;
+  color: rgba(255, 255, 255, 0.3);
+}
+.cal-cell.is-today {
+  background: rgba(22, 119, 255, 0.16);
+}
+.cal-cell.is-crowded {
+  background: rgba(245, 158, 11, 0.14);
+}
+.cc-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.cc-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cc-pill {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.25);
+  color: #bfdbfe;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cc-pill.st-published {
+  background: rgba(16, 185, 129, 0.25);
+  color: #a7f3d0;
+}
+.cc-pill.is-milestone {
+  background: rgba(139, 92, 246, 0.25);
+  color: #ddd6fe;
+}
+.cc-pill.hb-red {
+  border-left: 3px solid #ef4444;
+}
+.cc-pill.hb-yellow {
+  border-left: 3px solid #f59e0b;
+}
 </style>

@@ -79,7 +79,12 @@ function formatDetail(detail: unknown): string | undefined {
             return loc ? `${loc}: ${msg}` : msg
         }).join('；')
     }
-    if (typeof detail === 'object') return JSON.stringify(detail)
+    if (typeof detail === 'object') {
+        const obj = detail as Record<string, any>
+        if (typeof obj.message === 'string' && obj.message.trim()) return obj.message
+        if (typeof obj.msg === 'string' && obj.msg.trim()) return obj.msg
+        return JSON.stringify(detail)
+    }
     return String(detail)
 }
 

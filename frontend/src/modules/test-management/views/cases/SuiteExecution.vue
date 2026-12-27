@@ -862,6 +862,9 @@ function handleKeydown(e: KeyboardEvent) {
 function handleBack() {
   if (props.suiteId) {
     emits('back')
+  } else if (route.query.from_project) {
+    const tab = route.query.tab ? String(route.query.tab) : 'plan'
+    router.push({ path: `/management/projects/${route.query.from_project}`, query: { tab } })
   } else if (suite.value?.plan_id) {
     router.push(`/testing/plans/${suite.value.plan_id}`)
   } else {

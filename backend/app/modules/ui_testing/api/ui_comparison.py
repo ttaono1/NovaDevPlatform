@@ -211,8 +211,17 @@ async def list_design_sources(
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ):
-    stmt = select(UIDesignSource).where(UIDesignSource.is_deleted == False)
+    from app.modules.projects.facade import apply_project_scope_filter, get_visible_project_ids
+
+    stmt = select(UIDesignSource).where(
+        UIDesignSource.tenant_id == user.tenant_id,
+        UIDesignSource.is_deleted == False,  # noqa: E712
+    )
+    visible_pids = await get_visible_project_ids(db, user, module="ui_testing", action="read")
+    stmt = apply_project_scope_filter(stmt, UIDesignSource.project_id, visible_pids)
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            raise HTTPException(403, "无权访问该私密项目的 UI 设计稿")
         stmt = stmt.where(UIDesignSource.project_id == project_id)
     rows = (await db.execute(stmt.order_by(UIDesignSource.created_at.desc()))).scalars().all()
     await _reconcile_stale_syncing(db, rows)
@@ -226,9 +235,15 @@ async def get_design_source(
     user: User = Depends(get_current_active_user),
 ):
     """同时用作同步进度轮询：前端拿 sync_status 字段判断 pending/syncing/synced/error"""
+    from app.modules.projects.facade import assert_project_access
+
     row = await db.get(UIDesignSource, source_id)
-    if not row or row.is_deleted:
+    if not row or row.is_deleted or row.tenant_id != user.tenant_id:
         raise HTTPException(404, "设计稿来源不存在")
+    try:
+        await assert_project_access(db, user, row.project_id, module="ui_testing", action="read")
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
     await _reconcile_stale_syncing(db, [row])
     return row.to_dict()
 

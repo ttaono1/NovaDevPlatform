@@ -280,12 +280,23 @@ async def list_execution_suites(
 ):
     """获取执行套件/轮次列表（SQL GROUP BY 聚合统计，零 selectin OOM）"""
     _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view")
+    from app.modules.projects.facade import get_visible_project_ids
+
+    visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conditions = [
         ExecutionSuite.tenant_id == current_user.tenant_id,
         ExecutionSuite.is_deleted == False,  # noqa: E712
     ]
+    if visible_pids is not None:
+        conditions.append(
+            (ExecutionSuite.project_id.is_(None)) | (ExecutionSuite.project_id.in_(visible_pids))
+            if visible_pids
+            else ExecutionSuite.project_id.is_(None)
+        )
 
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            return ExecutionSuiteListResponse(items=[], total=0)
         conditions.append(ExecutionSuite.project_id == project_id)
     if plan_id:
         conditions.append(ExecutionSuite.plan_id == plan_id)
@@ -363,6 +374,12 @@ async def get_execution_suite(
     """获取单个执行套件/轮次"""
     _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view", "case:suite:run")
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id, with_meta=True)
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, suite.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     stats_map = await compute_suites_statistics_batch(db, tenant_id=current_user.tenant_id, suite_ids=[suite.id])
     suite.status = normalize_suite_status(suite.status)
     suite._statistics_override = stats_map.get(suite.id)

@@ -787,6 +787,914 @@ async def count_linked_sources(
     )
 
 
+async def _get_closed_defect_states(db: AsyncSession, tenant_id: uuid.UUID) -> set[str]:
+    rows = (
+        await db.execute(
+            select(DefectStateModel.name).where(
+                DefectStateModel.tenant_id == tenant_id,
+                DefectStateModel.is_closed.is_(True),
+            )
+        )
+    ).scalars().all()
+    return set(rows) | CLOSED_DEFECT_STATE_NAMES
+
+
+async def get_project_req_task_summary(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> dict[str, Any]:
+    """统计项目下需求与研发任务进展（供项目健康评估与总览卡片消费）"""
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_CLOSED_STATUSES,
+        REQ_DONE_STATUSES,
+        TASK_CLOSED_STATUSES,
+        TASK_DONE_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement).where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id == project_id,
+                    WIRequirement.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask).where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    req_active = [r for r in reqs if r.status != "rejected"]
+    task_active = [t for t in tasks if t.status != "cancelled"]
+    return {
+        "req_total": len(req_active),
+        "req_done": sum(1 for r in req_active if r.status in REQ_DONE_STATUSES),
+        "req_open": sum(1 for r in req_active if r.status not in REQ_CLOSED_STATUSES),
+        "req_scope_change_count": sum(1 for r in req_active if r.is_scope_change),
+        "task_total": len(task_active),
+        "task_done": sum(1 for t in task_active if t.status in TASK_DONE_STATUSES),
+        "task_open": sum(1 for t in task_active if t.status not in TASK_CLOSED_STATUSES),
+        "req_points_total": round(sum(float(r.story_points or 0) for r in req_active), 1),
+        "req_points_done": round(
+            sum(float(r.story_points or 0) for r in req_active if r.status in REQ_DONE_STATUSES), 1
+        ),
+        "task_points_total": round(sum(float(t.story_points or 0) for t in task_active), 1),
+        "task_points_done": round(
+            sum(float(t.story_points or 0) for t in task_active if t.status in TASK_DONE_STATUSES), 1
+        ),
+    }
+
+
+async def get_project_dev_track_for_gantt(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> dict[str, Any]:
+    """供项目总控台三轨树形甘特图轨道 2（开发执行轨道：Sprint → REQ → TASK）消费"""
+    from app.modules.work_items.shared.req_task_models import TASK_DONE_STATUSES, WIRequirement, WITask
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement)
+                .where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id == project_id,
+                    WIRequirement.is_deleted.is_(False),
+                    WIRequirement.status != "rejected",
+                )
+                .options(selectinload(WIRequirement.owner), selectinload(WIRequirement.dev_owner))
+                .order_by(WIRequirement.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask)
+                .where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.is_deleted.is_(False),
+                    WITask.status != "cancelled",
+                )
+                .options(selectinload(WITask.assignee))
+                .order_by(WITask.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    tasks_by_req: dict[uuid.UUID, list[WITask]] = {}
+    orphan_tasks: list[WITask] = []
+    for t in tasks:
+        if t.requirement_id:
+            tasks_by_req.setdefault(t.requirement_id, []).append(t)
+        else:
+            orphan_tasks.append(t)
+
+    req_nodes: list[dict[str, Any]] = []
+    for r in reqs:
+        tlist = tasks_by_req.get(r.id, [])
+        t_done = sum(1 for t in tlist if t.status in TASK_DONE_STATUSES)
+        # 若需求无计划日期，回退取子任务最早开始/最晚结束
+        starts = [d for d in [r.planned_start, *[t.planned_start for t in tlist]] if d is not None]
+        ends = [d for d in [r.planned_end, *[t.planned_end for t in tlist]] if d is not None]
+        req_nodes.append(
+            {
+                "id": str(r.id),
+                "code": r.req_code,
+                "title": r.title,
+                "status": r.status,
+                "priority": r.priority,
+                "sprint_id": str(r.sprint_id) if r.sprint_id else None,
+                "milestone_id": str(r.milestone_id) if r.milestone_id else None,
+                "owner_name": (r.dev_owner.full_name or r.dev_owner.username)
+                if r.dev_owner
+                else ((r.owner.full_name or r.owner.username) if r.owner else None),
+                "planned_start": min(starts).isoformat() if starts else None,
+                "planned_end": max(ends).isoformat() if ends else None,
+                "story_points": float(r.story_points or 0),
+                "is_scope_change": bool(r.is_scope_change),
+                "platform_tags": list(r.platform_tags or []),
+                "task_total": len(tlist),
+                "task_done": t_done,
+                "progress_pct": round((t_done / len(tlist)) * 100) if tlist else (100 if r.status in ("accepted", "released") else 0),
+                "tasks": [
+                    {
+                        "id": str(t.id),
+                        "code": t.task_code,
+                        "title": t.title,
+                        "status": t.status,
+                        "priority": t.priority,
+                        "platform_tag": t.platform_tag,
+                        "sprint_id": str(t.sprint_id) if t.sprint_id else (str(r.sprint_id) if r.sprint_id else None),
+                        "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
+                        "planned_start": t.planned_start.isoformat() if t.planned_start else None,
+                        "planned_end": t.planned_end.isoformat() if t.planned_end else None,
+                        "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+                        "story_points": float(t.story_points or 0),
+                        "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
+                    }
+                    for t in tlist
+                ],
+            }
+        )
+
+    standalone = [
+        {
+            "id": str(t.id),
+            "code": t.task_code,
+            "title": t.title,
+            "status": t.status,
+            "priority": t.priority,
+            "platform_tag": t.platform_tag,
+            "sprint_id": str(t.sprint_id) if t.sprint_id else None,
+            "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
+            "planned_start": t.planned_start.isoformat() if t.planned_start else None,
+            "planned_end": t.planned_end.isoformat() if t.planned_end else None,
+            "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+            "story_points": float(t.story_points or 0),
+        }
+        for t in orphan_tasks
+    ]
+    return {"requirements": req_nodes, "standalone_tasks": standalone}
+
+
+async def get_sprint_work_items_stats(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    sprint_id: uuid.UUID,
+    committed_scope: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """汇总某迭代下的需求/任务/缺陷点数与完成态，并对比 committed_scope 计算 Scope Creep（中途插单）"""
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_DONE_STATUSES,
+        TASK_DONE_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    closed_defect_states = await _get_closed_defect_states(db, tenant_id)
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement)
+                .where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id == project_id,
+                    WIRequirement.sprint_id == sprint_id,
+                    WIRequirement.is_deleted.is_(False),
+                    WIRequirement.status != "rejected",
+                )
+                .options(selectinload(WIRequirement.owner))
+                .order_by(WIRequirement.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask)
+                .where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.sprint_id == sprint_id,
+                    WITask.is_deleted.is_(False),
+                    WITask.status != "cancelled",
+                )
+                .options(selectinload(WITask.assignee))
+                .order_by(WITask.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    defects = list(
+        (
+            await db.execute(
+                select(DefectModel)
+                .where(
+                    DefectModel.tenant_id == tenant_id,
+                    DefectModel.project_id == project_id,
+                    DefectModel.sprint_id == sprint_id,
+                )
+                .options(selectinload(DefectModel.assignees))
+                .order_by(DefectModel.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    # 避免需求和它的子任务在点数上重复计算：如果有任务按任务点数，没有子任务的需求按需求点数，缺陷每个折算 1 点
+    req_ids_with_tasks = {t.requirement_id for t in tasks if t.requirement_id}
+    items_for_points: list[tuple[str, str, float, bool, str | None, str | None]] = []
+
+    req_items_out = []
+    for r in reqs:
+        done = r.status in REQ_DONE_STATUSES
+        pts = float(r.story_points) if r.story_points is not None else 1.0
+        if r.id not in req_ids_with_tasks:
+            items_for_points.append((f"req:{r.id}", r.req_code, pts, done, r.actual_end.isoformat() if r.actual_end else None, str(r.id)))
+        req_items_out.append(
+            {
+                "id": str(r.id),
+                "code": r.req_code,
+                "title": r.title,
+                "status": r.status,
+                "priority": r.priority,
+                "story_points": pts,
+                "done": done,
+                "is_scope_change": bool(r.is_scope_change),
+                "owner_name": (r.owner.full_name or r.owner.username) if r.owner else None,
+            }
+        )
+
+    task_items_out = []
+    for t in tasks:
+        done = t.status in TASK_DONE_STATUSES
+        pts = float(t.story_points) if t.story_points is not None else 1.0
+        comp_d = t.completed_at.date().isoformat() if t.completed_at else None
+        items_for_points.append((f"task:{t.id}", t.task_code, pts, done, comp_d, str(t.requirement_id) if t.requirement_id else None))
+        task_items_out.append(
+            {
+                "id": str(t.id),
+                "code": t.task_code,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "platform_tag": t.platform_tag,
+                "requirement_id": str(t.requirement_id) if t.requirement_id else None,
+                "story_points": pts,
+                "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
+                "done": done,
+                "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
+                "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+            }
+        )
+
+    defect_items_out = []
+    for d in defects:
+        st_c = (d.status or "").strip()
+        done = st_c in closed_defect_states or st_c.lower() in CLOSED_DEFECT_STATE_NAMES
+        pts = 1.0
+        comp_d = d.resolved_at.date().isoformat() if d.resolved_at else None
+        items_for_points.append((f"defect:{d.id}", d.defect_num or str(d.id)[:8], pts, done, comp_d, None))
+        defect_items_out.append(
+            {
+                "id": str(d.id),
+                "defect_num": d.defect_num or str(d.id)[:8],
+                "title": d.title,
+                "severity": d.severity,
+                "status": d.status,
+                "done": done,
+                "assignees": [u.full_name or u.username for u in (d.assignees or [])],
+            }
+        )
+
+    total_points = round(sum(x[2] for x in items_for_points), 1)
+    completed_points = round(sum(x[2] for x in items_for_points if x[3]), 1)
+    remaining_points = round(max(0.0, total_points - completed_points), 1)
+
+    has_frozen_scope = bool((committed_scope or {}).get("frozen_at"))
+    committed_ids = set((committed_scope or {}).get("item_keys") or [])
+    committed_req_ids = set((committed_scope or {}).get("req_ids") or [])
+    committed_points = (
+        float(committed_scope["committed_points"])
+        if committed_scope and committed_scope.get("committed_points") is not None
+        else total_points
+    )
+    added_items = (
+        [
+            x
+            for x in items_for_points
+            if x[0] not in committed_ids and not (x[0].startswith("task:") and x[5] and x[5] in committed_req_ids)
+        ]
+        if has_frozen_scope
+        else []
+    )
+    added_points = round(sum(x[2] for x in added_items), 1)
+
+    scope_snapshot = {
+        "item_keys": [x[0] for x in items_for_points],
+        "committed_points": total_points,
+        "req_ids": [str(r.id) for r in reqs],
+        "task_ids": [str(t.id) for t in tasks],
+        "defect_ids": [str(d.id) for d in defects],
+    }
+
+    return {
+        "requirements": req_items_out,
+        "tasks": task_items_out,
+        "defects": defect_items_out,
+        "total_items_count": len(items_for_points),
+        "completed_items_count": sum(1 for x in items_for_points if x[3]),
+        "total_points": total_points,
+        "completed_points": completed_points,
+        "remaining_points": remaining_points,
+        "committed_points": round(committed_points, 1),
+        "added_points": added_points,
+        "added_items_count": len(added_items),
+        "added_item_codes": [x[1] for x in added_items[:20]],
+        "items_for_burndown": [
+            {"key": x[0], "code": x[1], "points": x[2], "done": x[3], "completed_date": x[4]}
+            for x in items_for_points
+        ],
+        "scope_snapshot": scope_snapshot,
+    }
+
+
+async def carryover_sprint_work_items(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    from_sprint_id: uuid.UUID,
+    to_sprint_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """迭代结束时将未完成的需求/任务/缺陷批量结转至目标迭代或需求池（to_sprint_id=None）"""
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_CLOSED_STATUSES,
+        TASK_CLOSED_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    closed_defect_states = await _get_closed_defect_states(db, tenant_id)
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement).where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id == project_id,
+                    WIRequirement.sprint_id == from_sprint_id,
+                    WIRequirement.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    carried_reqs: list[str] = []
+    for r in reqs:
+        if r.status not in REQ_CLOSED_STATUSES:
+            r.sprint_id = to_sprint_id
+            carried_reqs.append(r.req_code)
+
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask).where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.sprint_id == from_sprint_id,
+                    WITask.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    carried_tasks: list[str] = []
+    for t in tasks:
+        if t.status not in TASK_CLOSED_STATUSES:
+            t.sprint_id = to_sprint_id
+            carried_tasks.append(t.task_code)
+
+    defects = list(
+        (
+            await db.execute(
+                select(DefectModel).where(
+                    DefectModel.tenant_id == tenant_id,
+                    DefectModel.project_id == project_id,
+                    DefectModel.sprint_id == from_sprint_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    carried_defects: list[str] = []
+    for d in defects:
+        st_c = (d.status or "").strip()
+        if st_c not in closed_defect_states and st_c.lower() not in CLOSED_DEFECT_STATE_NAMES:
+            d.sprint_id = to_sprint_id
+            carried_defects.append(d.defect_num or str(d.id)[:8])
+
+    await db.flush()
+    return {
+        "carried_requirements": carried_reqs,
+        "carried_tasks": carried_tasks,
+        "carried_defects": carried_defects,
+        "total_carried": len(carried_reqs) + len(carried_tasks) + len(carried_defects),
+    }
+
+
+async def clear_sprint_references(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    sprint_id: uuid.UUID,
+) -> None:
+    """迭代删除时安全清空工作项弱引用（严禁跨模块 CASCADE）"""
+    from sqlalchemy import update
+
+    from app.modules.work_items.shared.req_task_models import WIRequirement, WITask
+
+    await db.execute(
+        update(WIRequirement)
+        .where(WIRequirement.tenant_id == tenant_id, WIRequirement.sprint_id == sprint_id)
+        .values(sprint_id=None)
+    )
+    await db.execute(
+        update(WITask)
+        .where(WITask.tenant_id == tenant_id, WITask.sprint_id == sprint_id)
+        .values(sprint_id=None)
+    )
+    await db.execute(
+        update(DefectModel)
+        .where(DefectModel.tenant_id == tenant_id, DefectModel.sprint_id == sprint_id)
+        .values(sprint_id=None)
+    )
+
+
+async def clear_milestone_references(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    milestone_id: uuid.UUID,
+) -> None:
+    """里程碑删除时安全清空工作项弱引用"""
+    from sqlalchemy import update
+
+    from app.modules.work_items.shared.req_task_models import WIRequirement, WITask
+
+    await db.execute(
+        update(WIRequirement)
+        .where(WIRequirement.tenant_id == tenant_id, WIRequirement.milestone_id == milestone_id)
+        .values(milestone_id=None)
+    )
+    await db.execute(
+        update(WITask)
+        .where(WITask.tenant_id == tenant_id, WITask.milestone_id == milestone_id)
+        .values(milestone_id=None)
+    )
+    await db.execute(
+        update(DefectModel)
+        .where(DefectModel.tenant_id == tenant_id, DefectModel.milestone_id == milestone_id)
+        .values(milestone_id=None)
+    )
+
+
+async def get_member_workload_matrix(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """按成员聚合活跃项目内的未完成任务/预估工时/开放需求/未关闭缺陷（供人员负载热力图消费）"""
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_CLOSED_STATUSES,
+        TASK_CLOSED_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    if not project_ids:
+        return {}
+    closed_defect_states = await _get_closed_defect_states(db, tenant_id)
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+
+    def _bucket(uid: uuid.UUID) -> dict[str, Any]:
+        return out.setdefault(
+            uid,
+            {
+                "open_tasks": 0,
+                "estimate_hours": 0.0,
+                "story_points": 0.0,
+                "open_reqs": 0,
+                "open_defects": 0,
+                "open_p0_p1": 0,
+                "by_project": {},
+            },
+        )
+
+    def _proj_bucket(b: dict[str, Any], pid: uuid.UUID) -> dict[str, Any]:
+        return b["by_project"].setdefault(
+            str(pid),
+            {"open_tasks": 0, "estimate_hours": 0.0, "open_reqs": 0, "open_defects": 0, "open_p0_p1": 0},
+        )
+
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask).where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id.in_(list(project_ids)),
+                    WITask.is_deleted.is_(False),
+                    WITask.assignee_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for t in tasks:
+        if t.status in TASK_CLOSED_STATUSES or not t.assignee_id:
+            continue
+        b = _bucket(t.assignee_id)
+        pb = _proj_bucket(b, t.project_id)
+        hrs = float(t.estimate_hours or 0.0)
+        pts = float(t.story_points or 1.0)
+        b["open_tasks"] += 1
+        b["estimate_hours"] = round(b["estimate_hours"] + hrs, 1)
+        b["story_points"] = round(b["story_points"] + pts, 1)
+        pb["open_tasks"] += 1
+        pb["estimate_hours"] = round(pb["estimate_hours"] + hrs, 1)
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement).where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id.in_(list(project_ids)),
+                    WIRequirement.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for r in reqs:
+        if r.status in REQ_CLOSED_STATUSES:
+            continue
+        uid = r.dev_owner_id or r.owner_id
+        if not uid:
+            continue
+        b = _bucket(uid)
+        pb = _proj_bucket(b, r.project_id)
+        b["open_reqs"] += 1
+        pb["open_reqs"] += 1
+
+    defects = list(
+        (
+            await db.execute(
+                select(DefectModel)
+                .where(
+                    DefectModel.tenant_id == tenant_id,
+                    DefectModel.project_id.in_(list(project_ids)),
+                )
+                .options(selectinload(DefectModel.assignees))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for d in defects:
+        st_c = (d.status or "").strip()
+        if st_c in closed_defect_states or st_c.lower() in CLOSED_DEFECT_STATE_NAMES:
+            continue
+        is_high = str(d.severity or "").strip().upper() in ("P0", "P1", "CRITICAL", "HIGH", "致命", "阻塞", "严重")
+        for u in (d.assignees or []):
+            b = _bucket(u.id)
+            pb = _proj_bucket(b, d.project_id)
+            b["open_defects"] += 1
+            pb["open_defects"] += 1
+            if is_high:
+                b["open_p0_p1"] += 1
+                pb["open_p0_p1"] += 1
+
+    return out
+
+
+async def get_my_req_task_todos(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    project_id: uuid.UUID | None = None,
+    limit: int = 12,
+) -> dict[str, list[dict[str, Any]]]:
+    """查询当前用户的未完成需求与研发任务（供项目概览「我的待办」聚合）"""
+    from sqlalchemy import or_
+
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_CLOSED_STATUSES,
+        TASK_CLOSED_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    t_stmt = select(WITask).where(
+        WITask.tenant_id == tenant_id,
+        WITask.is_deleted.is_(False),
+        WITask.assignee_id == user_id,
+        ~WITask.status.in_(list(TASK_CLOSED_STATUSES)),
+    )
+    if project_id:
+        t_stmt = t_stmt.where(WITask.project_id == project_id)
+    tasks = list((await db.execute(t_stmt.order_by(WITask.planned_end.asc().nullslast(), WITask.updated_at.desc()).limit(limit))).scalars().all())
+
+    r_stmt = select(WIRequirement).where(
+        WIRequirement.tenant_id == tenant_id,
+        WIRequirement.is_deleted.is_(False),
+        or_(WIRequirement.owner_id == user_id, WIRequirement.dev_owner_id == user_id, WIRequirement.qa_owner_id == user_id),
+        ~WIRequirement.status.in_(list(REQ_CLOSED_STATUSES)),
+    )
+    if project_id:
+        r_stmt = r_stmt.where(WIRequirement.project_id == project_id)
+    reqs = list((await db.execute(r_stmt.order_by(WIRequirement.planned_end.asc().nullslast(), WIRequirement.updated_at.desc()).limit(limit))).scalars().all())
+
+    return {
+        "tasks": [
+            {
+                "id": str(t.id),
+                "code": t.task_code,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "platform_tag": t.platform_tag,
+                "planned_end": t.planned_end.isoformat() if t.planned_end else None,
+            }
+            for t in tasks
+        ],
+        "requirements": [
+            {
+                "id": str(r.id),
+                "code": r.req_code,
+                "title": r.title,
+                "status": r.status,
+                "priority": r.priority,
+                "planned_end": r.planned_end.isoformat() if r.planned_end else None,
+                "is_scope_change": bool(r.is_scope_change),
+            }
+            for r in reqs
+        ],
+    }
+
+
+async def list_cross_project_dependencies(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_ids: Sequence[uuid.UUID],
+) -> list[dict[str, Any]]:
+    """查询项目组合跨项目依赖关系（经 WorkItemLink 统一存储，严格模块边界）"""
+    if not project_ids:
+        return []
+    id_strs = [str(p).lower() for p in project_ids]
+    rows = list(
+        (
+            await db.execute(
+                select(WorkItemLink).where(
+                    WorkItemLink.tenant_id == tenant_id,
+                    WorkItemLink.source_type == "project",
+                    WorkItemLink.target_type == "project",
+                    WorkItemLink.source_id.in_(id_strs),
+                    WorkItemLink.target_id.in_(id_strs),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": str(lk.id),
+            "source_project_id": lk.source_id,
+            "target_project_id": lk.target_id,
+            "relation_type": lk.relation_type,
+        }
+        for lk in rows
+    ]
+
+
+async def list_project_work_items_brief(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    item_type: str | None = None,
+    sprint_id: uuid.UUID | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """供 AI MCP 工具查询项目下的需求/任务/缺陷摘要清单"""
+    from app.modules.work_items.shared.req_task_models import WIRequirement, WITask
+
+    out: dict[str, Any] = {}
+    if item_type in (None, "", "all", "requirement"):
+        r_stmt = select(WIRequirement).where(
+            WIRequirement.tenant_id == tenant_id,
+            WIRequirement.project_id == project_id,
+            WIRequirement.is_deleted.is_(False),
+        )
+        if sprint_id:
+            r_stmt = r_stmt.where(WIRequirement.sprint_id == sprint_id)
+        reqs = list((await db.execute(r_stmt.order_by(WIRequirement.seq.desc()).limit(limit))).scalars().all())
+        out["requirements"] = [
+            {
+                "id": str(r.id),
+                "code": r.req_code,
+                "title": r.title,
+                "status": r.status,
+                "priority": r.priority,
+                "story_points": float(r.story_points or 0),
+                "is_scope_change": bool(r.is_scope_change),
+            }
+            for r in reqs
+        ]
+    if item_type in (None, "", "all", "task"):
+        t_stmt = select(WITask).where(
+            WITask.tenant_id == tenant_id,
+            WITask.project_id == project_id,
+            WITask.is_deleted.is_(False),
+        )
+        if sprint_id:
+            t_stmt = t_stmt.where(WITask.sprint_id == sprint_id)
+        tasks = list((await db.execute(t_stmt.order_by(WITask.seq.desc()).limit(limit))).scalars().all())
+        out["tasks"] = [
+            {
+                "id": str(t.id),
+                "code": t.task_code,
+                "title": t.title,
+                "status": t.status,
+                "priority": t.priority,
+                "platform_tag": t.platform_tag,
+                "story_points": float(t.story_points or 0),
+            }
+            for t in tasks
+        ]
+    if item_type in (None, "", "all", "defect"):
+        d_stmt = select(DefectModel).where(
+            DefectModel.tenant_id == tenant_id,
+            DefectModel.project_id == project_id,
+        )
+        if sprint_id:
+            d_stmt = d_stmt.where(DefectModel.sprint_id == sprint_id)
+        defects = list((await db.execute(d_stmt.order_by(DefectModel.created_at.desc()).limit(limit))).scalars().all())
+        out["defects"] = [
+            {
+                "id": str(d.id),
+                "defect_num": d.defect_num or str(d.id)[:8],
+                "title": d.title,
+                "severity": d.severity,
+                "status": d.status,
+            }
+            for d in defects
+        ]
+    return out
+
+
+async def create_requirement_or_task_via_facade(
+    db: AsyncSession,
+    *,
+    actor: User,
+    item_type: str,
+    project_id: uuid.UUID,
+    title: str,
+    description: str | None = None,
+    priority: str = "P1",
+    requirement_id: uuid.UUID | None = None,
+    sprint_id: uuid.UUID | None = None,
+    version_id: uuid.UUID | None = None,
+    platform_tag: str | None = None,
+    story_points: float | None = 1.0,
+    estimate_hours: float | None = None,
+    assignee_id: uuid.UUID | None = None,
+    auto_commit: bool = True,
+) -> dict[str, Any]:
+    """供 AI MCP 工具与 DraftResourceHandler 统一创建需求或研发任务"""
+    from app.modules.projects.facade import (
+        assert_project_collaborate_by_id,
+        is_project_baseline_locked,
+        notify_project_metrics_dirty,
+    )
+    from app.modules.work_items.shared.req_task_models import WIRequirement, WITask, next_wi_seq
+
+    await assert_project_collaborate_by_id(db, actor, project_id)
+    if item_type == "requirement":
+        seq = await next_wi_seq(db, "seq_wi_requirements_seq")
+        locked = await is_project_baseline_locked(db, tenant_id=actor.tenant_id, project_id=project_id)
+        obj = WIRequirement(
+            tenant_id=actor.tenant_id,
+            seq=seq,
+            project_id=project_id,
+            version_id=version_id,
+            sprint_id=sprint_id,
+            title=title.strip(),
+            description=description,
+            priority=priority or "P1",
+            status="ready",
+            owner_id=assignee_id or actor.id,
+            story_points=story_points if story_points is not None else 1.0,
+            platform_tags=[platform_tag] if platform_tag else [],
+            is_scope_change=locked,
+            created_by_id=actor.id,
+            updated_by_id=actor.id,
+        )
+        db.add(obj)
+        await db.flush()
+        if auto_commit:
+            await db.commit()
+        notify_project_metrics_dirty(actor.tenant_id, project_id, "requirement_created_ai")
+        return {"id": str(obj.id), "code": obj.req_code, "item_type": "requirement", "title": obj.title, "is_scope_change": obj.is_scope_change}
+    else:
+        seq = await next_wi_seq(db, "seq_wi_tasks_seq")
+        obj = WITask(
+            tenant_id=actor.tenant_id,
+            seq=seq,
+            project_id=project_id,
+            requirement_id=requirement_id,
+            version_id=version_id,
+            sprint_id=sprint_id,
+            title=title.strip(),
+            description=description,
+            priority=priority or "P1",
+            status="todo",
+            platform_tag=platform_tag,
+            assignee_id=assignee_id,
+            reporter_id=actor.id,
+            story_points=story_points if story_points is not None else 1.0,
+            estimate_hours=estimate_hours,
+            created_by_id=actor.id,
+            updated_by_id=actor.id,
+        )
+        db.add(obj)
+        await db.flush()
+        if auto_commit:
+            await db.commit()
+        notify_project_metrics_dirty(actor.tenant_id, project_id, "task_created_ai")
+        return {"id": str(obj.id), "code": obj.task_code, "item_type": "task", "title": obj.title}
+
+
 __all__ = [
     "DefectBrief",
     "LinkCreateSpec",
@@ -811,4 +1719,15 @@ __all__ = [
     "fetch_due_reminder_items",
     "fetch_open_digest_items",
     "publish_pending_events",
+    "get_project_req_task_summary",
+    "get_project_dev_track_for_gantt",
+    "get_sprint_work_items_stats",
+    "carryover_sprint_work_items",
+    "clear_sprint_references",
+    "clear_milestone_references",
+    "get_member_workload_matrix",
+    "get_my_req_task_todos",
+    "list_cross_project_dependencies",
+    "list_project_work_items_brief",
+    "create_requirement_or_task_via_facade",
 ]

@@ -1,0 +1,823 @@
+<script setup lang="ts">
+/**
+ * 项目工作台 · 概览 & AI 作战简报 & Linear 健康脉冲流（ProjectOverviewTab）
+ */
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { message } from 'ant-design-vue'
+import {
+  CopyOutlined,
+  FireOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  RobotOutlined,
+  SendOutlined,
+  WarningOutlined,
+} from '@ant-design/icons-vue'
+import { marked } from 'marked'
+import dayjs from 'dayjs'
+import { sanitizeHtml } from '@/utils/safeHtml'
+import {
+  projectWorkspaceApi,
+  type ExecutiveBriefResponse,
+} from '@/modules/projects/api/projectApi'
+import ProjectCommentList from './ProjectCommentList.vue'
+
+const props = defineProps<{
+  projectId: string
+  project: any
+  canManage: boolean
+  isFrozen?: boolean
+  roleView: 'overview' | 'dev' | 'qa' | 'exec'
+  users: Array<{ id: string; username: string; full_name?: string | null }>
+}>()
+
+const emit = defineEmits<{
+  (e: 'navigate-tab', tab: string, extraQuery?: Record<string, string>): void
+  (e: 'changed'): void
+}>()
+
+const router = useRouter()
+const briefLoading = ref(false)
+const brief = ref<ExecutiveBriefResponse | null>(null)
+const updates = ref<any[]>([])
+const myTodos = ref<any>({ milestones: [], defects: [], requirements: [], tasks: [] })
+
+// 健康脉冲发布抽屉
+const pulseModalOpen = ref(false)
+const draftingPulse = ref(false)
+const savingPulse = ref(false)
+const pulseForm = ref({
+  title: '',
+  health_status: 'green',
+  content_md: '',
+  push_feishu: true,
+})
+const expandedCommentPulseId = ref<string | null>(null)
+
+// 健康灯手工覆写弹窗
+const healthModalOpen = ref(false)
+const healthForm = ref({ mode: 'auto' as 'auto' | 'manual', health_status: 'green', reason: '' })
+
+async function loadAll(forceRefreshBrief = false) {
+  if (!props.projectId) return
+  briefLoading.value = true
+  try {
+    const [b, u, todos] = await Promise.all([
+      projectWorkspaceApi.getExecutiveBrief(props.projectId, { refresh: forceRefreshBrief, use_llm: forceRefreshBrief }),
+      projectWorkspaceApi.listUpdates(props.projectId, 20),
+      projectWorkspaceApi.getMyTodos(props.projectId).catch(() => ({ milestones: [], defects: [], requirements: [], tasks: [] })),
+    ])
+    brief.value = b
+    updates.value = u
+    myTodos.value = todos
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '加载项目概览失败')
+  } finally {
+    briefLoading.value = false
+  }
+}
+
+watch(() => props.projectId, () => loadAll(false))
+onMounted(() => loadAll(false))
+
+function renderMarkdown(md?: string | null) {
+  if (!md) return ''
+  try {
+    return sanitizeHtml(marked.parse(md, { breaks: true, async: false }) as string)
+  } catch {
+    return sanitizeHtml(md)
+  }
+}
+
+const renderedBrief = computed(() => renderMarkdown(brief.value?.brief_md))
+
+// 多段彩色进度分布
+const msDistribution = computed(() => {
+  const ms = brief.value?.facts?.metrics?.milestones || { total: 0, completed: 0, in_progress: 0, delayed: 0, pending: 0 }
+  const total = Math.max(ms.total || 0, 1)
+  return {
+    total: ms.total || 0,
+    donePct: Math.round(((ms.completed || 0) / total) * 100),
+    activePct: Math.round(((ms.in_progress || 0) / total) * 100),
+    delayedPct: Math.round(((ms.delayed || 0) / total) * 100),
+    raw: ms,
+  }
+})
+
+async function copyBriefMarkdown() {
+  if (!brief.value?.brief_md) return
+  try {
+    await navigator.clipboard.writeText(brief.value.brief_md)
+    message.success('已复制项目简报 Markdown')
+  } catch {
+    message.error('复制失败')
+  }
+}
+
+async function openPulseDraft(useAi = true) {
+  pulseModalOpen.value = true
+  if (!useAi) {
+    const wk = dayjs().format('YYYY-MM-DD')
+    pulseForm.value = {
+      title: `${props.project?.name || ''} · 项目进展脉冲 (${wk})`,
+      health_status: brief.value?.facts?.health_status || 'green',
+      content_md: '',
+      push_feishu: true,
+    }
+    return
+  }
+  draftingPulse.value = true
+  try {
+    const res = await projectWorkspaceApi.draftPulse(props.projectId)
+    pulseForm.value = {
+      title: res.title,
+      health_status: res.health_status || 'green',
+      content_md: res.content_md || '',
+      push_feishu: true,
+    }
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || 'AI 起草脉冲失败')
+  } finally {
+    draftingPulse.value = false
+  }
+}
+
+async function submitPulse() {
+  if (!pulseForm.value.title.trim() || !pulseForm.value.content_md.trim()) {
+    message.warning('请填写脉冲标题和进展正文')
+    return
+  }
+  savingPulse.value = true
+  try {
+    await projectWorkspaceApi.createPulse(props.projectId, pulseForm.value)
+    message.success('健康脉冲已发布并冻结本周数据快照' + (pulseForm.value.push_feishu ? '，已同步推送飞书' : ''))
+    pulseModalOpen.value = false
+    await loadAll(false)
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '发布脉冲失败')
+  } finally {
+    savingPulse.value = false
+  }
+}
+
+function openHealthModal() {
+  healthForm.value = {
+    mode: (props.project?.health_override_mode || 'auto') as 'auto' | 'manual',
+    health_status: props.project?.health_status || 'green',
+    reason: props.project?.health_summary || '',
+  }
+  healthModalOpen.value = true
+}
+
+async function submitHealthOverride() {
+  if (healthForm.value.mode === 'manual' && !healthForm.value.reason.trim()) {
+    message.warning('手工覆写健康灯必须填写说明理由')
+    return
+  }
+  try {
+    await projectWorkspaceApi.overrideHealth(props.projectId, healthForm.value)
+    message.success('项目健康度模式已更新')
+    healthModalOpen.value = false
+    await loadAll(true)
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '更新失败')
+  }
+}
+
+function healthTag(h?: string) {
+  if (h === 'red') return { color: 'red', text: '🔴 延期/阻塞风险' }
+  if (h === 'yellow') return { color: 'orange', text: '🟡 需重点关注' }
+  return { color: 'green', text: '🟢 正常推进' }
+}
+
+function goBlocker(url: string) {
+  try {
+    const u = new URL(url, window.location.origin)
+    const tab = u.searchParams.get('tab')
+    const ms = u.searchParams.get('milestone')
+    if (tab && ['overview', 'plan', 'work_items', 'releases', 'docs', 'settings'].includes(tab)) {
+      emit('navigate-tab', tab, ms ? { milestone: ms } : undefined)
+      return
+    }
+  } catch {
+    // fallback
+  }
+  router.push(url)
+}
+
+defineExpose({ reload: () => loadAll(false), openPulseDraft })
+</script>
+
+<template>
+  <div class="overview-wrap">
+    <!-- 顶部 KPI 四格卡 -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>项目健康度</span>
+          <a-button v-if="canManage" type="link" size="small" style="padding: 0" @click="openHealthModal">标定</a-button>
+        </div>
+        <div class="kpi-val-row">
+          <a-tag :color="healthTag(brief?.facts?.health_status).color" style="font-size: 14px; padding: 3px 10px">
+            {{ healthTag(brief?.facts?.health_status).text }}
+          </a-tag>
+          <span v-if="brief?.facts?.health_override_mode === 'manual'" class="sys-sub">
+            系统评估：{{ healthTag(brief?.facts?.system_health).text }}
+          </span>
+        </div>
+        <div class="reason-chips">
+          <a-tag
+            v-for="(r, idx) in brief?.facts?.health_reasons || []"
+            :key="idx"
+            :color="r.level === 'red' ? 'error' : 'warning'"
+            class="click-chip"
+            @click="emit('navigate-tab', r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+          >
+            {{ r.label }}
+          </a-tag>
+          <span v-if="!(brief?.facts?.health_reasons || []).length" class="kpi-sub">全部健康指标正常</span>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>综合进度（多段状态分布）</span>
+          <strong>{{ brief?.facts?.progress_pct ?? 0 }}%</strong>
+        </div>
+        <div class="multi-progress" :title="`已完成 ${msDistribution.raw.completed} / 进行中 ${msDistribution.raw.in_progress} / 延期 ${msDistribution.raw.delayed} / 待开始 ${msDistribution.raw.pending}`">
+          <div class="mp-seg mp-done" :style="{ width: `${msDistribution.donePct}%` }" />
+          <div class="mp-seg mp-active" :style="{ width: `${msDistribution.activePct}%` }" />
+          <div class="mp-seg mp-delayed" :style="{ width: `${msDistribution.delayedPct}%` }" />
+        </div>
+        <div class="kpi-sub">
+          里程碑 {{ msDistribution.raw.completed }}/{{ msDistribution.total }} 已完成
+          <span v-if="msDistribution.raw.delayed" style="color: #dc2626"> · {{ msDistribution.raw.delayed }} 延期</span>
+        </div>
+      </div>
+
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'work_items')">
+        <div class="kpi-label">未闭环缺陷（P0 / P1）</div>
+        <div class="kpi-big">
+          <span>{{ brief?.facts?.metrics?.defects?.open ?? 0 }}</span>
+          <a-tag v-if="(brief?.facts?.metrics?.defects?.p0 || 0) > 0" color="red">P0: {{ brief?.facts?.metrics?.defects?.p0 }}</a-tag>
+          <a-tag v-if="(brief?.facts?.metrics?.defects?.p1 || 0) > 0" color="orange">P1: {{ brief?.facts?.metrics?.defects?.p1 }}</a-tag>
+        </div>
+        <div class="kpi-sub">累计 {{ brief?.facts?.metrics?.defects?.total ?? 0 }} 条，已关闭 {{ brief?.facts?.metrics?.defects?.closed ?? 0 }} 条</div>
+      </div>
+
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'releases')">
+        <div class="kpi-label">测试计划质量态势</div>
+        <div class="kpi-big">
+          <span>{{ brief?.facts?.metrics?.testing?.pass_rate ?? 0 }}%</span>
+          <span class="kpi-unit">通过率</span>
+        </div>
+        <div class="kpi-sub">
+          关联 {{ brief?.facts?.metrics?.testing?.plan_count ?? 0 }} 个测试计划 · 执行率 {{ brief?.facts?.metrics?.testing?.execution_rate ?? 0 }}%
+        </div>
+      </div>
+    </div>
+
+    <!-- 主体双栏：左 AI 作战简报 + 脉冲流；右 角色待办与高优阻塞 -->
+    <div class="overview-columns">
+      <div class="col-main">
+        <!-- 首屏 5 秒 AI 作战简报卡 -->
+        <div class="panel-card ai-brief-card">
+          <div class="pc-head">
+            <div class="pc-title">
+              <RobotOutlined style="color: #2563eb" />
+              <span>AI 项目作战简报</span>
+              <a-tag v-if="brief?.ai_powered" color="blue" size="small">AI 润色 · {{ brief.ai_model }}</a-tag>
+              <a-tag v-else color="default" size="small">确定性事实卡片</a-tag>
+            </div>
+            <a-space>
+              <a-button size="small" @click="copyBriefMarkdown">
+                <template #icon><CopyOutlined /></template>复制 Markdown
+              </a-button>
+              <a-button size="small" type="primary" ghost :loading="briefLoading" @click="loadAll(true)">
+                <template #icon><ReloadOutlined /></template>AI 重新梳理
+              </a-button>
+            </a-space>
+          </div>
+          <a-spin :spinning="briefLoading">
+            <div class="brief-md" v-html="renderedBrief" />
+          </a-spin>
+        </div>
+
+        <!-- Linear 风格项目健康脉冲流 -->
+        <div class="panel-card">
+          <div class="pc-head">
+            <div class="pc-title">
+              <FireOutlined style="color: #f97316" />
+              <span>项目健康脉冲流（Weekly Pulse · 不可变快照）</span>
+            </div>
+            <a-space v-if="canManage">
+              <a-button size="small" type="primary" @click="openPulseDraft(true)">
+                <template #icon><RobotOutlined /></template>AI 起草本周脉冲
+              </a-button>
+              <a-button size="small" @click="openPulseDraft(false)">
+                <template #icon><PlusOutlined /></template>手动发布
+              </a-button>
+            </a-space>
+          </div>
+
+          <div v-if="!updates.length" class="empty-box">
+            暂无历史健康脉冲。点击「AI 起草本周脉冲」可自动汇总三线进展、冻结当周指标快照并一键推送飞书群。
+          </div>
+
+          <div v-else class="pulse-timeline">
+            <div v-for="u in updates" :key="u.id" class="pulse-item">
+              <div class="pi-top">
+                <div class="pi-left">
+                  <a-tag :color="healthTag(u.health_status).color">{{ healthTag(u.health_status).text }}</a-tag>
+                  <strong class="pi-title">{{ u.title }}</strong>
+                </div>
+                <div class="pi-right">
+                  <span>{{ u.author?.full_name || u.author?.username || 'PM' }}</span>
+                  <span>·</span>
+                  <span>{{ u.created_at ? dayjs(u.created_at).format('YYYY-MM-DD HH:mm') : '' }}</span>
+                  <a-tag v-if="u.pushed_feishu_at" color="cyan" size="small">已推飞书</a-tag>
+                </div>
+              </div>
+              <!-- 冻结的不可变指标快照条 -->
+              <div class="snapshot-strip">
+                <span>进度 <b>{{ u.metrics_snapshot_json?.progress_pct ?? 0 }}%</b></span>
+                <span>未关缺陷 <b>{{ u.metrics_snapshot_json?.defects?.open ?? 0 }}</b> (P0:{{ u.metrics_snapshot_json?.defects?.p0 ?? 0 }})</span>
+                <span>测试通过率 <b>{{ u.metrics_snapshot_json?.testing?.pass_rate ?? 0 }}%</b></span>
+                <span>里程碑 <b>{{ u.metrics_snapshot_json?.milestones?.completed ?? 0 }}/{{ u.metrics_snapshot_json?.milestones?.total ?? 0 }}</b></span>
+              </div>
+              <div class="pi-body brief-md" v-html="renderMarkdown(u.content_md)" />
+              <div class="pi-foot">
+                <a-button
+                  type="link"
+                  size="small"
+                  style="padding: 0"
+                  @click="expandedCommentPulseId = expandedCommentPulseId === u.id ? null : u.id"
+                >
+                  {{ expandedCommentPulseId === u.id ? '收起协作评论' : '展开协作评论 / @提及' }}
+                </a-button>
+              </div>
+              <div v-if="expandedCommentPulseId === u.id" style="margin-top: 10px">
+                <ProjectCommentList :project-id="projectId" entity-type="pulse" :entity-id="u.id" :users="users" :disabled="isFrozen" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右侧栏：高优阻塞 + 角色待办 -->
+      <div class="col-side">
+        <div class="panel-card">
+          <div class="pc-head">
+            <div class="pc-title">
+              <WarningOutlined style="color: #ef4444" />
+              <span>今日 TOP 阻塞与冲突</span>
+            </div>
+          </div>
+          <div v-if="!(brief?.facts?.top_blockers || []).length" class="empty-box">
+            🎉 当前无延期节点、窗口冲突或高优阻断缺陷
+          </div>
+          <div v-else class="blocker-list">
+            <div
+              v-for="(b, idx) in brief?.facts?.top_blockers || []"
+              :key="idx"
+              class="blocker-item"
+              :class="`sev-${b.severity}`"
+              @click="goBlocker(b.url)"
+            >
+              <div class="bi-title">{{ b.title }}</div>
+              <div class="bi-meta">责任：{{ b.owner_name }} · 点击直达</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="pc-head">
+            <div class="pc-title">
+              <span>{{ roleView === 'qa' ? '测试聚焦' : roleView === 'dev' ? '研发待办' : '本项目我的待办' }}</span>
+            </div>
+          </div>
+          <div class="todo-sec">
+            <div class="ts-label">我负责的未完成节点（{{ myTodos.milestones?.length || 0 }}）</div>
+            <div v-if="!myTodos.milestones?.length" class="ts-empty">暂无指派给我的未完成里程碑</div>
+            <div
+              v-for="m in myTodos.milestones || []"
+              :key="m.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'plan', { milestone: m.id })"
+            >
+              <span class="tr-name">{{ m.name }}</span>
+              <span class="tr-date">{{ m.planned_end || '未设' }}</span>
+            </div>
+          </div>
+          <div class="todo-sec" style="margin-top: 12px">
+            <div class="ts-label">我的研发任务（{{ myTodos.tasks?.length || 0 }}）</div>
+            <div v-if="!myTodos.tasks?.length" class="ts-empty">暂无指派给我的未完成任务</div>
+            <div
+              v-for="t in myTodos.tasks || []"
+              :key="t.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'work_items')"
+            >
+              <span class="tr-name"><a-tag size="small" color="blue">{{ t.code }}</a-tag> {{ t.title }}</span>
+              <span class="tr-date">{{ t.planned_end || '' }}</span>
+            </div>
+          </div>
+          <div class="todo-sec" style="margin-top: 12px">
+            <div class="ts-label">我的待办需求（{{ myTodos.requirements?.length || 0 }}）</div>
+            <div v-if="!myTodos.requirements?.length" class="ts-empty">暂无负责中的需求</div>
+            <div
+              v-for="r in myTodos.requirements || []"
+              :key="r.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'work_items')"
+            >
+              <span class="tr-name"><a-tag size="small" color="cyan">{{ r.code }}</a-tag> {{ r.title }}</span>
+            </div>
+          </div>
+          <div class="todo-sec" style="margin-top: 12px">
+            <div class="ts-label">指派给我的未闭环缺陷（{{ myTodos.defects?.length || 0 }}）</div>
+            <div v-if="!myTodos.defects?.length" class="ts-empty">暂无指派给我的未闭环缺陷</div>
+            <div
+              v-for="d in myTodos.defects || []"
+              :key="d.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'work_items')"
+            >
+              <span class="tr-name"><a-tag size="small" color="red">{{ d.severity }}</a-tag> {{ d.defect_num }} {{ d.title }}</span>
+            </div>
+          </div>
+          <div v-if="myTodos.risks?.length" class="todo-sec" style="margin-top: 12px">
+            <div class="ts-label">我跟进的 RAID 风险（{{ myTodos.risks.length }}）</div>
+            <div
+              v-for="rk in myTodos.risks"
+              :key="rk.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'docs')"
+            >
+              <span class="tr-name"><a-tag size="small" color="volcano">{{ rk.level.toUpperCase() }}</a-tag> {{ rk.title }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 发布健康脉冲弹窗 -->
+    <a-modal
+      v-model:open="pulseModalOpen"
+      title="发布项目健康脉冲（自动冻结本周客观指标快照）"
+      width="680px"
+      :confirm-loading="savingPulse"
+      @ok="submitPulse"
+    >
+      <a-spin :spinning="draftingPulse" tip="AI 正在汇总三线进展与风险...">
+        <a-form layout="vertical">
+          <a-form-item label="脉冲标题" required>
+            <a-input v-model:value="pulseForm.title" />
+          </a-form-item>
+          <a-form-item label="本期健康灯">
+            <a-radio-group v-model:value="pulseForm.health_status" button-style="solid">
+              <a-radio-button value="green">🟢 正常推进</a-radio-button>
+              <a-radio-button value="yellow">🟡 需关注</a-radio-button>
+              <a-radio-button value="red">🔴 延期/阻塞风险</a-radio-button>
+            </a-radio-group>
+          </a-form-item>
+          <a-form-item label="进展、风险与下周计划（Markdown）" required>
+            <a-textarea v-model:value="pulseForm.content_md" :rows="8" />
+          </a-form-item>
+          <a-checkbox v-model:checked="pulseForm.push_feishu">
+            <SendOutlined /> 发布同时经通知中心推送至项目成员（站内信 + 飞书卡片）
+          </a-checkbox>
+        </a-form>
+      </a-spin>
+    </a-modal>
+
+    <!-- 健康度标定弹窗 -->
+    <a-modal v-model:open="healthModalOpen" title="项目健康度评估模式与人工标定" @ok="submitHealthOverride">
+      <a-form layout="vertical">
+        <a-form-item label="评估模式">
+          <a-radio-group v-model:value="healthForm.mode">
+            <a-radio value="auto">系统客观规则自动评估（推荐）</a-radio>
+            <a-radio value="manual">PM 手工覆写（需填写说明理由并记入审计）</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item v-if="healthForm.mode === 'manual'" label="标定健康灯">
+          <a-radio-group v-model:value="healthForm.health_status" button-style="solid">
+            <a-radio-button value="green">🟢 正常</a-radio-button>
+            <a-radio-button value="yellow">🟡 关注</a-radio-button>
+            <a-radio-button value="red">🔴 风险</a-radio-button>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item :label="healthForm.mode === 'manual' ? '覆写说明理由（必填）' : '备注说明（可选）'">
+          <a-textarea v-model:value="healthForm.reason" :rows="3" placeholder="说明当前项目态势或人工调整原因" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+  </div>
+</template>
+
+<style scoped>
+.overview-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 16px;
+}
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 1100px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.kpi-card {
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.kpi-card.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.kpi-card.clickable:hover {
+  border-color: #1677ff;
+}
+.kpi-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.kpi-label strong {
+  color: rgba(255, 255, 255, 0.92);
+}
+.kpi-val-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sys-sub {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+}
+.kpi-big {
+  font-size: 26px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.kpi-unit {
+  font-size: 12px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.55);
+}
+.kpi-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+}
+.reason-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.click-chip {
+  cursor: pointer;
+  margin: 0;
+}
+.multi-progress {
+  height: 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  display: flex;
+}
+.mp-seg {
+  height: 100%;
+  transition: width 0.3s;
+}
+.mp-done {
+  background: #10b981;
+}
+.mp-active {
+  background: #3b82f6;
+}
+.mp-delayed {
+  background: #ef4444;
+}
+.overview-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 1000px) {
+  .overview-columns {
+    grid-template-columns: 1fr;
+  }
+}
+.col-main,
+.col-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.panel-card {
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  border-radius: 10px;
+  padding: 16px;
+}
+.ai-brief-card {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: linear-gradient(180deg, rgba(22, 119, 255, 0.1) 0%, #1f1f1f 42%);
+}
+.pc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.pc-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.92);
+}
+.brief-md {
+  font-size: 13px;
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.85);
+}
+.brief-md :deep(h3),
+.brief-md :deep(h4) {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 10px 0 4px;
+  color: rgba(255, 255, 255, 0.95);
+}
+.brief-md :deep(ul),
+.brief-md :deep(ol) {
+  padding-left: 18px;
+  margin: 4px 0;
+}
+.brief-md :deep(p) {
+  margin: 4px 0;
+}
+.brief-md :deep(code) {
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.empty-box {
+  padding: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 8px;
+}
+.pulse-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pulse-item {
+  border: 1px solid #303030;
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: #262626;
+}
+.pi-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.pi-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pi-title {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.92);
+}
+.pi-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+}
+.snapshot-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+  margin-bottom: 8px;
+}
+.snapshot-strip b {
+  color: rgba(255, 255, 255, 0.92);
+}
+.pi-body {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.82);
+  line-height: 1.6;
+}
+.pi-foot {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #303030;
+}
+.blocker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.blocker-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.12);
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.blocker-item.sev-medium {
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+}
+.blocker-item:hover {
+  transform: translateX(2px);
+}
+.bi-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+}
+.bi-meta {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+  margin-top: 3px;
+}
+.todo-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ts-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.72);
+}
+.ts-empty {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.4);
+}
+.todo-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.85);
+}
+.todo-row:hover {
+  background: rgba(22, 119, 255, 0.15);
+}
+.tr-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.tr-date {
+  color: rgba(255, 255, 255, 0.5);
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+</style>

@@ -3,7 +3,7 @@
  * P0-4 只读代码仓库绑定管理 + P1-4 统一项目知识库检索工作面板
  * 支持在「AI 技能与 Agent 管理」和「AI 智能助手」两处直接复用。
  */
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -17,6 +17,10 @@ import {
 } from '@ant-design/icons-vue'
 import { aiPlatformApi } from '@/modules/ai-platform/api/aiPlatformApi'
 import http from '@/api/index'
+
+const props = defineProps<{
+  projectId?: string
+}>()
 
 const router = useRouter()
 
@@ -44,7 +48,7 @@ const form = ref({
 // P1-4 知识源与试查
 const kbSources = ref<any[]>([])
 const kbQuery = ref('')
-const kbProjectId = ref<string | undefined>(undefined)
+const kbProjectId = ref<string | undefined>(props.projectId || undefined)
 const kbSearching = ref(false)
 const kbResults = ref<any[]>([])
 const kbVectorChunks = ref<any[]>([])
@@ -54,11 +58,14 @@ async function loadData() {
   loadingRepos.value = true
   try {
     const [repoRes, srcRes, projRes]: any[] = await Promise.all([
-      aiPlatformApi.listCodeRepos({ include_disabled: true }),
+      aiPlatformApi.listCodeRepos({ include_disabled: true, ...(props.projectId ? { project_id: props.projectId } : {}) }),
       aiPlatformApi.listKnowledgeSources().catch(() => ({ sources: [] })),
       http.get('/projects', { params: { page: 1, size: 100 } }).catch(() => ({ items: [] })),
     ])
-    repos.value = Array.isArray(repoRes) ? repoRes : repoRes?.data || []
+    const allRepos = Array.isArray(repoRes) ? repoRes : repoRes?.data || []
+    repos.value = props.projectId
+      ? allRepos.filter((r: any) => !r.project_id || r.project_id === props.projectId)
+      : allRepos
     kbSources.value = srcRes?.sources || []
     projects.value = projRes?.items || projRes?.data?.items || (Array.isArray(projRes) ? projRes : [])
   } catch (e: any) {
@@ -72,7 +79,7 @@ function openCreate() {
   editingId.value = null
   form.value = {
     name: '',
-    project_id: undefined,
+    project_id: props.projectId || undefined,
     git_url: '',
     branch: 'main',
     visibility: 'project',
@@ -198,6 +205,14 @@ function visLabel(v: string) {
   if (v === 'admin') return '仅管理员'
   return '关联项目成员'
 }
+
+watch(
+  () => props.projectId,
+  (pid) => {
+    kbProjectId.value = pid || undefined
+    loadData()
+  }
+)
 
 onMounted(loadData)
 </script>

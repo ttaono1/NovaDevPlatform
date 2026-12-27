@@ -78,6 +78,7 @@ from app.models.defect import (
     UserDefectView,
 )
 from app.modules.work_items.shared.link_models import WorkItemLink
+from app.modules.work_items.shared.req_task_models import WIRequirement, WITask, WIComment
 from app.modules.test_management.models import (
     TMTestPlan,
     TMCaseSet,
@@ -85,6 +86,18 @@ from app.modules.test_management.models import (
     TMSelfTest,
     TMSelfTestItem,
     TMTestReport,
+)
+from app.modules.projects.models import (
+    ProjectMember,
+    ProjectMilestone,
+    ProjectTemplate,
+    ProjectStatusUpdate,
+    ProjectActivity,
+    ProjectComment,
+    ProjectFavorite,
+    ProjectSprint,
+    ProjectRisk,
+    ProjectSavedView,
 )
 from app.modules.iam.models import IAMDepartment, IAMUserIdentity, IAMLoginAudit
 from app.modules.config_center.kv_models import ConfigKVSetting, ConfigDictionary

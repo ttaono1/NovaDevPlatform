@@ -139,13 +139,18 @@ async def export_cases(
     db: AsyncSession = Depends(get_async_session),
     current_user: User = Depends(check_permission("case:list:export")),
 ):
-    """导出测试用例（严格租户隔离 + 排除已软删除）"""
+    """导出测试用例（严格租户隔离 + 项目可见性域隔离 + 排除已软删除）"""
+    from app.modules.projects.facade import apply_project_scope_filter, get_visible_project_ids
+
+    visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conditions = [
         TestCase.tenant_id == current_user.tenant_id,
         TestCase.is_deleted == False,  # noqa: E712
     ]
     filename_prefix = "ALL"
     if project_id:
+        if visible_pids is not None and project_id not in visible_pids:
+            raise HTTPException(status_code=403, detail="无权导出该私密项目的测试用例")
         project = (
             await db.execute(
                 select(Project).where(Project.id == project_id, Project.tenant_id == current_user.tenant_id)
@@ -164,12 +169,9 @@ async def export_cases(
         )
         conditions.append(TestCase.module_id.in_(desc_ids))
 
-    result = await db.execute(
-        select(TestCase)
-        .options(*_base_case_options())
-        .where(and_(*conditions))
-        .order_by(TestCase.case_number)
-    )
+    stmt_exp = select(TestCase).options(*_base_case_options()).where(and_(*conditions))
+    stmt_exp = apply_project_scope_filter(stmt_exp, TestCase.project_id, visible_pids)
+    result = await db.execute(stmt_exp.order_by(TestCase.case_number))
     cases = result.scalars().all()
 
     data = []

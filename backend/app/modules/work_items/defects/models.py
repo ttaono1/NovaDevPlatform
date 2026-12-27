@@ -310,6 +310,10 @@ class Defect(BaseModel):
     custom_data: Mapped[dict] = mapped_column(
         JSONB, default=dict, nullable=False, comment="自定义字段数据（如 {'重现概率': '必现'}）"
     )
+    # v89 轻量跨模块弱引用列（严禁建强级联删除外键，删除迭代/里程碑时经 EventBus 置空）
+    sprint_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True, comment="关联迭代 ID（弱引用）")
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True, comment="关联里程碑 ID（弱引用）")
+    requirement_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True, comment="关联需求 ID（弱引用）")
 
     # 关系
     module: Mapped["DefectModule | None"] = relationship("DefectModule", lazy="selectin")

@@ -5,10 +5,11 @@
 """
 
 import uuid
+from datetime import date, datetime
 from enum import Enum
 
-from sqlalchemy import Column, ForeignKey, String, Table, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, String, Table, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from typing import TYPE_CHECKING
@@ -120,10 +121,9 @@ class Project(BaseModel, SoftDeleteMixin, UserTrackingMixin):
     
     code: Mapped[str] = mapped_column(
         String(50),
-        unique=True,
         index=True,
         nullable=False,
-        comment="项目编码（唯一标识，用于 URL）",
+        comment="项目编码（租户内未删除唯一，用于 URL）",
     )
     
     description: Mapped[str | None] = mapped_column(
@@ -187,6 +187,114 @@ class Project(BaseModel, SoftDeleteMixin, UserTrackingMixin):
         default=True,
         nullable=False,
         comment="是否已通过评审",
+    )
+
+    # ============== v88 现代项目管理扩展字段 ==============
+    management_mode: Mapped[str] = mapped_column(
+        String(20),
+        default="scrum",
+        nullable=False,
+        comment="管理模式: scrum / milestone / kanban",
+    )
+    visibility: Mapped[str] = mapped_column(
+        String(20),
+        default="open",
+        nullable=False,
+        index=True,
+        comment="数据可见性: open(全租户公开) / members_only(仅项目成员可见)",
+    )
+    health_status: Mapped[str] = mapped_column(
+        String(16),
+        default="green",
+        nullable=False,
+        comment="项目健康灯: green / yellow / red",
+    )
+    health_override_mode: Mapped[str] = mapped_column(
+        String(16),
+        default="auto",
+        nullable=False,
+        comment="健康灯模式: auto(系统自动) / manual(管理员手工标定)",
+    )
+    health_reasons_json: Mapped[list | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=list,
+        comment="健康度根因胶囊列表（含可点击跳转目标）",
+    )
+    health_summary: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+        comment="健康度一句话说明或手工覆写理由",
+    )
+    metrics_cache_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=dict,
+        comment="列表聚合指标快照缓存（防列表 N+1 跨模块实时查询）",
+    )
+    metrics_refreshed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="聚合指标缓存刷新时间",
+    )
+    planned_start_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="计划开始日期",
+    )
+    planned_end_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="计划结束日期",
+    )
+    baseline_end_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="锁定基线结束日期",
+    )
+    baseline_locked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="基线锁定时间（晚于该时间新增需求自动标记范围变更）",
+    )
+    actual_start_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="实际开始日期",
+    )
+    actual_end_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="实际结束日期",
+    )
+    progress_mode: Mapped[str] = mapped_column(
+        String(20),
+        default="auto_milestone",
+        nullable=False,
+        comment="进度计算模式: auto_milestone / auto_work_items / manual",
+    )
+    progress_pct: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+        comment="项目整体进度 0-100",
+    )
+    template_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="创建来源项目模板 ID",
+    )
+    bound_automation_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=dict,
+        comment="确定性可选绑定自动化配置 {api_plan_ids, ui_task_ids, ui_comparison_ids}",
+    )
+    automation_config_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=dict,
+        comment="开关式项目自动化规则配置",
     )
 
     # webtmux 侧项目 ID，接口测试搬进 ai-work-testing 后的"影子同步"匹配键（见

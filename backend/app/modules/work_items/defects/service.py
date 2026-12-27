@@ -159,6 +159,9 @@ async def list_defects_service(
     developer_id_list: list[uuid.UUID] | None = None,
     affected_version_id_list: list[uuid.UUID] | None = None,
     fix_version_id_list: list[uuid.UUID] | None = None,
+    sprint_id: uuid.UUID | None = None,
+    milestone_id: uuid.UUID | None = None,
+    requirement_id: uuid.UUID | None = None,
     defect_num: str | None = None,
     keyword: str | None = None,
     scope: str = "all",
@@ -196,6 +199,12 @@ async def list_defects_service(
 
     if project_id:
         stmt = stmt.where(DefectModel.project_id == project_id)
+    if sprint_id:
+        stmt = stmt.where(DefectModel.sprint_id == sprint_id)
+    if milestone_id:
+        stmt = stmt.where(DefectModel.milestone_id == milestone_id)
+    if requirement_id:
+        stmt = stmt.where(DefectModel.requirement_id == requirement_id)
 
     def _apply_user_rel_filter(rel_attr: Any, ids: list[uuid.UUID] | None) -> None:
         nonlocal stmt
@@ -408,7 +417,14 @@ async def get_defect_by_id_or_num(
     obj = (await db.execute(select(DefectModel).where(cond).options(*_full_defect_options()))).scalars().first()
     if not obj or obj.tenant_id != actor.tenant_id:
         return None
-    await assert_project_access(db, actor, obj.project_id, module="work_items", action="read")
+    is_collab = (
+        obj.reporter_id == actor.id
+        or any(u.id == actor.id for u in (obj.assignees or []))
+        or any(u.id == actor.id for u in (obj.developers or []))
+        or any(u.id == actor.id for u in (obj.testers or []))
+    )
+    if not is_collab:
+        await assert_project_access(db, actor, obj.project_id, module="work_items", action="read")
     return obj
 
 
@@ -568,6 +584,8 @@ async def update_defect_service(
         return None, []
 
     await assert_project_access(db, actor, obj.project_id, module="work_items", action="write")
+    if data.project_id is not None and data.project_id != obj.project_id:
+        await assert_project_access(db, actor, data.project_id, module="work_items", action="write")
 
     old_assignee_ids = set(obj.assignee_ids)
     old_title = obj.title
@@ -771,6 +789,8 @@ async def transition_defect_status_service(
         return None, []
 
     await assert_project_access(db, actor, obj.project_id, module="work_items", action="write")
+    if data.project_id is not None and data.project_id != obj.project_id:
+        await assert_project_access(db, actor, data.project_id, module="work_items", action="write")
 
     old_status = obj.status
     target_state = await validate_transition(
@@ -1087,6 +1107,7 @@ async def delete_defect_service(
     obj = await db.get(DefectModel, defect_id)
     if not obj or obj.tenant_id != actor.tenant_id:
         return False, []
+    await assert_project_access(db, actor, obj.project_id, module="work_items", action="write")
     if not (actor.is_superuser or obj.reporter_id == actor.id):
         raise WorkflowValidationError("没有删除权限，仅限创建人或管理员操作", status_code=403)
 
@@ -1231,6 +1252,7 @@ async def update_comment_service(
     defect = await db.get(DefectModel, defect_id)
     if not defect or defect.tenant_id != actor.tenant_id:
         return None, []
+    await assert_project_access(db, actor, defect.project_id, module="work_items", action="write")
     comment = await db.get(DefectCommentModel, comment_id)
     if not comment:
         raise WorkflowValidationError("交流备注不存在", status_code=404)
@@ -1304,6 +1326,7 @@ async def delete_comment_service(
     defect = await db.get(DefectModel, defect_id)
     if not defect or defect.tenant_id != actor.tenant_id:
         return None
+    await assert_project_access(db, actor, defect.project_id, module="work_items", action="write")
     comment = await db.get(DefectCommentModel, comment_id)
     if not comment:
         raise WorkflowValidationError("交流备注不存在", status_code=404)

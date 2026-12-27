@@ -29,9 +29,20 @@ DEFAULT_PERMISSIONS = [
     {"module": "项目管理", "name": "项目管理:查看", "code": "mgmt:project:view"},
     {"module": "项目管理", "name": "项目管理:新建/编辑", "code": "mgmt:project:edit"},
     {"module": "项目管理", "name": "项目管理:删除", "code": "mgmt:project:delete"},
+    {"module": "项目管理", "name": "项目管理:成员与可见性管理", "code": "mgmt:project:member"},
+    {"module": "项目管理", "name": "项目管理:门禁与自动化配置", "code": "mgmt:project:gate_config"},
     {"module": "项目管理", "name": "版本管理:查看", "code": "mgmt:version:view"},
     {"module": "项目管理", "name": "版本管理:新建/编辑", "code": "mgmt:version:edit"},
     {"module": "项目管理", "name": "版本管理:删除", "code": "mgmt:version:delete"},
+    {"module": "项目管理", "name": "版本管理:门禁特批放行", "code": "mgmt:version:override_gate"},
+
+    # ==================== 2.5 需求与任务管理 ====================
+    {"module": "需求与任务", "name": "需求管理:查看", "code": "wi:requirement:view"},
+    {"module": "需求与任务", "name": "需求管理:新建/编辑", "code": "wi:requirement:edit"},
+    {"module": "需求与任务", "name": "需求管理:删除", "code": "wi:requirement:delete"},
+    {"module": "需求与任务", "name": "研发任务:查看", "code": "wi:task:view"},
+    {"module": "需求与任务", "name": "研发任务:新建/编辑", "code": "wi:task:edit"},
+    {"module": "需求与任务", "name": "研发任务:删除", "code": "wi:task:delete"},
 
     # ==================== 3. 缺陷管理 ====================
     {"module": "缺陷管理", "name": "缺陷列表:查看", "code": "defect:list:view"},

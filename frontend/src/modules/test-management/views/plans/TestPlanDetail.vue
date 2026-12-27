@@ -29,6 +29,16 @@ import SuiteCompareDrawer from '@/modules/test-management/components/SuiteCompar
 const route = useRoute()
 const router = useRouter()
 
+const fromProjectId = computed(() => (route.query.from_project ? String(route.query.from_project) : ''))
+function handleBack() {
+  if (fromProjectId.value) {
+    const tab = route.query.tab ? String(route.query.tab) : 'plan'
+    router.push({ path: `/management/projects/${fromProjectId.value}`, query: { tab } })
+  } else {
+    router.push('/testing/plans')
+  }
+}
+
 const planId = computed(() => String(route.params.id || ''))
 const loading = ref(false)
 const detail = ref<any>(null)
@@ -414,8 +424,8 @@ onMounted(() => {
       <template v-if="detail?.id">
         <div class="detail-head">
           <div class="head-left">
-            <a-button type="text" @click="router.push('/testing/plans')">
-              <ArrowLeftOutlined /> 返回测试计划
+            <a-button type="text" @click="handleBack">
+              <ArrowLeftOutlined /> {{ fromProjectId ? '返回项目工作台' : '返回测试计划' }}
             </a-button>
             <div class="title-line">
               <a-tag color="geekblue">{{ detail.plan_code }}</a-tag>

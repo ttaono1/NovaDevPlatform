@@ -169,8 +169,16 @@ async def assert_project_access(
     module: str = "work_items",
     action: str = "read",
 ) -> None:
-    """校验用户对目标项目的访问权限；对无项目数据（project_id=None）不误拦"""
+    """校验用户对目标项目的访问/协作写权限；对无项目数据（project_id=None）不误拦"""
     if project_id is None:
+        return
+    if action == "write":
+        from fastapi import HTTPException
+
+        try:
+            await assert_project_collaborate_by_id(db, user, project_id)
+        except HTTPException as exc:
+            raise PermissionError(str(exc.detail)) from exc
         return
     visible = await get_visible_project_ids(db, user, module=module, action=action)
     if visible is not None and project_id not in visible:
@@ -205,16 +213,25 @@ async def get_project_dashboard_stats(
     db: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-) -> dict[str, int]:
-    """获取当前租户项目数与版本数（供 infra 仪表盘插件聚合，零越界查询）"""
-    project_count = (
-        await db.execute(
-            select(func.count(Project.id)).where(
-                Project.tenant_id == tenant_id,
-                Project.is_deleted == False,  # noqa: E712
+) -> dict[str, Any]:
+    """获取当前租户项目与版本态势总览（供 infra 仪表盘卡片插件聚合，保持向后兼容字段）"""
+    from datetime import date as _date
+
+    from app.models.project import ProjectStatus
+    from app.modules.projects.models import ProjectMilestone, ProjectRisk, ProjectStatusUpdate
+
+    projs = list(
+        (
+            await db.execute(
+                select(Project).where(
+                    Project.tenant_id == tenant_id,
+                    Project.is_deleted == False,  # noqa: E712
+                )
             )
         )
-    ).scalar() or 0
+        .scalars()
+        .all()
+    )
     version_count = (
         await db.execute(
             select(func.count(Version.id)).where(
@@ -223,10 +240,229 @@ async def get_project_dashboard_stats(
             )
         )
     ).scalar() or 0
+
+    active = [p for p in projs if p.status in (ProjectStatus.NEW, ProjectStatus.PLANNED, ProjectStatus.IN_PROGRESS)]
+    red_cnt = sum(1 for p in active if p.health_status == "red")
+    yellow_cnt = sum(1 for p in active if p.health_status == "yellow")
+    green_cnt = sum(1 for p in active if p.health_status == "green")
+
+    active_pids = [p.id for p in active]
+    proj_name_map = {p.id: p.name for p in active}
+    open_high_risks = 0
+    upcoming_milestones: list[dict[str, Any]] = []
+    recent_pulses: list[dict[str, Any]] = []
+
+    if active_pids:
+        open_high_risks = int(
+            (
+                await db.scalar(
+                    select(func.count(ProjectRisk.id)).where(
+                        ProjectRisk.tenant_id == tenant_id,
+                        ProjectRisk.project_id.in_(active_pids),
+                        ProjectRisk.is_deleted.is_(False),
+                        ProjectRisk.level == "high",
+                        ProjectRisk.status.in_(("open", "mitigating")),
+                    )
+                )
+            )
+            or 0
+        )
+        ms_rows = list(
+            (
+                await db.execute(
+                    select(ProjectMilestone)
+                    .where(
+                        ProjectMilestone.tenant_id == tenant_id,
+                        ProjectMilestone.project_id.in_(active_pids),
+                        ProjectMilestone.is_deleted.is_(False),
+                        ProjectMilestone.status != "completed",
+                        ProjectMilestone.planned_end.is_not(None),
+                    )
+                    .order_by(ProjectMilestone.planned_end.asc())
+                    .limit(5)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        today = _date.today()
+        upcoming_milestones = [
+            {
+                "id": str(m.id),
+                "project_id": str(m.project_id),
+                "project_name": proj_name_map.get(m.project_id, ""),
+                "name": m.name,
+                "planned_end": m.planned_end.isoformat() if m.planned_end else None,
+                "days_left": (m.planned_end - today).days if m.planned_end else None,
+            }
+            for m in ms_rows
+        ]
+        pulse_rows = list(
+            (
+                await db.execute(
+                    select(ProjectStatusUpdate)
+                    .where(
+                        ProjectStatusUpdate.tenant_id == tenant_id,
+                        ProjectStatusUpdate.project_id.in_(active_pids),
+                    )
+                    .order_by(ProjectStatusUpdate.created_at.desc())
+                    .limit(3)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        recent_pulses = [
+            {
+                "id": str(u.id),
+                "project_id": str(u.project_id),
+                "project_name": proj_name_map.get(u.project_id, ""),
+                "title": u.title,
+                "health_status": u.health_status,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in pulse_rows
+        ]
+
     return {
-        "project_count": int(project_count),
+        "project_count": len(projs),
         "version_count": int(version_count),
+        "active_projects_count": len(active),
+        "health_distribution": {"green": green_cnt, "yellow": yellow_cnt, "red": red_cnt},
+        "open_high_risks": open_high_risks,
+        "upcoming_milestones": upcoming_milestones,
+        "recent_pulses": recent_pulses,
     }
+
+
+async def get_project_member_ids(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> set[uuid.UUID]:
+    """查询指定项目的全部成员用户 ID"""
+    from app.modules.projects.models import ProjectMember
+
+    rows = (
+        await db.execute(
+            select(ProjectMember.user_id).where(
+                ProjectMember.tenant_id == tenant_id,
+                ProjectMember.project_id == project_id,
+            )
+        )
+    ).scalars().all()
+    return set(rows)
+
+
+async def check_release_gate(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    version_id: uuid.UUID,
+) -> dict[str, Any]:
+    """跨模块统一版本发布质量门禁体检入口"""
+    from app.modules.projects.service import evaluate_version_release_gate
+
+    ver = (
+        await db.execute(
+            select(Version).where(
+                Version.id == version_id,
+                Version.tenant_id == tenant_id,
+                Version.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not ver:
+        raise ValueError("版本不存在")
+    return await evaluate_version_release_gate(db, tenant_id=tenant_id, version=ver)
+
+
+async def is_project_baseline_locked(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> bool:
+    """检查项目是否已锁定基线（供 work_items 新增需求自动打标 is_scope_change=True）"""
+    locked_at = (
+        await db.execute(
+            select(Project.baseline_locked_at).where(
+                Project.id == project_id,
+                Project.tenant_id == tenant_id,
+                Project.is_deleted.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    return locked_at is not None
+
+
+async def assert_project_collaborate_by_id(
+    db: AsyncSession,
+    user: User,
+    project_id: uuid.UUID | None,
+) -> None:
+    """供平行模块校验目标项目的协作写权限（拒绝 viewer / 非成员私密项目 / 已归档冻结项目）"""
+    if project_id is None:
+        return
+    from app.modules.projects.scope import assert_project_collaborate
+
+    proj = (
+        await db.execute(
+            select(Project).where(
+                Project.id == project_id,
+                Project.tenant_id == user.tenant_id,
+                Project.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not proj:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=404, detail="关联项目不存在")
+    await assert_project_collaborate(db, user, proj)
+
+
+async def assert_project_comment_by_id(
+    db: AsyncSession,
+    user: User,
+    project_id: uuid.UUID | None,
+) -> None:
+    """校验项目评论权限（允许 viewer，拒绝私密项目非成员与已归档/终止冻结项目）"""
+    if project_id is None:
+        return
+    from fastapi import HTTPException
+    from app.modules.projects.scope import assert_project_view, is_project_frozen
+
+    proj = (
+        await db.execute(
+            select(Project).where(
+                Project.id == project_id,
+                Project.tenant_id == user.tenant_id,
+                Project.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not proj:
+        raise HTTPException(status_code=404, detail="关联项目不存在")
+    await assert_project_view(db, user, proj)
+    if is_project_frozen(proj):
+        raise HTTPException(status_code=409, detail="项目已归档或终止，当前为只读冻结态")
+
+
+def notify_project_metrics_dirty(tenant_id: uuid.UUID, project_id: uuid.UUID | None, reason: str = "work_item_changed") -> None:
+    """非阻塞发布项目聚合指标脏标记事件（触发后台刷新 metrics_cache_json）"""
+    if not project_id:
+        return
+    try:
+        from app.core.event_bus import event_bus
+        from app.modules.projects.events import ProjectMetricsDirtyEvent
+
+        event_bus.publish_background(
+            ProjectMetricsDirtyEvent(tenant_id=tenant_id, project_id=project_id, trigger=reason)
+        )
+    except Exception:
+        pass
 
 
 __all__ = [
@@ -237,6 +473,12 @@ __all__ = [
     "get_projects_map",
     "get_versions_map",
     "get_project_default_roles",
+    "get_project_member_ids",
+    "check_release_gate",
+    "is_project_baseline_locked",
+    "assert_project_collaborate_by_id",
+    "assert_project_comment_by_id",
+    "notify_project_metrics_dirty",
     "get_project_dashboard_stats",
     "get_visible_project_ids",
     "assert_project_access",

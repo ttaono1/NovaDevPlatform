@@ -82,7 +82,7 @@ const openKeys = ref<string[]>([])
 function getOpenKeyFromRoute() {
   const path = route.path
   if (path.startsWith('/management')) return 'management'
-  if (path.startsWith('/defects')) return 'defects'
+  if (path.startsWith('/defects') || path.startsWith('/requirements') || path.startsWith('/tasks')) return 'defects'
   if (
     [
       '/ai/assistant',
@@ -222,9 +222,11 @@ const selectedKeys = computed(() => {
   if (path === '/sys/groups' || path.startsWith('/sys/groups/')) return ['settings-groups']
   if (path === '/profile' || path.startsWith('/profile/')) return []
   // 项目管理
-  if (path === '/management/projects') return ['mgmt-projects']
+  if (path === '/management/projects' || path.startsWith('/management/projects/')) return ['mgmt-projects']
   if (path === '/management/versions') return ['mgmt-versions']
-  // 缺陷管理
+  // 工作项（需求/任务/缺陷）
+  if (path === '/requirements' || path.startsWith('/requirements/')) return ['wi-requirements']
+  if (path === '/tasks' || path.startsWith('/tasks/')) return ['wi-tasks']
   if (path === '/defects' || path.startsWith('/defects/')) {
     if (path === '/defects/metrics') return ['defect-metrics']
     if (path === '/defects/config') return ['defect-config']
@@ -295,7 +297,9 @@ function handleMenuClick({ key }: { key: string }) {
     // 系统管理
     'settings-users': '/sys/users',
     'settings-groups': '/sys/groups',
-    // 缺陷管理
+    // 工作项管理
+    'wi-requirements': '/requirements',
+    'wi-tasks': '/tasks',
     'defect-list': '/defects',
     'defect-metrics': '/defects/metrics',
     'defect-config': '/defects/config',
@@ -423,13 +427,21 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
         
-        <!-- 缺陷管理（work_items 模块开关守卫） -->
+        <!-- 工作项管理（work_items 模块开关守卫：需求/任务/缺陷统一收口） -->
         <a-sub-menu
           key="defects"
-          v-if="isModuleEnabled('work_items') && (userStore.hasPermission('defect:list:view') || userStore.hasPermission('defect:metrics:view') || userStore.hasPermission('defect:config:view'))"
+          v-if="isModuleEnabled('work_items')"
         >
           <template #icon><BugOutlined /></template>
-          <template #title>缺陷管理</template>
+          <template #title>工作项</template>
+          <a-menu-item key="wi-requirements">
+            <FileTextOutlined />
+            <span>需求池</span>
+          </a-menu-item>
+          <a-menu-item key="wi-tasks">
+            <OrderedListOutlined />
+            <span>研发任务</span>
+          </a-menu-item>
           <a-menu-item key="defect-list" v-if="userStore.hasPermission('defect:list:view')">
             <UnorderedListOutlined />
             <span>缺陷列表</span>

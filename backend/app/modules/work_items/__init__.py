@@ -19,9 +19,13 @@ from app.core.module_registry import ModuleManifest
 
 def _register_routes(api_router: APIRouter) -> None:
     from app.modules.work_items.defects.api import config_router, defects_router
+    from app.modules.work_items.requirements.api import router as requirements_router
+    from app.modules.work_items.tasks.api import router as tasks_router
 
     api_router.include_router(defects_router, prefix="/defects", tags=["Defects"])
     api_router.include_router(config_router, prefix="/defects/config", tags=["Defect Config"])
+    api_router.include_router(requirements_router, prefix="/requirements", tags=["Requirements"])
+    api_router.include_router(tasks_router, prefix="/tasks", tags=["Tasks"])
 
 
 def _register_events(bus: Any) -> None:

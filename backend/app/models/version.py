@@ -5,8 +5,9 @@
 """
 
 import uuid
-from sqlalchemy import ForeignKey, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from datetime import date
+from sqlalchemy import Date, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import BaseModel, SoftDeleteMixin
@@ -76,6 +77,83 @@ class Version(BaseModel, SoftDeleteMixin):
         String(50),
         nullable=True,
         comment="产品经理",
+    )
+
+    # ============== v88 版本发布治理扩展字段 ==============
+    target_release_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="计划发版日期",
+    )
+    baseline_release_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="基线锁定发版日期",
+    )
+    actual_release_date: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+        comment="实际发版日期",
+    )
+    git_tag: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="关联 Git Tag / 发布分支",
+    )
+    release_notes: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="版本发布说明（Markdown）",
+    )
+    quality_gate_override: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="相对项目/租户 tm.quality_gate.default 的差异覆盖",
+    )
+    bound_automation_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="版本级确定性可选绑定自动化配置",
+    )
+    release_checklist: Mapped[list | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        default=list,
+        comment="发布检查清单 [{id, title, required, done, checked_by, checked_at}]",
+    )
+    release_snapshot_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="正式发布瞬间冻结的质量门禁与指标不可变快照",
+    )
+    gate_override_json: Mapped[dict | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="红灯特批放行冻结快照（原因/特批人/时间/红灯明细）",
+    )
+    pm_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="项目经理用户 ID",
+    )
+    po_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="产品负责人用户 ID",
+    )
+    dev_lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="研发负责人用户 ID",
+    )
+    test_lead_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="测试负责人用户 ID",
     )
     
     # ============== 关联关系 ==============

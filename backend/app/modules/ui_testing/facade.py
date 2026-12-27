@@ -112,4 +112,158 @@ async def create_defect_from_ui_failure(
     }
 
 
-__all__ = ["get_ui_execution_summary", "create_defect_from_ui_failure"]
+async def list_selectable_ui_targets(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    visible_project_ids: set[uuid.UUID] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """供项目/版本「确定性可选绑定 UI 自动化任务/视觉比对」拉取可选清单"""
+    from app.models.ui_design_comparison import UIComparisonTest
+
+    tasks = list(
+        (
+            await db.execute(
+                select(UITestTask)
+                .where(UITestTask.tenant_id == tenant_id)
+                .order_by(UITestTask.updated_at.desc())
+                .limit(200)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    cmp_stmt = (
+        select(UIComparisonTest)
+        .where(UIComparisonTest.tenant_id == tenant_id)
+        .order_by(UIComparisonTest.updated_at.desc())
+        .limit(200)
+    )
+    if visible_project_ids is not None:
+        if visible_project_ids:
+            cmp_stmt = cmp_stmt.where(
+                (UIComparisonTest.project_id.is_(None)) | (UIComparisonTest.project_id.in_(visible_project_ids))
+            )
+        else:
+            cmp_stmt = cmp_stmt.where(UIComparisonTest.project_id.is_(None))
+    comparisons = list((await db.execute(cmp_stmt)).scalars().all())
+    return {
+        "ui_tasks": [
+            {
+                "id": str(t.id),
+                "name": getattr(t, "name", None) or getattr(t, "title", None) or str(t.id)[:8],
+                "status": str(t.status),
+            }
+            for t in tasks
+        ],
+        "ui_comparisons": [
+            {
+                "id": str(c.id),
+                "name": getattr(c, "name", None) or str(c.id)[:8],
+                "project_id": str(c.project_id) if getattr(c, "project_id", None) else None,
+            }
+            for c in comparisons
+        ],
+    }
+
+
+async def get_ui_targets_latest_pass_rate(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    task_ids: list[str | uuid.UUID] | None = None,
+    comparison_ids: list[str | uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """按显式绑定的确定性 UI 任务 / 视觉比对 ID 精准拉取最新执行通过率"""
+    clean_tids: list[uuid.UUID] = []
+    for raw in task_ids or []:
+        try:
+            clean_tids.append(raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw)))
+        except ValueError:
+            continue
+    clean_cids: list[uuid.UUID] = []
+    for raw in comparison_ids or []:
+        try:
+            clean_cids.append(raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw)))
+        except ValueError:
+            continue
+    if not clean_tids and not clean_cids:
+        return {"bound_count": 0, "executed_count": 0, "pass_rate": None, "items": []}
+
+    items: list[dict[str, Any]] = []
+    passed_cnt = 0
+    executed_cnt = 0
+    if clean_tids:
+        tasks = list(
+            (
+                await db.execute(
+                    select(UITestTask).where(UITestTask.tenant_id == tenant_id, UITestTask.id.in_(clean_tids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for t in tasks:
+            st = str(t.status or "").lower()
+            is_done = st in ("passed", "completed", "success", "failed", "error")
+            is_pass = st in ("passed", "completed", "success")
+            if is_done:
+                executed_cnt += 1
+                if is_pass:
+                    passed_cnt += 1
+            items.append(
+                {
+                    "type": "ui_task",
+                    "id": str(t.id),
+                    "name": getattr(t, "name", None) or getattr(t, "title", None) or str(t.id)[:8],
+                    "status": st,
+                    "passed": is_pass if is_done else None,
+                    "updated_at": t.updated_at.isoformat() if t.updated_at else None,
+                }
+            )
+    if clean_cids:
+        for cid in clean_cids:
+            latest = (
+                await db.execute(
+                    select(UIComparisonExecution)
+                    .where(
+                        UIComparisonExecution.tenant_id == tenant_id,
+                        UIComparisonExecution.comparison_test_id == cid,
+                    )
+                    .order_by(UIComparisonExecution.created_at.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+            if not latest:
+                items.append({"type": "ui_comparison", "id": str(cid), "name": str(cid)[:8], "status": "never_run", "passed": None})
+                continue
+            st = str(latest.status or "").lower()
+            is_pass = st in ("passed", "completed", "success")
+            executed_cnt += 1
+            if is_pass:
+                passed_cnt += 1
+            items.append(
+                {
+                    "type": "ui_comparison",
+                    "id": str(cid),
+                    "name": str(cid)[:8],
+                    "status": st,
+                    "passed": is_pass,
+                    "updated_at": latest.created_at.isoformat() if latest.created_at else None,
+                }
+            )
+    rate = round((passed_cnt / executed_cnt) * 100, 1) if executed_cnt > 0 else None
+    return {
+        "bound_count": len(items),
+        "executed_count": executed_cnt,
+        "pass_rate": rate,
+        "items": items,
+    }
+
+
+__all__ = [
+    "get_ui_execution_summary",
+    "create_defect_from_ui_failure",
+    "list_selectable_ui_targets",
+    "get_ui_targets_latest_pass_rate",
+]

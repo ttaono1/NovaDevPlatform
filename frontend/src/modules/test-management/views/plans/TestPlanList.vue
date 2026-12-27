@@ -5,7 +5,7 @@
  * - 兼容页签：「独立执行套件」（嵌入存量 TestSuites.vue，100% 保留原有独立套件操作习惯）
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   PlusOutlined,
@@ -20,6 +20,7 @@ import { tmPlanApi, tmCaseApi, type CaseSetItem, type TestPlanItem } from '@/api
 import TestSuites from '@/modules/test-management/views/cases/TestSuites.vue'
 import CasePickerModal from '@/modules/test-management/components/CasePickerModal.vue'
 
+const route = useRoute()
 const router = useRouter()
 
 const activeTab = ref<'plans' | 'standalone'>('plans')
@@ -244,9 +245,15 @@ function handleDeletePlan(plan: TestPlanItem) {
   })
 }
 
-onMounted(() => {
-  loadOptions()
-  fetchPlans()
+onMounted(async () => {
+  if (route.query.project_id) {
+    filters.project_id = String(route.query.project_id)
+  }
+  await loadOptions()
+  await fetchPlans()
+  if (route.query.create === '1') {
+    openCreateModal()
+  }
 })
 </script>
 
