@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -56,6 +57,29 @@ class TMTestPlan(BaseModel, SoftDeleteMixin):
         default=list,
         nullable=False,
         comment="关联版本 ID 列表",
+    )
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联的项目规划里程碑节点 ID（弱引用）",
+    )
+    sprint_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联的开发迭代 ID（弱引用）",
+    )
+    requirement_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+        comment="本测试计划覆盖的需求 ID 列表",
+    )
+    estimated_hours: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+        comment="预计总测试投入工时(h)",
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False, comment="测试计划名称")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="计划目标与说明")
@@ -262,6 +286,12 @@ class TMSelfTest(BaseModel, SoftDeleteMixin):
         ForeignKey("versions.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    requirement_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+        comment="本次提测包含的需求 ID 列表",
     )
     platform_type: Mapped[str] = mapped_column(
         String(20),

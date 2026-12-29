@@ -935,6 +935,7 @@ async def create_test_case(
         tenant_id=current_user.tenant_id,
         project_id=case_data.project_id,
         document_id=case_data.document_id,
+        requirement_id=case_data.requirement_id,
         module_id=mod_id,
         module=mod_name,
         case_number=case_number,
@@ -973,6 +974,7 @@ async def list_test_cases(
     unassigned_module: bool = Query(False, description="仅看未分类模块用例"),
     include_children: bool = Query(True, description="模块筛选是否包含子模块"),
     document_id: Optional[UUID] = Query(None, description="需求文档筛选"),
+    requirement_id: Optional[UUID] = Query(None, description="关联业务需求 REQ 筛选"),
     source_defect_only: bool = Query(False, description="仅看缺陷反哺回归用例"),
     created_by_me: bool = Query(False, description="仅看我创建的"),
     case_set_id: Optional[UUID] = Query(None, description="按回归用例集筛选"),
@@ -1016,6 +1018,8 @@ async def list_test_cases(
 
     if document_id:
         conditions.append(TestCase.document_id == document_id)
+    if requirement_id:
+        conditions.append(TestCase.requirement_id == requirement_id)
     if source_defect_only:
         conditions.append(TestCase.source_defect_id.is_not(None))
     if created_by_me:

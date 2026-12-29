@@ -1203,6 +1203,7 @@ onBeforeUnmount(() => {
       v-model:open="formModalOpen"
       :case-id="editingCaseId"
       :initial-project-id="effectiveProjectId || null"
+      :initial-requirement-id="typeof route.query.requirementId === 'string' ? route.query.requirementId : null"
       :initial-module-id="treeMode === 'module' && !unassignedModule ? selectedModuleId || null : null"
       :initial-doc-id="treeMode === 'document' ? selectedDocumentId || null : null"
       :modules="modules"

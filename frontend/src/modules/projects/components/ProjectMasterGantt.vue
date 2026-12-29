@@ -14,6 +14,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   AimOutlined,
+  ArrowDownOutlined,
+  ArrowUpOutlined,
   BellOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
@@ -21,6 +23,7 @@ import {
   EditOutlined,
   FullscreenExitOutlined,
   FullscreenOutlined,
+  HolderOutlined,
   LockOutlined,
   PlusOutlined,
   RocketOutlined,
@@ -33,6 +36,9 @@ import {
   type MilestoneNode,
   type ProjectTemplateItem,
 } from '@/modules/projects/api/projectApi'
+import { requirementApi, taskApi, type WIRequirementItem, type WITaskItem } from '@/modules/work-items/api/reqTaskApi'
+import { tmPlanApi, tmSuiteApi } from '@/api/testManagementApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 import ProjectCommentList from './ProjectCommentList.vue'
 import ProjectSprintsTab from './ProjectSprintsTab.vue'
 import PortfolioViewsPanel from './PortfolioViewsPanel.vue'
@@ -45,6 +51,7 @@ const props = defineProps<{
   isFrozen?: boolean
   currentUserId?: string
   onlyMine?: boolean
+  roleView?: 'overview' | 'dev' | 'qa' | 'exec'
   users: Array<{ id: string; username: string; full_name?: string | null }>
 }>()
 
@@ -119,6 +126,7 @@ const editMsForm = ref<any>({
   version_id: undefined,
   planned_start: '',
   planned_end: '',
+  planned_hours: undefined as number | undefined,
   description: '',
   schedule_change_reason: '',
 })
@@ -135,9 +143,63 @@ const newMsForm = ref<any>({
   owner_id: undefined,
   planned_start: dayjs().format('YYYY-MM-DD'),
   planned_end: dayjs().add(5, 'day').format('YYYY-MM-DD'),
+  planned_hours: undefined as number | undefined,
+  insert_pos: 'end' as string,
   checklist_text: '',
 })
 const newChecklistTitle = ref('')
+
+// 左树里程碑拖拽调序状态
+const draggingMsId = ref<string | null>(null)
+const dragOverMsId = ref<string | null>(null)
+
+// 飞书节点流（DAG）拖拽并行 / 拆串行 / 整列调序状态
+interface DagColumnItem {
+  key: string
+  title: string
+  parallelGroup: string | null
+  items: MilestoneNode[]
+}
+const dagDragCard = ref<MilestoneNode | null>(null)
+const dagDragSourceColKey = ref<string | null>(null)
+const dagDragWholeCol = ref<DagColumnItem | null>(null)
+const dagOverColKey = ref<string | null>(null)
+const dagOverSlotIdx = ref<number | null>(null)
+
+// 里程碑抽屉内关联需求与任务快挂状态
+const msLinkedReqs = ref<WIRequirementItem[]>([])
+const msLinkedTasks = ref<WITaskItem[]>([])
+const allProjReqs = ref<WIRequirementItem[]>([])
+const allProjTasks = ref<WITaskItem[]>([])
+const bindWiIds = ref<string[]>([])
+const bindingWi = ref(false)
+
+// 测试阶段节点延迟实例化弹窗
+const instantiateModalOpen = ref(false)
+const instantiatingTest = ref(false)
+const projectReqsForInst = ref<WIRequirementItem[]>([])
+const existingPlansForInst = ref<any[]>([])
+const instantiateForm = ref<{
+  mode: 'auto' | 'new_plan' | 'bind_existing'
+  plan_id?: string
+  suite_id?: string
+  name: string
+  suite_kind: string
+  platforms: string[]
+  requirement_ids: string[]
+  estimated_hours?: number
+  owner_id?: string
+}>({
+  mode: 'auto',
+  plan_id: undefined,
+  suite_id: undefined,
+  name: '',
+  suite_kind: 'full',
+  platforms: ['web'],
+  requirement_ids: [],
+  estimated_hours: undefined,
+  owner_id: undefined,
+})
 
 // 超基线调期原因弹窗
 const reasonModalOpen = ref(false)
@@ -148,15 +210,23 @@ const pendingScheduleEdit = ref<{
   reason: string
 } | null>(null)
 
-// 拖拽防误触状态
+// 拖拽防误触状态（支持里程碑甘特条左右调排期 + 上下拖排节点位置，以及研发/测试轨横向调期）
 const dragState = ref<{
-  milestone: MilestoneNode
+  milestone: MilestoneNode | null
+  row: FlatGanttRow
   mode: 'move' | 'resize-start' | 'resize-end'
+  axis: 'h' | 'v' | null
   startX: number
+  startY: number
+  movedPx: number
+  offsetY: number
+  origRowIdx: number
+  targetMsId: string | null
   origStart: string
   origEnd: string
   deltaDays: number
 } | null>(null)
+let suppressNextBarClick = false
 
 const DAY_WIDTH = computed(() =>
   zoom.value === 'day' ? 34 : zoom.value === 'week' ? 18 : zoom.value === 'month' ? 9 : 4
@@ -175,6 +245,7 @@ async function loadData() {
     if (plan.value.tracks.dev?.length) {
       expandedIds.value.add('track_dev')
     }
+    applyRoleViewExpansion(props.roleView)
     if (!initializedVersionGroups) {
       for (const v of plan.value.versions || []) expandedIds.value.add(`ver_${v.id}`)
       expandedIds.value.add('ver_none')
@@ -222,6 +293,167 @@ watch(() => props.projectId, () => {
   initializedVersionGroups = false
   loadData()
 })
+
+function applyRoleViewExpansion(rv?: string) {
+  if (!plan.value || !rv) return
+  if (rv === 'dev') {
+    expandedIds.value.add('track_dev')
+    for (const d of plan.value.tracks.dev || []) expandedIds.value.add(d.id)
+  } else if (rv === 'qa') {
+    expandedIds.value.add('track_testing')
+    expandedIds.value.add('track_project')
+    for (const tp of plan.value.tracks.testing || []) expandedIds.value.add(tp.id)
+  } else if (rv === 'exec') {
+    expandedIds.value.add('track_project')
+  }
+}
+
+watch(
+  () => props.roleView,
+  (rv) => applyRoleViewExpansion(rv)
+)
+
+async function loadMilestoneWorkItems(msId: string) {
+  if (!isModuleEnabled('work_items') || !props.projectId) return
+  try {
+    const [rRes, tRes] = await Promise.all([
+      requirementApi.list({ project_id: props.projectId, limit: 200 }),
+      taskApi.list({ project_id: props.projectId, limit: 250 }),
+    ])
+    allProjReqs.value = rRes.items || []
+    allProjTasks.value = tRes.items || []
+    msLinkedReqs.value = allProjReqs.value.filter((r) => r.milestone_id === msId)
+    msLinkedTasks.value = allProjTasks.value.filter((t) => t.milestone_id === msId)
+  } catch {
+    /* ignore */
+  }
+}
+
+watch(
+  () => [drawerOpen.value, activeMilestone.value?.id] as const,
+  ([open, msId]) => {
+    if (open && msId) {
+      bindWiIds.value = []
+      loadMilestoneWorkItems(String(msId))
+    }
+  }
+)
+
+async function handleBindWorkItemsToMilestone() {
+  if (!activeMilestone.value || !bindWiIds.value.length) return
+  bindingWi.value = true
+  try {
+    const msId = activeMilestone.value.id
+    const reqIds = bindWiIds.value.filter((k) => k.startsWith('req:')).map((k) => k.slice(4))
+    const taskIds = bindWiIds.value.filter((k) => k.startsWith('task:')).map((k) => k.slice(5))
+    const jobs: Promise<any>[] = []
+    if (reqIds.length) jobs.push(requirementApi.batchUpdate({ ids: reqIds, milestone_id: msId }))
+    if (taskIds.length) jobs.push(taskApi.batchUpdate({ ids: taskIds, milestone_id: msId }))
+    await Promise.all(jobs)
+    bindWiIds.value = []
+    message.success('已挂接工作项至当前里程碑节点')
+    await Promise.all([loadMilestoneWorkItems(msId), loadData()])
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '挂接失败')
+  } finally {
+    bindingWi.value = false
+  }
+}
+
+async function handleUnbindWorkItemFromMilestone(kind: 'req' | 'task', id: string) {
+  if (!activeMilestone.value) return
+  try {
+    if (kind === 'req') await requirementApi.update(id, { milestone_id: null })
+    else await taskApi.update(id, { milestone_id: null })
+    await Promise.all([loadMilestoneWorkItems(activeMilestone.value.id), loadData()])
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '解绑失败')
+  }
+}
+
+// 左树里程碑拖拽调序 & 抽屉上移/下移/在此后插入
+function onMsDragStart(e: DragEvent, msId: string) {
+  if (!props.canManage) return
+  draggingMsId.value = msId
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', msId)
+  }
+}
+function onMsDragOver(msId: string) {
+  if (!draggingMsId.value || draggingMsId.value === msId) return
+  dragOverMsId.value = msId
+}
+function onMsDragLeave(msId: string) {
+  if (dragOverMsId.value === msId) dragOverMsId.value = null
+}
+function onMsDragEnd() {
+  draggingMsId.value = null
+  dragOverMsId.value = null
+}
+async function onMsDrop(targetMsId: string) {
+  const srcId = draggingMsId.value
+  onMsDragEnd()
+  if (!srcId || srcId === targetMsId || !plan.value) return
+  const list = [...(plan.value.tracks.project || [])]
+  const fromIdx = list.findIndex((m) => m.id === srcId)
+  const toIdx = list.findIndex((m) => m.id === targetMsId)
+  if (fromIdx < 0 || toIdx < 0) return
+  const [moved] = list.splice(fromIdx, 1)
+  list.splice(toIdx, 0, moved)
+  plan.value.tracks.project = list
+  try {
+    await projectWorkspaceApi.reorderMilestones(
+      props.projectId,
+      list.map((m) => m.id)
+    )
+    message.success('节点顺序已更新')
+    await loadData()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '调整顺序失败')
+    await loadData()
+  }
+}
+
+async function moveMilestoneStep(ms: MilestoneNode, delta: -1 | 1) {
+  if (!plan.value || !props.canManage) return
+  const list = [...(plan.value.tracks.project || [])]
+  const idx = list.findIndex((m) => m.id === ms.id)
+  const targetIdx = idx + delta
+  if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return
+  const [moved] = list.splice(idx, 1)
+  list.splice(targetIdx, 0, moved)
+  plan.value.tracks.project = list
+  try {
+    await projectWorkspaceApi.reorderMilestones(
+      props.projectId,
+      list.map((m) => m.id)
+    )
+    message.success('节点顺序已调整')
+    await loadData()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '调整顺序失败')
+    await loadData()
+  }
+}
+
+function openCreateMilestoneModal(afterMs?: MilestoneNode | null) {
+  if (afterMs) {
+    newMsForm.value.insert_pos = afterMs.id
+    newMsForm.value.version_id = afterMs.version_id || undefined
+    if (afterMs.planned_end) {
+      newMsForm.value.planned_start = dayjs(afterMs.planned_end).add(1, 'day').format('YYYY-MM-DD')
+      newMsForm.value.planned_end = dayjs(afterMs.planned_end).add(4, 'day').format('YYYY-MM-DD')
+    }
+    newMsForm.value.depends_on_ids = [afterMs.id]
+  } else {
+    newMsForm.value.insert_pos = 'end'
+    newMsForm.value.depends_on_ids = []
+  }
+  createModalOpen.value = true
+}
 onMounted(async () => {
   await loadData()
   nextTick(scrollToToday)
@@ -276,7 +508,7 @@ function dateToX(iso?: string | null): number | null {
 function getBarGeometry(row: any) {
   let ps = row.planned_start
   let pe = row.planned_end || row.planned_start
-  if (dragState.value && dragState.value.milestone.id === row.id) {
+  if (dragState.value && dragState.value.row.id === row.id && dragState.value.axis !== 'v') {
     const dd = dragState.value.deltaDays
     if (dragState.value.mode === 'move') {
       ps = dayjs(dragState.value.origStart).add(dd, 'day').format('YYYY-MM-DD')
@@ -403,7 +635,8 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       }
     }
 
-    // 轨 2：开发计划（Phase B 自动接入迭代/需求/任务）
+    // 轨 2：开发计划（支持协作拖拽调整迭代/需求/任务排期）
+    const canDragCollab = (props.canManage || props.canCollaborate !== false) && !props.isFrozen
     const devList = (plan.value.tracks.dev || []).filter(matchesFilter)
     if (devList.length) {
       rows.push({
@@ -425,15 +658,17 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             status: d.status,
             progress_pct: d.progress_pct,
             owner_name: d.owner_name,
+            owner_id: d.owner_id,
             planned_start: d.planned_start,
             planned_end: d.planned_end,
             hasChildren: children.length > 0,
-            editable: false,
+            editable: canDragCollab && d.node_type === 'sprint' && d.status !== 'completed',
             raw: d,
           })
           if (expandedIds.value.has(d.id)) {
             for (const c of children) {
-              const subTasks = c.children || []
+              if (!matchesFilter(c)) continue
+              const subTasks = (c.children || []).filter(matchesFilter)
               rows.push({
                 id: c.id,
                 level: 2,
@@ -443,10 +678,11 @@ const flatRows = computed<FlatGanttRow[]>(() => {
                 status: c.status,
                 progress_pct: c.progress_pct,
                 owner_name: c.owner_name,
+                owner_id: c.owner_id,
                 planned_start: c.planned_start,
                 planned_end: c.planned_end,
                 hasChildren: subTasks.length > 0,
-                editable: false,
+                editable: canDragCollab,
                 link_url: c.link_url,
                 raw: c,
               })
@@ -461,9 +697,10 @@ const flatRows = computed<FlatGanttRow[]>(() => {
                     status: tk.status,
                     progress_pct: tk.progress_pct,
                     owner_name: tk.owner_name,
+                    owner_id: tk.owner_id,
                     planned_start: tk.planned_start,
                     planned_end: tk.planned_end,
-                    editable: false,
+                    editable: canDragCollab,
                     link_url: tk.link_url,
                     raw: tk,
                   })
@@ -475,13 +712,13 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       }
     }
 
-    // 轨 3：测试计划（严格只读，实时联动 test_management）
+    // 轨 3：测试计划（支持在甘特图直接拖拽调整未结轮测试计划/轮次排期）
     const testPlans = (plan.value.tracks.testing || []).filter(matchesFilter)
     rows.push({
       id: 'track_testing',
       level: 0,
       kind: 'group',
-      label: `测试计划 · 提测与多端轮次（${testPlans.length} · 只读联动）`,
+      label: `测试计划 · 提测与多端轮次（${testPlans.length}）`,
       hasChildren: testPlans.length > 0,
     })
     if (expandedIds.value.has('track_testing')) {
@@ -503,7 +740,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
           actual_end: tp.actual_end,
           pass_rate: tp.pass_rate,
           hasChildren: children.length > 0,
-          editable: false,
+          editable: canDragCollab && tp.status !== 'archived',
           link_url: tp.link_url,
           raw: tp,
         })
@@ -525,7 +762,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
               actual_end: ch.actual_end,
               pass_rate: ch.pass_rate,
               platform_tags: ch.platform_tags,
-              editable: false,
+              editable: canDragCollab && ch.node_type !== 'self_test' && ch.status !== 'closed',
               link_url: ch.link_url,
               raw: ch,
             })
@@ -534,11 +771,18 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       }
     }
   } else {
-    // 按版本分组
+    // 按版本分组（完整聚合：里程碑 + 开发需求/任务/迭代 + 测试计划）
     const versions = plan.value.versions || []
+    const allDevItems: any[] = []
+    for (const d of plan.value.tracks.dev || []) {
+      for (const c of d.children || []) {
+        allDevItems.push(c)
+      }
+    }
     for (const v of versions) {
       const gid = `ver_${v.id}`
       const vMs = (plan.value.tracks.project || []).filter((m) => m.version_id === v.id && matchesFilter(m))
+      const vDev = allDevItems.filter((c) => c.version_id === v.id && matchesFilter(c))
       const vTp = (plan.value.tracks.testing || []).filter((tp) => (tp.version_ids || []).includes(v.id) && matchesFilter(tp))
       rows.push({
         id: gid,
@@ -546,7 +790,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
         kind: 'group',
         label: `版本 ${v.version_number} (${v.version_name})`,
         subLabel: v.target_release_date ? `发版日 ${v.target_release_date}` : '',
-        hasChildren: vMs.length + vTp.length > 0,
+        hasChildren: vMs.length + vDev.length + vTp.length > 0,
         planned_start: v.target_release_date,
         planned_end: v.target_release_date,
         status: v.status,
@@ -561,12 +805,30 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             status: m.status,
             progress_pct: m.progress_pct,
             owner_name: m.owner_name,
+            owner_id: m.owner_id,
             planned_start: m.planned_start,
             planned_end: m.planned_end,
             baseline_end: m.baseline_end,
             delay_days: m.delay_days,
             editable: true,
             raw: m,
+          })
+        }
+        for (const c of vDev) {
+          rows.push({
+            id: `vdev_${v.id}_${c.id}`,
+            level: 1,
+            kind: 'dev_item',
+            label: `${c.code} ${c.name}`,
+            status: c.status,
+            progress_pct: c.progress_pct,
+            owner_name: c.owner_name,
+            owner_id: c.owner_id,
+            planned_start: c.planned_start,
+            planned_end: c.planned_end,
+            editable: false,
+            link_url: c.link_url,
+            raw: c,
           })
         }
         for (const tp of vTp) {
@@ -578,6 +840,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             status: tp.status,
             progress_pct: tp.progress_pct,
             owner_name: tp.owner_name,
+            owner_id: tp.owner_id,
             planned_start: tp.planned_start,
             planned_end: tp.planned_end,
             editable: false,
@@ -588,8 +851,15 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       }
     }
     const unassigned = (plan.value.tracks.project || []).filter((m) => !m.version_id && matchesFilter(m))
-    if (unassigned.length) {
-      rows.push({ id: 'ver_none', level: 0, kind: 'group', label: `未归属版本节点（${unassigned.length}）`, hasChildren: true })
+    const unassignedDev = allDevItems.filter((c) => !c.version_id && matchesFilter(c))
+    if (unassigned.length || unassignedDev.length) {
+      rows.push({
+        id: 'ver_none',
+        level: 0,
+        kind: 'group',
+        label: `未归属版本节点与研发项（${unassigned.length + unassignedDev.length}）`,
+        hasChildren: true,
+      })
       if (expandedIds.value.has('ver_none')) {
         for (const m of unassigned) {
           rows.push({
@@ -600,12 +870,30 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             status: m.status,
             progress_pct: m.progress_pct,
             owner_name: m.owner_name,
+            owner_id: m.owner_id,
             planned_start: m.planned_start,
             planned_end: m.planned_end,
             baseline_end: m.baseline_end,
             delay_days: m.delay_days,
             editable: true,
             raw: m,
+          })
+        }
+        for (const c of unassignedDev) {
+          rows.push({
+            id: `udev_${c.id}`,
+            level: 1,
+            kind: 'dev_item',
+            label: `${c.code} ${c.name}`,
+            status: c.status,
+            progress_pct: c.progress_pct,
+            owner_name: c.owner_name,
+            owner_id: c.owner_id,
+            planned_start: c.planned_start,
+            planned_end: c.planned_end,
+            editable: false,
+            link_url: c.link_url,
+            raw: c,
           })
         }
       }
@@ -680,24 +968,199 @@ const depLines = computed(() => {
   return lines
 })
 
-// 飞书式 DAG 分列泳道
-const dagColumns = computed(() => {
+// 飞书式 DAG 分列泳道（支持多拖拽合并并行、拖入列间拆为独立串行阶段、列头左右拖拽调阶段顺序）
+const dagColumns = computed<DagColumnItem[]>(() => {
   const list = (plan.value?.tracks.project || []).filter(matchesFilter)
-  const cols: Array<{ title: string; items: MilestoneNode[] }> = []
+  const cols: DagColumnItem[] = []
   const used = new Set<string>()
   for (const m of list) {
     if (used.has(m.id)) continue
     if (m.parallel_group) {
       const groupItems = list.filter((x) => x.parallel_group === m.parallel_group)
       groupItems.forEach((x) => used.add(x.id))
-      cols.push({ title: m.parallel_group, items: groupItems })
+      cols.push({
+        key: `pg_${m.parallel_group}`,
+        title: m.parallel_group,
+        parallelGroup: m.parallel_group,
+        items: groupItems,
+      })
     } else {
       used.add(m.id)
-      cols.push({ title: stageLabel(m.stage_type), items: [m] })
+      cols.push({
+        key: `ms_${m.id}`,
+        title: stageLabel(m.stage_type),
+        parallelGroup: null,
+        items: [m],
+      })
     }
   }
   return cols
 })
+
+function onDagCardDragStart(e: DragEvent, m: MilestoneNode, col: DagColumnItem) {
+  if (!props.canManage || props.isFrozen) return
+  e.stopPropagation()
+  dagDragWholeCol.value = null
+  dagDragCard.value = m
+  dagDragSourceColKey.value = col.key
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', m.id)
+  }
+}
+
+function onDagColDragStart(e: DragEvent, col: DagColumnItem) {
+  if (!props.canManage || props.isFrozen) return
+  dagDragCard.value = null
+  dagDragSourceColKey.value = col.key
+  dagDragWholeCol.value = col
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', col.key)
+  }
+}
+
+function clearDagDragState() {
+  dagDragCard.value = null
+  dagDragSourceColKey.value = null
+  dagDragWholeCol.value = null
+  dagOverColKey.value = null
+  dagOverSlotIdx.value = null
+}
+
+async function onDagDropIntoCol(targetCol: DagColumnItem) {
+  if (!plan.value || !props.canManage) {
+    clearDagDragState()
+    return
+  }
+  const wholeCol = dagDragWholeCol.value
+  const card = dagDragCard.value
+  const srcKey = dagDragSourceColKey.value
+  clearDagDragState()
+
+  // 1) 整列拖拽换位：保持列内并行结构不变，整体移动阶段顺序
+  if (wholeCol && wholeCol.key !== targetCol.key) {
+    const cols = [...dagColumns.value]
+    const fIdx = cols.findIndex((c) => c.key === wholeCol.key)
+    const tIdx = cols.findIndex((c) => c.key === targetCol.key)
+    if (fIdx < 0 || tIdx < 0) return
+    const [movedCol] = cols.splice(fIdx, 1)
+    cols.splice(tIdx, 0, movedCol)
+    const visibleOrderedIds = cols.flatMap((c) => c.items.map((x) => x.id))
+    const allIds = (plan.value.tracks.project || []).map((x) => x.id)
+    const restIds = allIds.filter((id) => !visibleOrderedIds.includes(id))
+    try {
+      await projectWorkspaceApi.reorderMilestones(props.projectId, [...visibleOrderedIds, ...restIds])
+      message.success('阶段顺序已调整')
+      await loadData()
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '调整阶段顺序失败')
+    }
+    return
+  }
+
+  // 2) 单张节点卡片拖入另一列：合并为并行阶段（同列上下并排同时推进）
+  if (!card || srcKey === targetCol.key) return
+  if (targetCol.items.some((x) => x.id === card.id)) return
+  const anchor = targetCol.items[0]
+  const groupName =
+    targetCol.parallelGroup ||
+    `${stageLabel(anchor.stage_type) !== '自定义节点' ? stageLabel(anchor.stage_type) : anchor.name.slice(0, 8)}并行组`
+
+  try {
+    const jobs: Promise<any>[] = []
+    if (!targetCol.parallelGroup) {
+      jobs.push(projectWorkspaceApi.updateMilestone(props.projectId, anchor.id, { parallel_group: groupName }))
+    }
+    jobs.push(projectWorkspaceApi.updateMilestone(props.projectId, card.id, { parallel_group: groupName }))
+    // 若原列是 2 节点并行组，移走 1 个后只剩 1 个孤点，顺手恢复孤点为独立串行
+    const srcCol = dagColumns.value.find((c) => c.key === srcKey)
+    if (srcCol && srcCol.parallelGroup && srcCol.items.length === 2) {
+      const lonePeer = srcCol.items.find((x) => x.id !== card.id)
+      if (lonePeer) {
+        jobs.push(projectWorkspaceApi.updateMilestone(props.projectId, lonePeer.id, { parallel_group: null }))
+      }
+    }
+    await Promise.all(jobs)
+
+    // 将拖入卡片排在目标列末尾节点之后
+    const lastInCol = targetCol.items[targetCol.items.length - 1]
+    const allList = (plan.value.tracks.project || []).map((x) => x.id).filter((id) => id !== card.id)
+    const insAfter = allList.indexOf(lastInCol.id)
+    if (insAfter >= 0) allList.splice(insAfter + 1, 0, card.id)
+    else allList.push(card.id)
+    await projectWorkspaceApi.reorderMilestones(props.projectId, allList)
+    message.success(`已将「${card.name}」并入「${groupName}」并行推进`)
+    await loadData()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '设置并行节点失败')
+    await loadData()
+  }
+}
+
+async function onDagDropToSerialSlot(slotIdx: number) {
+  if (!plan.value || !props.canManage) {
+    clearDagDragState()
+    return
+  }
+  const card = dagDragCard.value
+  const wholeCol = dagDragWholeCol.value
+  const srcKey = dagDragSourceColKey.value
+  clearDagDragState()
+
+  const cols = [...dagColumns.value]
+  if (wholeCol) {
+    const fIdx = cols.findIndex((c) => c.key === wholeCol.key)
+    if (fIdx < 0) return
+    const [movedCol] = cols.splice(fIdx, 1)
+    const adjIdx = slotIdx > fIdx ? slotIdx - 1 : slotIdx
+    cols.splice(Math.max(0, Math.min(cols.length, adjIdx)), 0, movedCol)
+    const visibleOrderedIds = cols.flatMap((c) => c.items.map((x) => x.id))
+    const restIds = (plan.value.tracks.project || []).map((x) => x.id).filter((id) => !visibleOrderedIds.includes(id))
+    await projectWorkspaceApi.reorderMilestones(props.projectId, [...visibleOrderedIds, ...restIds])
+    message.success('阶段顺序已更新')
+    await loadData()
+    return
+  }
+
+  if (!card) return
+  try {
+    const jobs: Promise<any>[] = []
+    if (card.parallel_group) {
+      jobs.push(projectWorkspaceApi.updateMilestone(props.projectId, card.id, { parallel_group: null }))
+    }
+    const srcCol = cols.find((c) => c.key === srcKey)
+    if (srcCol && srcCol.parallelGroup && srcCol.items.length === 2) {
+      const lonePeer = srcCol.items.find((x) => x.id !== card.id)
+      if (lonePeer) {
+        jobs.push(projectWorkspaceApi.updateMilestone(props.projectId, lonePeer.id, { parallel_group: null }))
+      }
+    }
+    if (jobs.length) await Promise.all(jobs)
+
+    // 计算插入到第 slotIdx 列之前对应的全局顺序
+    const colIdsWithoutCard = cols
+      .map((c) => c.items.map((x) => x.id).filter((id) => id !== card.id))
+    const beforeIds = colIdsWithoutCard.slice(0, slotIdx).flat()
+    const afterIds = colIdsWithoutCard.slice(slotIdx).flat()
+    const visibleNew = [...beforeIds, card.id, ...afterIds]
+    const restIds = (plan.value.tracks.project || []).map((x) => x.id).filter((id) => !visibleNew.includes(id))
+    await projectWorkspaceApi.reorderMilestones(props.projectId, [...visibleNew, ...restIds])
+    message.success(`已将「${card.name}」设为独立串行阶段`)
+    await loadData()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '拆分串行阶段失败')
+    await loadData()
+  }
+}
+
+async function splitCardToSerial(m: MilestoneNode, colIdx: number) {
+  dagDragCard.value = m
+  dagDragSourceColKey.value = dagColumns.value[colIdx]?.key || null
+  await onDagDropToSerialSlot(colIdx + 1)
+}
 
 function stageLabel(t?: string): string {
   const map: Record<string, string> = {
@@ -785,43 +1248,145 @@ function handleRowClick(row: FlatGanttRow) {
 
 function rowPopoverTip(row: FlatGanttRow): string {
   if (row.kind === 'milestone') {
-    return '点击打开详情抽屉' + (props.canManage ? ' · 拖动手柄可调排期' : '')
+    return '点击打开详情抽屉' + (props.canManage ? ' · 左右拖条调工期 / 上下拖条排节点位置' : '')
   }
   if (row.kind === 'dev_item') {
-    return row.hasChildren ? '点击展开/折叠子项' : '研发工作项 · 点击直达工作项视图'
+    return (row.hasChildren ? '点击展开/折叠子项' : '点击直达详情抽屉') + (row.editable ? ' · 左右拖条可调排期' : '')
   }
   if (row.kind === 'group') {
     return '点击展开/折叠分组'
   }
-  return '测试管理只读轨道 · 点击直达详情'
+  return '点击直达测试详情' + (row.editable ? ' · 左右拖条可调测试排期' : '')
 }
 
-// 防误触拖拽：仅管理员且显式按住条块手柄才激活
+async function commitOtherTrackScheduleUpdate(row: FlatGanttRow, plannedStart: string, plannedEnd: string) {
+  try {
+    if (row.kind === 'dev_item' && row.raw) {
+      const nt = row.raw.node_type
+      if (nt === 'sprint') {
+        await projectWorkspaceApi.updateSprint(props.projectId, row.raw.id, {
+          start_date: plannedStart,
+          end_date: plannedEnd,
+        })
+      } else if (nt === 'requirement') {
+        await requirementApi.update(row.raw.id, {
+          planned_start: plannedStart,
+          planned_end: plannedEnd,
+        })
+      } else {
+        await taskApi.update(row.raw.id, {
+          planned_start: plannedStart,
+          planned_end: plannedEnd,
+        })
+      }
+    } else if (row.kind === 'test_plan' && row.raw) {
+      await tmPlanApi.update(row.raw.id, {
+        start_at: `${plannedStart}T09:00:00Z`,
+        end_at: `${plannedEnd}T18:00:00Z`,
+      })
+    } else if (row.kind === 'test_round' && row.raw) {
+      await tmSuiteApi.update(row.raw.id, {
+        start_at: `${plannedStart}T09:00:00Z`,
+        end_at: `${plannedEnd}T18:00:00Z`,
+      })
+    }
+    message.success(`已更新「${row.label}」排期`)
+    await loadData()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '更新排期失败')
+    await loadData()
+  }
+}
+
+// 双向智能拖拽：左右拖动调整工期（全三轨支持），里程碑甘特条上下拖动直接调整节点排列位置（微移 < 5px 视为点击打开抽屉）
 function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-start' | 'resize-end') {
-  if (!props.canManage || !row.editable || row.kind !== 'milestone' || !row.raw) return
+  if (!row.editable || !row.raw || props.isFrozen) return
+  if (row.kind === 'milestone' && !props.canManage) return
   if (!row.planned_start) return
   e.stopPropagation()
   e.preventDefault()
+  const origRowIdx = flatRows.value.findIndex((r) => r.id === row.id)
   dragState.value = {
-    milestone: row.raw,
+    milestone: row.kind === 'milestone' ? row.raw : null,
+    row,
     mode,
+    axis: mode === 'move' ? null : 'h',
     startX: e.clientX,
+    startY: e.clientY,
+    movedPx: 0,
+    offsetY: 0,
+    origRowIdx,
+    targetMsId: null,
     origStart: row.planned_start,
     origEnd: row.planned_end || row.planned_start,
     deltaDays: 0,
   }
 
   const onMove = (ev: MouseEvent) => {
-    if (!dragState.value) return
-    const dx = ev.clientX - dragState.value.startX
-    dragState.value.deltaDays = Math.round(dx / DAY_WIDTH.value)
+    const ds = dragState.value
+    if (!ds) return
+    const dx = ev.clientX - ds.startX
+    const dy = ev.clientY - ds.startY
+    ds.movedPx = Math.max(ds.movedPx, Math.hypot(dx, dy))
+
+    if (!ds.axis && ds.movedPx >= 6) {
+      if (ds.mode === 'move' && ds.row.kind === 'milestone' && props.canManage && Math.abs(dy) > Math.abs(dx) * 1.1) {
+        ds.axis = 'v'
+      } else {
+        ds.axis = 'h'
+      }
+    }
+
+    if (ds.axis === 'v') {
+      ds.offsetY = dy
+      const rowShift = Math.round(dy / ROW_HEIGHT)
+      const msRows = flatRows.value
+        .map((r, idx) => ({ r, idx }))
+        .filter((x) => x.r.kind === 'milestone')
+      const targetFlatIdx = ds.origRowIdx + rowShift
+      let best: string | null = null
+      let bestDist = Infinity
+      for (const item of msRows) {
+        const dist = Math.abs(item.idx - targetFlatIdx)
+        if (dist < bestDist) {
+          bestDist = dist
+          best = item.r.raw?.id || item.r.id
+        }
+      }
+      ds.targetMsId = best && best !== (ds.row.raw?.id || ds.row.id) ? best : null
+      dragOverMsId.value = ds.targetMsId
+    } else if (ds.axis === 'h') {
+      ds.deltaDays = Math.round(dx / DAY_WIDTH.value)
+    }
   }
   const onUp = async () => {
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
     const ds = dragState.value
     dragState.value = null
-    if (!ds || ds.deltaDays === 0) return
+    dragOverMsId.value = null
+    if (!ds) return
+    if (ds.movedPx < 5 && ds.mode === 'move') {
+      suppressNextBarClick = true
+      setTimeout(() => { suppressNextBarClick = false }, 80)
+      handleRowClick(ds.row)
+      return
+    }
+    suppressNextBarClick = true
+    setTimeout(() => { suppressNextBarClick = false }, 80)
+
+    // 垂直拖动释放：调整里程碑节点上下位置
+    if (ds.axis === 'v') {
+      const srcMsId = ds.row.raw?.id || ds.row.id
+      if (ds.targetMsId && ds.targetMsId !== srcMsId) {
+        draggingMsId.value = srcMsId
+        await onMsDrop(ds.targetMsId)
+      }
+      return
+    }
+
+    if (ds.deltaDays === 0) return
     let newStart = ds.origStart
     let newEnd = ds.origEnd
     if (ds.mode === 'move') {
@@ -830,12 +1395,19 @@ function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-star
     } else if (ds.mode === 'resize-start') {
       const cand = dayjs(ds.origStart).add(ds.deltaDays, 'day')
       newStart = (cand.isAfter(dayjs(ds.origEnd)) ? dayjs(ds.origEnd) : cand).format('YYYY-MM-DD')
+      newEnd = dragState?.value?.origEnd || ds.origEnd
     } else {
       const cand = dayjs(ds.origEnd).add(ds.deltaDays, 'day')
+      newStart = ds.origStart
       newEnd = (cand.isBefore(dayjs(ds.origStart)) ? dayjs(ds.origStart) : cand).format('YYYY-MM-DD')
     }
 
-    // 超基线强制弹原因框
+    if (ds.row.kind !== 'milestone' || !ds.milestone) {
+      await commitOtherTrackScheduleUpdate(ds.row, newStart, newEnd)
+      return
+    }
+
+    // 里程碑超基线强制弹原因框
     if (ds.milestone.baseline_end && dayjs(newEnd).isAfter(dayjs(ds.milestone.baseline_end))) {
       pendingScheduleEdit.value = {
         milestone: ds.milestone,
@@ -893,6 +1465,7 @@ async function handleCreateMilestone() {
       .map((s: string) => s.trim())
       .filter(Boolean)
       .map((title: string) => ({ title, required: true, done: false }))
+    const pos = newMsForm.value.insert_pos || 'end'
     await projectWorkspaceApi.createMilestone(props.projectId, {
       name: newMsForm.value.name.trim(),
       description: newMsForm.value.description,
@@ -904,12 +1477,16 @@ async function handleCreateMilestone() {
       owner_id: newMsForm.value.owner_id || props.currentUserId || null,
       planned_start: newMsForm.value.planned_start || null,
       planned_end: newMsForm.value.planned_end || null,
+      planned_hours: newMsForm.value.planned_hours ?? null,
+      insert_at_start: pos === 'start',
+      insert_after_id: pos !== 'end' && pos !== 'start' ? pos : null,
       checklist_json: checklist,
     })
     message.success('里程碑节点已创建')
     createModalOpen.value = false
     newMsForm.value.name = ''
     newMsForm.value.description = ''
+    newMsForm.value.planned_hours = undefined
     newMsForm.value.checklist_text = ''
     await loadData()
     emit('changed')
@@ -1018,6 +1595,7 @@ function startEditActiveMs() {
     version_id: m.version_id || undefined,
     planned_start: m.planned_start || '',
     planned_end: m.planned_end || '',
+    planned_hours: m.planned_hours ?? undefined,
     description: m.description || '',
     schedule_change_reason: '',
   }
@@ -1050,6 +1628,7 @@ async function saveActiveMsEdit() {
       version_id: editMsForm.value.version_id || null,
       planned_start: editMsForm.value.planned_start || null,
       planned_end: editMsForm.value.planned_end || null,
+      planned_hours: editMsForm.value.planned_hours ?? null,
       description: editMsForm.value.description || null,
       schedule_change_reason: editMsForm.value.schedule_change_reason?.trim() || undefined,
     })
@@ -1070,6 +1649,86 @@ function canEditActiveStatus(): boolean {
   if (props.canManage) return true
   if (props.canCollaborate === false) return false
   return Boolean(activeMilestone.value?.owner_id && activeMilestone.value.owner_id === props.currentUserId)
+}
+
+function isTestStageMilestone(m?: MilestoneNode | null): boolean {
+  if (!m) return false
+  return (
+    m.stage_type === 'qa_regression' ||
+    m.stage_type === 'submit_test' ||
+    Boolean(m.bound_test?.instantiated) ||
+    Boolean(m.planned_hours && m.planned_hours > 0)
+  )
+}
+
+async function openInstantiateModal(ms: MilestoneNode) {
+  const platCandidates = (ms.platform_tags || []).filter((p) => ['web', 'android', 'ios', 'api'].includes(p))
+  instantiateForm.value = {
+    mode: 'auto',
+    plan_id: ms.bound_test?.test_plan_id || undefined,
+    suite_id: undefined,
+    name: ms.name,
+    suite_kind: /回归|二轮|三轮|R2|R3/i.test(ms.name) ? 'regression' : 'full',
+    platforms: platCandidates.length ? platCandidates : ['web'],
+    requirement_ids: [],
+    estimated_hours: ms.planned_hours ?? undefined,
+    owner_id: ms.owner_id || props.currentUserId || undefined,
+  }
+  instantiateModalOpen.value = true
+  try {
+    const tasks: Promise<any>[] = []
+    if (isModuleEnabled('work_items')) {
+      tasks.push(
+        requirementApi
+          .list({ project_id: props.projectId, version_id: ms.version_id || undefined, limit: 150 })
+          .then((r) => {
+            projectReqsForInst.value = r.items || []
+            instantiateForm.value.requirement_ids = (r.items || [])
+              .filter((x) => ['in_progress', 'testing', 'accepted'].includes(x.status))
+              .map((x) => x.id)
+          })
+      )
+    }
+    if (isModuleEnabled('test_management')) {
+      tasks.push(
+        tmPlanApi.list({ project_id: props.projectId, limit: 50 }).then((r) => {
+          existingPlansForInst.value = r.items || []
+        })
+      )
+    }
+    await Promise.all(tasks)
+  } catch {
+    /* ignore optional preload */
+  }
+}
+
+async function confirmInstantiateTest() {
+  if (!activeMilestone.value) return
+  instantiatingTest.value = true
+  try {
+    const res = await projectWorkspaceApi.instantiateMilestoneTest(props.projectId, activeMilestone.value.id, {
+      mode: instantiateForm.value.mode,
+      plan_id: instantiateForm.value.plan_id || null,
+      suite_id: instantiateForm.value.suite_id || null,
+      name: instantiateForm.value.name.trim() || activeMilestone.value.name,
+      suite_kind: instantiateForm.value.suite_kind,
+      platforms: instantiateForm.value.platforms.length ? instantiateForm.value.platforms : ['web'],
+      requirement_ids: instantiateForm.value.requirement_ids,
+      estimated_hours: instantiateForm.value.estimated_hours ?? null,
+      owner_id: instantiateForm.value.owner_id || null,
+    })
+    activeMilestone.value = res.milestone
+    instantiateModalOpen.value = false
+    message.success(
+      `已实例化测试轮次「${res.instantiated?.suite_name || res.instantiated?.test_plan_code || ''}」（带入 ${res.instantiated?.case_count ?? 0} 条需求关联用例）`
+    )
+    await loadData()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '实例化测试计划失败')
+  } finally {
+    instantiatingTest.value = false
+  }
 }
 
 defineExpose({ reload: loadData })
@@ -1117,7 +1776,7 @@ defineExpose({ reload: loadData })
         <a-button size="small" @click="goCreateTestPlan">
           <template #icon><RocketOutlined /></template>联动建测试计划
         </a-button>
-        <a-button v-if="canManage" type="primary" size="small" @click="createModalOpen = true">
+        <a-button v-if="canManage" type="primary" size="small" @click="openCreateMilestoneModal(null)">
           <template #icon><PlusOutlined /></template>新建节点
         </a-button>
         <a-tooltip :title="isFullscreen ? '退出会议投屏' : '会议投屏全屏'">
@@ -1169,7 +1828,7 @@ defineExpose({ reload: loadData })
         </div>
       </div>
       <div v-if="canManage" style="margin-top: 16px">
-        <a-button type="primary" @click="createModalOpen = true">手动新建首个节点</a-button>
+        <a-button type="primary" @click="openCreateMilestoneModal(null)">手动新建首个节点</a-button>
       </div>
     </div>
 
@@ -1193,13 +1852,29 @@ defineExpose({ reload: loadData })
                   'is-group': row.kind === 'group',
                   'is-focused': hoveredNodeId && focusedDepSet.has(row.id),
                   'is-dimmed': hoveredNodeId && row.kind === 'milestone' && !focusedDepSet.has(row.id),
+                  'is-dragging': draggingMsId === row.id,
+                  'is-drop-target': dragOverMsId === row.id,
                 },
               ]"
+              :draggable="canManage && row.kind === 'milestone'"
+              @dragstart="row.kind === 'milestone' && onMsDragStart($event, row.raw?.id || row.id)"
+              @dragover.prevent="row.kind === 'milestone' && onMsDragOver(row.raw?.id || row.id)"
+              @dragleave="row.kind === 'milestone' && onMsDragLeave(row.raw?.id || row.id)"
+              @drop.prevent="row.kind === 'milestone' && onMsDrop(row.raw?.id || row.id)"
+              @dragend="onMsDragEnd"
               @mouseenter="row.kind === 'milestone' && (hoveredNodeId = row.id)"
               @mouseleave="hoveredNodeId = null"
               @click="handleRowClick(row)"
             >
               <div class="gl-title-wrap">
+                <span
+                  v-if="canManage && row.kind === 'milestone'"
+                  class="ms-drag-grip"
+                  title="按住整行或右侧甘特条上下拖动可调整节点位置"
+                  @click.stop
+                >
+                  <HolderOutlined />
+                </span>
                 <span
                   v-if="row.hasChildren"
                   class="expand-btn"
@@ -1212,8 +1887,14 @@ defineExpose({ reload: loadData })
 
                 <span class="kind-dot" :class="`kind-${row.kind}`" />
                 <span class="gl-label" :title="row.label">{{ row.label }}</span>
+                <a-tag v-if="row.kind === 'milestone' && row.raw?.bound_test?.instantiated" size="small" color="cyan" class="ro-tag">
+                  R{{ row.raw.bound_test.round_no || 1 }} · {{ row.raw.bound_test.execution_rate }}%
+                </a-tag>
+                <a-tag v-else-if="row.kind === 'milestone' && row.raw?.stage_type === 'qa_regression'" size="small" color="gold" class="ro-tag">
+                  待实例化{{ row.raw.planned_hours ? ` ${row.raw.planned_hours}h` : '' }}
+                </a-tag>
                 <a-tag v-if="row.kind === 'test_plan' || row.kind === 'test_round'" size="small" color="purple" class="ro-tag">
-                  只读
+                  联动
                 </a-tag>
               </div>
               <div class="gl-meta-right">
@@ -1312,7 +1993,10 @@ defineExpose({ reload: loadData })
                 v-for="row in flatRows"
                 :key="'bar_' + row.id"
                 class="gr-row"
-                :class="{ 'is-group': row.kind === 'group' }"
+                :class="{
+                  'is-group': row.kind === 'group',
+                  'is-drop-target': dragOverMsId && (row.raw?.id === dragOverMsId || row.id === dragOverMsId),
+                }"
               >
                 <template v-if="getBarGeometry(row)">
                   <a-popover placement="top" :mouse-enter-delay="0.2">
@@ -1342,15 +2026,17 @@ defineExpose({ reload: loadData })
                           'bar-testing': row.kind === 'test_plan' || row.kind === 'test_round' || row.kind === 'self_test',
                           'bar-dev': row.kind === 'dev_item',
                           'is-dimmed': hoveredNodeId && row.kind === 'milestone' && !focusedDepSet.has(row.id),
+                          'is-v-dragging': dragState?.row.id === row.id && dragState?.axis === 'v',
                         },
                       ]"
                       :style="{
                         left: `${getBarGeometry(row)!.left}px`,
                         width: `${getBarGeometry(row)!.width}px`,
+                        transform: dragState?.row.id === row.id && dragState?.axis === 'v' ? `translateY(${dragState.offsetY}px)` : undefined,
                       }"
                       @mouseenter="row.kind === 'milestone' && (hoveredNodeId = row.id)"
                       @mouseleave="hoveredNodeId = null"
-                      @click="handleRowClick(row)"
+                      @click="!suppressNextBarClick && handleRowClick(row)"
                     >
                       <!-- 真实进度填充层 -->
                       <div
@@ -1363,10 +2049,14 @@ defineExpose({ reload: loadData })
                         <em v-if="row.progress_pct !== undefined && row.kind !== 'group'">{{ row.progress_pct }}%</em>
                       </span>
 
-                      <!-- 防误触拖拽手柄（仅管理员悬停可编辑节点才显示） -->
-                      <template v-if="canManage && row.editable">
+                      <!-- 双向拖拽手柄（左右调排期工期；里程碑甘特条上下拖动直接调整节点排列位置） -->
+                      <template v-if="row.editable && !isFrozen">
                         <span class="drag-handle left" title="拖动调整开始日" @mousedown="startDrag($event, row, 'resize-start')" />
-                        <span class="drag-handle move" title="按住平移排期" @mousedown="startDrag($event, row, 'move')" />
+                        <span
+                          class="drag-handle move"
+                          :title="row.kind === 'milestone' && canManage ? '左右拖动平移工期 · 上下拖动调整节点位置' : '左右拖动平移排期'"
+                          @mousedown="startDrag($event, row, 'move')"
+                        />
                         <span class="drag-handle right" title="拖动调整结束日" @mousedown="startDrag($event, row, 'resize-end')" />
                       </template>
 
@@ -1396,54 +2086,126 @@ defineExpose({ reload: loadData })
       </div>
     </a-spin>
 
-    <!-- 视图 2：飞书式 DAG 节点流泳道 -->
-    <div v-else class="dag-board">
-      <a-empty v-if="!dagColumns.length" description="当前筛选条件下暂无阶段里程碑节点" style="margin: auto" />
-      <div v-for="(col, cIdx) in dagColumns" :key="cIdx" class="dag-col">
-        <div class="dag-col-head">
-          <span class="dag-col-idx">{{ cIdx + 1 }}</span>
-          <span class="dag-col-title">{{ col.title }}</span>
-        </div>
-        <div class="dag-cards">
+    <!-- 视图 2：飞书式 DAG 节点流泳道（支持拖拽合并并行阶段 / 拆为串行阶段 / 列顺序调整） -->
+    <div v-else class="dag-wrap">
+      <div v-if="canManage && !isFrozen && dagColumns.length" class="dag-hint-bar">
+        <span>💡 <strong>拖拽编排提示：</strong>按住任意节点卡片拖入其他阶段列即可合并为<strong>并行推进</strong>；拖到两列之间的虚线槽（或点「拆为串行」）可拆成独立串行阶段；拖动阶段标题头可调整阶段先后顺序。</span>
+      </div>
+      <div class="dag-board">
+        <a-empty v-if="!dagColumns.length" description="当前筛选条件下暂无阶段里程碑节点" style="margin: auto" />
+        <template v-for="(col, cIdx) in dagColumns" :key="col.key">
+          <!-- 首列前串行插入槽（拖拽激活时出现） -->
           <div
-            v-for="m in col.items"
-            :key="m.id"
-            class="dag-card"
-            :class="`st-${m.status}`"
-            @click="activeMilestone = m; editingMs = false; drawerOpen = true"
+            v-if="cIdx === 0 && (dagDragCard || dagDragWholeCol)"
+            class="dag-serial-slot"
+            :class="{ 'is-over': dagOverSlotIdx === 0 }"
+            @dragover.prevent="dagOverSlotIdx = 0; dagOverColKey = null"
+            @dragleave="dagOverSlotIdx === 0 && (dagOverSlotIdx = null)"
+            @drop.prevent="onDagDropToSerialSlot(0)"
           >
-            <div class="dc-top">
-              <span class="dc-name">{{ m.name }}</span>
-              <a-tag :color="m.status === 'completed' ? 'green' : m.status === 'delayed' ? 'red' : m.status === 'in_progress' ? 'blue' : 'default'" style="margin: 0">
-                {{ statusMeta(m.status).text }}
+            <span>+ 放此设为首阶段</span>
+          </div>
+
+          <div
+            class="dag-col"
+            :class="{
+              'is-parallel': col.items.length > 1,
+              'is-drop-over': dagOverColKey === col.key,
+            }"
+            @dragover.prevent="dagOverColKey = col.key; dagOverSlotIdx = null"
+            @dragleave="dagOverColKey === col.key && (dagOverColKey = null)"
+            @drop.prevent="onDagDropIntoCol(col)"
+          >
+            <div
+              class="dag-col-head"
+              :class="{ 'is-draggable': canManage && !isFrozen }"
+              :draggable="canManage && !isFrozen"
+              title="按住拖动整列可调整阶段顺序"
+              @dragstart="onDagColDragStart($event, col)"
+              @dragend="clearDagDragState"
+            >
+              <HolderOutlined v-if="canManage && !isFrozen" style="color: rgba(255,255,255,0.38); font-size: 12px" />
+              <span class="dag-col-idx">{{ cIdx + 1 }}</span>
+              <span class="dag-col-title">{{ col.title }}</span>
+              <a-tag v-if="col.items.length > 1" color="processing" size="small" style="margin-left: auto; margin-right: 0">
+                并行 ×{{ col.items.length }}
               </a-tag>
             </div>
-            <div class="dc-tags">
-              <a-tag v-for="pt in m.platform_tags" :key="pt" size="small" style="margin: 0">{{ pt }}</a-tag>
-              <a-tag v-if="m.version_label" color="cyan" size="small" style="margin: 0">{{ m.version_label }}</a-tag>
-            </div>
-            <a-progress :percent="m.progress_pct" size="small" :status="m.status === 'delayed' ? 'exception' : undefined" />
-            <div class="dc-meta">
-              <span>负责人：<strong>{{ m.owner_name || '未指定' }}</strong></span>
-              <span :class="{ 'text-danger': m.delay_days > 0 }">
-                <ClockCircleOutlined /> 停留 {{ m.stay_days }}天
-                <template v-if="m.delay_days > 0"> · 延{{ m.delay_days }}天</template>
-              </span>
-            </div>
-            <div class="dc-foot">
-              <span class="dc-date">{{ m.planned_start || '-' }} ~ {{ m.planned_end || '-' }}</span>
-              <a-button
-                v-if="!isFrozen && canCollaborate !== false && m.status !== 'completed' && m.owner_id"
-                type="link"
-                size="small"
-                style="padding: 0"
-                @click.stop="handleNudge(m)"
+            <div class="dag-cards">
+              <div
+                v-for="m in col.items"
+                :key="m.id"
+                class="dag-card"
+                :class="[`st-${m.status}`, { 'is-card-dragging': dagDragCard?.id === m.id }]"
+                :draggable="canManage && !isFrozen"
+                @dragstart="onDagCardDragStart($event, m, col)"
+                @dragend="clearDagDragState"
+                @click="activeMilestone = m; editingMs = false; drawerOpen = true"
               >
-                <BellOutlined /> 催办
-              </a-button>
+                <div class="dc-top">
+                  <span class="dc-name">
+                    <HolderOutlined v-if="canManage && !isFrozen" style="color: rgba(255,255,255,0.35); margin-right: 4px; font-size: 11px" />
+                    {{ m.name }}
+                  </span>
+                  <a-tag :color="m.status === 'completed' ? 'green' : m.status === 'delayed' ? 'red' : m.status === 'in_progress' ? 'blue' : 'default'" style="margin: 0">
+                    {{ statusMeta(m.status).text }}
+                  </a-tag>
+                </div>
+                <div class="dc-tags">
+                  <a-tag v-for="pt in m.platform_tags" :key="pt" size="small" style="margin: 0">{{ pt }}</a-tag>
+                  <a-tag v-if="m.version_label" color="cyan" size="small" style="margin: 0">{{ m.version_label }}</a-tag>
+                  <a-tag v-if="m.planned_hours" color="blue" size="small" style="margin: 0">{{ m.planned_hours }}h</a-tag>
+                </div>
+                <a-progress :percent="m.progress_pct" size="small" :status="m.status === 'delayed' ? 'exception' : undefined" />
+                <div class="dc-meta">
+                  <span>负责人：<strong>{{ m.owner_name || '未指定' }}</strong></span>
+                  <span :class="{ 'text-danger': m.delay_days > 0 }">
+                    <ClockCircleOutlined /> 停留 {{ m.stay_days }}天
+                    <template v-if="m.delay_days > 0"> · 延{{ m.delay_days }}天</template>
+                  </span>
+                </div>
+                <div class="dc-foot">
+                  <span class="dc-date">{{ m.planned_start || '-' }} ~ {{ m.planned_end || '-' }}</span>
+                  <a-space :size="6">
+                    <a-button
+                      v-if="canManage && !isFrozen && col.items.length > 1"
+                      type="link"
+                      size="small"
+                      style="padding: 0; font-size: 12px"
+                      @click.stop="splitCardToSerial(m, cIdx)"
+                    >
+                      拆为串行
+                    </a-button>
+                    <a-button
+                      v-if="!isFrozen && canCollaborate !== false && m.status !== 'completed' && m.owner_id"
+                      type="link"
+                      size="small"
+                      style="padding: 0"
+                      @click.stop="handleNudge(m)"
+                    >
+                      <BellOutlined /> 催办
+                    </a-button>
+                  </a-space>
+                </div>
+              </div>
+            </div>
+            <div v-if="dagDragCard && dagDragSourceColKey !== col.key" class="dag-parallel-drop-tip">
+              + 松手并入此列并行推进
             </div>
           </div>
-        </div>
+
+          <!-- 列后独立串行插入槽（拖拽激活时出现） -->
+          <div
+            v-if="dagDragCard || dagDragWholeCol"
+            class="dag-serial-slot"
+            :class="{ 'is-over': dagOverSlotIdx === cIdx + 1 }"
+            @dragover.prevent="dagOverSlotIdx = cIdx + 1; dagOverColKey = null"
+            @dragleave="dagOverSlotIdx === cIdx + 1 && (dagOverSlotIdx = null)"
+            @drop.prevent="onDagDropToSerialSlot(cIdx + 1)"
+          >
+            <span>+ 独立串行阶段</span>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -1471,6 +2233,19 @@ defineExpose({ reload: loadData })
             </a-select>
             <a-button v-if="canManage && !editingMs" size="small" @click="startEditActiveMs">
               <template #icon><EditOutlined /></template>编辑属性
+            </a-button>
+            <a-tooltip v-if="canManage" title="在计划列表中上移一位">
+              <a-button size="small" @click="moveMilestoneStep(activeMilestone, -1)">
+                <template #icon><ArrowUpOutlined /></template>
+              </a-button>
+            </a-tooltip>
+            <a-tooltip v-if="canManage" title="在计划列表中下移一位">
+              <a-button size="small" @click="moveMilestoneStep(activeMilestone, 1)">
+                <template #icon><ArrowDownOutlined /></template>
+              </a-button>
+            </a-tooltip>
+            <a-button v-if="canManage" size="small" @click="openCreateMilestoneModal(activeMilestone)">
+              <template #icon><PlusOutlined /></template>在此后插节点
             </a-button>
             <a-button
               v-if="!isFrozen && canCollaborate !== false && activeMilestone.status !== 'completed' && activeMilestone.owner_id"
@@ -1527,6 +2302,9 @@ defineExpose({ reload: loadData })
               <a-form-item label="并行泳道分组">
                 <a-input v-model:value="editMsForm.parallel_group" placeholder="可选" />
               </a-form-item>
+              <a-form-item label="预估工作量 (h)">
+                <a-input-number v-model:value="editMsForm.planned_hours" :min="0" :step="4" placeholder="如 24h" style="width: 100%" />
+              </a-form-item>
             </div>
             <a-form-item
               v-if="activeMilestone.baseline_end && editMsForm.planned_end && dayjs(editMsForm.planned_end).isAfter(dayjs(activeMilestone.baseline_end))"
@@ -1554,11 +2332,147 @@ defineExpose({ reload: loadData })
             <span v-else style="color: rgba(255,255,255,0.45)">未锁定</span>
           </a-descriptions-item>
           <a-descriptions-item label="实际时间">{{ activeMilestone.actual_start || '-' }} ~ {{ activeMilestone.actual_end || '进行中' }}</a-descriptions-item>
-          <a-descriptions-item label="停留 / 逾期">
+          <a-descriptions-item label="预估工作量">{{ activeMilestone.planned_hours ? `${activeMilestone.planned_hours} 小时` : '未设' }}</a-descriptions-item>
+          <a-descriptions-item label="停留 / 逾期" :span="2">
             停留 {{ activeMilestone.stay_days }} 天
             <a-tag v-if="activeMilestone.delay_days > 0" color="red" style="margin-left: 4px">逾期 {{ activeMilestone.delay_days }} 天</a-tag>
+            <span v-if="activeMilestone.linked_work_items" style="margin-left: 10px; color: #60a5fa; font-size: 12px">
+              关联工作项：需求 {{ activeMilestone.linked_work_items.req_done }}/{{ activeMilestone.linked_work_items.req_total }} · 任务 {{ activeMilestone.linked_work_items.task_done }}/{{ activeMilestone.linked_work_items.task_total }}
+            </span>
           </a-descriptions-item>
         </a-descriptions>
+
+        <!-- 关联需求与研发/测试任务快挂卡片 -->
+        <div v-if="isModuleEnabled('work_items')" class="section-block" style="margin-bottom: 14px; padding: 12px; border: 1px solid #303030; border-radius: 8px; background: rgba(255,255,255,0.03)">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+            <strong style="font-size: 13px; color: rgba(255,255,255,0.9)">
+              关联工作项（需求 {{ msLinkedReqs.length }} · 研/测任务 {{ msLinkedTasks.length }}）
+            </strong>
+            <a-button type="link" size="small" style="padding: 0" @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items' } })">
+              前往工作项台
+            </a-button>
+          </div>
+          <div v-if="!msLinkedReqs.length && !msLinkedTasks.length" style="font-size: 12px; color: rgba(255,255,255,0.45)">
+            暂未挂接具体需求或研发/测试任务（挂接后未绑测试轮次的节点将自动按关联工作项完成率推进进度）
+          </div>
+          <div v-else style="display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto">
+            <div v-for="rq in msLinkedReqs" :key="rq.id" class="chk-row" style="font-size: 12px">
+              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
+                <a-tag size="small" color="cyan">{{ rq.req_code }}</a-tag>
+                <a @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items', req: rq.id } })">{{ rq.title }}</a>
+              </span>
+              <a-space :size="4">
+                <a-tag size="small">{{ rq.status }}</a-tag>
+                <a-button v-if="!isFrozen && canCollaborate !== false" type="text" size="small" danger style="padding: 0 4px" @click="handleUnbindWorkItemFromMilestone('req', rq.id)">×</a-button>
+              </a-space>
+            </div>
+            <div v-for="tk in msLinkedTasks" :key="tk.id" class="chk-row" style="font-size: 12px">
+              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
+                <a-tag size="small" :color="tk.task_type === 'test' ? 'purple' : 'blue'">{{ tk.task_type === 'test' ? '测' : '研' }} · {{ tk.task_code }}</a-tag>
+                <a @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items', task: tk.id } })">{{ tk.title }}</a>
+              </span>
+              <a-space :size="4">
+                <a-tag size="small">{{ tk.status }}</a-tag>
+                <a-button v-if="!isFrozen && canCollaborate !== false" type="text" size="small" danger style="padding: 0 4px" @click="handleUnbindWorkItemFromMilestone('task', tk.id)">×</a-button>
+              </a-space>
+            </div>
+          </div>
+          <div v-if="!isFrozen && canCollaborate !== false" style="display: flex; gap: 6px; margin-top: 6px">
+            <a-select
+              v-model:value="bindWiIds"
+              mode="multiple"
+              size="small"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+              placeholder="+ 选择本项目需求或研发/测试任务挂接到此节点..."
+              style="flex: 1"
+            >
+              <a-select-opt-group label="业务需求 (REQ)">
+                <a-select-option
+                  v-for="r in allProjReqs.filter((x) => x.milestone_id !== activeMilestone?.id)"
+                  :key="'req:' + r.id"
+                  :value="'req:' + r.id"
+                  :label="`${r.req_code} ${r.title}`"
+                >
+                  [需求] {{ r.req_code }} · {{ r.title }}
+                </a-select-option>
+              </a-select-opt-group>
+              <a-select-opt-group label="研发与测试任务 (TASK)">
+                <a-select-option
+                  v-for="t in allProjTasks.filter((x) => x.milestone_id !== activeMilestone?.id)"
+                  :key="'task:' + t.id"
+                  :value="'task:' + t.id"
+                  :label="`${t.task_code} ${t.title}`"
+                >
+                  [{{ t.task_type === 'test' ? '测试' : '研发' }}] {{ t.task_code }} · {{ t.title }}
+                </a-select-option>
+              </a-select-opt-group>
+            </a-select>
+            <a-button size="small" type="primary" ghost :loading="bindingWi" :disabled="!bindWiIds.length" @click="handleBindWorkItemsToMilestone">
+              挂接
+            </a-button>
+          </div>
+        </div>
+
+        <!-- 测试阶段节点规划 → 执行延迟实例化卡片 -->
+        <div v-if="isTestStageMilestone(activeMilestone)" class="section-block" style="margin-bottom: 14px; padding: 12px; border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 8px; background: rgba(37, 99, 235, 0.08)">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px">
+            <strong style="font-size: 13px; color: rgba(255,255,255,0.92)">
+              <RocketOutlined style="color: #60a5fa; margin-right: 4px" />测试计划与轮次实例化联动
+            </strong>
+            <a-tag v-if="activeMilestone.bound_test?.instantiated" color="cyan" style="margin: 0">
+              已绑定执行轮次
+            </a-tag>
+            <a-tag v-else color="gold" style="margin: 0">
+              规划待实例化{{ activeMilestone.planned_hours ? ` · 预估 ${activeMilestone.planned_hours}h` : '' }}
+            </a-tag>
+          </div>
+          <template v-if="activeMilestone.bound_test?.instantiated">
+            <div style="font-size: 12px; color: rgba(255,255,255,0.78); margin-bottom: 8px">
+              当前关联：<strong>{{ activeMilestone.bound_test.test_plan_code || '计划' }}</strong>
+              <span v-if="activeMilestone.bound_test.suite_name"> / {{ activeMilestone.bound_test.suite_name }}</span>
+              · 共 {{ activeMilestone.bound_test.total_cases }} 条用例 · 执行率 <strong>{{ activeMilestone.bound_test.execution_rate }}%</strong> · 通过率 <strong>{{ activeMilestone.bound_test.pass_rate }}%</strong>
+            </div>
+            <a-space size="small" wrap>
+              <a-button
+                v-if="activeMilestone.bound_test.suite_id"
+                type="primary"
+                size="small"
+                @click="router.push(`/testing/suites/${activeMilestone.bound_test.suite_id}?from_project=${projectId}&tab=plan`)"
+              >
+                进入本轮测试执行台
+              </a-button>
+              <a-button
+                v-if="activeMilestone.bound_test.test_plan_id"
+                size="small"
+                @click="router.push(`/testing/plans/${activeMilestone.bound_test.test_plan_id}?from_project=${projectId}`)"
+              >
+                查看所属测试计划
+              </a-button>
+              <a-button
+                v-if="!isFrozen && canCollaborate !== false"
+                size="small"
+                @click="openInstantiateModal(activeMilestone)"
+              >
+                换绑 / 新增下一轮
+              </a-button>
+            </a-space>
+          </template>
+          <template v-else>
+            <div style="font-size: 12px; color: rgba(255,255,255,0.65); margin-bottom: 8px">
+              立项期只需规划时间窗口与预估测试工时；到达提测/执行阶段点击下方按钮，1 秒生成或追加对应测试轮次并自动圈入需求关联用例。
+            </div>
+            <a-button
+              v-if="!isFrozen && canCollaborate !== false"
+              type="primary"
+              size="small"
+              @click="openInstantiateModal(activeMilestone)"
+            >
+              <template #icon><RocketOutlined /></template>一键实例化测试计划 / 本轮执行
+            </a-button>
+          </template>
+        </div>
 
         <div class="section-block">
           <div class="sec-title">
@@ -1648,6 +2562,18 @@ defineExpose({ reload: loadData })
               </a-select-option>
             </a-select>
           </a-form-item>
+          <a-form-item label="预估工作量 (h，测试节点立项排期用)">
+            <a-input-number v-model:value="newMsForm.planned_hours" :min="0" :step="4" placeholder="如：第一轮测试 32h" style="width: 100%" />
+          </a-form-item>
+          <a-form-item label="插入排序位置">
+            <a-select v-model:value="newMsForm.insert_pos">
+              <a-select-option value="end">追加到计划末尾（默认）</a-select-option>
+              <a-select-option value="start">插入到最顶部（第 1 位）</a-select-option>
+              <a-select-option v-for="m in plan?.tracks.project || []" :key="m.id" :value="m.id">
+                插入到「{{ m.name }}」之后
+              </a-select-option>
+            </a-select>
+          </a-form-item>
         </div>
         <a-form-item label="前置依赖节点（自动做 DAG 环检测）">
           <a-select v-model:value="newMsForm.depends_on_ids" mode="multiple" allow-clear placeholder="选择前置里程碑">
@@ -1658,6 +2584,73 @@ defineExpose({ reload: loadData })
         </a-form-item>
         <a-form-item label="交付物检查清单（每行一条，可选）">
           <a-textarea v-model:value="newMsForm.checklist_text" :rows="3" placeholder="PRD 已评审签字&#10;自测准入单已通过" />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 测试阶段节点延迟实例化弹窗 -->
+    <a-modal
+      v-model:open="instantiateModalOpen"
+      title="从规划阶段节点实例化测试计划与执行轮次"
+      width="560px"
+      :confirm-loading="instantiatingTest"
+      @ok="confirmInstantiateTest"
+    >
+      <a-form layout="vertical" size="small">
+        <a-form-item label="实例化方式">
+          <a-radio-group v-model:value="instantiateForm.mode">
+            <a-radio value="auto">智能归入当前项目测试计划并新建本轮（无计划则自动新建）</a-radio>
+            <a-radio value="new_plan">独立新建一套测试计划 + 第 1 轮</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item v-if="instantiateForm.mode === 'auto' && existingPlansForInst.length" label="指定所属测试计划（留空则自动匹配最新版本计划）">
+          <a-select v-model:value="instantiateForm.plan_id" allow-clear placeholder="自动匹配">
+            <a-select-option v-for="p in existingPlansForInst" :key="p.id" :value="p.id">
+              {{ p.plan_code }} · {{ p.name }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <a-form-item label="本轮执行名称" required>
+            <a-input v-model:value="instantiateForm.name" placeholder="如：第一轮全量测试 / 第二轮回归" />
+          </a-form-item>
+          <a-form-item label="轮次性质">
+            <a-select v-model:value="instantiateForm.suite_kind">
+              <a-select-option value="smoke">冒烟测试</a-select-option>
+              <a-select-option value="full">全量功能测试</a-select-option>
+              <a-select-option value="regression">回归验证测试</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="覆盖测试端侧">
+            <a-select v-model:value="instantiateForm.platforms" mode="multiple" placeholder="选择端侧">
+              <a-select-option value="web">Web 前端</a-select-option>
+              <a-select-option value="android">Android</a-select-option>
+              <a-select-option value="ios">iOS</a-select-option>
+              <a-select-option value="api">后端/API</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="本轮预估测试工时 (h)">
+            <a-input-number v-model:value="instantiateForm.estimated_hours" :min="0" :step="4" style="width: 100%" />
+          </a-form-item>
+        </div>
+        <a-form-item label="本轮测试范围 · 关联需求（自动将需求下已编写的有效用例带入本轮）">
+          <a-select
+            v-model:value="instantiateForm.requirement_ids"
+            mode="multiple"
+            allow-clear
+            show-search
+            option-filter-prop="label"
+            placeholder="选择本轮需要覆盖验证的业务需求 REQ"
+          >
+            <a-select-option
+              v-for="r in projectReqsForInst"
+              :key="r.id"
+              :value="r.id"
+              :label="`${r.req_code} ${r.title}`"
+            >
+              {{ r.req_code }} · {{ r.title }} ({{ r.status }})
+            </a-select-option>
+          </a-select>
         </a-form-item>
       </a-form>
     </a-modal>
@@ -1871,6 +2864,26 @@ defineExpose({ reload: loadData })
 .gl-row.is-dimmed {
   opacity: 0.42;
 }
+.gl-row.is-dragging {
+  opacity: 0.45;
+  background: rgba(59, 130, 246, 0.14);
+}
+.gl-row.is-drop-target {
+  border-top: 2px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
+}
+.ms-drag-grip {
+  cursor: grab;
+  color: rgba(255, 255, 255, 0.32);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  margin-right: 2px;
+  transition: color 0.15s;
+}
+.gl-row:hover .ms-drag-grip {
+  color: #60a5fa;
+}
 .gl-title-wrap {
   display: flex;
   align-items: center;
@@ -2059,6 +3072,16 @@ defineExpose({ reload: loadData })
 .gr-row.is-group {
   background: rgba(255, 255, 255, 0.02);
 }
+.gr-row.is-drop-target {
+  border-top: 2px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
+}
+.gantt-bar.is-v-dragging {
+  z-index: 35;
+  opacity: 0.9;
+  box-shadow: 0 8px 22px rgba(37, 99, 235, 0.55);
+  cursor: ns-resize;
+}
 .gantt-bar {
   position: absolute;
   top: 8px;
@@ -2186,24 +3209,32 @@ defineExpose({ reload: loadData })
 }
 .drag-handle.left {
   left: 0;
-  width: 6px;
+  width: 7px;
   cursor: ew-resize;
-  background: rgba(96, 165, 250, 0.7);
+  background: rgba(96, 165, 250, 0.9);
+  border-right: 1px solid rgba(255, 255, 255, 0.55);
   border-radius: 5px 0 0 5px;
+  z-index: 3;
 }
 .drag-handle.right {
   right: 0;
-  width: 6px;
+  width: 7px;
   cursor: ew-resize;
-  background: rgba(96, 165, 250, 0.7);
+  background: rgba(96, 165, 250, 0.9);
+  border-left: 1px solid rgba(255, 255, 255, 0.55);
   border-radius: 0 5px 5px 0;
+  z-index: 3;
 }
 .drag-handle.move {
   left: 8px;
   right: 8px;
   top: 0;
-  height: 5px;
+  bottom: 0;
   cursor: grab;
+  z-index: 2;
+}
+.drag-handle.move:active {
+  cursor: grabbing;
 }
 .bar-popover {
   min-width: 220px;
@@ -2231,12 +3262,28 @@ defineExpose({ reload: loadData })
 }
 
 /* 飞书式 DAG 节点流 */
+.dag-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dag-hint-bar {
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.8);
+}
 .dag-board {
   flex: 1;
   min-height: 0;
   overflow: auto;
   display: flex;
-  gap: 14px;
+  align-items: stretch;
+  gap: 10px;
   padding: 6px 2px 16px;
 }
 .dag-col {
@@ -2250,6 +3297,52 @@ defineExpose({ reload: loadData })
   flex-direction: column;
   gap: 10px;
   align-self: flex-start;
+  transition: border-color 0.15s, background 0.15s;
+}
+.dag-col.is-parallel {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: linear-gradient(180deg, rgba(37, 99, 235, 0.08) 0%, #1f1f1f 40%);
+}
+.dag-col.is-drop-over {
+  border: 2px dashed #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
+}
+.dag-col-head.is-draggable {
+  cursor: grab;
+}
+.dag-card.is-card-dragging {
+  opacity: 0.45;
+}
+.dag-parallel-drop-tip {
+  text-align: center;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px dashed rgba(96, 165, 250, 0.55);
+  color: #93c5fd;
+  font-size: 12px;
+}
+.dag-serial-slot {
+  width: 44px;
+  min-width: 44px;
+  min-height: 160px;
+  align-self: flex-start;
+  border: 1.5px dashed rgba(148, 163, 184, 0.35);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  writing-mode: vertical-rl;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+  transition: all 0.15s;
+}
+.dag-serial-slot.is-over {
+  width: 64px;
+  min-width: 64px;
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.15);
+  color: #6ee7b7;
+  font-weight: 600;
 }
 .dag-col-head {
   display: flex;

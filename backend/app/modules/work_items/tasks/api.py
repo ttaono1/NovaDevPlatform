@@ -70,6 +70,7 @@ async def _load_task(db: AsyncSession, tenant_id: uuid.UUID, task_id: uuid.UUID)
 @router.get("")
 async def list_tasks(
     project_id: uuid.UUID | None = Query(None),
+    unassigned_project: bool = Query(False, description="仅看未归属项目的任务"),
     requirement_id: uuid.UUID | None = Query(None),
     version_id: uuid.UUID | None = Query(None),
     sprint_id: uuid.UUID | None = Query(None),
@@ -104,6 +105,8 @@ async def list_tasks(
 
     if project_id:
         stmt = stmt.where(WITask.project_id == project_id)
+    elif unassigned_project:
+        stmt = stmt.where(WITask.project_id.is_(None))
     if requirement_id:
         stmt = stmt.where(WITask.requirement_id == requirement_id)
     if version_id:
@@ -215,35 +218,41 @@ async def create_task(
         if not valid_u:
             raise HTTPException(status_code=404, detail="指定的责任人不存在")
 
+    eff_project_id = body.project_id
     version_id = body.version_id
     sprint_id = body.sprint_id
     milestone_id = body.milestone_id
     req_code = None
     req_title = None
     if body.requirement_id:
-        parent_req = (
-            await db.execute(
-                select(WIRequirement).where(
-                    WIRequirement.id == body.requirement_id,
-                    WIRequirement.tenant_id == current_user.tenant_id,
-                    WIRequirement.project_id == body.project_id,
-                    WIRequirement.is_deleted.is_(False),
-                )
+        req_conds = [
+            WIRequirement.id == body.requirement_id,
+            WIRequirement.tenant_id == current_user.tenant_id,
+            WIRequirement.is_deleted.is_(False),
+        ]
+        if eff_project_id is not None:
+            req_conds.append(
+                or_(WIRequirement.project_id == eff_project_id, WIRequirement.project_id.is_(None))
             )
-        ).scalars().first()
+        parent_req = (await db.execute(select(WIRequirement).where(*req_conds))).scalars().first()
         if not parent_req:
             raise HTTPException(status_code=404, detail="关联需求不存在或不属于当前项目")
+        if eff_project_id is None and parent_req.project_id is not None:
+            eff_project_id = parent_req.project_id
+            await assert_project_collaborate_by_id(db, current_user, eff_project_id)
         req_code = parent_req.req_code
         req_title = parent_req.title
         version_id = version_id or parent_req.version_id
         sprint_id = sprint_id or parent_req.sprint_id
         milestone_id = milestone_id or parent_req.milestone_id
+        if body.status == "in_progress" and parent_req.status in ("draft", "reviewing", "ready"):
+            parent_req.status = "in_progress"
 
     seq = await next_wi_seq(db, "seq_wi_tasks_seq")
     task = WITask(
         tenant_id=current_user.tenant_id,
         seq=seq,
-        project_id=body.project_id,
+        project_id=eff_project_id,
         requirement_id=body.requirement_id,
         version_id=version_id,
         sprint_id=sprint_id,
@@ -298,16 +307,23 @@ async def batch_update_tasks(
         raise HTTPException(status_code=400, detail=f"非法任务状态: {body.status}")
 
     checked_pids: set[uuid.UUID] = set()
+    if "project_id" in fields_set and body.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, body.project_id)
+        checked_pids.add(body.project_id)
     for t in rows:
-        if t.project_id not in checked_pids:
+        if t.project_id and t.project_id not in checked_pids:
             await assert_project_collaborate_by_id(db, current_user, t.project_id)
             checked_pids.add(t.project_id)
+        if "project_id" in fields_set:
+            t.project_id = body.project_id
         if "version_id" in fields_set:
             t.version_id = body.version_id
         if "sprint_id" in fields_set:
             t.sprint_id = body.sprint_id
         if "milestone_id" in fields_set:
             t.milestone_id = body.milestone_id
+        if "task_type" in fields_set and body.task_type:
+            t.task_type = body.task_type
         if "status" in fields_set and body.status:
             t.status = body.status
             if body.status in TASK_DONE_STATUSES:
@@ -319,6 +335,26 @@ async def batch_update_tasks(
         if "assignee_id" in fields_set:
             t.assignee_id = body.assignee_id
         t.updated_by_id = current_user.id
+
+    if "status" in fields_set and body.status == "in_progress":
+        req_ids_in_prog = {t.requirement_id for t in rows if t.requirement_id}
+        if req_ids_in_prog:
+            p_reqs = list(
+                (
+                    await db.execute(
+                        select(WIRequirement).where(
+                            WIRequirement.tenant_id == current_user.tenant_id,
+                            WIRequirement.is_deleted.is_(False),
+                            WIRequirement.id.in_(req_ids_in_prog),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for pr in p_reqs:
+                if pr.status in ("draft", "reviewing", "ready"):
+                    pr.status = "in_progress"
 
     await db.commit()
     for pid in checked_pids:
@@ -379,22 +415,24 @@ async def update_task(
     db: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
     task = await _load_task(db, current_user.tenant_id, task_id)
-    await assert_project_collaborate_by_id(db, current_user, task.project_id)
+    old_project_id = task.project_id
+    await assert_project_collaborate_by_id(db, current_user, old_project_id)
 
     data = body.model_dump(exclude_unset=True)
+    if "project_id" in data and data["project_id"] != old_project_id:
+        await assert_project_collaborate_by_id(db, current_user, data["project_id"])
     if "status" in data and data["status"] not in TASK_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法任务状态: {data['status']}")
+    target_proj_id = data.get("project_id", task.project_id)
     if "requirement_id" in data and data["requirement_id"] is not None:
-        valid_req = (
-            await db.execute(
-                select(WIRequirement.id).where(
-                    WIRequirement.id == data["requirement_id"],
-                    WIRequirement.tenant_id == current_user.tenant_id,
-                    WIRequirement.project_id == task.project_id,
-                    WIRequirement.is_deleted.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
+        r_conds = [
+            WIRequirement.id == data["requirement_id"],
+            WIRequirement.tenant_id == current_user.tenant_id,
+            WIRequirement.is_deleted.is_(False),
+        ]
+        if target_proj_id is not None:
+            r_conds.append(or_(WIRequirement.project_id == target_proj_id, WIRequirement.project_id.is_(None)))
+        valid_req = (await db.execute(select(WIRequirement.id).where(*r_conds))).scalar_one_or_none()
         if not valid_req:
             raise HTTPException(status_code=404, detail="关联需求不存在或不属于当前项目")
     if "assignee_id" in data and data["assignee_id"] is not None:
@@ -414,13 +452,56 @@ async def update_task(
     if "status" in data:
         if data["status"] in TASK_DONE_STATUSES:
             task.completed_at = task.completed_at or utc_now()
+            if task.actual_hours is None and "actual_hours" not in data and task.estimate_hours is not None:
+                task.actual_hours = task.estimate_hours
         else:
             task.completed_at = None
+
+    all_dev_tasks_done = False
+    if task.requirement_id and "status" in data:
+        parent_req = (
+            await db.execute(
+                select(WIRequirement).where(
+                    WIRequirement.id == task.requirement_id,
+                    WIRequirement.tenant_id == current_user.tenant_id,
+                    WIRequirement.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if parent_req:
+            if task.status == "in_progress" and parent_req.status in ("draft", "reviewing", "ready"):
+                parent_req.status = "in_progress"
+            elif task.status in TASK_DONE_STATUSES:
+                await db.flush()
+                siblings = list(
+                    (
+                        await db.execute(
+                            select(WITask).where(
+                                WITask.tenant_id == current_user.tenant_id,
+                                WITask.requirement_id == parent_req.id,
+                                WITask.is_deleted.is_(False),
+                                WITask.status != "cancelled",
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                dev_sibs = [s for s in siblings if (s.task_type or "dev") != "test"]
+                if dev_sibs and all(s.status in TASK_DONE_STATUSES for s in dev_sibs):
+                    all_dev_tasks_done = True
+                    if parent_req.status in ("draft", "reviewing", "ready"):
+                        parent_req.status = "in_progress"
+
     task.updated_by_id = current_user.id
     await db.commit()
     loaded = await _load_task(db, current_user.tenant_id, task.id)
+    if old_project_id and old_project_id != task.project_id:
+        notify_project_metrics_dirty(current_user.tenant_id, old_project_id, "task_moved_out")
     notify_project_metrics_dirty(current_user.tenant_id, task.project_id, "task_updated")
-    return serialize_task(loaded)
+    res = serialize_task(loaded)
+    res["all_dev_tasks_done"] = all_dev_tasks_done
+    return res
 
 
 @router.delete("/{task_id}")

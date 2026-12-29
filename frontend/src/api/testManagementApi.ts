@@ -41,6 +41,7 @@ export interface TestCaseItem {
   platforms: string[]
   tags: string[]
   applicable_version?: string | null
+  requirement_id?: string | null
   source_defect_id?: string | null
   created_by_id?: string | null
   updated_by_id?: string | null
@@ -82,6 +83,10 @@ export interface TestPlanItem {
   project_id?: string | null
   project_name?: string
   version_ids: string[]
+  milestone_id?: string | null
+  sprint_id?: string | null
+  requirement_ids?: string[]
+  estimated_hours?: number | null
   owner_id?: string | null
   owner?: { id: string; username: string; full_name?: string } | null
   status: 'planned' | 'in_progress' | 'completed' | 'archived'
@@ -104,6 +109,26 @@ export interface TestPlanItem {
     not_executed: number
     execution_rate: number
     pass_rate: number
+  }
+  scope_summary?: {
+    bound_requirements: Array<{
+      id: string
+      req_code: string
+      title: string
+      status: string
+      priority: string
+      case_count: number
+    }>
+    uncovered_requirements: Array<{
+      id: string
+      req_code: string
+      title: string
+      status: string
+      priority: string
+      case_count: number
+    }>
+    covered_count: number
+    uncovered_count: number
   }
   created_at?: string | null
   updated_at?: string | null
@@ -166,6 +191,7 @@ export interface SelfTestRecord {
   plan?: { id: string; plan_code: string; name: string } | null
   suite_id?: string | null
   version_id?: string | null
+  requirement_ids?: string[]
   platform_type: 'web' | 'android' | 'ios' | 'api' | 'mixed'
   delivery_artifact_json: Record<string, any>
   status: 'pending' | 'in_progress' | 'submitted' | 'accepted' | 'rejected' | 'abandoned'
@@ -368,6 +394,11 @@ export const tmPlanApi = {
     http.post(`/tm/plans/${planId}/rounds`, data),
   attachSuite: (planId: string, suiteId: string): Promise<any> =>
     http.post(`/tm/plans/${planId}/attach-suite`, { suite_id: suiteId }),
+  includeRequirement: (
+    planId: string,
+    data: { requirement_id: string; sync_cases_to_open_rounds?: boolean }
+  ): Promise<{ plan_id: string; requirement_id: string; added_cases: number; synced_rounds: number }> =>
+    http.post(`/tm/plans/${planId}/include-requirement`, data),
 }
 
 export const tmEvidenceApi = {

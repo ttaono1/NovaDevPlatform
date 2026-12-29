@@ -117,6 +117,7 @@ SYSTEM_PROJECT_TEMPLATES: list[dict[str, Any]] = [
                 "platform_tags": ["all"],
                 "offset_start": 18,
                 "duration_days": 7,
+                "planned_hours": 40.0,
                 "depends_on_idx": [4],
                 "checklist": [
                     {"title": "多端测试计划全量与回归轮次执行完毕", "required": True},
@@ -295,6 +296,7 @@ async def apply_template_to_project(
             owner_id=actor_id,
             planned_start=p_start,
             planned_end=p_end,
+            planned_hours=item.get("planned_hours"),
             sort_order=idx * 10,
             checklist_json=chk_list,
             deliverables_json=[],
@@ -486,10 +488,31 @@ def validate_milestone_dag(milestones: list[ProjectMilestone]) -> None:
             dfs(nid)
 
 
-def compute_milestone_progress(ms: ProjectMilestone) -> int:
-    """平滑计算单个里程碑进度 0-100（已完成=100；进行中按 Checklist 勾选比计算）"""
+def compute_milestone_progress(
+    ms: ProjectMilestone,
+    *,
+    bound_test_info: dict[str, Any] | None = None,
+    wi_info: dict[str, Any] | None = None,
+) -> int:
+    """
+    平滑计算单个里程碑进度 0-100（v2.5 动态联动演进）：
+    1. 节点显式已完成 或 绑定的测试轮次已全部结轮 -> 100%；
+    2. 绑定了已实例化的测试轮次/计划（且含用例） -> 实时映射真实用例执行率；
+    3. 挂载了关联工作项（WITask / WIRequirement） -> 实时映射工作项完成率；
+    4. 配置了交付物 Checklist -> 按勾选比例计算；
+    5. 兜底：in_progress / delayed 返回 30%，pending 返回 0%。
+    """
     if ms.status == "completed":
         return 100
+    if bound_test_info:
+        if bound_test_info.get("all_closed"):
+            return 100
+        if int(bound_test_info.get("total_cases", 0) or 0) > 0:
+            pct = round(float(bound_test_info.get("execution_rate", 0) or 0))
+            return min(99, max(0, int(pct)))
+    if wi_info and (int(wi_info.get("task_total", 0) or 0) + int(wi_info.get("req_total", 0) or 0)) > 0:
+        pct = round(float(wi_info.get("progress_pct", 0) or 0))
+        return min(99, max(0, int(pct)))
     checklist = ms.checklist_json or []
     if checklist:
         done_cnt = sum(1 for item in checklist if isinstance(item, dict) and item.get("done"))
@@ -498,6 +521,51 @@ def compute_milestone_progress(ms: ProjectMilestone) -> int:
     if ms.status in ("in_progress", "delayed"):
         return 30
     return 0
+
+
+async def load_milestones_linked_progress(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    milestones: list[ProjectMilestone],
+) -> tuple[dict[uuid.UUID, dict[str, Any]], dict[uuid.UUID, dict[str, Any]]]:
+    """批量拉取里程碑绑定的测试轮次执行进度与关联需求/任务完成进度（2 次聚合查询，零 N+1）"""
+    if not milestones:
+        return {}, {}
+    mids = [m.id for m in milestones]
+    gate_bindings = {
+        m.id: m.gate_binding_json
+        for m in milestones
+        if isinstance(m.gate_binding_json, dict) and m.gate_binding_json
+    }
+    bound_test_map: dict[uuid.UUID, dict[str, Any]] = {}
+    wi_progress_map: dict[uuid.UUID, dict[str, Any]] = {}
+    if module_registry.is_enabled("test_management"):
+        try:
+            from app.modules.test_management.facade import get_milestone_bound_testing_progress_batch
+
+            bound_test_map = await get_milestone_bound_testing_progress_batch(
+                db,
+                tenant_id=tenant_id,
+                milestone_ids=mids,
+                gate_bindings=gate_bindings,
+            )
+        except Exception:
+            bound_test_map = {}
+    if module_registry.is_enabled("work_items"):
+        try:
+            from app.modules.work_items.facade import get_milestone_work_items_progress_batch
+
+            wi_progress_map = await get_milestone_work_items_progress_batch(
+                db,
+                tenant_id=tenant_id,
+                project_id=project_id,
+                milestone_ids=mids,
+            )
+        except Exception:
+            wi_progress_map = {}
+    return bound_test_map, wi_progress_map
 
 
 def compute_milestone_stay_days(ms: ProjectMilestone, today: date | None = None) -> int:
@@ -555,6 +623,10 @@ async def evaluate_project_health_and_metrics(
         .all()
     )
 
+    bound_test_map, wi_progress_map = await load_milestones_linked_progress(
+        db, tenant_id=tenant_id, project_id=project.id, milestones=milestones
+    )
+
     ms_total = len(milestones)
     ms_completed = 0
     ms_in_progress = 0
@@ -564,19 +636,23 @@ async def evaluate_project_health_and_metrics(
     overdue_critical: list[dict[str, Any]] = []
     near_due_warn: list[dict[str, Any]] = []
     submit_test_end: date | None = None
+    planned_qa_start: date | None = None
     next_milestone: dict[str, Any] | None = None
 
     for m in milestones:
-        prog = compute_milestone_progress(m)
+        bt = bound_test_map.get(m.id)
+        wi = wi_progress_map.get(m.id)
+        prog = compute_milestone_progress(m, bound_test_info=bt, wi_info=wi)
         ms_progress_sum += prog
         delay = compute_milestone_delay_days(m, today)
-        if m.status == "completed":
+        is_eff_done = m.status == "completed" or bool(bt and bt.get("all_closed"))
+        if is_eff_done:
             ms_completed += 1
         elif delay > 0 or m.status == "delayed":
             ms_delayed += 1
             if delay > 2:
                 overdue_critical.append({"id": str(m.id), "name": m.name, "delay_days": delay})
-        elif m.status == "in_progress":
+        elif m.status == "in_progress" or bool(bt and bt.get("instantiated")):
             ms_in_progress += 1
             if m.planned_end and 0 <= (m.planned_end - today).days <= 2 and prog < 70:
                 near_due_warn.append({"id": str(m.id), "name": m.name, "days_left": (m.planned_end - today).days})
@@ -585,10 +661,12 @@ async def evaluate_project_health_and_metrics(
             if m.planned_end and 0 <= (m.planned_end - today).days <= 2:
                 near_due_warn.append({"id": str(m.id), "name": m.name, "days_left": (m.planned_end - today).days})
 
-        if m.stage_type == "submit_test" and m.status != "completed" and m.planned_end:
+        if m.stage_type == "submit_test" and not is_eff_done and m.planned_end:
             submit_test_end = max(submit_test_end, m.planned_end) if submit_test_end else m.planned_end
+        if m.stage_type == "qa_regression" and not is_eff_done and m.planned_start:
+            planned_qa_start = min(planned_qa_start, m.planned_start) if planned_qa_start else m.planned_start
 
-        if m.status != "completed" and next_milestone is None:
+        if not is_eff_done and next_milestone is None:
             next_milestone = {
                 "id": str(m.id),
                 "name": m.name,
@@ -646,12 +724,21 @@ async def evaluate_project_health_and_metrics(
                     "total": int(rt.get("req_total", 0) or 0),
                     "done": int(rt.get("req_done", 0) or 0),
                     "in_progress": int(rt.get("req_open", 0) or 0),
+                    "in_testing": int(rt.get("req_in_testing", 0) or 0),
                     "scope_change": int(rt.get("req_scope_change_count", 0) or 0),
                 }
                 task_stats = {
                     "total": int(rt.get("task_total", 0) or 0),
                     "done": int(rt.get("task_done", 0) or 0),
                     "open": int(rt.get("task_open", 0) or 0),
+                    "dev_total": int(rt.get("dev_task_total", 0) or 0),
+                    "dev_done": int(rt.get("dev_task_done", 0) or 0),
+                    "dev_hours_total": float(rt.get("dev_hours_total", 0.0) or 0.0),
+                    "dev_hours_done": float(rt.get("dev_hours_done", 0.0) or 0.0),
+                    "qa_total": int(rt.get("qa_task_total", 0) or 0),
+                    "qa_done": int(rt.get("qa_task_done", 0) or 0),
+                    "qa_hours_total": float(rt.get("qa_hours_total", 0.0) or 0.0),
+                    "qa_hours_done": float(rt.get("qa_hours_done", 0.0) or 0.0),
                 }
         except Exception:
             pass
@@ -784,22 +871,33 @@ async def evaluate_project_health_and_metrics(
             "pass_rate": t_track["pass_rate"],
             "total_cases": t_track["total_cases"],
         }
-        # 窗口挤压检测：仅对比未完成的提测里程碑结束日 vs 未结项的测试计划开始日（自然日）
-        if submit_test_end and t_track["plans"]:
-            plan_starts = [
-                date.fromisoformat(p["planned_start"])
-                for p in t_track["plans"]
-                if p.get("planned_start") and str(p.get("status") or "").lower() not in ("completed", "closed", "archived")
-            ]
-            if plan_starts:
-                earliest_test = min(plan_starts)
-                if submit_test_end > earliest_test:
-                    squeeze_days = (submit_test_end - earliest_test).days
-                    squeeze_detail = {
-                        "submit_test_end": submit_test_end.isoformat(),
-                        "test_plan_start": earliest_test.isoformat(),
-                        "squeeze_days": squeeze_days,
-                    }
+        # 窗口挤压检测：统一对齐甘特碰撞口径（未完成提测节点 / 活跃开发迭代结束日 vs 未结项测试计划或规划测试节点开始日）
+        dev_end_dates: list[date] = []
+        if submit_test_end:
+            dev_end_dates.append(submit_test_end)
+        for sp_act in active_sprints:
+            if sp_act.end_date:
+                dev_end_dates.append(sp_act.end_date)
+
+        test_start_dates: list[date] = []
+        if planned_qa_start:
+            test_start_dates.append(planned_qa_start)
+        for p in t_track["plans"]:
+            if p.get("planned_start") and str(p.get("status") or "").lower() not in ("completed", "closed", "archived"):
+                try:
+                    test_start_dates.append(date.fromisoformat(p["planned_start"]))
+                except ValueError:
+                    pass
+        if dev_end_dates and test_start_dates:
+            latest_dev_end = max(dev_end_dates)
+            earliest_test = min(test_start_dates)
+            if latest_dev_end > earliest_test:
+                squeeze_days = (latest_dev_end - earliest_test).days
+                squeeze_detail = {
+                    "submit_test_end": latest_dev_end.isoformat(),
+                    "test_plan_start": earliest_test.isoformat(),
+                    "squeeze_days": squeeze_days,
+                }
 
     # 5. 分阶段动态评估健康度（透明可解释，数据源未就绪自动跳过）
     reasons: list[dict[str, Any]] = []
@@ -1080,6 +1178,9 @@ async def build_project_master_plan(
     version_ids = [v.id for v in versions]
 
     # 轨道 1：项目里程碑
+    bound_test_map, wi_progress_map = await load_milestones_linked_progress(
+        db, tenant_id=tenant_id, project_id=project.id, milestones=milestones
+    )
     milestone_nodes: list[dict[str, Any]] = []
     all_dates: list[date] = []
     if project.planned_start_date:
@@ -1088,11 +1189,18 @@ async def build_project_master_plan(
         all_dates.append(project.planned_end_date)
 
     submit_milestones: list[dict[str, Any]] = []
+    planned_qa_milestones: list[dict[str, Any]] = []
     for m in milestones:
+        bt = bound_test_map.get(m.id)
+        wi = wi_progress_map.get(m.id)
         delay = compute_milestone_delay_days(m, today)
-        prog = compute_milestone_progress(m)
+        prog = compute_milestone_progress(m, bound_test_info=bt, wi_info=wi)
         stay = compute_milestone_stay_days(m, today)
-        eff_status = "delayed" if (m.status != "completed" and delay > 0) else m.status
+        eff_status = (
+            "completed"
+            if (m.status == "completed" or bool(bt and bt.get("all_closed")))
+            else ("delayed" if delay > 0 else ("in_progress" if (m.status == "pending" and bt and bt.get("instantiated")) else m.status))
+        )
         v_obj = version_map.get(str(m.version_id)) if m.version_id else None
         for d_val in (m.planned_start, m.planned_end, m.baseline_end, m.actual_start, m.actual_end):
             if d_val:
@@ -1119,6 +1227,7 @@ async def build_project_master_plan(
             "owner_name": (m.owner.full_name or m.owner.username) if m.owner else None,
             "planned_start": m.planned_start.isoformat() if m.planned_start else None,
             "planned_end": m.planned_end.isoformat() if m.planned_end else None,
+            "planned_hours": float(m.planned_hours) if m.planned_hours is not None else None,
             "baseline_end": m.baseline_end.isoformat() if m.baseline_end else None,
             "actual_start": m.actual_start.isoformat() if m.actual_start else None,
             "actual_end": m.actual_end.isoformat() if m.actual_end else None,
@@ -1126,11 +1235,15 @@ async def build_project_master_plan(
             "checklist_json": m.checklist_json or [],
             "deliverables_json": m.deliverables_json or [],
             "gate_binding_json": m.gate_binding_json,
+            "bound_test": bt,
+            "linked_work_items": wi,
             "last_nudged_at": m.last_nudged_at.isoformat() if m.last_nudged_at else None,
         }
         milestone_nodes.append(node)
-        if m.stage_type == "submit_test" and m.planned_end:
+        if m.stage_type == "submit_test" and m.planned_end and eff_status != "completed":
             submit_milestones.append(node)
+        if m.stage_type == "qa_regression" and m.planned_start and eff_status != "completed" and not bt:
+            planned_qa_milestones.append(node)
 
     # 轨道 2：开发计划（Sprint -> REQ -> TASK 树形轨道，经 work_items.facade 聚合）
     dev_track: list[dict[str, Any]] = []
@@ -1187,14 +1300,17 @@ async def build_project_master_plan(
                     "editable": False,
                     "code": tk["code"],
                     "name": tk["title"],
+                    "task_type": tk.get("task_type", "dev"),
                     "status": tk["status"],
                     "priority": tk["priority"],
+                    "version_id": tk.get("version_id") or rn.get("version_id"),
                     "platform_tags": [tk["platform_tag"]] if tk.get("platform_tag") else [],
+                    "owner_id": tk.get("owner_id"),
                     "owner_name": tk.get("assignee_name"),
                     "planned_start": tk.get("planned_start"),
                     "planned_end": tk.get("planned_end"),
                     "progress_pct": 100 if tk["status"] == "done" else (50 if tk["status"] in ("in_progress", "in_review") else 0),
-                    "link_url": f"/management/projects/{project.id}?tab=work_items",
+                    "link_url": f"/management/projects/{project.id}?tab=work_items&sub=tasks&task={tk['id']}",
                 }
                 for tk in (rn.get("tasks") or [])
             ]
@@ -1208,15 +1324,21 @@ async def build_project_master_plan(
                     "name": rn["title"],
                     "status": rn["status"],
                     "priority": rn["priority"],
+                    "version_id": rn.get("version_id"),
                     "is_scope_change": rn.get("is_scope_change", False),
                     "platform_tags": rn.get("platform_tags") or [],
+                    "owner_id": rn.get("owner_id"),
                     "owner_name": rn.get("owner_name"),
                     "planned_start": rn.get("planned_start"),
                     "planned_end": rn.get("planned_end"),
                     "progress_pct": rn.get("progress_pct", 0),
                     "task_total": rn.get("task_total", 0),
                     "task_done": rn.get("task_done", 0),
-                    "link_url": f"/management/projects/{project.id}?tab=work_items",
+                    "dev_task_total": rn.get("dev_task_total", 0),
+                    "dev_task_done": rn.get("dev_task_done", 0),
+                    "qa_task_total": rn.get("qa_task_total", 0),
+                    "qa_task_done": rn.get("qa_task_done", 0),
+                    "link_url": f"/management/projects/{project.id}?tab=work_items&sub=requirements&req={rn['id']}",
                     "children": t_children,
                 }
             )
@@ -1229,14 +1351,17 @@ async def build_project_master_plan(
                     "editable": False,
                     "code": tk["code"],
                     "name": tk["title"],
+                    "task_type": tk.get("task_type", "dev"),
                     "status": tk["status"],
                     "priority": tk["priority"],
+                    "version_id": tk.get("version_id"),
                     "platform_tags": [tk["platform_tag"]] if tk.get("platform_tag") else [],
+                    "owner_id": tk.get("owner_id"),
                     "owner_name": tk.get("assignee_name"),
                     "planned_start": tk.get("planned_start"),
                     "planned_end": tk.get("planned_end"),
                     "progress_pct": 100 if tk["status"] == "done" else (50 if tk["status"] in ("in_progress", "in_review") else 0),
-                    "link_url": f"/management/projects/{project.id}?tab=work_items",
+                    "link_url": f"/management/projects/{project.id}?tab=work_items&sub=tasks&task={tk['id']}",
                 }
             )
         return ch
@@ -1250,6 +1375,14 @@ async def build_project_master_plan(
         children = _build_dev_children(sp_key)
         tot_c = len(children)
         avg_p = round(sum(c.get("progress_pct", 0) for c in children) / tot_c) if tot_c > 0 else (100 if sp.status == "completed" else 0)
+        sp_ver_ids = list(
+            dict.fromkeys(
+                [
+                    *([str(sp.version_id)] if getattr(sp, "version_id", None) else []),
+                    *[c["version_id"] for c in children if c.get("version_id")],
+                ]
+            )
+        )
         sp_node = {
             "id": sp_key,
             "node_type": "sprint",
@@ -1258,6 +1391,9 @@ async def build_project_master_plan(
             "code": "SPRINT",
             "name": sp.name,
             "status": sp.status,
+            "version_id": str(sp.version_id) if getattr(sp, "version_id", None) else (sp_ver_ids[0] if len(sp_ver_ids) == 1 else None),
+            "version_ids": sp_ver_ids,
+            "owner_id": str(sp.owner_id) if getattr(sp, "owner_id", None) else None,
             "planned_start": sp.start_date.isoformat() if sp.start_date else None,
             "planned_end": sp.end_date.isoformat() if sp.end_date else None,
             "progress_pct": avg_p,
@@ -1381,20 +1517,24 @@ async def build_project_master_plan(
         *[(sm["id"], sm["name"], sm["planned_end"], "提测挤压测试窗口") for sm in submit_milestones],
         *[(sp["id"], f"迭代「{sp['name']}」", sp["planned_end"], "开发迭代挤压测试窗口") for sp in active_sprint_ends if sp.get("planned_end")],
     ]
+    collision_targets = [
+        *[(tp["id"], tp["name"], tp["planned_start"]) for tp in testing_track if tp.get("planned_start")],
+        *[(qm["id"], qm["name"], qm["planned_start"]) for qm in planned_qa_milestones if qm.get("planned_start")],
+    ]
     for src_id, src_name, src_end_str, prefix_lbl in collision_sources:
         sm_end = date.fromisoformat(src_end_str)
-        for tp in testing_track:
-            if not tp.get("planned_start"):
+        for tgt_id, tgt_name, tgt_start_str in collision_targets:
+            if src_id == tgt_id:
                 continue
-            tp_start = date.fromisoformat(tp["planned_start"])
+            tp_start = date.fromisoformat(tgt_start_str)
             if sm_end > tp_start:
                 s_days = (sm_end - tp_start).days
                 collisions.append(
                     {
                         "source_id": src_id,
                         "source_name": src_name,
-                        "target_id": tp["id"],
-                        "target_name": tp["name"],
+                        "target_id": tgt_id,
+                        "target_name": tgt_name,
                         "overlap_start": tp_start.isoformat(),
                         "overlap_end": sm_end.isoformat(),
                         "squeeze_days": s_days,

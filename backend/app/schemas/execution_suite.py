@@ -24,6 +24,10 @@ class ExecutionSuiteBase(BaseModel):
     owner_id: Optional[UUID] = Field(None, description="负责人 ID")
     responsible_person_id: Optional[UUID] = Field(None, description="责任人 ID")
     plan_id: Optional[UUID] = Field(None, description="所属测试计划 ID（为空表示独立套件）")
+    milestone_id: Optional[UUID] = Field(None, description="关联项目规划测试节点 ID")
+    sprint_id: Optional[UUID] = Field(None, description="关联开发迭代 ID")
+    requirement_ids: list[str] = Field(default_factory=list, description="本轮覆盖的需求 ID 列表")
+    estimated_hours: Optional[float] = Field(None, description="预计执行工时(h)")
     round_no: int = Field(default=1, ge=1, description="计划下轮次号")
     suite_kind: str = Field(default="standalone", description="smoke / full / regression / standalone")
     platform_type: str = Field(default="web", description="web / android / ios / api / mixed")
@@ -54,6 +58,10 @@ class ExecutionSuiteUpdate(BaseModel):
     owner_id: Optional[UUID] = None
     project_id: Optional[UUID] = None
     plan_id: Optional[UUID] = None
+    milestone_id: Optional[UUID] = None
+    sprint_id: Optional[UUID] = None
+    requirement_ids: Optional[list[str]] = None
+    estimated_hours: Optional[float] = None
     suite_kind: Optional[str] = None
     platform_type: Optional[str] = None
     target_context_json: Optional[dict[str, Any]] = None

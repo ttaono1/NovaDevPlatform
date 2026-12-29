@@ -8,13 +8,15 @@
  * 3. 缺陷 DTS：原地嵌入分屏连刷抽屉 + 极速提单弹窗
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   BranchesOutlined,
   DeleteOutlined,
+  ImportOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RocketOutlined,
   SearchOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
@@ -33,6 +35,7 @@ import {
   PLATFORM_TAG_OPTIONS,
   REQ_STATUS_OPTIONS,
   TASK_STATUS_OPTIONS,
+  TASK_TYPE_OPTIONS,
   requirementApi,
   taskApi,
   type WICommentItem,
@@ -40,6 +43,7 @@ import {
   type WITaskItem,
 } from '@/modules/work-items/api/reqTaskApi'
 import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
+import { tmPlanApi, tmSelfTestApi } from '@/api/testManagementApi'
 import { isModuleEnabled } from '@/core/moduleRegistry'
 
 const props = defineProps<{
@@ -50,19 +54,23 @@ const props = defineProps<{
   canCollaborate?: boolean
   isFrozen?: boolean
   onlyMine?: boolean
+  roleView?: 'overview' | 'dev' | 'qa' | 'exec'
   currentUserId?: string
 }>()
 
 const emit = defineEmits<{ (e: 'changed'): void }>()
+const route = useRoute()
 const router = useRouter()
 
 const workItemsEnabled = computed(() => isModuleEnabled('work_items'))
 const canEdit = computed(() => props.canCollaborate !== false && !props.isFrozen)
 const subTab = ref<'requirements' | 'tasks' | 'defects'>('requirements')
 
-// 项目内迭代与版本下拉（用于排期与批量编排）
+// 项目内迭代、版本与里程碑下拉（用于排期与批量编排）
 const sprints = ref<any[]>([])
 const versions = ref<any[]>([])
+const milestones = ref<any[]>([])
+const projectPlans = ref<any[]>([])
 
 // ==================== 1. 需求 REQ 状态 ====================
 const reqLoading = ref(false)
@@ -75,8 +83,21 @@ const quickReqTitle = ref('')
 const quickReqPriority = ref('P1')
 const selectedReqIds = ref<string[]>([])
 const batchReqSprintId = ref<string | undefined>(undefined)
+const batchReqMilestoneId = ref<string | undefined>(undefined)
 const batchReqStatus = ref<string | undefined>(undefined)
 const quickSubTaskTitles = reactive<Record<string, string>>({})
+const quickSubTaskTypes = reactive<Record<string, string>>({})
+const quickSubTaskAssignees = reactive<Record<string, string | undefined>>({})
+
+// 从全局未立项公共需求池一键引入弹窗
+const poolModalOpen = ref(false)
+const poolLoading = ref(false)
+const importingPool = ref(false)
+const poolReqs = ref<WIRequirementItem[]>([])
+const selectedPoolReqIds = ref<string[]>([])
+const poolTargetVersionId = ref<string | undefined>(undefined)
+const poolTargetSprintId = ref<string | undefined>(undefined)
+const poolTargetMilestoneId = ref<string | undefined>(undefined)
 const kanbanQuickTitles = reactive<Record<string, string>>({
   todo: '',
   in_progress: '',
@@ -87,21 +108,36 @@ const kanbanQuickTitles = reactive<Record<string, string>>({
 // 拆分任务弹窗
 const splitOpen = ref(false)
 const splitReq = ref<WIRequirementItem | null>(null)
-const splitPlatforms = ref<string[]>(['backend', 'web'])
+const splitPlatforms = ref<string[]>(['backend', 'web', 'qa'])
 const splitting = ref(false)
 
-// ==================== 2. 研发任务 TASK 状态 ====================
+// 需求开发完成后一键发起自测提测弹窗
+const selfTestModalOpen = ref(false)
+const creatingSelfTest = ref(false)
+const selfTestTargetReq = ref<WIRequirementItem | null>(null)
+const selfTestForm = ref({
+  name: '',
+  plan_id: undefined as string | undefined,
+  platform_type: 'web',
+  build_ref: '',
+  submit_note: '',
+})
+
+// ==================== 2. 研发/测试任务 TASK 状态 ====================
 const taskLoading = ref(false)
 const tasks = ref<WITaskItem[]>([])
 const taskTotal = ref(0)
 const taskView = ref<'table' | 'kanban'>('table')
 const taskKeyword = ref('')
 const taskStatus = ref<string | undefined>(undefined)
+const taskTypeFilter = ref<string | undefined>(undefined)
 const taskPlatform = ref<string | undefined>(undefined)
 const quickTaskTitle = ref('')
+const quickTaskType = ref<string>('dev')
 const quickTaskPlatform = ref<string | undefined>('backend')
 const selectedTaskIds = ref<string[]>([])
 const batchTaskSprintId = ref<string | undefined>(undefined)
+const batchTaskMilestoneId = ref<string | undefined>(undefined)
 const batchTaskAssigneeId = ref<string | undefined>(undefined)
 
 const KANBAN_COLS = [
@@ -161,12 +197,18 @@ function syncKanbanBuckets() {
 
 async function loadMeta() {
   if (!props.projectId) return
-  const [spRes, vList] = await Promise.all([
+  const [spRes, vList, msList, plRes] = await Promise.all([
     projectWorkspaceApi.listSprints(props.projectId).catch(() => ({ items: [], velocity: [] })),
     projectWorkspaceApi.listVersions(props.projectId).catch(() => []),
+    projectWorkspaceApi.listMilestones(props.projectId).catch(() => []),
+    isModuleEnabled('test_management')
+      ? tmPlanApi.list({ project_id: props.projectId, limit: 50 }).catch(() => ({ items: [] }))
+      : Promise.resolve({ items: [] }),
   ])
   sprints.value = spRes.items || []
   versions.value = vList || []
+  milestones.value = msList || []
+  projectPlans.value = plRes.items || []
 }
 
 async function loadReqs() {
@@ -197,6 +239,7 @@ async function loadTasks() {
     const res = await taskApi.list({
       project_id: props.projectId,
       status: taskStatus.value || undefined,
+      task_type: taskTypeFilter.value || undefined,
       platform_tag: taskPlatform.value || undefined,
       assignee_id: props.onlyMine && props.currentUserId ? props.currentUserId : undefined,
       keyword: taskKeyword.value.trim() || undefined,
@@ -286,18 +329,20 @@ async function updateReqField(row: WIRequirementItem, patch: Record<string, any>
 
 async function applyReqBatch() {
   if (!selectedReqIds.value.length) return
-  if (batchReqSprintId.value === undefined && !batchReqStatus.value) {
-    message.warning('请先选择要批量修改的迭代或状态')
+  if (batchReqSprintId.value === undefined && batchReqMilestoneId.value === undefined && !batchReqStatus.value) {
+    message.warning('请先选择要批量修改的迭代、里程碑或状态')
     return
   }
   try {
     const payload: any = { ids: selectedReqIds.value }
     if (batchReqSprintId.value !== undefined) payload.sprint_id = batchReqSprintId.value || null
+    if (batchReqMilestoneId.value !== undefined) payload.milestone_id = batchReqMilestoneId.value || null
     if (batchReqStatus.value) payload.status = batchReqStatus.value
     await requirementApi.batchUpdate(payload)
     message.success(`已批量更新 ${selectedReqIds.value.length} 条需求`)
     selectedReqIds.value = []
     batchReqSprintId.value = undefined
+    batchReqMilestoneId.value = undefined
     batchReqStatus.value = undefined
     await loadReqs()
     emit('changed')
@@ -306,20 +351,66 @@ async function applyReqBatch() {
   }
 }
 
+async function openPoolImportModal() {
+  poolModalOpen.value = true
+  poolLoading.value = true
+  selectedPoolReqIds.value = []
+  try {
+    const res = await requirementApi.list({ unassigned_project: true, limit: 150 })
+    poolReqs.value = res.items || []
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '加载公共需求池失败')
+  } finally {
+    poolLoading.value = false
+  }
+}
+
+async function confirmImportPoolReqs() {
+  if (!selectedPoolReqIds.value.length) {
+    message.warning('请勾选要引入到本项目的预研/公共需求')
+    return
+  }
+  importingPool.value = true
+  try {
+    const payload: any = {
+      ids: selectedPoolReqIds.value,
+      project_id: props.projectId,
+    }
+    if (poolTargetVersionId.value) payload.version_id = poolTargetVersionId.value
+    if (poolTargetSprintId.value) payload.sprint_id = poolTargetSprintId.value
+    if (poolTargetMilestoneId.value) payload.milestone_id = poolTargetMilestoneId.value
+    await requirementApi.batchUpdate(payload)
+    message.success(`已将 ${selectedPoolReqIds.value.length} 条公共池需求引入当前项目`)
+    poolModalOpen.value = false
+    await loadReqs()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '引入需求失败')
+  } finally {
+    importingPool.value = false
+  }
+}
+
 async function handleQuickCreateSubTask(req: WIRequirementItem) {
   const title = (quickSubTaskTitles[req.id] || '').trim()
   if (!title) return
+  const tType = quickSubTaskTypes[req.id] || (props.roleView === 'qa' ? 'test' : 'dev')
+  const aid = quickSubTaskAssignees[req.id] || (tType === 'test' ? req.qa_owner_id : req.dev_owner_id) || null
   try {
     const created = await taskApi.create({
       project_id: props.projectId,
       requirement_id: req.id,
       sprint_id: req.sprint_id || null,
       version_id: req.version_id || null,
+      milestone_id: req.milestone_id || null,
+      task_type: tType,
+      platform_tag: tType === 'test' ? 'qa' : undefined,
+      assignee_id: aid,
       title,
       status: 'todo',
     })
     quickSubTaskTitles[req.id] = ''
-    message.success(`已新增子任务 ${created.task_code}`)
+    message.success(`已新增${tType === 'test' ? '测试' : '研发'}子任务 ${created.task_code}`)
     await Promise.all([loadReqs(), loadTasks()])
     emit('changed')
   } catch (e: any) {
@@ -381,6 +472,51 @@ function deleteReq(row: WIRequirementItem) {
   })
 }
 
+function openLaunchSelfTest(row: WIRequirementItem) {
+  selfTestTargetReq.value = row
+  const firstPlat = (row.platform_tags || []).find((p) => ['web', 'android', 'ios', 'api'].includes(p)) || 'web'
+  const activePlans = projectPlans.value.filter((p: any) => ['planned', 'in_progress'].includes(p.status))
+  const verMatch = row.version_id
+    ? activePlans.find((p: any) => (p.version_ids || []).includes(row.version_id))
+    : undefined
+  const defaultPlan = verMatch || activePlans[0] || projectPlans.value[0]
+  selfTestForm.value = {
+    name: `${row.req_code} ${row.title} · 研发自测提测`,
+    plan_id: defaultPlan?.id || undefined,
+    platform_type: firstPlat,
+    build_ref: '',
+    submit_note: '',
+  }
+  selfTestModalOpen.value = true
+}
+
+async function confirmLaunchSelfTest() {
+  if (!selfTestTargetReq.value || !selfTestForm.value.name.trim()) return
+  creatingSelfTest.value = true
+  try {
+    const req = selfTestTargetReq.value
+    const created = await tmSelfTestApi.create({
+      name: selfTestForm.value.name.trim(),
+      project_id: props.projectId,
+      plan_id: selfTestForm.value.plan_id || null,
+      version_id: req.version_id || null,
+      requirement_ids: [req.id],
+      platform_type: selfTestForm.value.platform_type,
+      build_ref: selfTestForm.value.build_ref.trim() || null,
+      submit_note: selfTestForm.value.submit_note.trim() || null,
+      assignee_ids: req.dev_owner_id ? [req.dev_owner_id] : props.currentUserId ? [props.currentUserId] : [],
+      auto_include_req_cases: true,
+    })
+    selfTestModalOpen.value = false
+    message.success(`已创建自测提测单 ${created.self_test_code}（自动带入关联用例）`)
+    router.push(`/testing/self-tests/${created.id}?from_project=${props.projectId}`)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '创建自测单失败')
+  } finally {
+    creatingSelfTest.value = false
+  }
+}
+
 // ==================== 任务操作 ====================
 async function handleQuickCreateTask() {
   if (!quickTaskTitle.value.trim()) return
@@ -388,7 +524,8 @@ async function handleQuickCreateTask() {
     const t = await taskApi.create({
       project_id: props.projectId,
       title: quickTaskTitle.value.trim(),
-      platform_tag: quickTaskPlatform.value,
+      task_type: quickTaskType.value || 'dev',
+      platform_tag: quickTaskType.value === 'test' ? 'qa' : quickTaskPlatform.value,
       status: 'todo',
     })
     quickTaskTitle.value = ''
@@ -404,8 +541,11 @@ async function updateTaskField(row: WITaskItem, patch: Record<string, any>, pare
   try {
     const updated = await taskApi.update(row.id, patch)
     Object.assign(row, updated)
-    if (parentReq && parentReq.tasks_preview) {
-      parentReq.task_done = parentReq.tasks_preview.filter((x) => x.status === 'done').length
+    if (updated.all_dev_tasks_done) {
+      message.success('该需求下全部研发子任务已完成，可点击「提测」一键发起开发自测准入！')
+      await loadReqs()
+    } else if (parentReq) {
+      await loadReqs()
     }
     syncKanbanBuckets()
     emit('changed')
@@ -427,18 +567,24 @@ async function onKanbanDrop(targetStatus: string, evt: any) {
 
 async function applyTaskBatch() {
   if (!selectedTaskIds.value.length) return
-  if (batchTaskSprintId.value === undefined && batchTaskAssigneeId.value === undefined) {
-    message.warning('请先选择要批量分配的迭代或责任人')
+  if (
+    batchTaskSprintId.value === undefined &&
+    batchTaskMilestoneId.value === undefined &&
+    batchTaskAssigneeId.value === undefined
+  ) {
+    message.warning('请先选择要批量分配的迭代、里程碑或责任人')
     return
   }
   try {
     const payload: any = { ids: selectedTaskIds.value }
     if (batchTaskSprintId.value !== undefined) payload.sprint_id = batchTaskSprintId.value || null
+    if (batchTaskMilestoneId.value !== undefined) payload.milestone_id = batchTaskMilestoneId.value || null
     if (batchTaskAssigneeId.value !== undefined) payload.assignee_id = batchTaskAssigneeId.value || null
     await taskApi.batchUpdate(payload)
     message.success(`已批量更新 ${selectedTaskIds.value.length} 条任务`)
     selectedTaskIds.value = []
     batchTaskSprintId.value = undefined
+    batchTaskMilestoneId.value = undefined
     batchTaskAssigneeId.value = undefined
     await loadTasks()
     emit('changed')
@@ -472,7 +618,10 @@ async function openReqDrawer(row: WIRequirementItem) {
     status: detail.status || 'ready',
     story_points: detail.story_points ?? 0,
     owner_id: detail.owner_id || undefined,
+    dev_owner_id: detail.dev_owner_id || undefined,
+    qa_owner_id: detail.qa_owner_id || undefined,
     sprint_id: detail.sprint_id || undefined,
+    milestone_id: detail.milestone_id || undefined,
     version_id: detail.version_id || undefined,
     planned_start: detail.planned_start || '',
     planned_end: detail.planned_end || '',
@@ -488,12 +637,15 @@ async function openTaskDrawer(row: WITaskItem) {
   taskEditForm.value = {
     title: detail.title,
     description: detail.description || '',
+    task_type: detail.task_type || 'dev',
     status: detail.status || 'todo',
     platform_tag: detail.platform_tag || undefined,
     story_points: detail.story_points ?? 0,
     estimate_hours: detail.estimate_hours ?? undefined,
+    actual_hours: detail.actual_hours ?? undefined,
     assignee_id: detail.assignee_id || undefined,
     sprint_id: detail.sprint_id || undefined,
+    milestone_id: detail.milestone_id || undefined,
     version_id: detail.version_id || undefined,
     planned_start: detail.planned_start || '',
     planned_end: detail.planned_end || '',
@@ -513,7 +665,10 @@ async function saveDrawerEdit() {
         status: reqEditForm.value.status,
         story_points: reqEditForm.value.story_points ?? 0,
         owner_id: reqEditForm.value.owner_id || null,
+        dev_owner_id: reqEditForm.value.dev_owner_id || null,
+        qa_owner_id: reqEditForm.value.qa_owner_id || null,
         sprint_id: reqEditForm.value.sprint_id || null,
+        milestone_id: reqEditForm.value.milestone_id || null,
         version_id: reqEditForm.value.version_id || null,
         planned_start: reqEditForm.value.planned_start || null,
         planned_end: reqEditForm.value.planned_end || null,
@@ -526,12 +681,15 @@ async function saveDrawerEdit() {
       const updated = await taskApi.update(activeTask.value.id, {
         title: taskEditForm.value.title?.trim(),
         description: taskEditForm.value.description,
+        task_type: taskEditForm.value.task_type || 'dev',
         status: taskEditForm.value.status,
         platform_tag: taskEditForm.value.platform_tag || null,
         story_points: taskEditForm.value.story_points ?? 0,
         estimate_hours: taskEditForm.value.estimate_hours ?? null,
+        actual_hours: taskEditForm.value.actual_hours ?? null,
         assignee_id: taskEditForm.value.assignee_id || null,
         sprint_id: taskEditForm.value.sprint_id || null,
+        milestone_id: taskEditForm.value.milestone_id || null,
         version_id: taskEditForm.value.version_id || null,
         planned_start: taskEditForm.value.planned_start || null,
         planned_end: taskEditForm.value.planned_end || null,
@@ -597,10 +755,68 @@ const defectColumns = [
   { title: '更新时间', dataIndex: 'updated_at', width: 140 },
 ]
 
+async function handleDeepLinkQuery() {
+  const qSub = route.query.sub ? String(route.query.sub) : ''
+  if (qSub && ['requirements', 'tasks', 'defects'].includes(qSub)) {
+    subTab.value = qSub as any
+  }
+  if (route.query.req) {
+    subTab.value = 'requirements'
+    await openReqDrawer({ id: String(route.query.req) } as any).catch(() => {})
+  } else if (route.query.task) {
+    subTab.value = 'tasks'
+    await openTaskDrawer({ id: String(route.query.task) } as any).catch(() => {})
+  } else if (route.query.defect) {
+    subTab.value = 'defects'
+    const did = String(route.query.defect)
+    let idx = defects.value.findIndex((d) => String(d.id) === did || d.defect_num === did)
+    if (idx < 0) {
+      try {
+        const fetched = await defectApi.get(did)
+        if (fetched) {
+          defects.value = [fetched, ...defects.value]
+          idx = 0
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (idx >= 0) openDefectDrawer(idx)
+  }
+}
+
+watch(
+  () => props.roleView,
+  (rv) => {
+    if (rv === 'dev') {
+      quickTaskType.value = 'dev'
+      if (taskTypeFilter.value === 'test') {
+        taskTypeFilter.value = undefined
+        loadTasks()
+      }
+    } else if (rv === 'qa') {
+      quickTaskType.value = 'test'
+      quickTaskPlatform.value = 'qa'
+      if (subTab.value === 'tasks' && !taskTypeFilter.value) {
+        taskTypeFilter.value = 'test'
+        loadTasks()
+      }
+    }
+  },
+  { immediate: true }
+)
+
 watch(() => [props.projectId, props.onlyMine], loadAll)
+watch(
+  () => [route.query.sub, route.query.req, route.query.task, route.query.defect],
+  () => {
+    handleDeepLinkQuery()
+  }
+)
 onMounted(async () => {
   await loadConfig()
   await loadAll()
+  await handleDeepLinkQuery()
 })
 
 defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value = true } })
@@ -616,7 +832,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             v-model:value="subTab"
             :options="[
               { label: `需求 REQ (${reqTotal})`, value: 'requirements' },
-              { label: `研发任务 TASK (${taskTotal})`, value: 'tasks' },
+              { label: `研发与测试任务 TASK (${taskTotal})`, value: 'tasks' },
               { label: `缺陷 DTS (${total})`, value: 'defects' },
             ]"
           />
@@ -631,12 +847,16 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
           </a-select>
           <a-checkbox v-model:checked="reqScopeOnly" @change="loadReqs">仅基线变更</a-checkbox>
+          <a-button v-if="canEdit" size="small" @click="openPoolImportModal">
+            <template #icon><ImportOutlined /></template>从公共需求池引入
+          </a-button>
           <a-button size="small" @click="loadReqs"><ReloadOutlined /></a-button>
         </div>
 
         <!-- 任务工具栏 -->
         <div v-else-if="subTab === 'tasks'" class="wt-right">
           <a-segmented v-model:value="taskView" size="small" :options="[{ label: '表格', value: 'table' }, { label: '看板', value: 'kanban' }]" />
+          <a-select v-model:value="taskTypeFilter" size="small" allow-clear placeholder="任务类型" style="width: 105px" :options="TASK_TYPE_OPTIONS" @change="loadTasks" />
           <a-select v-model:value="taskPlatform" size="small" allow-clear placeholder="端侧" style="width: 95px" :options="PLATFORM_TAG_OPTIONS" @change="loadTasks" />
           <a-select v-model:value="taskStatus" size="small" allow-clear placeholder="状态" style="width: 100px" @change="loadTasks">
             <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
@@ -687,9 +907,13 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
 
         <div v-if="canEdit && selectedReqIds.length" class="batch-bar">
           <span>已选 {{ selectedReqIds.length }} 条需求：</span>
-          <a-select v-model:value="batchReqSprintId" size="small" allow-clear placeholder="移入迭代" style="width: 160px">
+          <a-select v-model:value="batchReqSprintId" size="small" allow-clear placeholder="移入迭代" style="width: 150px">
             <a-select-option value="">移回需求池</a-select-option>
             <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="batchReqMilestoneId" size="small" allow-clear placeholder="关联里程碑" style="width: 155px">
+            <a-select-option value="">解除里程碑</a-select-option>
+            <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
           </a-select>
           <a-select v-model:value="batchReqStatus" size="small" allow-clear placeholder="批量改状态" style="width: 120px">
             <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
@@ -713,7 +937,10 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               </div>
               <div v-for="t in record.tasks_preview || []" :key="t.id" class="exp-task-line">
                 <a class="num-code" @click="openTaskDrawer(t)">{{ t.task_code }}</a>
-                <a-tag v-if="t.platform_tag" size="small">{{ t.platform_tag }}</a-tag>
+                <a-tag size="small" :color="t.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
+                  {{ t.task_type === 'test' ? '测试' : '研发' }}
+                </a-tag>
+                <a-tag v-if="t.platform_tag" size="small" style="margin: 0">{{ t.platform_tag }}</a-tag>
                 <span style="flex: 1">{{ t.title }}</span>
                 <a-select :value="t.status" size="small" style="width: 100px" :disabled="!canEdit" @change="(v: any) => updateTaskField(t, { status: String(v) }, record)">
                   <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
@@ -721,10 +948,31 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
                 <span style="width: 80px; color: rgba(255,255,255,0.55); font-size: 12px">{{ t.assignee?.full_name || t.assignee?.username || '未指派' }}</span>
               </div>
               <div v-if="canEdit" class="exp-sub-add">
+                <a-select
+                  :value="quickSubTaskTypes[record.id] || (roleView === 'qa' ? 'test' : 'dev')"
+                  size="small"
+                  style="width: 92px"
+                  :options="TASK_TYPE_OPTIONS"
+                  @change="(v: any) => { quickSubTaskTypes[record.id] = String(v) }"
+                />
+                <a-select
+                  v-model:value="quickSubTaskAssignees[record.id]"
+                  size="small"
+                  allow-clear
+                  show-search
+                  option-filter-prop="label"
+                  placeholder="责任人"
+                  style="width: 112px"
+                >
+                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                    {{ u.full_name || u.username }}
+                  </a-select-option>
+                </a-select>
                 <a-input
                   v-model:value="quickSubTaskTitles[record.id]"
                   size="small"
-                  placeholder="+ 在此需求下快建子任务，按 Enter 保存..."
+                  placeholder="+ 在此需求下快建研发或测试子任务，按 Enter 保存..."
+                  style="flex: 1"
                   @press-enter="handleQuickCreateSubTask(record)"
                 />
                 <a-button size="small" @click="handleQuickCreateSubTask(record)">新增子任务</a-button>
@@ -760,29 +1008,50 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <span v-else class="sub-muted-txt">需求池</span>
             </template>
           </a-table-column>
-          <a-table-column title="任务 / 缺陷" width="110">
+          <a-table-column title="研发 / 测试进度" width="165">
             <template #default="{ record }">
-              <span>{{ record.task_done }}/{{ record.task_total }}</span>
-              <a-tag v-if="record.open_defect_count > 0" color="red" style="margin-left: 4px">{{ record.open_defect_count }} Bug</a-tag>
+              <a-space :size="4" wrap>
+                <a-tag color="blue" style="margin: 0">
+                  研 {{ record.dev_task_done ?? record.task_done }}/{{ record.dev_task_total ?? record.task_total }}
+                </a-tag>
+                <a-tag v-if="(record.qa_task_total || 0) > 0" color="purple" style="margin: 0">
+                  测 {{ record.qa_task_done || 0 }}/{{ record.qa_task_total }}
+                </a-tag>
+                <a-tag v-if="record.open_defect_count > 0" color="red" style="margin: 0">
+                  {{ record.open_defect_count }} Bug
+                </a-tag>
+              </a-space>
             </template>
           </a-table-column>
-          <a-table-column title="点数" data-index="story_points" width="60" />
-          <a-table-column v-if="canEdit" title="操作" width="128">
+          <a-table-column title="预估工时" width="88">
+            <template #default="{ record }">{{ record.tasks_hours_total > 0 ? record.tasks_hours_total : (record.estimate_hours ?? record.story_points ?? 0) }}h</template>
+          </a-table-column>
+          <a-table-column v-if="canEdit" title="操作" width="185">
             <template #default="{ record }">
               <a-space size="small">
-                <a-button type="link" size="small" @click="openSplitModal(record)"><BranchesOutlined /> 拆任务</a-button>
-                <a-button type="link" size="small" danger @click="deleteReq(record)"><DeleteOutlined /></a-button>
+                <a-button
+                  v-if="(record.dev_task_total || 0) > 0 && record.dev_task_done === record.dev_task_total && ['ready', 'in_progress'].includes(record.status)"
+                  type="primary"
+                  ghost
+                  size="small"
+                  @click="openLaunchSelfTest(record)"
+                >
+                  <RocketOutlined /> 提测
+                </a-button>
+                <a-button type="link" size="small" style="padding: 0 2px" @click="openSplitModal(record)"><BranchesOutlined /> 拆任务</a-button>
+                <a-button type="link" size="small" danger style="padding: 0 2px" @click="deleteReq(record)"><DeleteOutlined /></a-button>
               </a-space>
             </template>
           </a-table-column>
         </a-table>
       </template>
 
-      <!-- ===================== 2. 研发任务（表格 / 看板） ===================== -->
+      <!-- ===================== 2. 研发/测试任务（表格 / 看板） ===================== -->
       <template v-else-if="subTab === 'tasks'">
         <div v-if="canEdit" class="inline-add">
+          <a-select v-model:value="quickTaskType" size="small" style="width: 100px" :options="TASK_TYPE_OPTIONS" />
           <a-select v-model:value="quickTaskPlatform" size="small" style="width: 105px" :options="PLATFORM_TAG_OPTIONS" />
-          <a-input v-model:value="quickTaskTitle" size="small" placeholder="输入研发任务标题按 Enter 原地快建..." style="flex: 1" @press-enter="handleQuickCreateTask" />
+          <a-input v-model:value="quickTaskTitle" size="small" placeholder="输入研发开发任务或测试准备任务（如用例编写/环境准备）按 Enter 快建..." style="flex: 1" @press-enter="handleQuickCreateTask" />
           <a-button type="primary" size="small" @click="handleQuickCreateTask">
             <template #icon><PlusOutlined /></template>快建任务
           </a-button>
@@ -793,6 +1062,10 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           <a-select v-model:value="batchTaskSprintId" size="small" allow-clear placeholder="移入迭代" style="width: 150px">
             <a-select-option value="">移回需求池</a-select-option>
             <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="batchTaskMilestoneId" size="small" allow-clear placeholder="关联里程碑" style="width: 155px">
+            <a-select-option value="">解除里程碑</a-select-option>
+            <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
           </a-select>
           <a-select v-model:value="batchTaskAssigneeId" size="small" allow-clear placeholder="指派责任人" style="width: 140px">
             <a-select-option v-for="u in users" :key="u.id" :value="u.id">{{ u.full_name || u.username }}</a-select-option>
@@ -821,6 +1094,13 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <a-tag v-if="record.requirement_code" color="cyan" style="margin-left: 6px">{{ record.requirement_code }}</a-tag>
             </template>
           </a-table-column>
+          <a-table-column title="类型" width="88">
+            <template #default="{ record }">
+              <a-tag :color="record.task_type === 'test' ? 'purple' : record.task_type === 'design' ? 'cyan' : record.task_type === 'ops' ? 'orange' : 'blue'">
+                {{ record.task_type === 'test' ? '测试' : record.task_type === 'design' ? '设计' : record.task_type === 'ops' ? '运维' : '研发' }}
+              </a-tag>
+            </template>
+          </a-table-column>
           <a-table-column title="端侧" width="85">
             <template #default="{ record }"><a-tag v-if="record.platform_tag">{{ record.platform_tag }}</a-tag></template>
           </a-table-column>
@@ -846,8 +1126,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               </a-select>
             </template>
           </a-table-column>
-          <a-table-column title="工时/点数" width="95">
-            <template #default="{ record }">{{ record.estimate_hours ?? '-' }}h / {{ record.story_points }}pt</template>
+          <a-table-column title="工时" width="85">
+            <template #default="{ record }">{{ record.estimate_hours ?? '-' }}h<span v-if="record.actual_hours != null" style="color: rgba(255,255,255,0.45)"> / 实{{ record.actual_hours }}h</span></template>
           </a-table-column>
           <a-table-column v-if="canEdit" title="操作" width="60">
             <template #default="{ record }">
@@ -875,12 +1155,17 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
                 <div class="kb-card" @click="openTaskDrawer(element)">
                   <div class="kbc-top">
                     <span class="num-code">{{ element.task_code }}</span>
-                    <a-tag v-if="element.platform_tag" size="small">{{ element.platform_tag }}</a-tag>
+                    <a-space :size="4">
+                      <a-tag size="small" :color="element.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
+                        {{ element.task_type === 'test' ? '测试' : '研发' }}
+                      </a-tag>
+                      <a-tag v-if="element.platform_tag" size="small" style="margin: 0">{{ element.platform_tag }}</a-tag>
+                    </a-space>
                   </div>
                   <div class="kbc-title">{{ element.title }}</div>
                   <div class="kbc-foot">
                     <span>{{ element.assignee?.full_name || element.assignee?.username || '未指派' }}</span>
-                    <span>{{ element.story_points }}pt</span>
+                    <span>{{ element.estimate_hours ?? '-' }}h</span>
                   </div>
                 </div>
               </template>
@@ -932,8 +1217,46 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
 
       <!-- 一键拆分任务弹窗 -->
       <a-modal v-model:open="splitOpen" :title="`一键多端拆分任务 · ${splitReq?.req_code}`" :confirm-loading="splitting" @ok="confirmSplitTasks">
-        <p style="color: #64748b; margin-bottom: 10px">自动继承当前需求所属版本/迭代并按端侧生成子任务：</p>
+        <p style="color: #64748b; margin-bottom: 10px">自动继承当前需求所属版本/迭代并按端侧生成研发子任务与测试验证任务：</p>
         <a-checkbox-group v-model:value="splitPlatforms" :options="PLATFORM_TAG_OPTIONS" />
+      </a-modal>
+
+      <!-- 需求开发完成后一键发起自测提测弹窗 -->
+      <a-modal
+        v-model:open="selfTestModalOpen"
+        title="发起研发自测准入单（自动流转提测并带入需求关联用例）"
+        :confirm-loading="creatingSelfTest"
+        @ok="confirmLaunchSelfTest"
+      >
+        <a-form layout="vertical" size="small">
+          <a-form-item label="自测提测单名称" required>
+            <a-input v-model:value="selfTestForm.name" />
+          </a-form-item>
+          <a-form-item label="关联测试计划（默认自动匹配当前活跃测试计划，同步通知测试负责人验收）">
+            <a-select v-model:value="selfTestForm.plan_id" allow-clear placeholder="自动匹配活跃测试计划">
+              <a-select-option v-for="p in projectPlans" :key="p.id" :value="p.id">
+                {{ p.plan_code }} · {{ p.name }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+            <a-form-item label="提测端侧">
+              <a-select v-model:value="selfTestForm.platform_type">
+                <a-select-option value="web">Web 前端</a-select-option>
+                <a-select-option value="android">Android</a-select-option>
+                <a-select-option value="ios">iOS</a-select-option>
+                <a-select-option value="api">后端接口</a-select-option>
+                <a-select-option value="mixed">多端联调</a-select-option>
+              </a-select>
+            </a-form-item>
+            <a-form-item label="提测分支 / 包版本 / 构建号">
+              <a-input v-model:value="selfTestForm.build_ref" placeholder="如 release/v2.5 或 APK 构建号" />
+            </a-form-item>
+          </div>
+          <a-form-item label="提测说明与注意事项">
+            <a-textarea v-model:value="selfTestForm.submit_note" :rows="2" placeholder="说明本次核心改动、配置项或测试重点关注点" />
+          </a-form-item>
+        </a-form>
       </a-modal>
 
       <!-- 需求 / 任务可编辑详情 + wi_comments 抽屉 -->
@@ -961,17 +1284,32 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
                   <a-select-option value="P3">P3</a-select-option>
                 </a-select>
               </a-form-item>
-              <a-form-item label="故事点 (pt)">
-                <a-input-number v-model:value="reqEditForm.story_points" :min="0" :disabled="!canEdit" style="width: 100%" />
+              <a-form-item label="预估工时 (h，需求自身粗估；有子任务时按子任务工时汇总)">
+                <a-input-number v-model:value="reqEditForm.story_points" :min="0" :step="4" :disabled="!canEdit" style="width: 100%" />
               </a-form-item>
-              <a-form-item label="负责人">
+              <a-form-item label="产品/总负责人">
                 <a-select v-model:value="reqEditForm.owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
+                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+                </a-select>
+              </a-form-item>
+              <a-form-item label="研发负责人">
+                <a-select v-model:value="reqEditForm.dev_owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
+                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+                </a-select>
+              </a-form-item>
+              <a-form-item label="测试负责人">
+                <a-select v-model:value="reqEditForm.qa_owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
                   <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
                 </a-select>
               </a-form-item>
               <a-form-item label="所属迭代">
                 <a-select v-model:value="reqEditForm.sprint_id" allow-clear :disabled="!canEdit" placeholder="需求池">
                   <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+                </a-select>
+              </a-form-item>
+              <a-form-item label="关联里程碑节点">
+                <a-select v-model:value="reqEditForm.milestone_id" allow-clear :disabled="!canEdit" placeholder="不挂节点">
+                  <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
                 </a-select>
               </a-form-item>
               <a-form-item label="关联版本">
@@ -1001,6 +1339,9 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <a-input v-model:value="taskEditForm.title" :disabled="!canEdit" />
             </a-form-item>
             <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
+              <a-form-item label="任务类型">
+                <a-select v-model:value="taskEditForm.task_type" :options="TASK_TYPE_OPTIONS" :disabled="!canEdit" />
+              </a-form-item>
               <a-form-item label="状态">
                 <a-select v-model:value="taskEditForm.status" :disabled="!canEdit">
                   <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
@@ -1017,12 +1358,25 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <a-form-item label="预估工时 (h)">
                 <a-input-number v-model:value="taskEditForm.estimate_hours" :min="0" :disabled="!canEdit" style="width: 100%" />
               </a-form-item>
-              <a-form-item label="故事点 (pt)">
-                <a-input-number v-model:value="taskEditForm.story_points" :min="0" :disabled="!canEdit" style="width: 100%" />
+              <a-form-item label="实际耗时 (h)">
+                <a-input-number v-model:value="taskEditForm.actual_hours" :min="0" :disabled="!canEdit" placeholder="完成自动回填" style="width: 100%" />
+              </a-form-item>
+              <a-form-item label="计划工作量 (h)">
+                <a-input-number v-model:value="taskEditForm.estimate_hours" :min="0" :step="2" :disabled="!canEdit" style="width: 100%" />
               </a-form-item>
               <a-form-item label="所属迭代">
                 <a-select v-model:value="taskEditForm.sprint_id" allow-clear :disabled="!canEdit" placeholder="需求池">
                   <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+                </a-select>
+              </a-form-item>
+              <a-form-item label="关联里程碑节点">
+                <a-select v-model:value="taskEditForm.milestone_id" allow-clear :disabled="!canEdit" placeholder="不挂节点">
+                  <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
+                </a-select>
+              </a-form-item>
+              <a-form-item label="关联版本">
+                <a-select v-model:value="taskEditForm.version_id" allow-clear :disabled="!canEdit" placeholder="不关联">
+                  <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
                 </a-select>
               </a-form-item>
               <a-form-item label="计划开始">
@@ -1083,6 +1437,45 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           @deleted="onDefectDeleted"
         />
       </a-drawer>
+
+      <!-- 从全局未立项公共需求池引入需求弹窗 -->
+      <a-modal
+        v-model:open="poolModalOpen"
+        title="从全局未立项公共需求池认领引入本项目"
+        width="640px"
+        :confirm-loading="importingPool"
+        @ok="confirmImportPoolReqs"
+      >
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px">
+          <a-select v-model:value="poolTargetVersionId" size="small" allow-clear placeholder="可选：直接归入版本">
+            <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="poolTargetSprintId" size="small" allow-clear placeholder="可选：直接排入迭代">
+            <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="poolTargetMilestoneId" size="small" allow-clear placeholder="可选：挂接里程碑节点">
+            <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
+          </a-select>
+        </div>
+        <a-table
+          :data-source="poolReqs"
+          :loading="poolLoading"
+          row-key="id"
+          size="small"
+          :pagination="{ pageSize: 8 }"
+          :row-selection="{
+            selectedRowKeys: selectedPoolReqIds,
+            onChange: (keys: any[]) => { selectedPoolReqIds = keys.map(String) },
+          }"
+        >
+          <a-table-column title="编号" data-index="req_code" width="90" />
+          <a-table-column title="预研/未立项需求标题" data-index="title" />
+          <a-table-column title="优先级" data-index="priority" width="70" />
+          <a-table-column title="预估工时" width="80">
+            <template #default="{ record }">{{ record.estimate_hours ?? record.story_points ?? 0 }}h</template>
+          </a-table-column>
+        </a-table>
+      </a-modal>
 
       <!-- 缺陷极速提单弹窗 -->
       <DefectQuickCreateModal

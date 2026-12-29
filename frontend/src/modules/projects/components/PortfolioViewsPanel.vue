@@ -221,7 +221,7 @@ onMounted(loadData)
     <template v-else>
       <div class="pp-toolbar">
         <div class="pp-title">
-          成员工作负载热力图（实时聚合活跃项目未完成里程碑 / 研发任务 / 预估工时 / P0-P1 缺陷）
+          成员工作负载热力图（实时聚合活跃项目里程碑 / 研发与测试任务 / 待测用例与预估工时 / P0-P1 缺陷）
           <a-tag v-if="workload?.overload_count > 0" color="red" style="margin-left: 8px">
             <WarningOutlined /> {{ workload.overload_count }} 人高负荷预警
           </a-tag>
@@ -235,13 +235,14 @@ onMounted(loadData)
           <table class="wl-table">
             <thead>
               <tr>
-                <th style="width: 160px">成员</th>
-                <th style="width: 90px">负荷等级</th>
-                <th style="width: 72px">里程碑</th>
+                <th style="width: 155px">成员</th>
+                <th style="width: 86px">负荷等级</th>
+                <th style="width: 68px">里程碑</th>
                 <th style="width: 72px">开放任务</th>
-                <th style="width: 82px">预估工时</th>
-                <th style="width: 90px">缺陷(P0/P1)</th>
-                <th v-for="p in workload.projects || []" :key="p.id" style="min-width: 120px">
+                <th style="width: 96px">待测用例</th>
+                <th style="width: 86px">预估总工时</th>
+                <th style="width: 88px">缺陷(P0/P1)</th>
+                <th v-for="p in workload.projects || []" :key="p.id" style="min-width: 128px">
                   <a @click="router.push(`/management/projects/${p.id}`)">{{ p.name }}</a>
                 </th>
               </tr>
@@ -259,7 +260,14 @@ onMounted(loadData)
                 </td>
                 <td>{{ m.open_milestones }}</td>
                 <td><strong>{{ m.open_tasks }}</strong></td>
-                <td>{{ m.estimate_hours }}h</td>
+                <td>
+                  <span>{{ m.pending_cases || 0 }}</span>
+                  <span v-if="m.pending_self_tests" style="font-size: 11px; color: #a78bfa"> (+{{ m.pending_self_tests }}待验)</span>
+                </td>
+                <td>
+                  {{ m.estimate_hours }}h
+                  <span v-if="m.testing_hours > 0" style="font-size: 11px; color: #94a3b8"> (测{{ m.testing_hours }}h)</span>
+                </td>
                 <td>
                   {{ m.open_defects }}
                   <span v-if="m.open_p0_p1 > 0" style="color: #dc2626; font-weight: 600">({{ m.open_p0_p1 }})</span>
@@ -272,6 +280,7 @@ onMounted(loadData)
                 >
                   <template v-if="m.by_project?.[p.id]?.total_items">
                     <span>{{ m.by_project[p.id].open_tasks }}任 / {{ m.by_project[p.id].open_defects }}缺</span>
+                    <span v-if="m.by_project[p.id].pending_cases"> / {{ m.by_project[p.id].pending_cases }}测</span>
                     <span v-if="m.by_project[p.id].open_milestones"> / {{ m.by_project[p.id].open_milestones }}点</span>
                   </template>
                   <span v-else style="color: #cbd5e1">-</span>

@@ -275,11 +275,18 @@ async def get_portfolio_workload(
         .all()
     )
     ms_by_user: dict[uuid.UUID, dict[str, int]] = {}
+    ms_planned_hours_by_user: dict[uuid.UUID, dict[str, float]] = {}
     for ms in ms_rows:
         if not ms.owner_id:
             continue
+        pid_str = str(ms.project_id)
         b = ms_by_user.setdefault(ms.owner_id, {})
-        b[str(ms.project_id)] = b.get(str(ms.project_id), 0) + 1
+        b[pid_str] = b.get(pid_str, 0) + 1
+        # 若规划节点填了预估工作量且尚未实例化具体测试轮次，计入规划期预估工时避免测试早期排期失真
+        has_bound_suite = isinstance(ms.gate_binding_json, dict) and bool(ms.gate_binding_json.get("suite_id"))
+        if getattr(ms, "planned_hours", None) and not has_bound_suite:
+            hb = ms_planned_hours_by_user.setdefault(ms.owner_id, {})
+            hb[pid_str] = round(hb.get(pid_str, 0.0) + float(ms.planned_hours), 1)
 
     # 3. 经 work_items.facade 聚合任务/工时/需求/缺陷负载
     wi_matrix: dict[uuid.UUID, dict[str, Any]] = {}
@@ -290,7 +297,24 @@ async def get_portfolio_workload(
             db, tenant_id=current_user.tenant_id, project_ids=pids
         )
 
-    all_uids = set(user_info_map.keys()) | set(ms_by_user.keys()) | set(wi_matrix.keys())
+    # 4. 经 test_management.facade 聚合待执行用例、折算测试工时与待验收自测单负载
+    tm_matrix: dict[uuid.UUID, dict[str, Any]] = {}
+    if module_registry.is_enabled("test_management"):
+        try:
+            from app.modules.test_management.facade import get_member_testing_workload_matrix
+
+            tm_matrix = await get_member_testing_workload_matrix(
+                db, tenant_id=current_user.tenant_id, project_ids=pids
+            )
+        except Exception:
+            tm_matrix = {}
+
+    all_uids = (
+        set(user_info_map.keys())
+        | set(ms_by_user.keys())
+        | set(wi_matrix.keys())
+        | set(tm_matrix.keys())
+    )
     missing_uids = [u for u in all_uids if u not in user_info_map]
     if missing_uids:
         u_rows = (
@@ -311,36 +335,61 @@ async def get_portfolio_workload(
         if not u_info:
             continue
         wi = wi_matrix.get(uid, {})
+        tm = tm_matrix.get(uid, {})
         ms_map = ms_by_user.get(uid, {})
+        ms_h_map = ms_planned_hours_by_user.get(uid, {})
         open_ms = sum(ms_map.values())
         open_tasks = int(wi.get("open_tasks", 0))
-        est_hours = float(wi.get("estimate_hours", 0.0))
+        pending_cases = int(tm.get("pending_cases", 0))
+        pending_self_tests = int(tm.get("pending_self_tests", 0))
+        testing_hours = round(float(tm.get("testing_hours", 0.0)) + sum(ms_h_map.values()), 1)
+        est_hours = round(float(wi.get("estimate_hours", 0.0)) + testing_hours, 1)
         open_reqs = int(wi.get("open_reqs", 0))
         open_defects = int(wi.get("open_defects", 0))
         open_p0_p1 = int(wi.get("open_p0_p1", 0))
-        # 综合负荷分：任务*2 + 里程碑*2 + 缺陷*1.5 + P0/P1额外*2
-        load_score = round(open_tasks * 2 + open_ms * 2 + open_defects * 1.5 + open_p0_p1 * 2, 1)
+        # 综合负荷分：任务*2 + 里程碑*2 + 缺陷*1.5 + P0/P1额外*2 + 待测用例*0.15 + 待验自测*1.5
+        load_score = round(
+            open_tasks * 2
+            + open_ms * 2
+            + open_defects * 1.5
+            + open_p0_p1 * 2
+            + pending_cases * 0.15
+            + pending_self_tests * 1.5,
+            1,
+        )
         load_level = "normal"
-        if open_tasks >= 6 or est_hours >= 40 or open_p0_p1 >= 3 or load_score >= 16:
+        if open_tasks >= 6 or est_hours >= 40 or open_p0_p1 >= 3 or pending_cases >= 80 or load_score >= 16:
             load_level = "overload"
             overload_count += 1
-        elif open_tasks >= 4 or est_hours >= 24 or load_score >= 9:
+        elif open_tasks >= 4 or est_hours >= 24 or pending_cases >= 40 or load_score >= 9:
             load_level = "busy"
 
         # 合并每项目单元格
         by_proj_cells: dict[str, dict[str, Any]] = {}
-        involved_pids = set(user_projects.get(uid, set())) | set(ms_map.keys()) | set((wi.get("by_project") or {}).keys())
+        involved_pids = (
+            set(user_projects.get(uid, set()))
+            | set(ms_map.keys())
+            | set((wi.get("by_project") or {}).keys())
+            | set((tm.get("by_project") or {}).keys())
+        )
         for pid_s in involved_pids:
             wp = (wi.get("by_project") or {}).get(pid_s, {})
+            tp = (tm.get("by_project") or {}).get(pid_s, {})
             mc = ms_map.get(pid_s, 0)
+            p_cases = int(tp.get("pending_cases", 0))
+            p_st = int(tp.get("pending_self_tests", 0))
+            p_test_h = round(float(tp.get("testing_hours", 0.0)) + ms_h_map.get(pid_s, 0.0), 1)
             by_proj_cells[pid_s] = {
                 "open_milestones": mc,
                 "open_tasks": int(wp.get("open_tasks", 0)),
-                "estimate_hours": float(wp.get("estimate_hours", 0.0)),
+                "pending_cases": p_cases,
+                "pending_self_tests": p_st,
+                "testing_hours": p_test_h,
+                "estimate_hours": round(float(wp.get("estimate_hours", 0.0)) + p_test_h, 1),
                 "open_reqs": int(wp.get("open_reqs", 0)),
                 "open_defects": int(wp.get("open_defects", 0)),
                 "open_p0_p1": int(wp.get("open_p0_p1", 0)),
-                "total_items": mc + int(wp.get("open_tasks", 0)) + int(wp.get("open_defects", 0)),
+                "total_items": mc + int(wp.get("open_tasks", 0)) + int(wp.get("open_defects", 0)) + (1 if p_cases > 0 else 0) + p_st,
             }
 
         member_loads.append(
@@ -348,6 +397,9 @@ async def get_portfolio_workload(
                 "user": u_info,
                 "open_milestones": open_ms,
                 "open_tasks": open_tasks,
+                "pending_cases": pending_cases,
+                "pending_self_tests": pending_self_tests,
+                "testing_hours": testing_hours,
                 "estimate_hours": est_hours,
                 "open_reqs": open_reqs,
                 "open_defects": open_defects,

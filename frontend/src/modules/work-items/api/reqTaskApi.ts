@@ -14,7 +14,7 @@ export interface WITaskItem {
   id: string
   seq: number
   task_code: string
-  project_id: string
+  project_id?: string | null
   requirement_id?: string | null
   requirement_code?: string | null
   requirement_title?: string | null
@@ -38,6 +38,7 @@ export interface WITaskItem {
   planned_end?: string | null
   completed_at?: string | null
   comment_count: number
+  all_dev_tasks_done?: boolean
   created_at?: string | null
   updated_at?: string | null
 }
@@ -46,7 +47,7 @@ export interface WIRequirementItem {
   id: string
   seq: number
   req_code: string
-  project_id: string
+  project_id?: string | null
   version_id?: string | null
   sprint_id?: string | null
   milestone_id?: string | null
@@ -72,6 +73,10 @@ export interface WIRequirementItem {
   is_scope_change: boolean
   task_total: number
   task_done: number
+  dev_task_total?: number
+  dev_task_done?: number
+  qa_task_total?: number
+  qa_task_done?: number
   defect_total: number
   open_defect_count: number
   tasks_preview: WITaskItem[]
@@ -109,6 +114,13 @@ export const TASK_STATUS_OPTIONS = [
   { value: 'in_review', label: '评审/联调', color: 'purple' },
   { value: 'done', label: '已完成', color: 'green' },
   { value: 'cancelled', label: '已取消', color: 'default' },
+]
+
+export const TASK_TYPE_OPTIONS = [
+  { value: 'dev', label: '研发任务', color: 'blue' },
+  { value: 'test', label: '测试任务', color: 'purple' },
+  { value: 'design', label: '设计任务', color: 'cyan' },
+  { value: 'ops', label: '运维/支持', color: 'orange' },
 ]
 
 export const PLATFORM_TAG_OPTIONS = [

@@ -17,6 +17,8 @@ import {
 } from '@ant-design/icons-vue'
 import { projectApi, userApi, versionApi } from '@/api'
 import { tmPlanApi, tmCaseApi, type CaseSetItem, type TestPlanItem } from '@/api/testManagementApi'
+import { requirementApi, type WIRequirementItem } from '@/modules/work-items/api/reqTaskApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 import TestSuites from '@/modules/test-management/views/cases/TestSuites.vue'
 import CasePickerModal from '@/modules/test-management/components/CasePickerModal.vue'
 
@@ -40,6 +42,7 @@ const loading = ref(false)
 const plans = ref<TestPlanItem[]>([])
 const projects = ref<Array<{ id: string; name: string }>>([])
 const projectVersions = ref<Array<{ id: string; version_number: string; version_name: string }>>([])
+const projectRequirements = ref<WIRequirementItem[]>([])
 const users = ref<Array<{ id: string; username: string; full_name?: string }>>([])
 const caseSets = ref<CaseSetItem[]>([])
 
@@ -58,6 +61,8 @@ const createForm = reactive({
   description: '',
   project_id: undefined as string | undefined,
   version_ids: [] as string[],
+  requirement_ids: [] as string[],
+  estimated_hours: undefined as number | undefined,
   owner_id: undefined as string | undefined,
   require_self_test: false,
   entry_criteria: '',
@@ -82,11 +87,23 @@ const pickerTargetPlatform = computed(() =>
 async function loadProjectVersions(projectId?: string) {
   if (!projectId) {
     projectVersions.value = []
+    projectRequirements.value = []
     return
   }
   try {
-    const res: any = await versionApi.list({ project_id: projectId })
-    projectVersions.value = Array.isArray(res) ? res : (res?.items || [])
+    const tasks: Promise<any>[] = [
+      versionApi.list({ project_id: projectId }).then((res: any) => {
+        projectVersions.value = Array.isArray(res) ? res : (res?.items || [])
+      }),
+    ]
+    if (isModuleEnabled('work_items')) {
+      tasks.push(
+        requirementApi.list({ project_id: projectId, limit: 200 }).then((r) => {
+          projectRequirements.value = r.items || []
+        })
+      )
+    }
+    await Promise.all(tasks)
   } catch {
     projectVersions.value = []
   }
@@ -96,6 +113,7 @@ watch(
   () => createForm.project_id,
   (pid) => {
     createForm.version_ids = []
+    createForm.requirement_ids = []
     loadProjectVersions(pid)
   }
 )
@@ -151,6 +169,8 @@ function openCreateModal() {
   createForm.description = ''
   createForm.project_id = filters.project_id
   createForm.version_ids = []
+  createForm.requirement_ids = []
+  createForm.estimated_hours = undefined
   createForm.owner_id = undefined
   createForm.require_self_test = false
   createForm.entry_criteria = ''
@@ -199,6 +219,8 @@ async function handleCreatePlan() {
       description: createForm.description,
       project_id: createForm.project_id,
       version_ids: createForm.version_ids,
+      requirement_ids: createForm.requirement_ids,
+      estimated_hours: createForm.estimated_hours ?? undefined,
       owner_id: createForm.owner_id,
       require_self_test: createForm.require_self_test,
       start_at: createForm.start_at || undefined,
@@ -603,16 +625,41 @@ onMounted(async () => {
           </a-form-item>
         </div>
 
-        <a-form-item label="测试负责人">
+        <div class="form-row-2">
+          <a-form-item label="测试负责人">
+            <a-select
+              v-model:value="createForm.owner_id"
+              placeholder="默认当前用户"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+            >
+              <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                {{ u.full_name || u.username }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="预估测试总工时 (h，供项目负载热力图汇总)">
+            <a-input-number v-model:value="createForm.estimated_hours" :min="0" :step="4" placeholder="如 32h" style="width: 100%" />
+          </a-form-item>
+        </div>
+
+        <a-form-item v-if="projectRequirements.length" label="本计划覆盖需求范围（自动将关联用例带入首轮并开启漏测提醒）">
           <a-select
-            v-model:value="createForm.owner_id"
-            placeholder="默认当前用户"
+            v-model:value="createForm.requirement_ids"
+            mode="multiple"
             allow-clear
             show-search
             option-filter-prop="label"
+            placeholder="选择本次测试计划覆盖验证的业务需求 REQ"
           >
-            <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
-              {{ u.full_name || u.username }}
+            <a-select-option
+              v-for="r in projectRequirements"
+              :key="r.id"
+              :value="r.id"
+              :label="`${r.req_code} ${r.title}`"
+            >
+              {{ r.req_code }} · {{ r.title }} ({{ r.status }})
             </a-select-option>
           </a-select>
         </a-form-item>

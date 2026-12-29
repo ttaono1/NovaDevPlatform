@@ -10,11 +10,14 @@ import { message } from 'ant-design-vue'
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue'
 import { projectApi, requirementDocApi } from '@/api'
 import { tmCaseApi, type CaseModuleNode, type CaseStepItem } from '@/api/testManagementApi'
+import { requirementApi, type WIRequirementItem } from '@/modules/work-items/api/reqTaskApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 
 const props = defineProps<{
   open: boolean
   caseId?: string
   initialProjectId?: string | null
+  initialRequirementId?: string | null
   initialModuleId?: string | null
   initialFilterModule?: string
   initialDocId?: string | null
@@ -33,6 +36,7 @@ const confirmLoading = ref(false)
 const localDocs = ref<any[]>([])
 const localProjects = ref<any[]>([])
 const localModules = ref<CaseModuleNode[]>([])
+const localRequirements = ref<WIRequirementItem[]>([])
 
 const docsList = computed(() =>
   (props.documents?.length ? props.documents : localDocs.value).filter((d: any) => !d.is_folder)
@@ -43,6 +47,7 @@ const modulesList = computed(() => (props.modules?.length ? props.modules : loca
 const formRef = ref()
 const formState = ref({
   project_id: undefined as string | undefined,
+  requirement_id: undefined as string | undefined,
   document_id: undefined as string | undefined,
   module_id: undefined as string | undefined,
   module: '',
@@ -101,8 +106,31 @@ async function ensureLookups() {
         .catch(() => {})
     )
   }
+  if (isModuleEnabled('work_items')) {
+    tasks.push(
+      requirementApi
+        .list({ project_id: formState.value.project_id || props.initialProjectId || undefined, limit: 200 })
+        .then((res) => {
+          localRequirements.value = res.items || []
+        })
+        .catch(() => {})
+    )
+  }
   await Promise.all(tasks)
 }
+
+watch(
+  () => formState.value.project_id,
+  (pid) => {
+    if (!props.open || !isModuleEnabled('work_items')) return
+    requirementApi
+      .list({ project_id: pid || undefined, limit: 200 })
+      .then((res) => {
+        localRequirements.value = res.items || []
+      })
+      .catch(() => {})
+  }
+)
 
 async function fetchCaseDetails(id: string) {
   try {
@@ -123,6 +151,7 @@ async function fetchCaseDetails(id: string) {
           ]
     formState.value = {
       project_id: res.project_id || undefined,
+      requirement_id: res.requirement_id || undefined,
       document_id: res.document_id || undefined,
       module_id: res.module_id || undefined,
       module: res.module || '',
@@ -171,6 +200,7 @@ watch(
     } else {
       formState.value = {
         project_id: props.initialProjectId || undefined,
+        requirement_id: props.initialRequirementId || undefined,
         document_id: props.initialDocId || undefined,
         module_id: props.initialModuleId || undefined,
         module: props.initialFilterModule || '',
@@ -203,6 +233,7 @@ async function handleOk() {
     const payload: Record<string, any> = {
       title: formState.value.title.trim(),
       project_id: formState.value.project_id || null,
+      requirement_id: formState.value.requirement_id || null,
       document_id: formState.value.document_id || null,
       module_id: formState.value.module_id || null,
       module: formState.value.module?.trim() || undefined,
@@ -253,7 +284,7 @@ function handleCancel() {
       </a-form-item>
 
       <a-row :gutter="14">
-        <a-col :span="8">
+        <a-col :span="6">
           <a-form-item label="所属项目（可选）">
             <a-select
               v-model:value="formState.project_id"
@@ -268,7 +299,27 @@ function handleCancel() {
             </a-select>
           </a-form-item>
         </a-col>
-        <a-col :span="8">
+        <a-col :span="6">
+          <a-form-item label="关联业务需求 REQ（可选）">
+            <a-select
+              v-model:value="formState.requirement_id"
+              placeholder="关联后自动计入轮次覆盖"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+            >
+              <a-select-option
+                v-for="r in localRequirements"
+                :key="r.id"
+                :value="r.id"
+                :label="`${r.req_code} ${r.title}`"
+              >
+                {{ r.req_code }} · {{ r.title }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+        </a-col>
+        <a-col :span="6">
           <a-form-item label="所属功能模块（可选）">
             <a-select
               v-model:value="formState.module_id"
@@ -283,7 +334,7 @@ function handleCancel() {
             </a-select>
           </a-form-item>
         </a-col>
-        <a-col :span="8">
+        <a-col :span="6">
           <a-form-item label="关联需求文档（可选）">
             <a-select
               v-model:value="formState.document_id"

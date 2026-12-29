@@ -68,8 +68,10 @@ const projMap = computed(() => {
 async function fetchList() {
   loading.value = true
   try {
+    const isUnassigned = projectId.value === '__unassigned__'
     const res = await requirementApi.list({
-      project_id: projectId.value || undefined,
+      project_id: !isUnassigned && projectId.value ? projectId.value : undefined,
+      unassigned_project: isUnassigned || undefined,
       status: statusFilter.value || undefined,
       priority: priorityFilter.value || undefined,
       scope_change_only: scopeChangeOnly.value || undefined,
@@ -86,19 +88,18 @@ async function fetchList() {
 }
 
 async function handleQuickCreate() {
-  const pid = quickProjectId.value || projectId.value || projectStore.projects[0]?.id
-  if (!pid) {
-    message.warning('请先选择所属项目')
-    return
-  }
   if (!quickTitle.value.trim()) {
     message.warning('请输入需求标题')
     return
   }
+  const pid =
+    quickProjectId.value === '__unassigned__'
+      ? null
+      : (quickProjectId.value ?? (projectId.value && projectId.value !== '__unassigned__' ? projectId.value : null))
   creating.value = true
   try {
     const created = await requirementApi.create({
-      project_id: pid,
+      project_id: pid || null,
       title: quickTitle.value.trim(),
       priority: quickPriority.value,
       status: 'ready',
@@ -107,7 +108,9 @@ async function handleQuickCreate() {
     message.success(
       created.is_scope_change
         ? `已创建 ${created.req_code}（项目已锁基线，已自动标记为范围变更）`
-        : `已创建 ${created.req_code}`
+        : pid
+          ? `已创建 ${created.req_code}`
+          : `已创建 ${created.req_code}（存入未立项需求池，立项后可随时归入项目）`
     )
     await fetchList()
   } catch (e: any) {
@@ -155,6 +158,7 @@ async function openDetail(row: WIRequirementItem) {
     editForm.value = {
       title: d.title,
       description: d.description || '',
+      project_id: d.project_id || undefined,
       priority: d.priority || 'P1',
       status: d.status || 'ready',
       story_points: d.story_points ?? 0,
@@ -176,6 +180,7 @@ async function saveDetailEdit() {
     const updated = await requirementApi.update(activeReq.value.id, {
       title: editForm.value.title?.trim(),
       description: editForm.value.description,
+      project_id: editForm.value.project_id || null,
       priority: editForm.value.priority,
       status: editForm.value.status,
       story_points: editForm.value.story_points ?? 0,
@@ -240,7 +245,8 @@ onMounted(async () => {
         <a-tag color="blue">共 {{ total }} 条</a-tag>
       </div>
       <div class="ph-filters">
-        <a-select v-model:value="projectId" allow-clear show-search option-filter-prop="label" placeholder="全部项目" style="width: 180px" @change="fetchList">
+        <a-select v-model:value="projectId" allow-clear show-search option-filter-prop="label" placeholder="全部项目 / 需求池" style="width: 195px" @change="fetchList">
+          <a-select-option value="__unassigned__" label="未立项公共需求池">📥 未立项公共需求池</a-select-option>
           <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
         </a-select>
         <a-select v-model:value="statusFilter" allow-clear placeholder="状态" style="width: 115px" @change="fetchList">
@@ -261,7 +267,7 @@ onMounted(async () => {
     </div>
 
     <div class="quick-create-bar">
-      <a-select v-model:value="quickProjectId" show-search option-filter-prop="label" placeholder="所属项目" style="width: 180px">
+      <a-select v-model:value="quickProjectId" allow-clear show-search option-filter-prop="label" placeholder="归属项目（留空进未立项池）" style="width: 200px">
         <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
       </a-select>
       <a-select v-model:value="quickPriority" style="width: 80px">
@@ -302,9 +308,10 @@ onMounted(async () => {
         </a-table-column>
         <a-table-column title="所属项目" key="proj" width="150">
           <template #default="{ record }">
-            <a @click="router.push(`/management/projects/${record.project_id}?tab=work_items`)">
+            <a v-if="record.project_id" @click="router.push(`/management/projects/${record.project_id}?tab=work_items`)">
               {{ projMap[record.project_id] || '-' }}
             </a>
+            <a-tag v-else>未立项需求池</a-tag>
           </template>
         </a-table-column>
         <a-table-column title="优先级" data-index="priority" width="76">
@@ -319,13 +326,22 @@ onMounted(async () => {
             </a-select>
           </template>
         </a-table-column>
-        <a-table-column title="子任务进度" key="tasks" width="110">
+        <a-table-column title="研发 / 测试进度" key="tasks" width="150">
           <template #default="{ record }">
-            <span>{{ record.task_done }}/{{ record.task_total }}</span>
-            <a-tag v-if="record.open_defect_count > 0" color="red" style="margin-left: 4px">{{ record.open_defect_count }} Bug</a-tag>
+            <a-space :size="4" wrap>
+              <a-tag color="blue" style="margin: 0">
+                研 {{ record.dev_task_done ?? record.task_done }}/{{ record.dev_task_total ?? record.task_total }}
+              </a-tag>
+              <a-tag v-if="(record.qa_task_total || 0) > 0" color="purple" style="margin: 0">
+                测 {{ record.qa_task_done || 0 }}/{{ record.qa_task_total }}
+              </a-tag>
+              <a-tag v-if="record.open_defect_count > 0" color="red" style="margin: 0">{{ record.open_defect_count }} Bug</a-tag>
+            </a-space>
           </template>
         </a-table-column>
-        <a-table-column title="点数" data-index="story_points" width="65" />
+        <a-table-column title="预估工时" width="85">
+          <template #default="{ record }">{{ record.tasks_hours_total > 0 ? record.tasks_hours_total : (record.estimate_hours ?? record.story_points ?? 0) }}h</template>
+        </a-table-column>
         <a-table-column title="负责人" key="owner" width="105">
           <template #default="{ record }">{{ record.owner?.full_name || record.owner?.username || '-' }}</template>
         </a-table-column>
@@ -355,6 +371,11 @@ onMounted(async () => {
           <a-form-item label="需求标题">
             <a-input v-model:value="editForm.title" />
           </a-form-item>
+          <a-form-item label="归属项目（支持立项后划入具体项目）">
+            <a-select v-model:value="editForm.project_id" allow-clear show-search option-filter-prop="label" placeholder="未立项公共需求池">
+              <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
+            </a-select>
+          </a-form-item>
           <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
             <a-form-item label="状态">
               <a-select v-model:value="editForm.status">
@@ -369,8 +390,8 @@ onMounted(async () => {
                 <a-select-option value="P3">P3</a-select-option>
               </a-select>
             </a-form-item>
-            <a-form-item label="故事点 (pt)">
-              <a-input-number v-model:value="editForm.story_points" :min="0" style="width: 100%" />
+            <a-form-item label="预估工时 (h)">
+              <a-input-number v-model:value="editForm.story_points" :min="0" :step="4" style="width: 100%" />
             </a-form-item>
             <a-form-item label="负责人">
               <a-select v-model:value="editForm.owner_id" allow-clear show-search option-filter-prop="label">

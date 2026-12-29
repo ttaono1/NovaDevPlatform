@@ -368,15 +368,16 @@ const statusOptions = [
 ]
 
 const columns = [
-  { title: '', key: 'fav', width: 42 },
-  { title: '项目名称 / 编码', key: 'name', width: 240 },
+  { title: '', key: 'fav', width: 40 },
+  { title: '项目名称 / 编码', key: 'name', width: 235 },
   { title: '健康灯与根因', key: 'health', width: 210 },
-  { title: '多段综合进度', key: 'progress', width: 170 },
-  { title: '状态（行内可改）', key: 'status', width: 125 },
-  { title: '未关缺陷', key: 'defects', width: 120 },
-  { title: '测试通过率', key: 'testing', width: 110 },
-  { title: '计划 / 基线结束日', key: 'dates', width: 155 },
-  { title: '操作', key: 'action', width: 190, fixed: 'right' as const },
+  { title: '阶段综合进度', key: 'progress', width: 160 },
+  { title: '需求 / 研发·测试任务', key: 'work_items', width: 195 },
+  { title: '测试执行 / 去重通过率', key: 'testing', width: 145 },
+  { title: '未关缺陷', key: 'defects', width: 110 },
+  { title: '状态', key: 'status', width: 115 },
+  { title: '计划 / 基线结束日', key: 'dates', width: 148 },
+  { title: '操作', key: 'action', width: 180, fixed: 'right' as const },
 ]
 
 const healthSummaryCounts = computed(() => ({
@@ -515,27 +516,60 @@ const healthSummaryCounts = computed(() => ({
               <span v-else style="font-size: 12px; font-weight: 600; min-width: 34px">{{ record.progress_pct ?? 0 }}%</span>
             </div>
           </template>
+          <template v-else-if="column.key === 'work_items'">
+            <div
+              style="display: flex; flex-wrap: wrap; gap: 4px; cursor: pointer"
+              @click.stop="openWorkspace(record, 'work_items')"
+            >
+              <a-tag color="cyan" size="small" style="margin: 0">
+                需 {{ record.metrics_cache_json?.requirements?.done ?? 0 }}/{{ record.metrics_cache_json?.requirements?.total ?? 0 }}
+              </a-tag>
+              <a-tag color="blue" size="small" style="margin: 0">
+                研 {{ record.metrics_cache_json?.tasks?.dev_done ?? record.metrics_cache_json?.tasks?.done ?? 0 }}/{{ record.metrics_cache_json?.tasks?.dev_total ?? record.metrics_cache_json?.tasks?.total ?? 0 }}
+              </a-tag>
+              <a-tag
+                v-if="(record.metrics_cache_json?.tasks?.qa_total || 0) > 0"
+                color="purple"
+                size="small"
+                style="margin: 0"
+              >
+                测 {{ record.metrics_cache_json?.tasks?.qa_done ?? 0 }}/{{ record.metrics_cache_json?.tasks?.qa_total }}
+              </a-tag>
+            </div>
+          </template>
           <template v-else-if="column.key === 'status'">
             <a-select
               :value="record.status"
               size="small"
-              style="width: 105px"
+              style="width: 102px"
               :disabled="!canManageProject(record)"
               :options="statusOptions"
               @change="(v: any) => handleInlineStatus(record, v)"
             />
           </template>
           <template v-else-if="column.key === 'defects'">
-            <span>{{ record.metrics_cache_json?.defects?.open ?? 0 }}</span>
-            <a-tag v-if="(record.metrics_cache_json?.defects?.p0 || 0) > 0" color="red" size="small" style="margin-left: 4px">
-              P0:{{ record.metrics_cache_json.defects.p0 }}
-            </a-tag>
+            <div style="cursor: pointer" @click.stop="openWorkspace(record, 'work_items')">
+              <span>{{ record.metrics_cache_json?.defects?.open ?? 0 }}</span>
+              <a-tag v-if="(record.metrics_cache_json?.defects?.p0 || 0) > 0" color="red" size="small" style="margin-left: 4px">
+                P0:{{ record.metrics_cache_json.defects.p0 }}
+              </a-tag>
+              <a-tag v-else-if="(record.metrics_cache_json?.defects?.p1 || 0) > 0" color="orange" size="small" style="margin-left: 4px">
+                P1:{{ record.metrics_cache_json.defects.p1 }}
+              </a-tag>
+            </div>
           </template>
           <template v-else-if="column.key === 'testing'">
-            <span v-if="(record.metrics_cache_json?.testing?.plan_count || 0) > 0">
-              {{ record.metrics_cache_json.testing.pass_rate }}%
-            </span>
-            <span v-else style="color: #94a3b8">-</span>
+            <div
+              v-if="(record.metrics_cache_json?.testing?.plan_count || 0) > 0"
+              style="cursor: pointer; line-height: 1.35"
+              @click.stop="openWorkspace(record, 'releases')"
+            >
+              <div style="font-weight: 600; color: #34d399">{{ record.metrics_cache_json.testing.pass_rate }}% 通过</div>
+              <div style="font-size: 11px; color: #94a3b8">
+                执 {{ record.metrics_cache_json.testing.execution_rate ?? 0 }}% · {{ record.metrics_cache_json.testing.plan_count }}计划
+              </div>
+            </div>
+            <span v-else style="color: #94a3b8">未建计划</span>
           </template>
           <template v-else-if="column.key === 'dates'">
             <div style="font-size: 12px">
@@ -585,10 +619,13 @@ const healthSummaryCounts = computed(() => ({
             <div class="mm-act" :style="{ width: `${getSegments(p).active}%` }" />
             <div class="mm-del" :style="{ width: `${getSegments(p).delayed}%` }" />
           </div>
-          <div class="pc-metrics">
-            <span>进度 <b>{{ p.metrics_cache_json?.has_plan === false && !((p.progress_pct ?? 0) > 0) ? '待排期' : `${p.progress_pct ?? 0}%` }}</b></span>
-            <span>未关缺陷 <b>{{ p.metrics_cache_json?.defects?.open ?? 0 }}</b></span>
+          <div class="pc-metrics" style="flex-wrap: wrap; gap: 8px">
+            <span>阶段 <b>{{ p.metrics_cache_json?.has_plan === false && !((p.progress_pct ?? 0) > 0) ? '待排期' : `${p.progress_pct ?? 0}%` }}</b></span>
+            <span>需求 <b>{{ p.metrics_cache_json?.requirements?.done ?? 0 }}/{{ p.metrics_cache_json?.requirements?.total ?? 0 }}</b></span>
+            <span>研发 <b>{{ p.metrics_cache_json?.tasks?.dev_done ?? p.metrics_cache_json?.tasks?.done ?? 0 }}/{{ p.metrics_cache_json?.tasks?.dev_total ?? p.metrics_cache_json?.tasks?.total ?? 0 }}</b></span>
+            <span v-if="(p.metrics_cache_json?.tasks?.qa_total || 0) > 0">测试任务 <b>{{ p.metrics_cache_json?.tasks?.qa_done ?? 0 }}/{{ p.metrics_cache_json?.tasks?.qa_total }}</b></span>
             <span>通过率 <b>{{ p.metrics_cache_json?.testing?.pass_rate ?? 0 }}%</b></span>
+            <span>未关缺陷 <b>{{ p.metrics_cache_json?.defects?.open ?? 0 }}</b></span>
           </div>
           <div class="pc-reasons">
             <a-tag

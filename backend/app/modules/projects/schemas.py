@@ -53,7 +53,10 @@ class MilestoneCreate(BaseModel):
     owner_id: uuid.UUID | None = None
     planned_start: date | None = None
     planned_end: date | None = None
+    planned_hours: float | None = None
     sort_order: int | None = None
+    insert_after_id: uuid.UUID | None = Field(default=None, description="可选：插入到指定里程碑节点之后")
+    insert_at_start: bool = Field(default=False, description="可选：插入到最顶部首位")
     checklist_json: list[dict[str, Any]] = Field(default_factory=list)
     deliverables_json: list[dict[str, Any]] = Field(default_factory=list)
     gate_binding_json: dict[str, Any] | None = None
@@ -73,6 +76,7 @@ class MilestoneUpdate(BaseModel):
     planned_end: date | None = None
     actual_start: date | None = None
     actual_end: date | None = None
+    planned_hours: float | None = None
     sort_order: int | None = None
     checklist_json: list[dict[str, Any]] | None = None
     deliverables_json: list[dict[str, Any]] | None = None
@@ -92,6 +96,24 @@ class MilestoneChecklistToggle(BaseModel):
 
 class MilestoneNudgeRequest(BaseModel):
     message: str | None = None
+
+
+class MilestoneInstantiateTestRequest(BaseModel):
+    """从项目规划测试节点（如第一轮测试 / 第二轮测试）延迟实例化具体测试计划或新增测试轮次"""
+
+    mode: str = Field(
+        default="auto",
+        description="auto(无计划则建计划+R1，已有计划则建新轮次) / new_plan / new_round / bind_existing",
+    )
+    plan_id: uuid.UUID | None = Field(default=None, description="已有测试计划 ID（new_round / bind_existing 时可选指定）")
+    suite_id: uuid.UUID | None = Field(default=None, description="bind_existing 时可选直接绑定已有测试轮次 ID")
+    name: str | None = Field(default=None, max_length=200)
+    suite_kind: str = Field(default="full", description="smoke / full / regression")
+    platforms: list[str] = Field(default_factory=lambda: ["web"])
+    requirement_ids: list[str] = Field(default_factory=list, description="本轮测试覆盖的需求 ID 列表（留空自动带入本项目/版本需求）")
+    case_set_id: uuid.UUID | None = None
+    estimated_hours: float | None = None
+    owner_id: uuid.UUID | None = Field(default=None, description="测试负责人（留空取节点负责人，再取当前用户）")
 
 
 # ===================== 基线 / 健康度 / 模板 / 门禁 =====================

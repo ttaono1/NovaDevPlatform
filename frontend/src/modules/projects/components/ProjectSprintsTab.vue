@@ -8,6 +8,7 @@
  * - Backlog → Sprint 一键排入、启动冻结承诺、结束结转复盘弹窗
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   ArrowRightOutlined,
@@ -23,7 +24,14 @@ import { CanvasRenderer } from 'echarts/renderers'
 import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
-import { requirementApi, taskApi, type WIRequirementItem, type WITaskItem } from '@/modules/work-items/api/reqTaskApi'
+import {
+  REQ_STATUS_OPTIONS,
+  TASK_STATUS_OPTIONS,
+  requirementApi,
+  taskApi,
+  type WIRequirementItem,
+  type WITaskItem,
+} from '@/modules/work-items/api/reqTaskApi'
 
 use([CanvasRenderer, LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent])
 
@@ -35,6 +43,7 @@ const props = defineProps<{
 }>()
 
 const canEditItems = computed(() => (props.canManage || props.canCollaborate !== false) && !props.isFrozen)
+const router = useRouter()
 
 const emit = defineEmits<{ (e: 'changed'): void }>()
 
@@ -192,6 +201,38 @@ function handleDeleteSprint(sp: any) {
         message.error(e?.response?.data?.detail || '删除迭代失败')
       }
     },
+  })
+}
+
+const reqStatusMap = Object.fromEntries(REQ_STATUS_OPTIONS.map((o) => [o.value, o]))
+const taskStatusMap = Object.fromEntries(TASK_STATUS_OPTIONS.map((o) => [o.value, o]))
+
+async function removeReqFromSprint(reqId: string, code: string) {
+  try {
+    await requirementApi.update(reqId, { sprint_id: null })
+    message.success(`已将 ${code} 移回需求池`)
+    await loadAll()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移出迭代失败')
+  }
+}
+
+async function removeTaskFromSprint(taskId: string, code: string) {
+  try {
+    await taskApi.update(taskId, { sprint_id: null })
+    message.success(`已将 ${code} 移回需求池`)
+    await loadAll()
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移出迭代失败')
+  }
+}
+
+function goWorkItemDrawer(sub: 'requirements' | 'tasks' | 'defects', idKey: 'req' | 'task' | 'defect', idVal: string) {
+  router.push({
+    path: `/management/projects/${props.projectId}`,
+    query: { tab: 'work_items', sub, [idKey]: idVal },
   })
 }
 
@@ -374,7 +415,7 @@ const velocityOption = computed(() => {
               </a-button>
             </div>
             <div v-for="t in backlogTasks" :key="t.id" class="plan-item">
-              <a-tag color="blue">{{ t.task_code }}</a-tag>
+              <a-tag :color="t.task_type === 'test' ? 'purple' : 'blue'">{{ t.task_type === 'test' ? '测试' : '研发' }} · {{ t.task_code }}</a-tag>
               <span class="pi-title">{{ t.title }}</span>
               <span class="pi-pt">{{ t.story_points }}pt</span>
               <a-button v-if="canEditItems && selectedSprint.status !== 'completed'" type="link" size="small" @click="assignTaskToSelectedSprint(t)">
@@ -390,21 +431,64 @@ const velocityOption = computed(() => {
             当前迭代【{{ selectedSprint.name }}】工作项（{{ selectedSprint.completed_items_count }}/{{ selectedSprint.total_items_count }} 已完成）
           </div>
           <div class="pc-list">
-            <div v-for="r in selectedSprint.requirements || []" :key="r.id" class="plan-item">
+            <div v-for="r in selectedSprint.requirements || []" :key="r.id" class="plan-item" style="cursor: pointer" @click="goWorkItemDrawer('requirements', 'req', r.id)">
               <a-tag color="cyan">{{ r.code }}</a-tag>
               <span class="pi-title">{{ r.title }}</span>
-              <a-tag :color="r.done ? 'green' : 'default'">{{ r.status }}</a-tag>
+              <a-tag :color="reqStatusMap[r.status]?.color || (r.done ? 'green' : 'default')">
+                {{ reqStatusMap[r.status]?.label || r.status }}
+              </a-tag>
+              <a-button
+                v-if="canEditItems && selectedSprint.status !== 'completed'"
+                type="text"
+                size="small"
+                danger
+                title="移回需求池"
+                style="padding: 0 4px"
+                @click.stop="removeReqFromSprint(r.id, r.code)"
+              >
+                ×
+              </a-button>
             </div>
-            <div v-for="t in selectedSprint.tasks || []" :key="t.id" class="plan-item">
-              <a-tag color="blue">{{ t.code }}</a-tag>
+            <div v-for="t in selectedSprint.tasks || []" :key="t.id" class="plan-item" style="cursor: pointer" @click="goWorkItemDrawer('tasks', 'task', t.id)">
+              <a-tag :color="t.task_type === 'test' ? 'purple' : 'blue'">{{ t.task_type === 'test' ? '测' : '研' }} · {{ t.code }}</a-tag>
               <span class="pi-title">{{ t.title }}</span>
-              <a-tag :color="t.done ? 'green' : 'processing'">{{ t.status }}</a-tag>
+              <span v-if="t.assignee_name" class="pi-pt">{{ t.assignee_name }}</span>
+              <a-tag :color="taskStatusMap[t.status]?.color || (t.done ? 'green' : 'processing')">
+                {{ taskStatusMap[t.status]?.label || t.status }}
+              </a-tag>
+              <a-button
+                v-if="canEditItems && selectedSprint.status !== 'completed'"
+                type="text"
+                size="small"
+                danger
+                title="移回需求池"
+                style="padding: 0 4px"
+                @click.stop="removeTaskFromSprint(t.id, t.code)"
+              >
+                ×
+              </a-button>
             </div>
-            <div v-for="d in selectedSprint.defects || []" :key="d.id" class="plan-item">
+            <div v-for="d in selectedSprint.defects || []" :key="d.id" class="plan-item" style="cursor: pointer" @click="goWorkItemDrawer('defects', 'defect', d.id)">
               <a-tag color="red">{{ d.defect_num }}</a-tag>
               <span class="pi-title">{{ d.title }}</span>
               <a-tag>{{ d.status }}</a-tag>
             </div>
+            <template v-if="selectedSprint.test_rounds?.length">
+              <div style="font-size: 12px; font-weight: 600; color: #a78bfa; margin-top: 6px">
+                关联提测与测试执行轮次（{{ selectedSprint.test_rounds.length }} 轮 · 点击直达执行台）
+              </div>
+              <div
+                v-for="tr in selectedSprint.test_rounds"
+                :key="tr.id"
+                class="plan-item"
+                style="cursor: pointer; border: 1px solid rgba(167, 139, 250, 0.3)"
+                @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=plan`)"
+              >
+                <a-tag color="purple">R{{ tr.round_no }}</a-tag>
+                <span class="pi-title">{{ tr.name }}</span>
+                <span class="pi-pt">执{{ tr.execution_rate }}% · 过{{ tr.pass_rate }}%</span>
+              </div>
+            </template>
             <a-empty
               v-if="!(selectedSprint.requirements?.length || selectedSprint.tasks?.length || selectedSprint.defects?.length)"
               description="当前迭代尚无工作项，请从左侧 Backlog 一键排入"

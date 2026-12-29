@@ -3,7 +3,7 @@
  * 项目工作台 · RAID 风险台账、PRD 文档与代码仓活跃快照 Tab（ProjectDocsTab v2.4）
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   AlertOutlined,
@@ -32,6 +32,7 @@ const canEdit = computed(() => props.canCollaborate !== false && !props.isFrozen
 
 const emit = defineEmits<{ (e: 'changed'): void }>()
 
+const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
 const docs = ref<any[]>([])
@@ -74,6 +75,10 @@ async function loadAll() {
     docs.value = dList
     risks.value = rList
     codeActivity.value = cList
+    if (route.query.risk) {
+      const hit = rList.find((r: any) => String(r.id) === String(route.query.risk))
+      if (hit) openRiskDrawer(hit)
+    }
   } finally {
     loading.value = false
   }
@@ -167,6 +172,14 @@ async function saveRiskEdit() {
 }
 
 watch(() => props.projectId, loadAll)
+watch(
+  () => route.query.risk,
+  (rid) => {
+    if (!rid) return
+    const hit = risks.value.find((r: any) => String(r.id) === String(rid))
+    if (hit) openRiskDrawer(hit)
+  }
+)
 onMounted(loadAll)
 </script>
 

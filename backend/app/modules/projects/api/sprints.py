@@ -32,7 +32,7 @@ class SprintCreate(BaseModel):
     version_id: uuid.UUID | None = None
     start_date: date | None = None
     end_date: date | None = None
-    capacity_points: int | None = 40
+    capacity_points: int | None = 120
 
 
 class SprintUpdate(BaseModel):
@@ -164,7 +164,11 @@ def _build_burndown_series(
     return series
 
 
-def _serialize_sprint(sp: ProjectSprint, stats: dict[str, Any] | None = None) -> dict[str, Any]:
+def _serialize_sprint(
+    sp: ProjectSprint,
+    stats: dict[str, Any] | None = None,
+    test_rounds: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     s = stats or {}
     if sp.status == "completed" and sp.summary_snapshot_json:
         snap = sp.summary_snapshot_json
@@ -202,6 +206,7 @@ def _serialize_sprint(sp: ProjectSprint, stats: dict[str, Any] | None = None) ->
         "requirements": s.get("requirements", []),
         "tasks": s.get("tasks", []),
         "defects": s.get("defects", []),
+        "test_rounds": test_rounds or [],
         "created_at": sp.created_at.isoformat() if sp.created_at else None,
     }
 
@@ -231,6 +236,17 @@ async def list_project_sprints(
         .all()
     )
 
+    rounds_by_sprint: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    if sprints and module_registry.is_enabled("test_management"):
+        try:
+            from app.modules.test_management.facade import get_sprints_testing_rounds_batch
+
+            rounds_by_sprint = await get_sprints_testing_rounds_batch(
+                db, tenant_id=current_user.tenant_id, sprint_ids=[s.id for s in sprints]
+            )
+        except Exception:
+            rounds_by_sprint = {}
+
     items: list[dict[str, Any]] = []
     velocity: list[dict[str, Any]] = []
     for sp in sprints:
@@ -245,7 +261,7 @@ async def list_project_sprints(
                 sprint_id=sp.id,
                 committed_scope=sp.committed_scope_json or None,
             )
-        serialized = _serialize_sprint(sp, stats)
+        serialized = _serialize_sprint(sp, stats, test_rounds=rounds_by_sprint.get(sp.id))
         items.append(serialized)
         if sp.status == "completed":
             snap = sp.summary_snapshot_json or {}

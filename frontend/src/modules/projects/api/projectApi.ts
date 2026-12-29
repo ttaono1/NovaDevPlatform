@@ -56,6 +56,7 @@ export interface MilestoneNode {
   owner_name?: string | null
   planned_start?: string | null
   planned_end?: string | null
+  planned_hours?: number | null
   baseline_end?: string | null
   actual_start?: string | null
   actual_end?: string | null
@@ -71,6 +72,26 @@ export interface MilestoneNode {
   }>
   deliverables_json: Array<{ title: string; url: string; doc_type?: string }>
   gate_binding_json?: Record<string, any> | null
+  bound_test?: {
+    instantiated: boolean
+    test_plan_id?: string | null
+    test_plan_code?: string | null
+    test_plan_name?: string | null
+    suite_id?: string | null
+    suite_name?: string | null
+    round_no?: number | null
+    total_cases: number
+    execution_rate: number
+    pass_rate: number
+    all_closed: boolean
+  } | null
+  linked_work_items?: {
+    req_total: number
+    req_done: number
+    task_total: number
+    task_done: number
+    progress_pct: number
+  } | null
   last_nudged_at?: string | null
 }
 
@@ -218,6 +239,23 @@ export const projectWorkspaceApi = {
     http.post(`/projects/${projectId}/milestones/${milestoneId}/nudge`, { message }),
   deleteMilestone: (projectId: string, milestoneId: string): Promise<any> =>
     http.delete(`/projects/${projectId}/milestones/${milestoneId}`),
+  instantiateMilestoneTest: (
+    projectId: string,
+    milestoneId: string,
+    data: {
+      mode?: 'auto' | 'new_plan' | 'bind_existing'
+      plan_id?: string | null
+      suite_id?: string | null
+      name?: string
+      suite_kind?: string
+      platforms?: string[]
+      requirement_ids?: string[]
+      case_set_id?: string | null
+      estimated_hours?: number | null
+      owner_id?: string | null
+    }
+  ): Promise<{ milestone: MilestoneNode; instantiated: any }> =>
+    http.post(`/projects/${projectId}/milestones/${milestoneId}/instantiate-test`, data),
 
   // 健康脉冲 / 变更审计 / 评论
   listUpdates: (projectId: string, limit = 30): Promise<any[]> =>

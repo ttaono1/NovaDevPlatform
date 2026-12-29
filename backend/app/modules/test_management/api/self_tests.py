@@ -168,6 +168,7 @@ class SelfTestCreateReq(BaseModel):
     plan_id: Optional[UUID] = None
     suite_id: Optional[UUID] = None
     version_id: Optional[UUID] = None
+    requirement_ids: list[str] = Field(default_factory=list)
     platform_type: str = Field(default="web")
     delivery_artifact_json: Optional[dict[str, Any]] = None
     assignee_ids: list[str] = Field(default_factory=list)
@@ -176,6 +177,7 @@ class SelfTestCreateReq(BaseModel):
     case_ids: list[UUID] = Field(default_factory=list)
     case_set_id: Optional[UUID] = None
     manual_items: list[ManualChecklistItemIn] = Field(default_factory=list)
+    auto_include_req_cases: bool = True
 
 
 class SelfTestUpdateReq(BaseModel):
@@ -183,6 +185,7 @@ class SelfTestUpdateReq(BaseModel):
     project_id: Optional[UUID] = None
     plan_id: Optional[UUID] = None
     version_id: Optional[UUID] = None
+    requirement_ids: Optional[list[str]] = None
     platform_type: Optional[str] = None
     delivery_artifact_json: Optional[dict[str, Any]] = None
     assignee_ids: Optional[list[str]] = None
@@ -194,6 +197,7 @@ class SelfTestItemsAddReq(BaseModel):
     case_ids: list[UUID] = Field(default_factory=list)
     case_set_id: Optional[UUID] = None
     manual_items: list[ManualChecklistItemIn] = Field(default_factory=list)
+    auto_include_req_cases: bool = True
 
 
 class SelfTestItemUpdateReq(BaseModel):
@@ -427,6 +431,7 @@ def _serialize_self_test(
         "plan": plan_info,
         "suite_id": str(st.suite_id) if st.suite_id else None,
         "version_id": str(st.version_id) if st.version_id else None,
+        "requirement_ids": list(getattr(st, "requirement_ids", None) or []),
         "platform_type": st.platform_type or "web",
         "delivery_artifact_json": st.delivery_artifact_json or {},
         "status": st.status,
@@ -671,8 +676,19 @@ async def create_self_test(
     current_user: User = Depends(get_current_active_user),
 ):
     """创建开发自测单（ST-001）并派发通知"""
-    _require_self_test_perm(current_user, "case:self_test:edit", "case:suite:edit")
     tid = current_user.tenant_id
+    if req.project_id is not None:
+        try:
+            _require_self_test_perm(current_user, "case:self_test:edit", "case:self_test:submit", "case:suite:edit")
+        except HTTPException:
+            from app.modules.projects.facade import assert_project_access
+
+            try:
+                await assert_project_access(db, current_user, req.project_id, module="test_management", action="write")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+    else:
+        _require_self_test_perm(current_user, "case:self_test:edit", "case:self_test:submit", "case:suite:edit")
 
     raw_assignees = _parse_uuids(req.assignee_ids)
     assignee_uuids = await _validate_self_test_fks(
@@ -686,10 +702,35 @@ async def create_self_test(
     )
 
     project_id = req.project_id
-    if project_id is None and req.plan_id:
-        plan = await db.get(TMTestPlan, req.plan_id)
+    effective_plan_id = req.plan_id
+    if project_id is None and effective_plan_id:
+        plan = await db.get(TMTestPlan, effective_plan_id)
         if plan and plan.tenant_id == tid:
             project_id = plan.project_id
+    elif project_id is not None and effective_plan_id is None:
+        # 自动匹配同项目（优先匹配同版本）的活跃测试计划，确保自测单自动出现在测试计划详情与测试负责人待办中
+        cand_plans = list(
+            (
+                await db.execute(
+                    select(TMTestPlan)
+                    .where(
+                        TMTestPlan.tenant_id == tid,
+                        TMTestPlan.project_id == project_id,
+                        TMTestPlan.is_deleted == False,  # noqa: E712
+                        TMTestPlan.status.in_(("planned", "in_progress")),
+                    )
+                    .order_by(TMTestPlan.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if req.version_id and cand_plans:
+            ver_s = str(req.version_id)
+            matched = next((p for p in cand_plans if ver_s in [str(v) for v in (p.version_ids or [])]), None)
+            effective_plan_id = matched.id if matched else cand_plans[0].id
+        elif cand_plans:
+            effective_plan_id = cand_plans[0].id
 
     seq = await next_atomic_seq(
         db,
@@ -701,9 +742,10 @@ async def create_self_test(
         tenant_id=tid,
         seq=seq,
         project_id=project_id,
-        plan_id=req.plan_id,
+        plan_id=effective_plan_id,
         suite_id=req.suite_id,
         version_id=req.version_id,
+        requirement_ids=[str(x) for x in (req.requirement_ids or [])],
         platform_type=(req.platform_type or "web").lower(),
         delivery_artifact_json=req.delivery_artifact_json or {},
         name=req.name.strip(),
@@ -716,11 +758,27 @@ async def create_self_test(
     db.add(st)
     await db.flush()
 
+    init_case_ids = list(req.case_ids or [])
+    if req.auto_include_req_cases and req.requirement_ids and not init_case_ids:
+        req_uuids = _parse_uuids(req.requirement_ids)
+        if req_uuids:
+            req_tc_ids = (
+                await db.execute(
+                    select(TestCase.id).where(
+                        TestCase.tenant_id == tid,
+                        TestCase.is_deleted == False,  # noqa: E712
+                        TestCase.status != "deprecated",
+                        TestCase.requirement_id.in_(req_uuids),
+                    )
+                )
+            ).scalars().all()
+            init_case_ids.extend(req_tc_ids)
+
     await _append_items_to_self_test(
         db,
         tenant_id=tid,
         self_test=st,
-        case_ids=req.case_ids,
+        case_ids=init_case_ids,
         case_set_id=req.case_set_id,
         manual_items=req.manual_items,
         start_order=0,
@@ -830,6 +888,8 @@ async def update_self_test(
             st.plan_id = req.plan_id
         if req.version_id is not None:
             st.version_id = req.version_id
+        if req.requirement_ids is not None:
+            st.requirement_ids = [str(x) for x in req.requirement_ids]
         if req.platform_type is not None:
             st.platform_type = req.platform_type.lower()
         if req.assignee_ids is not None:
@@ -1067,6 +1127,7 @@ async def accept_self_test(
             suite_id=next_sid,
             project_id=st.project_id,
             plan_id=st.plan_id,
+            requirement_ids=list(getattr(st, "requirement_ids", None) or []),
             round_no=round_no,
             suite_kind="smoke" if st.plan_id else "standalone",
             platform_type=st.platform_type or "web",
@@ -1078,6 +1139,12 @@ async def accept_self_test(
             responsible_person_id=req.owner_id or current_user.id,
             created_by_id=current_user.id,
         )
+        if st.version_id:
+            ver_obj = (
+                await db.execute(select(Version).where(Version.id == st.version_id, Version.tenant_id == tid))
+            ).scalar_one_or_none()
+            if ver_obj:
+                suite.versions = [ver_obj]
         db.add(suite)
         await db.flush()
 
@@ -1143,6 +1210,22 @@ async def accept_self_test(
             ).scalar_one_or_none()
             if plan and plan.status == "planned":
                 plan.status = "in_progress"
+
+    # 自测单验收通过后，自动将关联的业务需求 REQ 推进为 testing（测试中）
+    from app.core.module_registry import module_registry
+
+    if module_registry.is_enabled("work_items") and getattr(st, "requirement_ids", None):
+        try:
+            from app.modules.work_items.facade import advance_requirements_lifecycle
+
+            await advance_requirements_lifecycle(
+                db,
+                tenant_id=current_user.tenant_id,
+                requirement_ids=list(st.requirement_ids or []),
+                target_stage="testing",
+            )
+        except Exception:
+            pass
 
     await db.commit()
     detail = await get_self_test_detail(self_test_id, db, current_user)

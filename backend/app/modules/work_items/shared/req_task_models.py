@@ -55,10 +55,10 @@ class WIRequirement(BaseModel, SoftDeleteMixin):
     __tablename__ = "wi_requirements"
 
     seq: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="REQ-001 自增序号")
-    project_id: Mapped[uuid.UUID] = mapped_column(
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("projects.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("projects.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     version_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -145,10 +145,10 @@ class WITask(BaseModel, SoftDeleteMixin):
     __tablename__ = "wi_tasks"
 
     seq: Mapped[int] = mapped_column(Integer, nullable=False, index=True, comment="TASK-001 自增序号")
-    project_id: Mapped[uuid.UUID] = mapped_column(
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("projects.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("projects.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     requirement_id: Mapped[uuid.UUID | None] = mapped_column(

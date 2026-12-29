@@ -30,6 +30,7 @@ from app.modules.projects.models import PROJECT_ROLE_RANK, ProjectMilestone
 from app.modules.projects.schemas import (
     MilestoneChecklistToggle,
     MilestoneCreate,
+    MilestoneInstantiateTestRequest,
     MilestoneNudgeRequest,
     MilestoneReorderRequest,
     MilestoneUpdate,
@@ -44,6 +45,7 @@ from app.modules.projects.service import (
     compute_milestone_delay_days,
     compute_milestone_progress,
     compute_milestone_stay_days,
+    load_milestones_linked_progress,
     record_project_activity,
     refresh_project_metrics_cache,
     validate_milestone_dag,
@@ -69,9 +71,19 @@ async def _get_project(db: AsyncSession, project_id: uuid.UUID, tenant_id: uuid.
     return proj
 
 
-def _serialize_milestone(m: ProjectMilestone) -> dict[str, Any]:
+def _serialize_milestone(
+    m: ProjectMilestone,
+    *,
+    bound_test: dict[str, Any] | None = None,
+    wi_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     today = date.today()
     delay = compute_milestone_delay_days(m, today)
+    eff_status = (
+        "completed"
+        if (m.status == "completed" or bool(bound_test and bound_test.get("all_closed")))
+        else ("delayed" if delay > 0 else ("in_progress" if (m.status == "pending" and bound_test and bound_test.get("instantiated")) else m.status))
+    )
     return {
         "id": str(m.id),
         "project_id": str(m.project_id),
@@ -82,15 +94,16 @@ def _serialize_milestone(m: ProjectMilestone) -> dict[str, Any]:
         "parallel_group": m.parallel_group,
         "platform_tags": list(m.platform_tags or []),
         "depends_on_ids": [str(x) for x in (m.depends_on_ids or [])],
-        "status": "delayed" if (m.status != "completed" and delay > 0) else m.status,
+        "status": eff_status,
         "raw_status": m.status,
-        "progress_pct": compute_milestone_progress(m),
+        "progress_pct": compute_milestone_progress(m, bound_test_info=bound_test, wi_info=wi_info),
         "delay_days": delay,
         "stay_days": compute_milestone_stay_days(m, today),
         "owner_id": str(m.owner_id) if m.owner_id else None,
         "owner_name": (m.owner.full_name or m.owner.username) if m.owner else None,
         "planned_start": m.planned_start.isoformat() if m.planned_start else None,
         "planned_end": m.planned_end.isoformat() if m.planned_end else None,
+        "planned_hours": float(m.planned_hours) if getattr(m, "planned_hours", None) is not None else None,
         "baseline_end": m.baseline_end.isoformat() if m.baseline_end else None,
         "actual_start": m.actual_start.isoformat() if m.actual_start else None,
         "actual_end": m.actual_end.isoformat() if m.actual_end else None,
@@ -98,6 +111,8 @@ def _serialize_milestone(m: ProjectMilestone) -> dict[str, Any]:
         "checklist_json": list(m.checklist_json or []),
         "deliverables_json": list(m.deliverables_json or []),
         "gate_binding_json": m.gate_binding_json,
+        "bound_test": bound_test,
+        "linked_work_items": wi_info,
         "last_nudged_at": m.last_nudged_at.isoformat() if m.last_nudged_at else None,
     }
 
@@ -126,7 +141,13 @@ async def list_milestones(
         .scalars()
         .all()
     )
-    return [_serialize_milestone(m) for m in rows]
+    bound_test_map, wi_progress_map = await load_milestones_linked_progress(
+        db, tenant_id=current_user.tenant_id, project_id=proj.id, milestones=rows
+    )
+    return [
+        _serialize_milestone(m, bound_test=bound_test_map.get(m.id), wi_info=wi_progress_map.get(m.id))
+        for m in rows
+    ]
 
 
 @router.post("/{project_id}/milestones", status_code=status.HTTP_201_CREATED)
@@ -142,10 +163,12 @@ async def create_milestone(
     existing = list(
         (
             await db.execute(
-                select(ProjectMilestone).where(
+                select(ProjectMilestone)
+                .where(
                     ProjectMilestone.project_id == proj.id,
                     ProjectMilestone.is_deleted.is_(False),
                 )
+                .order_by(ProjectMilestone.sort_order.asc(), ProjectMilestone.planned_start.asc().nullslast())
             )
         )
         .scalars()
@@ -181,6 +204,7 @@ async def create_milestone(
         owner_id=body.owner_id or current_user.id,
         planned_start=body.planned_start,
         planned_end=body.planned_end,
+        planned_hours=body.planned_hours,
         actual_start=date.today() if body.status == "in_progress" else None,
         actual_end=date.today() if body.status == "completed" else None,
         sort_order=next_sort,
@@ -194,6 +218,23 @@ async def create_milestone(
     await db.flush()
     validate_milestone_dag(existing + [ms])
 
+    if body.insert_at_start:
+        ordered = [ms, *existing]
+        for idx, item in enumerate(ordered):
+            item.sort_order = idx * 10
+    elif body.insert_after_id is not None:
+        ordered = []
+        inserted = False
+        for item in existing:
+            ordered.append(item)
+            if item.id == body.insert_after_id:
+                ordered.append(ms)
+                inserted = True
+        if not inserted:
+            ordered.append(ms)
+        for idx, item in enumerate(ordered):
+            item.sort_order = idx * 10
+
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
     reloaded = (
@@ -201,7 +242,14 @@ async def create_milestone(
             select(ProjectMilestone).where(ProjectMilestone.id == ms.id).options(selectinload(ProjectMilestone.owner))
         )
     ).scalars().first()
-    return _serialize_milestone(reloaded)
+    bt_map, wi_map = await load_milestones_linked_progress(
+        db, tenant_id=current_user.tenant_id, project_id=proj.id, milestones=[reloaded] if reloaded else []
+    )
+    return _serialize_milestone(
+        reloaded,
+        bound_test=bt_map.get(reloaded.id) if reloaded else None,
+        wi_info=wi_map.get(reloaded.id) if reloaded else None,
+    )
 
 
 @router.put("/{project_id}/milestones/{milestone_id}")
@@ -392,7 +440,14 @@ async def update_milestone(
             select(ProjectMilestone).where(ProjectMilestone.id == ms.id).options(selectinload(ProjectMilestone.owner))
         )
     ).scalars().first()
-    return _serialize_milestone(reloaded)
+    bt_map, wi_map = await load_milestones_linked_progress(
+        db, tenant_id=current_user.tenant_id, project_id=proj.id, milestones=[reloaded] if reloaded else []
+    )
+    return _serialize_milestone(
+        reloaded,
+        bound_test=bt_map.get(reloaded.id) if reloaded else None,
+        wi_info=wi_map.get(reloaded.id) if reloaded else None,
+    )
 
 
 @router.post("/{project_id}/milestones/{milestone_id}/checklist")
@@ -617,3 +672,111 @@ async def delete_milestone(
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
     return {"status": "success"}
+
+
+@router.post("/{project_id}/milestones/{milestone_id}/instantiate-test")
+async def instantiate_milestone_test(
+    project_id: uuid.UUID,
+    milestone_id: uuid.UUID,
+    body: MilestoneInstantiateTestRequest,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """
+    将规划期测试阶段节点（如「第一轮测试」「第二轮回归」）一键延迟实例化为测试管理模块的测试计划与执行轮次：
+    - 支持自动新建 TMTestPlan + 第 1 轮、在已有 TMTestPlan 下新增第 N 轮，或绑定已有计划/轮次；
+    - 自动回写 gate_binding_json 并将节点推进至进行中，后续甘特图与总览实时展示该轮用例执行率与通过率。
+    """
+    if not module_registry.is_enabled("test_management"):
+        raise HTTPException(status_code=400, detail="测试管理模块未启用")
+
+    proj = await _get_project(db, project_id, current_user.tenant_id)
+    await assert_project_collaborate(db, current_user, proj)
+
+    ms = (
+        await db.execute(
+            select(ProjectMilestone)
+            .where(
+                ProjectMilestone.id == milestone_id,
+                ProjectMilestone.project_id == proj.id,
+                ProjectMilestone.tenant_id == current_user.tenant_id,
+                ProjectMilestone.is_deleted.is_(False),
+            )
+            .options(selectinload(ProjectMilestone.owner))
+        )
+    ).scalars().first()
+    if not ms:
+        raise HTTPException(status_code=404, detail="里程碑节点不存在")
+
+    from app.modules.test_management.facade import instantiate_test_from_milestone
+
+    est_hours = (
+        body.estimated_hours
+        if body.estimated_hours is not None
+        else (float(ms.planned_hours) if ms.planned_hours is not None else None)
+    )
+    try:
+        inst = await instantiate_test_from_milestone(
+            db,
+            actor=current_user,
+            project_id=proj.id,
+            milestone_id=ms.id,
+            milestone_name=ms.name,
+            version_id=ms.version_id,
+            owner_id=body.owner_id or ms.owner_id or current_user.id,
+            planned_start=ms.planned_start,
+            planned_end=ms.planned_end,
+            planned_hours=est_hours,
+            mode=body.mode,
+            plan_id=body.plan_id,
+            suite_id=body.suite_id,
+            name=body.name,
+            suite_kind=body.suite_kind,
+            platforms=body.platforms,
+            requirement_ids=[str(r) for r in (body.requirement_ids or [])],
+            case_set_id=body.case_set_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    binding = dict(ms.gate_binding_json or {})
+    binding.update(
+        {
+            "test_plan_id": inst.get("test_plan_id"),
+            "test_plan_code": inst.get("test_plan_code"),
+            "suite_id": inst.get("suite_id"),
+            "suite_name": inst.get("suite_name"),
+            "round_no": inst.get("round_no"),
+            "instantiated_at": utc_now().isoformat(),
+        }
+    )
+    ms.gate_binding_json = binding
+    if ms.status == "pending":
+        ms.status = "in_progress"
+        ms.status_changed_at = utc_now()
+        ms.actual_start = ms.actual_start or date.today()
+
+    await record_project_activity(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=proj.id,
+        actor_id=current_user.id,
+        action_type="milestone_status_changed",
+        target_type="milestone",
+        target_id=ms.id,
+        summary=(
+            f"{current_user.full_name or current_user.username} 将测试阶段节点【{ms.name}】实例化绑定至 "
+            f"{inst.get('test_plan_code') or '测试计划'} / {inst.get('suite_name') or '执行轮次'}"
+        ),
+        detail=inst,
+    )
+    await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
+    await db.commit()
+
+    bt_map, wi_map = await load_milestones_linked_progress(
+        db, tenant_id=current_user.tenant_id, project_id=proj.id, milestones=[ms]
+    )
+    return {
+        "milestone": _serialize_milestone(ms, bound_test=bt_map.get(ms.id), wi_info=wi_map.get(ms.id)),
+        "instantiated": inst,
+    }

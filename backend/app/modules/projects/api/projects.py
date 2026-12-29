@@ -1138,6 +1138,21 @@ async def get_project_my_todos(
         my_reqs = rt.get("requirements", [])
         my_tasks = rt.get("tasks", [])
 
+    my_self_tests: list[dict[str, Any]] = []
+    my_test_rounds: list[dict[str, Any]] = []
+    if module_registry.is_enabled("test_management"):
+        from app.modules.test_management.facade import get_my_project_testing_todos
+
+        tm_todos = await get_my_project_testing_todos(
+            db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            project_id=proj.id,
+            limit=10,
+        )
+        my_self_tests = tm_todos.get("self_tests", [])
+        my_test_rounds = tm_todos.get("test_rounds", [])
+
     return {
         "milestones": [
             {
@@ -1152,6 +1167,8 @@ async def get_project_my_todos(
         "defects": my_defects,
         "requirements": my_reqs,
         "tasks": my_tasks,
+        "self_tests": my_self_tests,
+        "test_rounds": my_test_rounds,
         "risks": [
             {
                 "id": str(r.id),

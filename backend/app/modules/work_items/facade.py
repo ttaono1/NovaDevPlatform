@@ -843,14 +843,29 @@ async def get_project_req_task_summary(
     )
     req_active = [r for r in reqs if r.status != "rejected"]
     task_active = [t for t in tasks if t.status != "cancelled"]
+    dev_tasks = [t for t in task_active if (t.task_type or "dev") != "test"]
+    qa_tasks = [t for t in task_active if (t.task_type or "dev") == "test"]
     return {
         "req_total": len(req_active),
         "req_done": sum(1 for r in req_active if r.status in REQ_DONE_STATUSES),
         "req_open": sum(1 for r in req_active if r.status not in REQ_CLOSED_STATUSES),
+        "req_in_testing": sum(1 for r in req_active if r.status == "testing"),
         "req_scope_change_count": sum(1 for r in req_active if r.is_scope_change),
         "task_total": len(task_active),
         "task_done": sum(1 for t in task_active if t.status in TASK_DONE_STATUSES),
         "task_open": sum(1 for t in task_active if t.status not in TASK_CLOSED_STATUSES),
+        "dev_task_total": len(dev_tasks),
+        "dev_task_done": sum(1 for t in dev_tasks if t.status in TASK_DONE_STATUSES),
+        "dev_hours_total": round(sum(float(t.estimate_hours or 0) for t in dev_tasks), 1),
+        "dev_hours_done": round(
+            sum(float(t.estimate_hours or 0) for t in dev_tasks if t.status in TASK_DONE_STATUSES), 1
+        ),
+        "qa_task_total": len(qa_tasks),
+        "qa_task_done": sum(1 for t in qa_tasks if t.status in TASK_DONE_STATUSES),
+        "qa_hours_total": round(sum(float(t.estimate_hours or 0) for t in qa_tasks), 1),
+        "qa_hours_done": round(
+            sum(float(t.estimate_hours or 0) for t in qa_tasks if t.status in TASK_DONE_STATUSES), 1
+        ),
         "req_points_total": round(sum(float(r.story_points or 0) for r in req_active), 1),
         "req_points_done": round(
             sum(float(r.story_points or 0) for r in req_active if r.status in REQ_DONE_STATUSES), 1
@@ -918,9 +933,12 @@ async def get_project_dev_track_for_gantt(
     for r in reqs:
         tlist = tasks_by_req.get(r.id, [])
         t_done = sum(1 for t in tlist if t.status in TASK_DONE_STATUSES)
+        dev_t = [t for t in tlist if (t.task_type or "dev") != "test"]
+        qa_t = [t for t in tlist if (t.task_type or "dev") == "test"]
         # 若需求无计划日期，回退取子任务最早开始/最晚结束
         starts = [d for d in [r.planned_start, *[t.planned_start for t in tlist]] if d is not None]
         ends = [d for d in [r.planned_end, *[t.planned_end for t in tlist]] if d is not None]
+        eff_owner_id = r.dev_owner_id or r.owner_id
         req_nodes.append(
             {
                 "id": str(r.id),
@@ -928,8 +946,10 @@ async def get_project_dev_track_for_gantt(
                 "title": r.title,
                 "status": r.status,
                 "priority": r.priority,
+                "version_id": str(r.version_id) if r.version_id else None,
                 "sprint_id": str(r.sprint_id) if r.sprint_id else None,
                 "milestone_id": str(r.milestone_id) if r.milestone_id else None,
+                "owner_id": str(eff_owner_id) if eff_owner_id else None,
                 "owner_name": (r.dev_owner.full_name or r.dev_owner.username)
                 if r.dev_owner
                 else ((r.owner.full_name or r.owner.username) if r.owner else None),
@@ -940,16 +960,25 @@ async def get_project_dev_track_for_gantt(
                 "platform_tags": list(r.platform_tags or []),
                 "task_total": len(tlist),
                 "task_done": t_done,
+                "dev_task_total": len(dev_t),
+                "dev_task_done": sum(1 for t in dev_t if t.status in TASK_DONE_STATUSES),
+                "qa_task_total": len(qa_t),
+                "qa_task_done": sum(1 for t in qa_t if t.status in TASK_DONE_STATUSES),
                 "progress_pct": round((t_done / len(tlist)) * 100) if tlist else (100 if r.status in ("accepted", "released") else 0),
                 "tasks": [
                     {
                         "id": str(t.id),
                         "code": t.task_code,
                         "title": t.title,
+                        "task_type": t.task_type or "dev",
                         "status": t.status,
                         "priority": t.priority,
                         "platform_tag": t.platform_tag,
+                        "version_id": str(t.version_id) if t.version_id else (str(r.version_id) if r.version_id else None),
                         "sprint_id": str(t.sprint_id) if t.sprint_id else (str(r.sprint_id) if r.sprint_id else None),
+                        "milestone_id": str(t.milestone_id) if t.milestone_id else (str(r.milestone_id) if r.milestone_id else None),
+                        "assignee_id": str(t.assignee_id) if t.assignee_id else None,
+                        "owner_id": str(t.assignee_id) if t.assignee_id else None,
                         "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
                         "planned_start": t.planned_start.isoformat() if t.planned_start else None,
                         "planned_end": t.planned_end.isoformat() if t.planned_end else None,
@@ -967,15 +996,21 @@ async def get_project_dev_track_for_gantt(
             "id": str(t.id),
             "code": t.task_code,
             "title": t.title,
+            "task_type": t.task_type or "dev",
             "status": t.status,
             "priority": t.priority,
             "platform_tag": t.platform_tag,
+            "version_id": str(t.version_id) if t.version_id else None,
             "sprint_id": str(t.sprint_id) if t.sprint_id else None,
+            "milestone_id": str(t.milestone_id) if t.milestone_id else None,
+            "assignee_id": str(t.assignee_id) if t.assignee_id else None,
+            "owner_id": str(t.assignee_id) if t.assignee_id else None,
             "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
             "planned_start": t.planned_start.isoformat() if t.planned_start else None,
             "planned_end": t.planned_end.isoformat() if t.planned_end else None,
             "completed_at": t.completed_at.isoformat() if t.completed_at else None,
             "story_points": float(t.story_points or 0),
+            "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
         }
         for t in orphan_tasks
     ]
@@ -1053,16 +1088,23 @@ async def get_sprint_work_items_stats(
         .all()
     )
 
-    # 避免需求和它的子任务在点数上重复计算：如果有任务按任务点数，没有子任务的需求按需求点数，缺陷每个折算 1 点
+    # 统一按「预估工时(h)」驱动迭代燃尽图、历史速率与 Scope Creep 插单：
+    # 有子任务的需求按子任务工时计入（避免重复计算），无子任务的需求按需求自身预估工时计入，缺陷每条折算 2.0h
     req_ids_with_tasks = {t.requirement_id for t in tasks if t.requirement_id}
+    req_task_hours_map: dict[uuid.UUID, float] = {}
+    for t in tasks:
+        if t.requirement_id:
+            t_hrs = float(t.estimate_hours) if t.estimate_hours is not None else float(t.story_points or 0.0)
+            req_task_hours_map[t.requirement_id] = req_task_hours_map.get(t.requirement_id, 0.0) + t_hrs
     items_for_points: list[tuple[str, str, float, bool, str | None, str | None]] = []
 
     req_items_out = []
     for r in reqs:
         done = r.status in REQ_DONE_STATUSES
-        pts = float(r.story_points) if r.story_points is not None else 1.0
+        own_hrs = float(r.story_points) if r.story_points is not None else 0.0
+        eff_hrs = round(req_task_hours_map.get(r.id, own_hrs), 1)
         if r.id not in req_ids_with_tasks:
-            items_for_points.append((f"req:{r.id}", r.req_code, pts, done, r.actual_end.isoformat() if r.actual_end else None, str(r.id)))
+            items_for_points.append((f"req:{r.id}", r.req_code, own_hrs, done, r.actual_end.isoformat() if r.actual_end else None, str(r.id)))
         req_items_out.append(
             {
                 "id": str(r.id),
@@ -1070,7 +1112,8 @@ async def get_sprint_work_items_stats(
                 "title": r.title,
                 "status": r.status,
                 "priority": r.priority,
-                "story_points": pts,
+                "story_points": eff_hrs,
+                "estimate_hours": eff_hrs,
                 "done": done,
                 "is_scope_change": bool(r.is_scope_change),
                 "owner_name": (r.owner.full_name or r.owner.username) if r.owner else None,
@@ -1080,20 +1123,21 @@ async def get_sprint_work_items_stats(
     task_items_out = []
     for t in tasks:
         done = t.status in TASK_DONE_STATUSES
-        pts = float(t.story_points) if t.story_points is not None else 1.0
+        hrs = float(t.estimate_hours) if t.estimate_hours is not None else float(t.story_points or 0.0)
         comp_d = t.completed_at.date().isoformat() if t.completed_at else None
-        items_for_points.append((f"task:{t.id}", t.task_code, pts, done, comp_d, str(t.requirement_id) if t.requirement_id else None))
+        items_for_points.append((f"task:{t.id}", t.task_code, hrs, done, comp_d, str(t.requirement_id) if t.requirement_id else None))
         task_items_out.append(
             {
                 "id": str(t.id),
                 "code": t.task_code,
                 "title": t.title,
+                "task_type": t.task_type or "dev",
                 "status": t.status,
                 "priority": t.priority,
                 "platform_tag": t.platform_tag,
                 "requirement_id": str(t.requirement_id) if t.requirement_id else None,
-                "story_points": pts,
-                "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
+                "story_points": hrs,
+                "estimate_hours": hrs,
                 "done": done,
                 "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
                 "completed_at": t.completed_at.isoformat() if t.completed_at else None,
@@ -1104,9 +1148,9 @@ async def get_sprint_work_items_stats(
     for d in defects:
         st_c = (d.status or "").strip()
         done = st_c in closed_defect_states or st_c.lower() in CLOSED_DEFECT_STATE_NAMES
-        pts = 1.0
+        hrs = 2.0
         comp_d = d.resolved_at.date().isoformat() if d.resolved_at else None
-        items_for_points.append((f"defect:{d.id}", d.defect_num or str(d.id)[:8], pts, done, comp_d, None))
+        items_for_points.append((f"defect:{d.id}", d.defect_num or str(d.id)[:8], hrs, done, comp_d, None))
         defect_items_out.append(
             {
                 "id": str(d.id),
@@ -1479,6 +1523,7 @@ async def get_my_req_task_todos(
                 "id": str(t.id),
                 "code": t.task_code,
                 "title": t.title,
+                "task_type": t.task_type or "dev",
                 "status": t.status,
                 "priority": t.priority,
                 "platform_tag": t.platform_tag,
@@ -1695,6 +1740,242 @@ async def create_requirement_or_task_via_facade(
         return {"id": str(obj.id), "code": obj.task_code, "item_type": "task", "title": obj.title}
 
 
+async def get_milestone_work_items_progress_batch(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+    milestone_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """批量聚合项目里程碑下关联需求与子任务的真实完成度（供 projects 节点动态进度消费，零 N+1）"""
+    from app.modules.work_items.shared.req_task_models import (
+        REQ_DONE_STATUSES,
+        TASK_DONE_STATUSES,
+        WIRequirement,
+        WITask,
+    )
+
+    if not milestone_ids:
+        return {}
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement.milestone_id, WIRequirement.status).where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.project_id == project_id,
+                    WIRequirement.milestone_id.in_(list(milestone_ids)),
+                    WIRequirement.is_deleted.is_(False),
+                    WIRequirement.status != "rejected",
+                )
+            )
+        ).all()
+    )
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask.milestone_id, WITask.status).where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.milestone_id.in_(list(milestone_ids)),
+                    WITask.is_deleted.is_(False),
+                    WITask.status != "cancelled",
+                )
+            )
+        ).all()
+    )
+
+    acc: dict[uuid.UUID, dict[str, int]] = {}
+    for mid, st in reqs:
+        if not mid:
+            continue
+        b = acc.setdefault(mid, {"req_total": 0, "req_done": 0, "task_total": 0, "task_done": 0})
+        b["req_total"] += 1
+        if st in REQ_DONE_STATUSES:
+            b["req_done"] += 1
+    for mid, st in tasks:
+        if not mid:
+            continue
+        b = acc.setdefault(mid, {"req_total": 0, "req_done": 0, "task_total": 0, "task_done": 0})
+        b["task_total"] += 1
+        if st in TASK_DONE_STATUSES:
+            b["task_done"] += 1
+
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+    for mid, b in acc.items():
+        if b["task_total"] > 0:
+            pct = round((b["task_done"] / b["task_total"]) * 100)
+        elif b["req_total"] > 0:
+            pct = round((b["req_done"] / b["req_total"]) * 100)
+        else:
+            continue
+        out[mid] = {**b, "progress_pct": pct}
+    return out
+
+
+async def advance_requirements_lifecycle(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    requirement_ids: Sequence[str | uuid.UUID] | None = None,
+    version_id: uuid.UUID | None = None,
+    target_stage: str = "testing",
+) -> int:
+    """
+    跨模块自动推进需求生命周期（v2.5 产研测同频）：
+    - target_stage == "testing"：自测验收通过或测试轮次启动时，将关联需求从 draft/reviewing/ready/in_progress 推进为 testing；
+    - target_stage == "released"：版本正式发布时，将该版本下已验收（accepted）的需求自动归档为 released。
+    """
+    from datetime import date
+    from app.modules.projects.facade import notify_project_metrics_dirty
+    from app.modules.work_items.shared.req_task_models import WIRequirement
+
+    conds = [
+        WIRequirement.tenant_id == tenant_id,
+        WIRequirement.is_deleted.is_(False),
+    ]
+    if requirement_ids:
+        uuids: list[uuid.UUID] = []
+        for raw in requirement_ids:
+            try:
+                uuids.append(raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw)))
+            except ValueError:
+                continue
+        if not uuids:
+            return 0
+        conds.append(WIRequirement.id.in_(uuids))
+    elif version_id:
+        conds.append(WIRequirement.version_id == version_id)
+    else:
+        return 0
+
+    rows = list((await db.execute(select(WIRequirement).where(*conds))).scalars().all())
+    dirty_pids: set[uuid.UUID] = set()
+    updated = 0
+    for r in rows:
+        if target_stage == "testing" and r.status in ("draft", "reviewing", "ready", "in_progress"):
+            r.status = "testing"
+            updated += 1
+            if r.project_id:
+                dirty_pids.add(r.project_id)
+        elif target_stage == "released" and r.status == "accepted":
+            r.status = "released"
+            r.actual_end = r.actual_end or date.today()
+            updated += 1
+            if r.project_id:
+                dirty_pids.add(r.project_id)
+    if updated:
+        await db.flush()
+        for pid in dirty_pids:
+            notify_project_metrics_dirty(tenant_id, pid, f"req_auto_{target_stage}")
+    return updated
+
+
+async def get_plan_requirements_coverage(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    version_ids: Sequence[str] | None = None,
+    sprint_id: uuid.UUID | None = None,
+    explicit_req_ids: Sequence[str] | None = None,
+    case_covered_req_ids: Sequence[str] | None = None,
+    covered_case_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    计算测试计划/轮次的「需求测试范围契约」（严守模块边界：仅查 work_items 自身的 WIRequirement）：
+    - bound_requirements：计划/轮次显式勾选关联 或 已入轮用例归属覆盖的需求清单（附用例条数）；
+    - uncovered_requirements：同版本/同迭代（或同项目已提测）中尚未纳入覆盖的活跃需求防漏提醒。
+    """
+    from sqlalchemy import or_
+    from app.modules.work_items.shared.req_task_models import WIRequirement
+
+    exp_uuids: set[uuid.UUID] = set()
+    for x in (explicit_req_ids or []):
+        try:
+            exp_uuids.add(uuid.UUID(str(x)))
+        except ValueError:
+            pass
+
+    cov_uuids: set[uuid.UUID] = set()
+    for x in (case_covered_req_ids or []):
+        try:
+            cov_uuids.add(uuid.UUID(str(x)))
+        except ValueError:
+            pass
+
+    ver_uuids: list[uuid.UUID] = []
+    for v in (version_ids or []):
+        try:
+            ver_uuids.append(uuid.UUID(str(v)))
+        except ValueError:
+            pass
+
+    bound_set = exp_uuids | cov_uuids
+    or_clauses = []
+    if bound_set:
+        or_clauses.append(WIRequirement.id.in_(list(bound_set)))
+    if ver_uuids:
+        or_clauses.append(WIRequirement.version_id.in_(ver_uuids))
+    if sprint_id:
+        or_clauses.append(WIRequirement.sprint_id == sprint_id)
+    if not ver_uuids and not sprint_id and project_id:
+        or_clauses.append(WIRequirement.project_id == project_id)
+
+    if not or_clauses:
+        return {
+            "bound_requirements": [],
+            "uncovered_requirements": [],
+            "covered_count": 0,
+            "uncovered_count": 0,
+        }
+
+    reqs = list(
+        (
+            await db.execute(
+                select(WIRequirement)
+                .where(
+                    WIRequirement.tenant_id == tenant_id,
+                    WIRequirement.is_deleted.is_(False),
+                    WIRequirement.status != "rejected",
+                    or_(*or_clauses),
+                )
+                .order_by(WIRequirement.seq.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    counts = covered_case_counts or {}
+    bound_out: list[dict[str, Any]] = []
+    uncovered_out: list[dict[str, Any]] = []
+    for r in reqs:
+        item = {
+            "id": str(r.id),
+            "req_code": r.req_code,
+            "title": r.title,
+            "status": r.status,
+            "priority": r.priority,
+            "case_count": int(counts.get(str(r.id), 0) or 0),
+        }
+        if r.id in bound_set:
+            bound_out.append(item)
+        else:
+            # 若有明确版本/迭代，提醒其中 in_progress/testing/accepted 却未纳入测试的需求；否则仅提醒已提测(testing)需求防漏测
+            if ver_uuids or sprint_id:
+                if r.status in ("in_progress", "testing", "accepted"):
+                    uncovered_out.append(item)
+            elif r.status == "testing":
+                uncovered_out.append(item)
+
+    return {
+        "bound_requirements": bound_out,
+        "uncovered_requirements": uncovered_out,
+        "covered_count": len(bound_out),
+        "uncovered_count": len(uncovered_out),
+    }
+
+
 __all__ = [
     "DefectBrief",
     "LinkCreateSpec",
@@ -1730,4 +2011,7 @@ __all__ = [
     "list_cross_project_dependencies",
     "list_project_work_items_brief",
     "create_requirement_or_task_via_facade",
+    "get_milestone_work_items_progress_batch",
+    "advance_requirements_lifecycle",
+    "get_plan_requirements_coverage",
 ]

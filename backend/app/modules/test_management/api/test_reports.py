@@ -773,8 +773,18 @@ async def list_test_reports(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取发布质量报告列表"""
-    _require_report_perm(current_user, "case:report:view", "case:suite:view")
-    from app.modules.projects.facade import get_visible_project_ids
+    from app.modules.projects.facade import assert_project_access, get_visible_project_ids
+
+    if project_id is not None:
+        try:
+            _require_report_perm(current_user, "case:report:view", "case:suite:view")
+        except HTTPException:
+            try:
+                await assert_project_access(db, current_user, project_id, module="test_management", action="read")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+    else:
+        _require_report_perm(current_user, "case:report:view", "case:suite:view")
 
     tid = current_user.tenant_id
     visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
@@ -891,7 +901,6 @@ async def get_test_report_detail(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取测试报告详情（完整三视角快照）"""
-    _require_report_perm(current_user, "case:report:view", "case:suite:view")
     rep = await _get_report_or_404(db, report_id, current_user.tenant_id)
     from app.modules.projects.facade import assert_project_access
 
@@ -899,6 +908,8 @@ async def get_test_report_detail(
         await assert_project_access(db, current_user, rep.project_id, module="test_management", action="read")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    if rep.project_id is None:
+        _require_report_perm(current_user, "case:report:view", "case:suite:view")
     cmap: dict[UUID, dict[str, Any]] = {}
     if rep.created_by_id:
         u = await db.get(User, rep.created_by_id)

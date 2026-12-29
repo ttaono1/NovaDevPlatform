@@ -141,6 +141,10 @@ async def create_execution_suite(
         responsible_person_id=suite_data.responsible_person_id or current_user.id,
         status=norm_status,
         plan_id=suite_data.plan_id,
+        milestone_id=suite_data.milestone_id,
+        sprint_id=suite_data.sprint_id,
+        requirement_ids=[str(x) for x in (suite_data.requirement_ids or [])],
+        estimated_hours=suite_data.estimated_hours,
         round_no=suite_data.round_no,
         suite_kind=suite_data.suite_kind,
         platform_type=suite_data.platform_type,
@@ -209,6 +213,20 @@ async def execute_suite(
         if suite.start_at is None:
             suite.start_at = now
         suite.updated_by_id = current_user.id
+        from app.core.module_registry import module_registry
+
+        if module_registry.is_enabled("work_items") and getattr(suite, "requirement_ids", None):
+            try:
+                from app.modules.work_items.facade import advance_requirements_lifecycle
+
+                await advance_requirements_lifecycle(
+                    db,
+                    tenant_id=current_user.tenant_id,
+                    requirement_ids=list(suite.requirement_ids or []),
+                    target_stage="testing",
+                )
+            except Exception:
+                pass
         await db.commit()
     return {"message": "Execution started", "suite_id": suite_id, "status": suite.status}
 
@@ -279,8 +297,18 @@ async def list_execution_suites(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取执行套件/轮次列表（SQL GROUP BY 聚合统计，零 selectin OOM）"""
-    _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view")
-    from app.modules.projects.facade import get_visible_project_ids
+    from app.modules.projects.facade import assert_project_access, get_visible_project_ids
+
+    if project_id is not None:
+        try:
+            _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view")
+        except HTTPException:
+            try:
+                await assert_project_access(db, current_user, project_id, module="test_management", action="read")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+    else:
+        _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view")
 
     visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
     conditions = [
@@ -372,7 +400,6 @@ async def get_execution_suite(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取单个执行套件/轮次"""
-    _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view", "case:suite:run")
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id, with_meta=True)
     from app.modules.projects.facade import assert_project_access
 
@@ -380,6 +407,8 @@ async def get_execution_suite(
         await assert_project_access(db, current_user, suite.project_id, module="test_management", action="read")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    if suite.project_id is None:
+        _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view", "case:suite:run")
     stats_map = await compute_suites_statistics_batch(db, tenant_id=current_user.tenant_id, suite_ids=[suite.id])
     suite.status = normalize_suite_status(suite.status)
     suite._statistics_override = stats_map.get(suite.id)
@@ -427,6 +456,21 @@ async def update_execution_suite(
         now = datetime.now(timezone.utc)
         if target_status == "in_progress" and suite.actual_start_at is None and "actual_start_at" not in update_data:
             suite.actual_start_at = now
+        if target_status == "in_progress" and getattr(suite, "requirement_ids", None):
+            from app.core.module_registry import module_registry
+
+            if module_registry.is_enabled("work_items"):
+                try:
+                    from app.modules.work_items.facade import advance_requirements_lifecycle
+
+                    await advance_requirements_lifecycle(
+                        db,
+                        tenant_id=current_user.tenant_id,
+                        requirement_ids=list(suite.requirement_ids or []),
+                        target_stage="testing",
+                    )
+                except Exception:
+                    pass
         if target_status == "closed":
             suite.closed_at = now
             if suite.actual_end_at is None and "actual_end_at" not in update_data:
@@ -470,8 +514,15 @@ async def list_suite_cases(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取套件中的用例列表"""
-    _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view", "case:suite:run")
-    await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id)
+    suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id)
+    from app.modules.projects.facade import assert_project_access
+
+    try:
+        await assert_project_access(db, current_user, suite.project_id, module="test_management", action="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    if suite.project_id is None:
+        _require_suite_any_perm(current_user, "case:suite:view", "case:plan:view", "case:suite:run")
     result = await db.execute(
         select(SuiteCase)
         .options(

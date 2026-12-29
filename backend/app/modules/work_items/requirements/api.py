@@ -93,6 +93,7 @@ async def _load_req(db: AsyncSession, tenant_id: uuid.UUID, req_id: uuid.UUID) -
 @router.get("")
 async def list_requirements(
     project_id: uuid.UUID | None = Query(None),
+    unassigned_project: bool = Query(False, description="仅看未归属项目的全局需求池"),
     version_id: uuid.UUID | None = Query(None),
     sprint_id: uuid.UUID | None = Query(None),
     milestone_id: uuid.UUID | None = Query(None),
@@ -128,6 +129,8 @@ async def list_requirements(
 
     if project_id:
         stmt = stmt.where(WIRequirement.project_id == project_id)
+    elif unassigned_project:
+        stmt = stmt.where(WIRequirement.project_id.is_(None))
     if version_id:
         stmt = stmt.where(WIRequirement.version_id == version_id)
     if sprint_id:
@@ -259,7 +262,11 @@ async def list_requirements(
     items = []
     for r in rows:
         tlist = tasks_by_req.get(r.id, [])
-        t_done = sum(1 for t in tlist if t.status in TASK_DONE_STATUSES)
+        active_t = [t for t in tlist if t.status != "cancelled"]
+        dev_t = [t for t in active_t if (t.task_type or "dev") != "test"]
+        qa_t = [t for t in active_t if (t.task_type or "dev") == "test"]
+        t_done = sum(1 for t in active_t if t.status in TASK_DONE_STATUSES)
+        t_hrs_sum = sum(float(t.estimate_hours or 0.0) for t in active_t)
         d_tot, d_open = defect_counts.get(r.id, (0, 0))
         preview = [
             serialize_task(t, requirement_code=r.req_code, requirement_title=r.title)
@@ -268,8 +275,13 @@ async def list_requirements(
         items.append(
             serialize_requirement(
                 r,
-                task_total=len(tlist),
+                task_total=len(active_t),
                 task_done=t_done,
+                dev_task_total=len(dev_t),
+                dev_task_done=sum(1 for t in dev_t if t.status in TASK_DONE_STATUSES),
+                qa_task_total=len(qa_t),
+                qa_task_done=sum(1 for t in qa_t if t.status in TASK_DONE_STATUSES),
+                tasks_hours_total=t_hrs_sum,
                 defect_total=d_tot,
                 open_defect_count=d_open,
                 tasks_preview=preview,
@@ -290,8 +302,12 @@ async def create_requirement(
         raise HTTPException(status_code=400, detail=f"非法需求状态: {body.status}")
 
     seq = await next_wi_seq(db, "seq_wi_requirements_seq")
-    baseline_locked = await is_project_baseline_locked(
-        db, tenant_id=current_user.tenant_id, project_id=body.project_id
+    baseline_locked = (
+        await is_project_baseline_locked(
+            db, tenant_id=current_user.tenant_id, project_id=body.project_id
+        )
+        if body.project_id
+        else False
     )
     req = WIRequirement(
         tenant_id=current_user.tenant_id,
@@ -310,7 +326,7 @@ async def create_requirement(
         owner_id=body.owner_id or current_user.id,
         dev_owner_id=body.dev_owner_id,
         qa_owner_id=body.qa_owner_id,
-        story_points=body.story_points,
+        story_points=body.estimate_hours if body.estimate_hours is not None else body.story_points,
         planned_start=body.planned_start,
         planned_end=body.planned_end,
         platform_tags=list(body.platform_tags or []),
@@ -352,10 +368,15 @@ async def batch_update_requirements(
         raise HTTPException(status_code=400, detail=f"非法需求状态: {body.status}")
 
     checked_pids: set[uuid.UUID] = set()
+    if "project_id" in fields_set and body.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, body.project_id)
+        checked_pids.add(body.project_id)
     for r in rows:
-        if r.project_id not in checked_pids:
+        if r.project_id and r.project_id not in checked_pids:
             await assert_project_collaborate_by_id(db, current_user, r.project_id)
             checked_pids.add(r.project_id)
+        if "project_id" in fields_set:
+            r.project_id = body.project_id
         if "version_id" in fields_set:
             r.version_id = body.version_id
         if "sprint_id" in fields_set:
@@ -437,10 +458,18 @@ async def get_requirement(
         or 0
     )
 
+    active_t = [t for t in tasks if t.status != "cancelled"]
+    dev_t = [t for t in active_t if (t.task_type or "dev") != "test"]
+    qa_t = [t for t in active_t if (t.task_type or "dev") == "test"]
     data = serialize_requirement(
         req,
-        task_total=len(tasks),
-        task_done=sum(1 for t in tasks if t.status in TASK_DONE_STATUSES),
+        task_total=len(active_t),
+        task_done=sum(1 for t in active_t if t.status in TASK_DONE_STATUSES),
+        dev_task_total=len(dev_t),
+        dev_task_done=sum(1 for t in dev_t if t.status in TASK_DONE_STATUSES),
+        qa_task_total=len(qa_t),
+        qa_task_done=sum(1 for t in qa_t if t.status in TASK_DONE_STATUSES),
+        tasks_hours_total=sum(float(t.estimate_hours or 0.0) for t in active_t),
         defect_total=len(defects),
         open_defect_count=sum(
             1 for d in defects if (d.status or "").strip().lower() not in CLOSED_DEFECT_FALLBACK
@@ -471,9 +500,16 @@ async def update_requirement(
     db: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
     req = await _load_req(db, current_user.tenant_id, req_id)
-    await assert_project_collaborate_by_id(db, current_user, req.project_id)
+    old_project_id = req.project_id
+    await assert_project_collaborate_by_id(db, current_user, old_project_id)
 
     data = body.model_dump(exclude_unset=True)
+    if "estimate_hours" in data:
+        est_val = data.pop("estimate_hours")
+        if est_val is not None:
+            data["story_points"] = est_val
+    if "project_id" in data and data["project_id"] != old_project_id:
+        await assert_project_collaborate_by_id(db, current_user, data["project_id"])
     if "status" in data and data["status"] not in REQ_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法需求状态: {data['status']}")
     if "parent_id" in data and data["parent_id"] == req.id:
@@ -501,6 +537,8 @@ async def update_requirement(
     req.updated_by_id = current_user.id
     await db.commit()
     loaded = await _load_req(db, current_user.tenant_id, req.id)
+    if old_project_id and old_project_id != req.project_id:
+        notify_project_metrics_dirty(current_user.tenant_id, old_project_id, "requirement_moved_out")
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_updated")
     return serialize_requirement(loaded)
 

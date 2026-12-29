@@ -88,6 +88,13 @@ class TestCase(BaseModel, SoftDeleteMixin):
         index=True,
         comment="所属需求文档 ID",
     )
+
+    requirement_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联结构化业务需求 WIRequirement ID（弱引用，严守模块边界）",
+    )
     
     # ============== 用例内容 ==============
     precondition: Mapped[str | None] = mapped_column(

@@ -6,7 +6,7 @@
 
 import uuid
 from datetime import datetime
-from sqlalchemy import DateTime, ForeignKey, String, Text, Integer, inspect as sa_inspect
+from sqlalchemy import DateTime, Float, ForeignKey, String, Text, Integer, inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING, Any
@@ -76,6 +76,33 @@ class ExecutionSuite(BaseModel, SoftDeleteMixin):
         nullable=True,
         index=True,
         comment="所属测试计划 ID（为空表示独立轻量执行套件）",
+    )
+
+    milestone_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联的项目规划测试节点 ID（如第一轮/第二轮测试节点，弱引用）",
+    )
+
+    sprint_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        index=True,
+        comment="关联的开发迭代 ID（弱引用）",
+    )
+
+    requirement_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+        comment="本轮测试验证的需求 ID 列表",
+    )
+
+    estimated_hours: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+        comment="本轮预计执行工时(h)",
     )
 
     round_no: Mapped[int] = mapped_column(

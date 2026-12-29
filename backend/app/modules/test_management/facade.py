@@ -153,6 +153,136 @@ async def compute_suites_statistics_batch(
     return out
 
 
+async def compute_deduped_latest_statistics(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    suite_ids: list[uuid.UUID],
+) -> dict[str, Any]:
+    """
+    多轮次按用例去重取最新轮次最终态统计（v2.5 关键门禁纠偏）：
+    - 单轮次自身统计仍使用 compute_suites_statistics_batch 保留当轮历史快照；
+    - 测试计划级与版本发布门禁级聚合时，同一 (platform, case_id/标题, env_key) 在 R1 失败、R2 复测通过后，
+      以最新轮次结果为准，避免把 R1 历史失败数累加进分母导致复测全过仍卡 83% 红灯。
+    """
+    empty = {
+        "total": 0,
+        "passed": 0,
+        "ai_pending_passed": 0,
+        "failed": 0,
+        "blocked": 0,
+        "skipped": 0,
+        "na": 0,
+        "deprecated": 0,
+        "not_executed": 0,
+        "execution_rate": 0.0,
+        "pass_rate": 0.0,
+        "ai_pending_pass_rate": 0.0,
+    }
+    if not suite_ids:
+        return empty
+
+    suite_rows = (
+        await db.execute(
+            select(
+                ExecutionSuite.id,
+                ExecutionSuite.round_no,
+                ExecutionSuite.platform_type,
+                ExecutionSuite.created_at,
+            ).where(
+                ExecutionSuite.tenant_id == tenant_id,
+                ExecutionSuite.id.in_(suite_ids),
+                ExecutionSuite.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).all()
+    if not suite_rows:
+        return empty
+
+    suite_order: dict[uuid.UUID, tuple[int, float, str]] = {}
+    suite_plat: dict[uuid.UUID, str] = {}
+    for sid, r_no, p_type, c_at in suite_rows:
+        ts = c_at.timestamp() if c_at else 0.0
+        suite_order[sid] = (int(r_no or 1), ts, str(sid))
+        suite_plat[sid] = (p_type or "web").lower()
+
+    sc_rows = (
+        await db.execute(
+            select(
+                SuiteCase.suite_id,
+                SuiteCase.case_id,
+                SuiteCase.snap_case_number,
+                SuiteCase.snap_title,
+                SuiteCase.env_label,
+                SuiteCase.execution_status,
+                SuiteCase.source,
+                SuiteCase.review_status,
+            ).where(
+                SuiteCase.tenant_id == tenant_id,
+                SuiteCase.suite_id.in_(list(suite_order.keys())),
+            )
+        )
+    ).all()
+
+    latest_by_key: dict[tuple[str, str, str], tuple[tuple[int, float, str], Any, Any, Any]] = {}
+    for sid, cid, s_num, s_title, env_k, raw_st, src, rev in sc_rows:
+        ord_tuple = suite_order.get(sid, (1, 0.0, str(sid)))
+        case_key = str(cid) if cid else f"snap:{(s_num or '').strip()}:{(s_title or '').strip()}"
+        dedup_key = (suite_plat.get(sid, "web"), case_key, (env_k or "").strip())
+        prev = latest_by_key.get(dedup_key)
+        if prev is None or ord_tuple >= prev[0]:
+            latest_by_key[dedup_key] = (ord_tuple, raw_st, src, rev)
+
+    b = {
+        "total": 0,
+        "confirmed_passed": 0,
+        "ai_pending_passed": 0,
+        "failed": 0,
+        "blocked": 0,
+        "na": 0,
+        "deprecated": 0,
+        "not_executed": 0,
+    }
+    for _, raw_st, src, rev in latest_by_key.values():
+        b["total"] += 1
+        st = normalize_execution_status(raw_st)
+        if st == "pass":
+            if (src or "manual") == "ai" and (rev or "none") == "pending":
+                b["ai_pending_passed"] += 1
+            else:
+                b["confirmed_passed"] += 1
+        elif st == "fail":
+            b["failed"] += 1
+        elif st == "blocked":
+            b["blocked"] += 1
+        elif st == "na":
+            b["na"] += 1
+        elif st == "deprecated":
+            b["deprecated"] += 1
+        else:
+            b["not_executed"] += 1
+
+    total = b["total"]
+    executed = total - b["not_executed"]
+    eff = max(total - b["na"] - b["deprecated"], 0)
+    return {
+        "total": total,
+        "passed": b["confirmed_passed"],
+        "ai_pending_passed": b["ai_pending_passed"],
+        "failed": b["failed"],
+        "blocked": b["blocked"],
+        "skipped": b["na"],
+        "na": b["na"],
+        "deprecated": b["deprecated"],
+        "not_executed": b["not_executed"],
+        "execution_rate": round((executed / total) * 100, 1) if total > 0 else 0.0,
+        "pass_rate": round((b["confirmed_passed"] / eff) * 100, 1) if eff > 0 else 0.0,
+        "ai_pending_pass_rate": (
+            round(((b["confirmed_passed"] + b["ai_pending_passed"]) / eff) * 100, 1) if eff > 0 else 0.0
+        ),
+    }
+
+
 async def get_test_case_stats(
     db: AsyncSession,
     *,
@@ -207,48 +337,79 @@ async def get_plan_quality_summary(
     return summary
 
 
-async def get_version_test_gate_metrics(
+async def _find_suites_for_version(
     db: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     version_id: uuid.UUID,
-) -> dict[str, Any]:
-    """供 projects 版本发布准出卡消费的单一真源质量指标"""
+) -> tuple[list[ExecutionSuite], list[Any]]:
+    """双保险查找某版本关联的所有测试轮次与测试计划（suite_versions M2M 命中 OR 所属 TMTestPlan.version_ids 命中）"""
+    from sqlalchemy import or_
+    from sqlalchemy.orm import selectinload
     from app.models.version import Version
+    from app.modules.test_management.models import TMTestPlan
 
-    suites = list(
+    ver_str = str(version_id)
+    all_plans = list(
         (
             await db.execute(
-                select(ExecutionSuite).where(
-                    ExecutionSuite.tenant_id == tenant_id,
-                    ExecutionSuite.is_deleted == False,  # noqa: E712
-                    ExecutionSuite.versions.any(Version.id == version_id),
+                select(TMTestPlan).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
                 )
             )
         )
         .scalars()
         .all()
     )
+    plan_ids_by_ver = {p.id for p in all_plans if ver_str in [str(x) for x in (p.version_ids or [])]}
+
+    where_clause = ExecutionSuite.versions.any(Version.id == version_id)
+    if plan_ids_by_ver:
+        where_clause = or_(where_clause, ExecutionSuite.plan_id.in_(list(plan_ids_by_ver)))
+
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite)
+                .where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    where_clause,
+                )
+                .options(selectinload(ExecutionSuite.responsible_person))
+                .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    plan_ids_from_suites = {s.plan_id for s in suites if getattr(s, "plan_id", None)}
+    matched_plans = [p for p in all_plans if p.id in (plan_ids_by_ver | plan_ids_from_suites)]
+    return suites, matched_plans
+
+
+async def get_version_test_gate_metrics(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    version_id: uuid.UUID,
+) -> dict[str, Any]:
+    """供 projects 版本发布准出卡消费的单一真源质量指标（按用例去重取最新轮次最终结论）"""
+    suites, _ = await _find_suites_for_version(db, tenant_id=tenant_id, version_id=version_id)
     suite_ids = [s.id for s in suites]
-    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
-    total = sum(v["total"] for v in stats_map.values())
-    passed = sum(v["passed"] for v in stats_map.values())
-    failed = sum(v["failed"] for v in stats_map.values())
-    blocked = sum(v["blocked"] for v in stats_map.values())
-    na = sum(v["na"] for v in stats_map.values())
-    deprecated = sum(v["deprecated"] for v in stats_map.values())
-    not_executed = sum(v["not_executed"] for v in stats_map.values())
-    eff = max(total - na - deprecated, 0)
+    dedup = await compute_deduped_latest_statistics(db, tenant_id=tenant_id, suite_ids=suite_ids)
     return {
         "version_id": str(version_id),
         "suite_count": len(suite_ids),
-        "total_cases": total,
-        "passed": passed,
-        "failed": failed,
-        "blocked": blocked,
-        "not_executed": not_executed,
-        "execution_rate": round(((total - not_executed) / total) * 100, 1) if total > 0 else 0.0,
-        "pass_rate": round((passed / eff) * 100, 1) if eff > 0 else 0.0,
+        "total_cases": dedup["total"],
+        "passed": dedup["passed"],
+        "ai_pending_passed": dedup["ai_pending_passed"],
+        "failed": dedup["failed"],
+        "blocked": dedup["blocked"],
+        "not_executed": dedup["not_executed"],
+        "execution_rate": dedup["execution_rate"],
+        "pass_rate": dedup["pass_rate"],
     }
 
 
@@ -1211,53 +1372,13 @@ async def get_version_full_quality_metrics(
     供 projects 版本发布质量门禁与「测试与发布」Tab 消费的完整测试质量聚合：
     含手工用例执行率/通过率/阻塞/AI待复核、关联测试计划与多端轮次、自测准入单状态、最新已签发测试报告结论。
     """
-    from sqlalchemy.orm import selectinload
-    from app.models.version import Version
-    from app.modules.test_management.models import TMSelfTest, TMTestPlan, TMTestReport
+    from app.modules.test_management.models import TMSelfTest, TMTestReport
 
-    ver_str = str(version_id)
     base = await get_version_test_gate_metrics(db, tenant_id=tenant_id, version_id=version_id)
-
-    # 关联轮次明细与 AI 待复核统计
-    suites = list(
-        (
-            await db.execute(
-                select(ExecutionSuite)
-                .where(
-                    ExecutionSuite.tenant_id == tenant_id,
-                    ExecutionSuite.is_deleted == False,  # noqa: E712
-                    ExecutionSuite.versions.any(Version.id == version_id),
-                )
-                .options(selectinload(ExecutionSuite.responsible_person))
-                .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.created_at.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
+    suites, matched_plans = await _find_suites_for_version(db, tenant_id=tenant_id, version_id=version_id)
     suite_ids = [s.id for s in suites]
     stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
-    ai_pending_review = sum(int(v.get("ai_pending_passed", 0) or 0) for v in stats_map.values())
-
-    # 关联测试计划（按 version_ids JSONB 命中或轮次反推）
-    plan_ids_from_suites = {s.plan_id for s in suites if getattr(s, "plan_id", None)}
-    all_plans = list(
-        (
-            await db.execute(
-                select(TMTestPlan).where(
-                    TMTestPlan.tenant_id == tenant_id,
-                    TMTestPlan.is_deleted == False,  # noqa: E712
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    matched_plans = [
-        p
-        for p in all_plans
-        if (ver_str in [str(x) for x in (p.version_ids or [])]) or (p.id in plan_ids_from_suites)
-    ]
+    ai_pending_review = int(base.get("ai_pending_passed", 0) or 0)
 
     # 研发自测单状态
     self_tests = list(
@@ -1464,25 +1585,15 @@ async def get_project_master_plan_testing_track(
     )
 
     plan_items: list[dict[str, Any]] = []
-    agg_total = 0
-    agg_passed = 0
-    agg_executed = 0
-    agg_eff = 0
+    all_project_suite_ids: list[uuid.UUID] = []
     for p in matched_plans:
         p_suites = suites_by_plan.get(p.id, [])
-        p_tot = sum(stats_map.get(s.id, {}).get("total", 0) for s in p_suites)
-        p_pass = sum(stats_map.get(s.id, {}).get("passed", 0) for s in p_suites)
-        p_not_exec = sum(stats_map.get(s.id, {}).get("not_executed", 0) for s in p_suites)
-        p_na = sum(stats_map.get(s.id, {}).get("na", 0) for s in p_suites)
-        p_dep = sum(stats_map.get(s.id, {}).get("deprecated", 0) for s in p_suites)
-        p_eff = max(p_tot - p_na - p_dep, 0)
-        agg_total += p_tot
-        agg_passed += p_pass
-        agg_executed += max(p_tot - p_not_exec, 0)
-        agg_eff += p_eff
-
-        p_exec_rate = round(((p_tot - p_not_exec) / p_tot) * 100, 1) if p_tot > 0 else 0.0
-        p_pass_rate = round((p_pass / p_eff) * 100, 1) if p_eff > 0 else 0.0
+        p_sids = [s.id for s in p_suites]
+        all_project_suite_ids.extend(p_sids)
+        p_dedup = await compute_deduped_latest_statistics(db, tenant_id=tenant_id, suite_ids=p_sids)
+        p_tot = p_dedup["total"]
+        p_exec_rate = p_dedup["execution_rate"]
+        p_pass_rate = p_dedup["pass_rate"]
 
         # 若计划未填计划/实际起止，按子轮次派生
         p_start = p.start_at
@@ -1513,6 +1624,10 @@ async def get_project_master_plan_testing_track(
                 "name": p.name,
                 "status": p.status,
                 "version_ids": [str(x) for x in (p.version_ids or [])],
+                "milestone_id": str(p.milestone_id) if getattr(p, "milestone_id", None) else None,
+                "sprint_id": str(p.sprint_id) if getattr(p, "sprint_id", None) else None,
+                "requirement_ids": [str(x) for x in (getattr(p, "requirement_ids", None) or [])],
+                "estimated_hours": float(p.estimated_hours) if getattr(p, "estimated_hours", None) is not None else None,
                 "owner_id": str(p.owner_id) if p.owner_id else None,
                 "owner_name": owner_map.get(p.owner_id) if p.owner_id else None,
                 "planned_start": p_start.date().isoformat() if p_start else None,
@@ -1529,6 +1644,7 @@ async def get_project_master_plan_testing_track(
                         "name": st.name,
                         "status": st.status,
                         "platform_type": st.platform_type,
+                        "requirement_ids": [str(x) for x in (getattr(st, "requirement_ids", None) or [])],
                         "created_at": st.created_at.date().isoformat() if st.created_at else None,
                         "accepted_at": st.accepted_at.date().isoformat() if st.accepted_at else None,
                     }
@@ -1541,6 +1657,10 @@ async def get_project_master_plan_testing_track(
                         "round_no": getattr(s, "round_no", 1),
                         "platform_type": getattr(s, "platform_type", "web"),
                         "status": normalize_suite_status(s.status),
+                        "milestone_id": str(s.milestone_id) if getattr(s, "milestone_id", None) else None,
+                        "sprint_id": str(s.sprint_id) if getattr(s, "sprint_id", None) else None,
+                        "requirement_ids": [str(x) for x in (getattr(s, "requirement_ids", None) or [])],
+                        "estimated_hours": float(s.estimated_hours) if getattr(s, "estimated_hours", None) is not None else None,
                         "owner_id": str(s.responsible_person_id) if getattr(s, "responsible_person_id", None) else None,
                         "owner_name": (
                             (s.responsible_person.full_name or s.responsible_person.username)
@@ -1562,11 +1682,12 @@ async def get_project_master_plan_testing_track(
             }
         )
 
+    proj_dedup = await compute_deduped_latest_statistics(db, tenant_id=tenant_id, suite_ids=all_project_suite_ids)
     return {
         "plan_count": len(plan_items),
-        "total_cases": agg_total,
-        "execution_rate": round((agg_executed / agg_total) * 100, 1) if agg_total > 0 else 0.0,
-        "pass_rate": round((agg_passed / agg_eff) * 100, 1) if agg_eff > 0 else 0.0,
+        "total_cases": proj_dedup["total"],
+        "execution_rate": proj_dedup["execution_rate"],
+        "pass_rate": proj_dedup["pass_rate"],
         "plans": plan_items,
         "reports_count": len(reports),
         "latest_report": (
@@ -1617,7 +1738,14 @@ async def get_projects_test_summary_batch(
     suites = list(
         (
             await db.execute(
-                select(ExecutionSuite.id, ExecutionSuite.project_id, ExecutionSuite.plan_id).where(
+                select(
+                    ExecutionSuite.id,
+                    ExecutionSuite.project_id,
+                    ExecutionSuite.plan_id,
+                    ExecutionSuite.round_no,
+                    ExecutionSuite.platform_type,
+                    ExecutionSuite.created_at,
+                ).where(
                     ExecutionSuite.tenant_id == tenant_id,
                     ExecutionSuite.is_deleted == False,  # noqa: E712
                     ExecutionSuite.project_id.in_(project_ids),
@@ -1625,29 +1753,73 @@ async def get_projects_test_summary_batch(
             )
         ).all()
     )
-    suite_ids = [s[0] for s in suites]
-    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=suite_ids)
-    acc: dict[uuid.UUID, dict[str, int]] = {
-        pid: {"total": 0, "passed": 0, "executed": 0, "eff": 0} for pid in project_ids
-    }
-    for sid, s_proj_id, s_plan_id in suites:
-        target_pid = s_proj_id or plan_to_proj.get(s_plan_id)
-        if target_pid not in acc:
-            continue
-        st = stats_map.get(sid)
-        if not st:
-            continue
-        b = acc[target_pid]
-        tot = int(st.get("total", 0) or 0)
-        b["total"] += tot
-        b["passed"] += int(st.get("passed", 0) or 0)
-        b["executed"] += max(tot - int(st.get("not_executed", 0) or 0), 0)
-        b["eff"] += max(tot - int(st.get("na", 0) or 0) - int(st.get("deprecated", 0) or 0), 0)
+    if not suites:
+        return out
 
-    for pid, b in acc.items():
-        out[pid]["total_cases"] = b["total"]
-        out[pid]["execution_rate"] = round((b["executed"] / b["total"]) * 100, 1) if b["total"] > 0 else 0.0
-        out[pid]["pass_rate"] = round((b["passed"] / b["eff"]) * 100, 1) if b["eff"] > 0 else 0.0
+    suite_meta: dict[uuid.UUID, tuple[uuid.UUID, str, tuple[int, float, str]]] = {}
+    for sid, s_proj_id, s_plan_id, r_no, p_type, c_at in suites:
+        target_pid = s_proj_id or plan_to_proj.get(s_plan_id)
+        if target_pid not in out:
+            continue
+        ts = c_at.timestamp() if c_at else 0.0
+        suite_meta[sid] = (target_pid, (p_type or "web").lower(), (int(r_no or 1), ts, str(sid)))
+
+    if not suite_meta:
+        return out
+
+    sc_rows = (
+        await db.execute(
+            select(
+                SuiteCase.suite_id,
+                SuiteCase.case_id,
+                SuiteCase.snap_case_number,
+                SuiteCase.snap_title,
+                SuiteCase.env_key,
+                SuiteCase.execution_status,
+                SuiteCase.source,
+                SuiteCase.review_status,
+            ).where(
+                SuiteCase.tenant_id == tenant_id,
+                SuiteCase.suite_id.in_(list(suite_meta.keys())),
+            )
+        )
+    ).all()
+
+    latest_per_proj: dict[uuid.UUID, dict[tuple[str, str, str], tuple[tuple[int, float, str], Any, Any, Any]]] = {
+        pid: {} for pid in project_ids
+    }
+    for sid, cid, s_num, s_title, env_k, raw_st, src, rev in sc_rows:
+        meta = suite_meta.get(sid)
+        if not meta:
+            continue
+        t_pid, plat, ord_tuple = meta
+        case_key = str(cid) if cid else f"snap:{(s_num or '').strip()}:{(s_title or '').strip()}"
+        d_key = (plat, case_key, (env_k or "").strip())
+        p_dict = latest_per_proj[t_pid]
+        prev = p_dict.get(d_key)
+        if prev is None or ord_tuple >= prev[0]:
+            p_dict[d_key] = (ord_tuple, raw_st, src, rev)
+
+    for pid, p_dict in latest_per_proj.items():
+        if not p_dict:
+            continue
+        tot = len(p_dict)
+        passed = 0
+        not_ex = 0
+        na_dep = 0
+        for _, raw_st, src, rev in p_dict.values():
+            st = normalize_execution_status(raw_st)
+            if st == "pass":
+                if not ((src or "manual") == "ai" and (rev or "none") == "pending"):
+                    passed += 1
+            elif st in ("na", "deprecated"):
+                na_dep += 1
+            elif st == "not_executed":
+                not_ex += 1
+        eff = max(tot - na_dep, 0)
+        out[pid]["total_cases"] = tot
+        out[pid]["execution_rate"] = round(((tot - not_ex) / tot) * 100, 1) if tot > 0 else 0.0
+        out[pid]["pass_rate"] = round((passed / eff) * 100, 1) if eff > 0 else 0.0
     return out
 
 
@@ -1679,10 +1851,777 @@ async def get_test_report_brief(
     }
 
 
+async def get_milestone_bound_testing_progress_batch(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    milestone_ids: list[uuid.UUID],
+    gate_bindings: dict[uuid.UUID, dict[str, Any]] | None = None,
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """
+    批量解析里程碑节点绑定的测试轮次 / 测试计划真实进度（v2.5 消灭节点进度死卡 30%）：
+    同时识别 ExecutionSuite.milestone_id、TMTestPlan.milestone_id 与 milestone.gate_binding_json.{suite_id,test_plan_id}。
+    """
+    from app.modules.test_management.models import TMTestPlan
+
+    if not milestone_ids:
+        return {}
+    bindings = gate_bindings or {}
+    bound_suite_ids: set[uuid.UUID] = set()
+    bound_plan_ids: set[uuid.UUID] = set()
+    for b in bindings.values():
+        if not isinstance(b, dict):
+            continue
+        for sk in ("suite_id", "round_id"):
+            if b.get(sk):
+                try:
+                    bound_suite_ids.add(uuid.UUID(str(b[sk])))
+                except ValueError:
+                    pass
+        if b.get("test_plan_id"):
+            try:
+                bound_plan_ids.add(uuid.UUID(str(b["test_plan_id"])))
+            except ValueError:
+                pass
+
+    from sqlalchemy import or_
+
+    plan_conds = [TMTestPlan.milestone_id.in_(milestone_ids)]
+    if bound_plan_ids:
+        plan_conds.append(TMTestPlan.id.in_(list(bound_plan_ids)))
+    plans = list(
+        (
+            await db.execute(
+                select(TMTestPlan).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                    or_(*plan_conds),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    all_plan_ids = {p.id for p in plans} | bound_plan_ids
+
+    suite_conds = [ExecutionSuite.milestone_id.in_(milestone_ids)]
+    if bound_suite_ids:
+        suite_conds.append(ExecutionSuite.id.in_(list(bound_suite_ids)))
+    if all_plan_ids:
+        suite_conds.append(ExecutionSuite.plan_id.in_(list(all_plan_ids)))
+
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite).where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    or_(*suite_conds),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=[s.id for s in suites])
+    plan_by_id = {p.id: p for p in plans}
+    suite_by_id = {s.id: s for s in suites}
+
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+    for mid in milestone_ids:
+        b = bindings.get(mid) or {}
+        direct_suites = [s for s in suites if getattr(s, "milestone_id", None) == mid]
+        if not direct_suites and isinstance(b, dict):
+            raw_sid = b.get("suite_id") or b.get("round_id")
+            if raw_sid:
+                try:
+                    sobj = suite_by_id.get(uuid.UUID(str(raw_sid)))
+                    if sobj:
+                        direct_suites = [sobj]
+                except ValueError:
+                    pass
+
+        matched_plan = next((p for p in plans if getattr(p, "milestone_id", None) == mid), None)
+        if matched_plan is None and isinstance(b, dict) and b.get("test_plan_id"):
+            try:
+                matched_plan = plan_by_id.get(uuid.UUID(str(b["test_plan_id"])))
+            except ValueError:
+                pass
+        if matched_plan is None and direct_suites and direct_suites[0].plan_id:
+            matched_plan = plan_by_id.get(direct_suites[0].plan_id)
+
+        target_suites = direct_suites or (
+            [s for s in suites if s.plan_id == matched_plan.id] if matched_plan else []
+        )
+        if not target_suites and not matched_plan:
+            continue
+
+        if len(target_suites) > 1:
+            dedup_m = await compute_deduped_latest_statistics(
+                db, tenant_id=tenant_id, suite_ids=[s.id for s in target_suites]
+            )
+            tot = int(dedup_m["total"])
+            exec_rate = round(float(dedup_m["execution_rate"]))
+            pass_rate = float(dedup_m["pass_rate"])
+        else:
+            tot = sum(int(stats_map.get(s.id, {}).get("total", 0) or 0) for s in target_suites)
+            not_ex = sum(int(stats_map.get(s.id, {}).get("not_executed", 0) or 0) for s in target_suites)
+            passed = sum(int(stats_map.get(s.id, {}).get("passed", 0) or 0) for s in target_suites)
+            na = sum(int(stats_map.get(s.id, {}).get("na", 0) or 0) for s in target_suites)
+            dep = sum(int(stats_map.get(s.id, {}).get("deprecated", 0) or 0) for s in target_suites)
+            eff = max(tot - na - dep, 0)
+            exec_rate = round(((tot - not_ex) / tot) * 100) if tot > 0 else 0
+            pass_rate = round((passed / eff) * 100, 1) if eff > 0 else 0.0
+        all_closed = bool(target_suites) and all(normalize_suite_status(s.status) == "closed" for s in target_suites)
+        primary_suite = direct_suites[0] if direct_suites else (target_suites[0] if len(target_suites) == 1 else None)
+
+        out[mid] = {
+            "instantiated": True,
+            "test_plan_id": str(matched_plan.id) if matched_plan else (str(primary_suite.plan_id) if primary_suite and primary_suite.plan_id else None),
+            "test_plan_code": matched_plan.plan_code if matched_plan else None,
+            "test_plan_name": matched_plan.name if matched_plan else None,
+            "suite_id": str(primary_suite.id) if primary_suite else None,
+            "suite_name": primary_suite.name if primary_suite else None,
+            "round_no": primary_suite.round_no if primary_suite else None,
+            "total_cases": tot,
+            "execution_rate": 100 if all_closed else exec_rate,
+            "pass_rate": pass_rate,
+            "all_closed": all_closed,
+        }
+    return out
+
+
+async def get_member_testing_workload_matrix(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """
+    聚合每位测试成员在活跃项目未结轮测试轮次中的真实待测负载（v2.5 修复热力图测试人员 0 负荷失真）：
+    - 未执行用例数（优先按 SuiteCase.assignee_id 归属，未指派用例归属轮次 responsible_person_id/owner_id）
+    - 待测折算工时（若轮次填了 estimated_hours 按剩余比例分摊，否则按 0.1h/条即 10条/小时保守折算）
+    - 待验收研发自测单数（submitted 态）
+    """
+    from app.modules.test_management.models import TMSelfTest, TMTestPlan
+
+    if not project_ids:
+        return {}
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite).where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    ExecutionSuite.project_id.in_(project_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    active_suites = [s for s in suites if normalize_suite_status(s.status) != "closed"]
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+
+    def _bucket(uid: uuid.UUID) -> dict[str, Any]:
+        return out.setdefault(
+            uid,
+            {"pending_cases": 0, "testing_hours": 0.0, "pending_self_tests": 0, "by_project": {}},
+        )
+
+    def _p_bucket(b: dict[str, Any], pid: uuid.UUID) -> dict[str, Any]:
+        return b["by_project"].setdefault(
+            str(pid),
+            {"pending_cases": 0, "testing_hours": 0.0, "pending_self_tests": 0},
+        )
+
+    if active_suites:
+        suite_map = {s.id: s for s in active_suites}
+        sc_rows = (
+            await db.execute(
+                select(
+                    SuiteCase.suite_id,
+                    SuiteCase.assignee_id,
+                    SuiteCase.execution_status,
+                    func.count(SuiteCase.id),
+                )
+                .where(
+                    SuiteCase.tenant_id == tenant_id,
+                    SuiteCase.suite_id.in_(list(suite_map.keys())),
+                )
+                .group_by(SuiteCase.suite_id, SuiteCase.assignee_id, SuiteCase.execution_status)
+            )
+        ).all()
+
+        suite_totals: dict[uuid.UUID, int] = {}
+        pending_rows: list[tuple[uuid.UUID, uuid.UUID | None, int]] = []
+        for sid, aid, raw_st, cnt in sc_rows:
+            n = int(cnt or 0)
+            suite_totals[sid] = suite_totals.get(sid, 0) + n
+            if normalize_execution_status(raw_st) == "not_executed":
+                pending_rows.append((sid, aid, n))
+
+        for sid, aid, p_cnt in pending_rows:
+            s_obj = suite_map.get(sid)
+            if not s_obj or not s_obj.project_id:
+                continue
+            target_uid = aid or s_obj.responsible_person_id or s_obj.owner_id
+            if not target_uid:
+                continue
+            tot_in_suite = max(1, suite_totals.get(sid, p_cnt))
+            if getattr(s_obj, "estimated_hours", None):
+                hrs = round(float(s_obj.estimated_hours) * (p_cnt / tot_in_suite), 1)
+            else:
+                hrs = round(p_cnt * 0.1, 1)
+            b = _bucket(target_uid)
+            pb = _p_bucket(b, s_obj.project_id)
+            b["pending_cases"] += p_cnt
+            b["testing_hours"] = round(b["testing_hours"] + hrs, 1)
+            pb["pending_cases"] += p_cnt
+            pb["testing_hours"] = round(pb["testing_hours"] + hrs, 1)
+
+    # 待验收研发自测单归属对应测试计划负责人
+    sub_sts = list(
+        (
+            await db.execute(
+                select(TMSelfTest.project_id, TMSelfTest.plan_id).where(
+                    TMSelfTest.tenant_id == tenant_id,
+                    TMSelfTest.is_deleted == False,  # noqa: E712
+                    TMSelfTest.project_id.in_(project_ids),
+                    TMSelfTest.status == "submitted",
+                )
+            )
+        ).all()
+    )
+    if sub_sts:
+        pids_plan = {pl_id for _, pl_id in sub_sts if pl_id}
+        plan_owners: dict[uuid.UUID, uuid.UUID] = {}
+        if pids_plan:
+            p_rows = (
+                await db.execute(
+                    select(TMTestPlan.id, TMTestPlan.owner_id).where(
+                        TMTestPlan.id.in_(list(pids_plan)), TMTestPlan.owner_id.is_not(None)
+                    )
+                )
+            ).all()
+            plan_owners = {pid_p: oid for pid_p, oid in p_rows if oid}
+        for proj_id, pl_id in sub_sts:
+            if not proj_id or not pl_id or pl_id not in plan_owners:
+                continue
+            uid = plan_owners[pl_id]
+            b = _bucket(uid)
+            pb = _p_bucket(b, proj_id)
+            b["pending_self_tests"] += 1
+            b["testing_hours"] = round(b["testing_hours"] + 1.0, 1)
+            pb["pending_self_tests"] += 1
+            pb["testing_hours"] = round(pb["testing_hours"] + 1.0, 1)
+
+    return out
+
+
+async def instantiate_test_from_milestone(
+    db: AsyncSession,
+    *,
+    actor: Any,
+    project_id: uuid.UUID,
+    milestone_id: uuid.UUID,
+    milestone_name: str,
+    version_id: uuid.UUID | None = None,
+    owner_id: uuid.UUID | None = None,
+    planned_start: Any = None,
+    planned_end: Any = None,
+    planned_hours: float | None = None,
+    mode: str = "auto",
+    plan_id: uuid.UUID | None = None,
+    suite_id: uuid.UUID | None = None,
+    name: str | None = None,
+    suite_kind: str = "full",
+    platforms: list[str] | None = None,
+    requirement_ids: list[str] | None = None,
+    case_set_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """
+    从项目规划测试阶段节点（如「第一轮测试」「第二轮测试」）延迟实例化具体测试计划与执行轮次：
+    - mode="bind_existing": 绑定已有测试计划或测试轮次到该规划节点；
+    - mode="auto": 若该项目/版本尚无 TMTestPlan 则自动新建 TMTestPlan + R1 轮次；若已有 TMTestPlan 则直接在其下新增下一轮 Rn 绑定到该节点！
+    - 自动带入 requirement_ids 关联的有效用例与 case_set_id 回归集用例。
+    """
+    from datetime import datetime, time, timezone
+    from app.models.version import Version
+    from app.modules.test_management.api.execution_suites import _build_snapshot_fields, _next_suite_id
+    from app.modules.test_management.models import TMCaseSet, TMTestPlan
+    from app.modules.test_management.service import next_atomic_seq, resolve_case_set_preview
+
+    tid = actor.tenant_id
+
+    def _to_dt(d_val: Any, end_of_day: bool = False) -> datetime | None:
+        if d_val is None:
+            return None
+        if isinstance(d_val, datetime):
+            return d_val
+        t_part = time(23, 59, 0) if end_of_day else time(9, 0, 0)
+        return datetime.combine(d_val, t_part, tzinfo=timezone.utc)
+
+    start_dt = _to_dt(planned_start, False)
+    end_dt = _to_dt(planned_end, True)
+    req_id_strs = [str(x) for x in (requirement_ids or []) if x]
+
+    # 1. 直接绑定既有轮次/计划
+    if mode == "bind_existing" and (suite_id or plan_id):
+        target_plan = None
+        target_suite = None
+        if suite_id:
+            target_suite = (
+                await db.execute(
+                    select(ExecutionSuite).where(
+                        ExecutionSuite.id == suite_id,
+                        ExecutionSuite.tenant_id == tid,
+                        ExecutionSuite.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalar_one_or_none()
+            if not target_suite:
+                raise ValueError("要绑定的测试轮次不存在")
+            target_suite.milestone_id = milestone_id
+            if target_suite.plan_id:
+                plan_id = target_suite.plan_id
+        if plan_id:
+            target_plan = (
+                await db.execute(
+                    select(TMTestPlan).where(
+                        TMTestPlan.id == plan_id,
+                        TMTestPlan.tenant_id == tid,
+                        TMTestPlan.is_deleted == False,  # noqa: E712
+                    )
+                )
+            ).scalar_one_or_none()
+            if not target_plan:
+                raise ValueError("要绑定的测试计划不存在")
+            if not target_suite and not target_plan.milestone_id:
+                target_plan.milestone_id = milestone_id
+        await db.flush()
+        return {
+            "test_plan_id": str(target_plan.id) if target_plan else None,
+            "test_plan_code": target_plan.plan_code if target_plan else None,
+            "suite_id": str(target_suite.id) if target_suite else None,
+            "suite_name": target_suite.name if target_suite else None,
+            "round_no": target_suite.round_no if target_suite else None,
+            "case_count": 0,
+        }
+
+    # 2. 查找或创建所属 TMTestPlan
+    target_plan: TMTestPlan | None = None
+    if plan_id:
+        target_plan = (
+            await db.execute(
+                select(TMTestPlan).where(
+                    TMTestPlan.id == plan_id,
+                    TMTestPlan.tenant_id == tid,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalar_one_or_none()
+    elif mode != "new_plan":
+        existing_plans = list(
+            (
+                await db.execute(
+                    select(TMTestPlan)
+                    .where(
+                        TMTestPlan.tenant_id == tid,
+                        TMTestPlan.project_id == project_id,
+                        TMTestPlan.is_deleted == False,  # noqa: E712
+                        TMTestPlan.status.in_(("planned", "in_progress")),
+                    )
+                    .order_by(TMTestPlan.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if version_id:
+            ver_s = str(version_id)
+            target_plan = next((p for p in existing_plans if ver_s in [str(v) for v in (p.version_ids or [])]), None)
+        if target_plan is None and existing_plans:
+            target_plan = existing_plans[0]
+
+    ver_objs: list[Version] = []
+    if version_id:
+        v_obj = (
+            await db.execute(select(Version).where(Version.id == version_id, Version.tenant_id == tid))
+        ).scalar_one_or_none()
+        if v_obj:
+            ver_objs = [v_obj]
+
+    if target_plan is None:
+        seq = await next_atomic_seq(
+            db,
+            "seq_tm_test_plans_seq",
+            fallback_query=select(func.coalesce(func.max(TMTestPlan.seq), 0)).where(TMTestPlan.tenant_id == tid),
+        )
+        target_plan = TMTestPlan(
+            tenant_id=tid,
+            seq=seq,
+            project_id=project_id,
+            version_ids=[str(version_id)] if version_id else [],
+            milestone_id=milestone_id,
+            requirement_ids=req_id_strs,
+            estimated_hours=planned_hours,
+            name=(name or milestone_name).strip()[:200],
+            description=f"由项目规划阶段节点「{milestone_name}」实例化生成",
+            owner_id=owner_id or actor.id,
+            status="in_progress",
+            start_at=start_dt,
+            end_at=end_dt,
+            created_by_id=actor.id,
+        )
+        db.add(target_plan)
+        await db.flush()
+    else:
+        if version_id and str(version_id) not in [str(x) for x in (target_plan.version_ids or [])]:
+            target_plan.version_ids = [*(target_plan.version_ids or []), str(version_id)]
+        if req_id_strs:
+            merged_reqs = list(dict.fromkeys([*(target_plan.requirement_ids or []), *req_id_strs]))
+            target_plan.requirement_ids = merged_reqs
+
+    # 3. 在 target_plan 下创建对应本规划节点的测试轮次
+    raw_plats = list(dict.fromkeys([p.strip().lower() for p in (platforms or ["web"]) if str(p or "").strip()])) or ["web"]
+    plat = "mixed" if len(raw_plats) > 1 else raw_plats[0]
+    max_r = (
+        await db.scalar(
+            select(func.max(ExecutionSuite.round_no)).where(
+                ExecutionSuite.tenant_id == tid,
+                ExecutionSuite.plan_id == target_plan.id,
+                ExecutionSuite.platform_type == plat,
+                ExecutionSuite.is_deleted == False,  # noqa: E712
+            )
+        )
+    ) or 0
+    next_r = int(max_r) + 1
+    sid_num = await _next_suite_id(db)
+    round_title = (name or milestone_name or f"第 {next_r} 轮测试").strip()[:200]
+    ctx = {"platforms": raw_plats} if len(raw_plats) > 1 else None
+
+    suite = ExecutionSuite(
+        tenant_id=tid,
+        suite_id=sid_num,
+        project_id=project_id,
+        plan_id=target_plan.id,
+        milestone_id=milestone_id,
+        requirement_ids=req_id_strs,
+        estimated_hours=planned_hours,
+        round_no=next_r,
+        suite_kind=suite_kind or ("regression" if next_r > 1 else "full"),
+        platform_type=plat,
+        target_context_json=ctx,
+        name=round_title,
+        description=f"绑定项目阶段节点「{milestone_name}」",
+        status="pending",
+        owner_id=owner_id or target_plan.owner_id or actor.id,
+        responsible_person_id=owner_id or target_plan.owner_id or actor.id,
+        start_at=start_dt or target_plan.start_at,
+        end_at=end_dt or target_plan.end_at,
+        created_by_id=actor.id,
+    )
+    if ver_objs:
+        suite.versions = list(ver_objs)
+    db.add(suite)
+    await db.flush()
+
+    # 4. 自动圈选关联需求（requirement_ids）与回归集（case_set_id）下的有效用例入轮
+    candidate_ids: list[uuid.UUID] = []
+    if req_id_strs:
+        req_uuids = []
+        for rs in req_id_strs:
+            try:
+                req_uuids.append(uuid.UUID(rs))
+            except ValueError:
+                pass
+        if req_uuids:
+            req_cids = (
+                await db.execute(
+                    select(TestCase.id).where(
+                        TestCase.tenant_id == tid,
+                        TestCase.is_deleted == False,  # noqa: E712
+                        TestCase.status != "deprecated",
+                        TestCase.requirement_id.in_(req_uuids),
+                    )
+                )
+            ).scalars().all()
+            candidate_ids.extend(req_cids)
+
+    if case_set_id:
+        cs = (
+            await db.execute(
+                select(TMCaseSet).where(
+                    TMCaseSet.id == case_set_id,
+                    TMCaseSet.tenant_id == tid,
+                    TMCaseSet.is_deleted == False,  # noqa: E712
+                )
+            )
+        ).scalar_one_or_none()
+        if cs:
+            pv = await resolve_case_set_preview(db, tenant_id=tid, case_set=cs, target_platform=plat)
+            for cid_s in pv.get("case_ids") or []:
+                try:
+                    candidate_ids.append(uuid.UUID(cid_s))
+                except ValueError:
+                    pass
+
+    added = 0
+    if candidate_ids:
+        tcs = (
+            await db.execute(
+                select(TestCase).where(
+                    TestCase.tenant_id == tid,
+                    TestCase.is_deleted == False,  # noqa: E712
+                    TestCase.id.in_(list(set(candidate_ids))),
+                )
+            )
+        ).scalars().all()
+        for tc in tcs:
+            db.add(
+                SuiteCase(
+                    tenant_id=tid,
+                    suite_id=suite.id,
+                    case_id=tc.id,
+                    execution_status="not_executed",
+                    **_build_snapshot_fields(tc),
+                )
+            )
+            added += 1
+
+    await db.flush()
+    return {
+        "test_plan_id": str(target_plan.id),
+        "test_plan_code": target_plan.plan_code,
+        "test_plan_name": target_plan.name,
+        "suite_id": str(suite.id),
+        "suite_name": suite.name,
+        "round_no": suite.round_no,
+        "case_count": added,
+    }
+
+
+async def get_sprints_testing_rounds_batch(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    sprint_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """批量查询关联到指定开发迭代（sprint_id）的测试计划轮次（供项目迭代面板展示产研测同频闭环）"""
+    from sqlalchemy import or_
+    from app.modules.test_management.models import TMTestPlan
+
+    if not sprint_ids:
+        return {}
+    plans = list(
+        (
+            await db.execute(
+                select(TMTestPlan).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                    TMTestPlan.sprint_id.in_(sprint_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    plan_sprint_map = {p.id: p.sprint_id for p in plans if p.sprint_id}
+    s_conds = [ExecutionSuite.sprint_id.in_(sprint_ids)]
+    if plan_sprint_map:
+        s_conds.append(ExecutionSuite.plan_id.in_(list(plan_sprint_map.keys())))
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite)
+                .where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                    or_(*s_conds),
+                )
+                .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not suites:
+        return {}
+    stats_map = await compute_suites_statistics_batch(db, tenant_id=tenant_id, suite_ids=[s.id for s in suites])
+    out: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for s in suites:
+        sp_id = getattr(s, "sprint_id", None) or (plan_sprint_map.get(s.plan_id) if s.plan_id else None)
+        if not sp_id:
+            continue
+        st = stats_map.get(s.id, {})
+        out.setdefault(sp_id, []).append(
+            {
+                "id": str(s.id),
+                "name": s.name,
+                "round_no": s.round_no or 1,
+                "platform_type": s.platform_type or "web",
+                "status": normalize_suite_status(s.status),
+                "total_cases": int(st.get("total", 0) or 0),
+                "execution_rate": float(st.get("execution_rate", 0.0) or 0.0),
+                "pass_rate": float(st.get("pass_rate", 0.0) or 0.0),
+            }
+        )
+    return out
+
+
+async def get_my_project_testing_todos(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    project_id: uuid.UUID,
+    limit: int = 10,
+) -> dict[str, list[dict[str, Any]]]:
+    """查询当前用户在指定项目下的测试与自测待办（待我验收/待我自测的自测单 + 我负责或有未执行用例的活跃测试轮次）"""
+    from app.modules.test_management.models import TMSelfTest, TMTestPlan
+
+    uid_str = str(user_id)
+    # 1. 查询用户是 owner 的测试计划 ID（用于判定待验收自测单归属）
+    my_plan_ids = set(
+        (
+            await db.execute(
+                select(TMTestPlan.id).where(
+                    TMTestPlan.tenant_id == tenant_id,
+                    TMTestPlan.project_id == project_id,
+                    TMTestPlan.owner_id == user_id,
+                    TMTestPlan.is_deleted == False,  # noqa: E712
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    st_rows = list(
+        (
+            await db.execute(
+                select(TMSelfTest)
+                .where(
+                    TMSelfTest.tenant_id == tenant_id,
+                    TMSelfTest.project_id == project_id,
+                    TMSelfTest.is_deleted == False,  # noqa: E712
+                    TMSelfTest.status.in_(("pending", "in_progress", "submitted", "rejected")),
+                )
+                .order_by(TMSelfTest.updated_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    self_tests_out: list[dict[str, Any]] = []
+    for st in st_rows:
+        is_assignee_or_creator = uid_str in [str(x) for x in (st.assignee_ids or [])] or st.created_by_id == user_id
+        is_plan_reviewer = st.status == "submitted" and (st.plan_id in my_plan_ids)
+        if st.status == "submitted" and is_plan_reviewer:
+            self_tests_out.append(
+                {
+                    "id": str(st.id),
+                    "code": st.self_test_code,
+                    "name": st.name,
+                    "status": st.status,
+                    "platform_type": st.platform_type,
+                    "todo_role": "review",
+                }
+            )
+        elif st.status in ("pending", "in_progress", "rejected") and is_assignee_or_creator:
+            self_tests_out.append(
+                {
+                    "id": str(st.id),
+                    "code": st.self_test_code,
+                    "name": st.name,
+                    "status": st.status,
+                    "platform_type": st.platform_type,
+                    "todo_role": "submit",
+                }
+            )
+        if len(self_tests_out) >= limit:
+            break
+
+    # 2. 活跃测试轮次待办（未结轮且用户是轮次负责人，或指派有未执行/待复测用例）
+    suites = list(
+        (
+            await db.execute(
+                select(ExecutionSuite)
+                .where(
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.project_id == project_id,
+                    ExecutionSuite.is_deleted == False,  # noqa: E712
+                )
+                .order_by(ExecutionSuite.round_no.asc(), ExecutionSuite.updated_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    active_suites = [s for s in suites if normalize_suite_status(s.status) != "closed"]
+    rounds_out: list[dict[str, Any]] = []
+    if active_suites:
+        sids = [s.id for s in active_suites]
+        sc_rows = (
+            await db.execute(
+                select(
+                    SuiteCase.suite_id,
+                    SuiteCase.assignee_id,
+                    SuiteCase.execution_status,
+                    SuiteCase.needs_retest,
+                    func.count(SuiteCase.id),
+                )
+                .where(SuiteCase.tenant_id == tenant_id, SuiteCase.suite_id.in_(sids))
+                .group_by(SuiteCase.suite_id, SuiteCase.assignee_id, SuiteCase.execution_status, SuiteCase.needs_retest)
+            )
+        ).all()
+        per_suite: dict[uuid.UUID, dict[str, int]] = {}
+        for sid, aid, raw_st, retest_flag, cnt in sc_rows:
+            n = int(cnt or 0)
+            b = per_suite.setdefault(sid, {"total": 0, "pending_all": 0, "my_pending": 0, "my_retest": 0})
+            b["total"] += n
+            is_pending = normalize_execution_status(raw_st) == "not_executed"
+            if is_pending:
+                b["pending_all"] += n
+            if aid == user_id:
+                if is_pending:
+                    b["my_pending"] += n
+                if retest_flag:
+                    b["my_retest"] += n
+
+        for s in active_suites:
+            b = per_suite.get(s.id, {"total": 0, "pending_all": 0, "my_pending": 0, "my_retest": 0})
+            is_suite_owner = user_id in (s.responsible_person_id, s.owner_id)
+            if not is_suite_owner and b["my_pending"] == 0 and b["my_retest"] == 0:
+                continue
+            pending_cnt = b["my_pending"] if b["my_pending"] > 0 else (b["pending_all"] if is_suite_owner else 0)
+            tot = b["total"]
+            exec_rate = round(((tot - b["pending_all"]) / tot) * 100, 1) if tot > 0 else 0.0
+            rounds_out.append(
+                {
+                    "id": str(s.id),
+                    "name": s.name,
+                    "round_no": s.round_no or 1,
+                    "platform_type": s.platform_type or "web",
+                    "status": normalize_suite_status(s.status),
+                    "total_cases": tot,
+                    "pending_cases": pending_cnt,
+                    "retest_cases": b["my_retest"],
+                    "execution_rate": exec_rate,
+                }
+            )
+            if len(rounds_out) >= limit:
+                break
+
+    return {"self_tests": self_tests_out, "test_rounds": rounds_out}
+
+
 __all__ = [
     "normalize_execution_status",
     "normalize_suite_status",
     "compute_suites_statistics_batch",
+    "compute_deduped_latest_statistics",
     "get_test_case_stats",
     "get_plan_quality_summary",
     "get_version_test_gate_metrics",
@@ -1690,6 +2629,11 @@ __all__ = [
     "get_project_master_plan_testing_track",
     "get_projects_test_summary_batch",
     "get_test_report_brief",
+    "get_milestone_bound_testing_progress_batch",
+    "get_member_testing_workload_matrix",
+    "instantiate_test_from_milestone",
+    "get_sprints_testing_rounds_batch",
+    "get_my_project_testing_todos",
     "QUALITY_GATE_KV_KEY",
     "DEFAULT_QUALITY_GATE",
     "get_quality_gate_config",

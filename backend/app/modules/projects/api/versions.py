@@ -508,7 +508,27 @@ async def publish_version(
             detail={"version_number": ver.version_number, "overridden": overridden, "failed_count": len(failed_checks)},
         )
 
+    # 版本正式发布后，自动将该版本下已验收（accepted）的业务需求归档推进为已上线（released）
+    from app.core.module_registry import module_registry
+
+    if module_registry.is_enabled("work_items"):
+        try:
+            from app.modules.work_items.facade import advance_requirements_lifecycle
+
+            await advance_requirements_lifecycle(
+                db,
+                tenant_id=current_user.tenant_id,
+                version_id=ver.id,
+                target_stage="released",
+            )
+        except Exception:
+            pass
+
     await db.commit()
+    if proj:
+        event_bus.publish_background(
+            ProjectMetricsDirtyEvent(tenant_id=current_user.tenant_id, project_id=proj.id, trigger="version_published")
+        )
 
     if proj and overridden and body.notify_feishu:
         await event_bus.publish(

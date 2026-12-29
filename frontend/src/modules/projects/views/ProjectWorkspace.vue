@@ -288,6 +288,7 @@ onMounted(async () => {
             :is-frozen="isFrozen"
             :current-user-id="currentUserId"
             :only-mine="onlyMine"
+            :role-view="roleView"
             :users="projectStore.users"
             @changed="loadProject"
           />
@@ -301,6 +302,7 @@ onMounted(async () => {
             :can-collaborate="canCollaborate && !isFrozen"
             :is-frozen="isFrozen"
             :only-mine="onlyMine"
+            :role-view="roleView"
             :current-user-id="currentUserId"
             @changed="loadProject"
           />

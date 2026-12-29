@@ -23,6 +23,8 @@ import {
 } from '@ant-design/icons-vue'
 import { suiteApi, userApi } from '@/api'
 import { tmPlanApi, tmReportApi, tmSuiteApi } from '@/api/testManagementApi'
+import { requirementApi, type WIRequirementItem } from '@/modules/work-items/api/reqTaskApi'
+import { isModuleEnabled } from '@/core/moduleRegistry'
 import CasePickerModal from '@/modules/test-management/components/CasePickerModal.vue'
 import SuiteCompareDrawer from '@/modules/test-management/components/SuiteCompareDrawer.vue'
 
@@ -43,6 +45,7 @@ const planId = computed(() => String(route.params.id || ''))
 const loading = ref(false)
 const detail = ref<any>(null)
 const users = ref<Array<{ id: string; username: string; full_name?: string }>>([])
+const projectRequirements = ref<WIRequirementItem[]>([])
 const platformTab = ref<string>('all')
 const ROUND_VIEW_KEY = 'novadev_tm_round_view_mode_v1'
 const roundViewMode = ref<'table' | 'card'>(
@@ -67,6 +70,8 @@ const roundForm = reactive({
   platforms: ['web'] as string[],
   suite_kind: 'full',
   responsible_person_id: undefined as string | undefined,
+  estimated_hours: undefined as number | undefined,
+  requirement_ids: [] as string[],
   start_at: undefined as string | undefined,
   end_at: undefined as string | undefined,
   case_ids: [] as string[],
@@ -118,6 +123,28 @@ const compareSuiteId = ref('')
 
 // 生成报告状态
 const generatingReport = ref(false)
+const includingReqId = ref<string | null>(null)
+
+async function handleIncludeUncoveredReq(reqId: string, reqCode: string) {
+  if (!planId.value) return
+  includingReqId.value = reqId
+  try {
+    const res = await tmPlanApi.includeRequirement(planId.value, {
+      requirement_id: reqId,
+      sync_cases_to_open_rounds: true,
+    })
+    message.success(
+      res.added_cases > 0
+        ? `已将 ${reqCode} 纳入本计划，并自动拉入 ${res.added_cases} 条关联用例至当前活跃轮次`
+        : `已将 ${reqCode} 纳入本计划覆盖范围`
+    )
+    await fetchDetail()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '纳入测试计划失败')
+  } finally {
+    includingReqId.value = null
+  }
+}
 
 const platformLabels: Record<string, string> = {
   web: '🌐 Web 端',
@@ -151,11 +178,29 @@ const suiteStatusMeta: Record<string, { color: string; label: string }> = {
   closed: { color: 'success', label: '已结轮' },
 }
 
+const reqStatusLabels: Record<string, string> = {
+  draft: '草稿',
+  reviewing: '评审中',
+  ready: '待开发',
+  in_progress: '研发中',
+  testing: '已提测',
+  accepted: '已验收',
+  released: '已发布',
+}
+
 async function fetchDetail() {
   if (!planId.value) return
   loading.value = true
   try {
     detail.value = await tmPlanApi.get(planId.value)
+    if (detail.value?.project_id && isModuleEnabled('work_items')) {
+      requirementApi
+        .list({ project_id: detail.value.project_id, limit: 200 })
+        .then((r) => {
+          projectRequirements.value = r.items || []
+        })
+        .catch(() => {})
+    }
   } catch {
     message.error('加载测试计划详情失败')
   } finally {
@@ -193,6 +238,8 @@ function openNewRoundModal() {
       : ['web']
   roundForm.suite_kind = 'full'
   roundForm.responsible_person_id = undefined
+  roundForm.estimated_hours = detail.value?.estimated_hours ?? undefined
+  roundForm.requirement_ids = Array.isArray(detail.value?.requirement_ids) ? [...detail.value.requirement_ids] : []
   roundForm.start_at = undefined
   roundForm.end_at = undefined
   roundForm.case_ids = []
@@ -229,6 +276,8 @@ async function handleCreateRound() {
       platforms: roundForm.platforms,
       suite_kind: roundForm.suite_kind,
       responsible_person_id: roundForm.responsible_person_id || undefined,
+      estimated_hours: roundForm.estimated_hours ?? undefined,
+      requirement_ids: roundForm.requirement_ids,
       start_at: roundForm.start_at || undefined,
       end_at: roundForm.end_at || undefined,
       case_ids: roundForm.case_ids,
@@ -476,7 +525,7 @@ onMounted(() => {
             <strong>{{ detail.statistics?.execution_rate || 0 }}%</strong>
           </div>
           <div class="kpi-box success">
-            <span class="kpi-label">已确认通过率</span>
+            <span class="kpi-label">去重最终通过率</span>
             <strong>{{ detail.statistics?.pass_rate || 0 }}%</strong>
           </div>
           <div class="kpi-box danger">
@@ -492,6 +541,76 @@ onMounted(() => {
             </div>
           </div>
         </div>
+
+        <!-- 测试范围需求契约条（本计划/轮次到底测哪些需求 + 同版本已提测未覆盖需求防漏预警） -->
+        <section
+          v-if="detail.scope_summary && (detail.scope_summary.covered_count > 0 || detail.scope_summary.uncovered_count > 0)"
+          class="section-card"
+          style="padding: 12px 16px"
+        >
+          <div style="display: flex; flex-direction: column; gap: 8px">
+            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <strong style="font-size: 13px">本计划测试需求范围契约（已覆盖 {{ detail.scope_summary.covered_count }} 项需求）：</strong>
+                <span v-if="!detail.scope_summary.bound_requirements?.length" style="font-size: 12px; opacity: 0.6">
+                  尚未显式勾选或关联需求用例
+                </span>
+                <a-tag
+                  v-for="rq in detail.scope_summary.bound_requirements || []"
+                  :key="rq.id"
+                  color="blue"
+                  style="margin: 0; cursor: pointer"
+                  @click="detail.project_id && router.push(`/management/projects/${detail.project_id}?tab=work_items`)"
+                >
+                  {{ rq.req_code }} {{ rq.title }}
+                  <span v-if="rq.case_count > 0" style="opacity: 0.85">({{ rq.case_count }}用例)</span>
+                </a-tag>
+              </div>
+            </div>
+            <a-alert
+              v-if="detail.scope_summary.uncovered_count > 0"
+              type="warning"
+              show-icon
+              style="padding: 8px 12px"
+            >
+              <template #message>
+                <div style="display: flex; flex-direction: column; gap: 6px; font-size: 12.5px">
+                  <span>
+                    防漏测提醒：当前关联版本/项目中尚有 <b>{{ detail.scope_summary.uncovered_count }}</b> 项已提测/推进中需求未纳入本测试计划覆盖：
+                  </span>
+                  <div style="display: flex; flex-wrap: wrap; gap: 8px">
+                    <span
+                      v-for="ur in detail.scope_summary.uncovered_requirements || []"
+                      :key="ur.id"
+                      style="display: inline-flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.04); padding: 2px 6px; border-radius: 6px; border: 1px solid rgba(249, 115, 22, 0.35)"
+                    >
+                      <a-tag :color="ur.status === 'testing' ? 'red' : 'orange'" style="margin: 0">
+                        {{ ur.req_code }} {{ ur.title }} ({{ reqStatusLabels[ur.status] || ur.status }})
+                      </a-tag>
+                      <a-button
+                        type="link"
+                        size="small"
+                        style="padding: 0 4px; height: 20px; font-size: 12px"
+                        :loading="includingReqId === ur.id"
+                        @click="handleIncludeUncoveredReq(ur.id, ur.req_code)"
+                      >
+                        + 纳入本计划
+                      </a-button>
+                      <a-button
+                        type="link"
+                        size="small"
+                        style="padding: 0 4px; height: 20px; font-size: 12px"
+                        @click="router.push({ path: '/cases', query: { projectId: detail.project_id || undefined, requirementId: ur.id, quickCreate: '1' } })"
+                      >
+                        去补用例
+                      </a-button>
+                    </span>
+                  </div>
+                </div>
+              </template>
+            </a-alert>
+          </div>
+        </section>
 
         <!-- 全轮次结轮收口提示 -->
         <a-alert
@@ -822,10 +941,34 @@ onMounted(() => {
             />
           </a-form-item>
         </div>
-        <a-form-item label="构建号 / 分支（可选）">
-          <a-input v-model:value="roundForm.build_ref" placeholder="release/v2.6 #1024" />
+        <div class="form-row-2">
+          <a-form-item label="构建号 / 分支（可选）">
+            <a-input v-model:value="roundForm.build_ref" placeholder="release/v2.6 #1024" />
+          </a-form-item>
+          <a-form-item label="本轮预估测试工时 (h)">
+            <a-input-number v-model:value="roundForm.estimated_hours" :min="0" :step="4" placeholder="如 16h" style="width: 100%" />
+          </a-form-item>
+        </div>
+        <a-form-item v-if="projectRequirements.length" label="本轮验证需求范围（自动将所选需求关联的有效用例带入本轮）">
+          <a-select
+            v-model:value="roundForm.requirement_ids"
+            mode="multiple"
+            allow-clear
+            show-search
+            option-filter-prop="label"
+            placeholder="选择本轮需要覆盖测试的需求 REQ"
+          >
+            <a-select-option
+              v-for="r in projectRequirements"
+              :key="r.id"
+              :value="r.id"
+              :label="`${r.req_code} ${r.title}`"
+            >
+              {{ r.req_code }} · {{ r.title }} ({{ r.status }})
+            </a-select-option>
+          </a-select>
         </a-form-item>
-        <a-form-item label="导入测试用例">
+        <a-form-item label="导入其他测试用例 / 回归集">
           <a-space>
             <a-button @click="pickerOpen = true">选择用例 / 回归集</a-button>
             <a-tag v-if="roundForm.case_set_id" color="geekblue">已选回归用例集</a-tag>

@@ -21,6 +21,7 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -160,6 +161,11 @@ class ProjectMilestone(BaseModel, SoftDeleteMixin):
     baseline_end: Mapped[date | None] = mapped_column(Date, nullable=True, comment="锁定基线结束日期")
     actual_start: Mapped[date | None] = mapped_column(Date, nullable=True, comment="实际开始日期")
     actual_end: Mapped[date | None] = mapped_column(Date, nullable=True, comment="实际完成日期")
+    planned_hours: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+        comment="规划阶段预计投入工时(h)，用于未实例化测试/开发节点的排期与人员负载预估",
+    )
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False, comment="展示排序")
     checklist_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB,

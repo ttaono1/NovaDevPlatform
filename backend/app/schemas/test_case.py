@@ -41,6 +41,7 @@ class TestCaseBase(BaseModel):
     applicable_version: Optional[str] = Field(None, max_length=100, description="适用版本")
     source_defect_id: Optional[UUID] = Field(None, description="来源缺陷 ID")
     document_id: Optional[UUID] = Field(None, description="所属需求文档 ID（可选）")
+    requirement_id: Optional[UUID] = Field(None, description="关联业务需求 REQ ID（可选）")
 
 
 class TestCaseCreate(TestCaseBase):
@@ -70,6 +71,7 @@ class TestCaseUpdate(BaseModel):
     applicable_version: Optional[str] = Field(None, max_length=100)
     project_id: Optional[UUID] = None
     document_id: Optional[UUID] = None
+    requirement_id: Optional[UUID] = None
 
 
 class TestCaseResponse(TestCaseBase):
@@ -112,6 +114,7 @@ class TestCaseResponseInList(BaseModel):
     source_defect_id: Optional[UUID] = None
     project_id: Optional[UUID] = None
     document_id: Optional[UUID] = None
+    requirement_id: Optional[UUID] = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
     created_by_id: Optional[UUID] = None

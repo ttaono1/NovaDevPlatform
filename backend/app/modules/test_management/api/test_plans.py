@@ -55,6 +55,7 @@ async def _ensure_user_in_tenant(db: AsyncSession, tenant_id: UUID, user_id: UUI
 from app.modules.projects.facade import get_projects_map
 from app.modules.test_management.api.execution_suites import _build_snapshot_fields, _next_suite_id
 from app.modules.test_management.facade import (
+    compute_deduped_latest_statistics,
     compute_suites_statistics_batch,
     get_quality_gate_config,
     normalize_suite_status,
@@ -136,6 +137,11 @@ class TestPlanCreateReq(BaseModel):
     description: Optional[str] = None
     project_id: Optional[UUID] = None
     version_ids: list[str] = Field(default_factory=list)
+    milestone_id: Optional[UUID] = None
+    sprint_id: Optional[UUID] = None
+    requirement_ids: list[str] = Field(default_factory=list)
+    estimated_hours: Optional[float] = Field(None, ge=0)
+    auto_include_req_cases: bool = True
     owner_id: Optional[UUID] = None
     status: str = Field(default="planned")
     lightweight: bool = False
@@ -164,6 +170,10 @@ class TestPlanUpdateReq(BaseModel):
     description: Optional[str] = None
     project_id: Optional[UUID] = None
     version_ids: Optional[list[str]] = None
+    milestone_id: Optional[UUID] = None
+    sprint_id: Optional[UUID] = None
+    requirement_ids: Optional[list[str]] = None
+    estimated_hours: Optional[float] = Field(None, ge=0)
     owner_id: Optional[UUID] = None
     status: Optional[str] = None
     require_self_test: Optional[bool] = None
@@ -183,6 +193,11 @@ class PlanRoundCreateReq(BaseModel):
     platform_type: str = Field(default="web")
     platforms: list[str] = Field(default_factory=list)
     status: str = Field(default="pending")
+    milestone_id: Optional[UUID] = None
+    sprint_id: Optional[UUID] = None
+    requirement_ids: list[str] = Field(default_factory=list)
+    estimated_hours: Optional[float] = Field(None, ge=0)
+    auto_include_req_cases: bool = True
     owner_id: Optional[UUID] = None
     responsible_person_id: Optional[UUID] = None
     target_context_json: Optional[dict[str, Any]] = None
@@ -205,15 +220,37 @@ async def _serialize_plan_list_item(
     stats_map: dict[UUID, dict[str, Any]],
     proj_name: str,
     owner_map: dict[UUID, dict[str, Any]],
+    *,
+    dedup_stats: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    total = sum(stats_map.get(r.id, {}).get("total", 0) for r in rounds)
-    passed = sum(stats_map.get(r.id, {}).get("passed", 0) for r in rounds)
-    failed = sum(stats_map.get(r.id, {}).get("failed", 0) for r in rounds)
-    blocked = sum(stats_map.get(r.id, {}).get("blocked", 0) for r in rounds)
-    na = sum(stats_map.get(r.id, {}).get("na", 0) for r in rounds)
-    deprecated = sum(stats_map.get(r.id, {}).get("deprecated", 0) for r in rounds)
-    not_exec = sum(stats_map.get(r.id, {}).get("not_executed", 0) for r in rounds)
-    eff = max(total - na - deprecated, 0)
+    if dedup_stats is not None:
+        plan_stats = {
+            "total": int(dedup_stats.get("total", 0) or 0),
+            "passed": int(dedup_stats.get("passed", 0) or 0),
+            "failed": int(dedup_stats.get("failed", 0) or 0),
+            "blocked": int(dedup_stats.get("blocked", 0) or 0),
+            "not_executed": int(dedup_stats.get("not_executed", 0) or 0),
+            "execution_rate": float(dedup_stats.get("execution_rate", 0.0) or 0.0),
+            "pass_rate": float(dedup_stats.get("pass_rate", 0.0) or 0.0),
+        }
+    else:
+        total = sum(stats_map.get(r.id, {}).get("total", 0) for r in rounds)
+        passed = sum(stats_map.get(r.id, {}).get("passed", 0) for r in rounds)
+        failed = sum(stats_map.get(r.id, {}).get("failed", 0) for r in rounds)
+        blocked = sum(stats_map.get(r.id, {}).get("blocked", 0) for r in rounds)
+        na = sum(stats_map.get(r.id, {}).get("na", 0) for r in rounds)
+        deprecated = sum(stats_map.get(r.id, {}).get("deprecated", 0) for r in rounds)
+        not_exec = sum(stats_map.get(r.id, {}).get("not_executed", 0) for r in rounds)
+        eff = max(total - na - deprecated, 0)
+        plan_stats = {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "blocked": blocked,
+            "not_executed": not_exec,
+            "execution_rate": round(((total - not_exec) / total) * 100, 1) if total > 0 else 0.0,
+            "pass_rate": round((passed / eff) * 100, 1) if eff > 0 else 0.0,
+        }
     plat_set: set[str] = set()
     for r in rounds:
         pt = (r.platform_type or "web").lower()
@@ -245,6 +282,10 @@ async def _serialize_plan_list_item(
         "project_id": str(plan.project_id) if plan.project_id else None,
         "project_name": proj_name,
         "version_ids": plan.version_ids or [],
+        "milestone_id": str(plan.milestone_id) if getattr(plan, "milestone_id", None) else None,
+        "sprint_id": str(plan.sprint_id) if getattr(plan, "sprint_id", None) else None,
+        "requirement_ids": list(getattr(plan, "requirement_ids", None) or []),
+        "estimated_hours": float(plan.estimated_hours) if getattr(plan, "estimated_hours", None) is not None else None,
         "owner_id": str(plan.owner_id) if plan.owner_id else None,
         "owner": owner_map.get(plan.owner_id) if plan.owner_id else None,
         "status": plan.status,
@@ -261,15 +302,7 @@ async def _serialize_plan_list_item(
         "updated_at": plan.updated_at.isoformat() if plan.updated_at else None,
         "round_count": len(rounds),
         "platforms": platforms,
-        "statistics": {
-            "total": total,
-            "passed": passed,
-            "failed": failed,
-            "blocked": blocked,
-            "not_executed": not_exec,
-            "execution_rate": round(((total - not_exec) / total) * 100, 1) if total > 0 else 0.0,
-            "pass_rate": round((passed / eff) * 100, 1) if eff > 0 else 0.0,
-        },
+        "statistics": plan_stats,
     }
 
 
@@ -282,8 +315,29 @@ async def _add_cases_to_round(
     case_set_id: UUID | None,
     platform_type: str,
     assignee_id: UUID | None = None,
+    requirement_ids: list[str] | None = None,
+    auto_include_req_cases: bool = True,
 ) -> int:
     final_ids: list[UUID] = list(case_ids)
+    if auto_include_req_cases and requirement_ids:
+        req_uuids: list[UUID] = []
+        for rs in requirement_ids:
+            try:
+                req_uuids.append(UUID(str(rs)))
+            except ValueError:
+                continue
+        if req_uuids:
+            req_cids = (
+                await db.execute(
+                    select(TestCase.id).where(
+                        TestCase.tenant_id == tenant_id,
+                        TestCase.is_deleted == False,  # noqa: E712
+                        TestCase.status != "deprecated",
+                        TestCase.requirement_id.in_(req_uuids),
+                    )
+                )
+            ).scalars().all()
+            final_ids.extend(req_cids)
     if case_set_id:
         cs = (
             await db.execute(
@@ -351,8 +405,18 @@ async def list_test_plans(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取测试计划列表（含多端轮次聚合统计）"""
-    _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
-    from app.modules.projects.facade import get_visible_project_ids
+    from app.modules.projects.facade import assert_project_access, get_visible_project_ids
+
+    if project_id is not None:
+        try:
+            _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
+        except HTTPException:
+            try:
+                await assert_project_access(db, current_user, project_id, module="test_management", action="read")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+    else:
+        _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
 
     tid = current_user.tenant_id
     visible_pids = await get_visible_project_ids(db, current_user, module="test_management", action="read")
@@ -420,8 +484,14 @@ async def list_test_plans(
     items = []
     for p in plans:
         pname = pmap[p.project_id].name if (p.project_id and p.project_id in pmap) else ""
+        p_rounds = rounds_by_plan.get(p.id, [])
+        p_dedup = (
+            await compute_deduped_latest_statistics(db, tenant_id=tid, suite_ids=[r.id for r in p_rounds])
+            if len(p_rounds) > 1
+            else None
+        )
         items.append(
-            await _serialize_plan_list_item(p, rounds_by_plan.get(p.id, []), stats_map, pname, owner_map)
+            await _serialize_plan_list_item(p, p_rounds, stats_map, pname, owner_map, dedup_stats=p_dedup)
         )
     return {"total": total, "items": items}
 
@@ -449,6 +519,10 @@ async def create_test_plan(
         description=req.description,
         project_id=req.project_id,
         version_ids=req.version_ids or [],
+        milestone_id=req.milestone_id,
+        sprint_id=req.sprint_id,
+        requirement_ids=[str(x) for x in (req.requirement_ids or [])],
+        estimated_hours=req.estimated_hours,
         owner_id=req.owner_id or current_user.id,
         status=req.status or "planned",
         lightweight=req.lightweight,
@@ -508,6 +582,10 @@ async def create_test_plan(
                 name=round_name[:200],
                 project_id=plan.project_id,
                 plan_id=plan.id,
+                milestone_id=plan.milestone_id,
+                sprint_id=plan.sprint_id,
+                requirement_ids=list(plan.requirement_ids or []),
+                estimated_hours=plan.estimated_hours,
                 round_no=r_no,
                 suite_kind=req.initial_round_kind or "full",
                 platform_type=plat,
@@ -530,6 +608,8 @@ async def create_test_plan(
                 case_ids=req.initial_case_ids,
                 case_set_id=req.initial_case_set_id,
                 platform_type=plat,
+                requirement_ids=list(plan.requirement_ids or []),
+                auto_include_req_cases=req.auto_include_req_cases,
             )
             initial_suite_ids.append(str(suite.id))
         initial_suite_id = initial_suite_ids[0] if initial_suite_ids else None
@@ -555,7 +635,6 @@ async def get_test_plan_detail(
     current_user: User = Depends(get_current_active_user),
 ):
     """获取测试计划详情（三端轮次 + 关联自测 + 关联报告 + 实时门禁体检）"""
-    _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
     tid = current_user.tenant_id
     plan = (
         await db.execute(
@@ -574,6 +653,8 @@ async def get_test_plan_detail(
         await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    if plan.project_id is None:
+        _has_plan_perm(current_user, "case:plan:view", "case:suite:view")
 
     rounds = list(
         (
@@ -673,13 +754,77 @@ async def get_test_plan_detail(
     gate_cfg = await get_quality_gate_config(
         db, tenant_id=tid, project_id=plan.project_id, plan_override=plan.quality_gate_json
     )
-    base_item = await _serialize_plan_list_item(plan, rounds, stats_map, proj_name, owner_map)
+    dedup_stats = await compute_deduped_latest_statistics(
+        db, tenant_id=tid, suite_ids=[r.id for r in rounds]
+    )
+    base_item = await _serialize_plan_list_item(
+        plan, rounds, stats_map, proj_name, owner_map, dedup_stats=dedup_stats
+    )
     all_rounds_closed = bool(rounds) and all(normalize_suite_status(r.status) == "closed" for r in rounds)
+
+    scope_summary: dict[str, Any] = {
+        "bound_requirements": [],
+        "uncovered_requirements": [],
+        "covered_count": 0,
+        "uncovered_count": 0,
+    }
+    from app.core.module_registry import module_registry
+
+    if module_registry.is_enabled("work_items") and (
+        plan.project_id or plan.version_ids or getattr(plan, "requirement_ids", None)
+    ):
+        try:
+            from app.modules.work_items.facade import get_plan_requirements_coverage
+
+            merged_req_ids = list(
+                dict.fromkeys(
+                    [
+                        *(getattr(plan, "requirement_ids", None) or []),
+                        *[
+                            rid
+                            for r in rounds
+                            for rid in (getattr(r, "requirement_ids", None) or [])
+                        ],
+                        # 注意：自测单声明的需求不计入「已覆盖」，必须有显式计划/轮次范围或已入轮用例才算覆盖，避免仅提自测单就掩盖漏测
+                    ]
+                )
+            )
+            round_ids = [r.id for r in rounds]
+            covered_counts: dict[str, int] = {}
+            if round_ids:
+                cov_rows = (
+                    await db.execute(
+                        select(TestCase.requirement_id, func.count(func.distinct(TestCase.id)))
+                        .join(SuiteCase, SuiteCase.case_id == TestCase.id)
+                        .where(
+                            SuiteCase.tenant_id == tid,
+                            SuiteCase.suite_id.in_(round_ids),
+                            TestCase.requirement_id.is_not(None),
+                        )
+                        .group_by(TestCase.requirement_id)
+                    )
+                ).all()
+                covered_counts = {str(rid): int(cnt or 0) for rid, cnt in cov_rows if rid}
+
+            scope_summary = await get_plan_requirements_coverage(
+                db,
+                tenant_id=tid,
+                project_id=plan.project_id,
+                version_ids=[str(v) for v in (plan.version_ids or [])],
+                sprint_id=getattr(plan, "sprint_id", None),
+                explicit_req_ids=merged_req_ids,
+                case_covered_req_ids=list(covered_counts.keys()),
+                covered_case_counts=covered_counts,
+            )
+        except Exception:
+            pass
+
     return {
         **base_item,
         "versions": plan_versions,
         "all_rounds_closed": all_rounds_closed,
         "effective_quality_gate": gate_cfg,
+        "scope_summary": scope_summary,
         "rounds": [
             {
                 "id": str(r.id),
@@ -689,6 +834,10 @@ async def get_test_plan_detail(
                 "suite_kind": r.suite_kind,
                 "platform_type": r.platform_type or "web",
                 "status": normalize_suite_status(r.status),
+                "milestone_id": str(r.milestone_id) if getattr(r, "milestone_id", None) else None,
+                "sprint_id": str(r.sprint_id) if getattr(r, "sprint_id", None) else None,
+                "requirement_ids": list(getattr(r, "requirement_ids", None) or []),
+                "estimated_hours": float(r.estimated_hours) if getattr(r, "estimated_hours", None) is not None else None,
                 "parent_suite_id": str(r.parent_suite_id) if r.parent_suite_id else None,
                 "target_context_json": r.target_context_json,
                 "ai_session_id": str(r.ai_session_id) if r.ai_session_id else None,
@@ -769,6 +918,47 @@ async def update_test_plan(
             plan.actual_end_at = now
     for k, v in upd.items():
         setattr(plan, k, v)
+
+    # 计划关联版本变更时，同步回写下属未结轮轮次的 suite.versions，防止版本门禁与轮次列表脱节
+    if "version_ids" in upd:
+        from sqlalchemy.orm import selectinload
+
+        v_uuids: list[UUID] = []
+        for vid in (plan.version_ids or []):
+            try:
+                v_uuids.append(UUID(str(vid)))
+            except ValueError:
+                continue
+        ver_objs: list[Version] = []
+        if v_uuids:
+            ver_objs = list(
+                (
+                    await db.execute(
+                        select(Version).where(Version.id.in_(v_uuids), Version.tenant_id == current_user.tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        plan_suites = list(
+            (
+                await db.execute(
+                    select(ExecutionSuite)
+                    .options(selectinload(ExecutionSuite.versions))
+                    .where(
+                        ExecutionSuite.tenant_id == current_user.tenant_id,
+                        ExecutionSuite.plan_id == plan.id,
+                        ExecutionSuite.is_deleted == False,  # noqa: E712
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ps in plan_suites:
+            if normalize_suite_status(ps.status) != "closed":
+                ps.versions = list(ver_objs)
+
     await db.commit()
     await db.refresh(plan)
     return {"id": str(plan.id), "plan_code": plan.plan_code, "name": plan.name, "status": plan.status}
@@ -852,6 +1042,7 @@ async def create_plan_round(
     next_r = await _next_plan_platform_round_no(db, tid, plan.id, plat)
     sid_num = await _next_suite_id(db)
     round_name = (req.name or "").strip() or _default_round_name(plat, next_r, req.suite_kind or "full", covered)
+    round_reqs = [str(x) for x in (req.requirement_ids or plan.requirement_ids or [])]
     suite = ExecutionSuite(
         tenant_id=tid,
         suite_id=sid_num,
@@ -859,6 +1050,10 @@ async def create_plan_round(
         description=req.description,
         project_id=plan.project_id,
         plan_id=plan.id,
+        milestone_id=req.milestone_id or plan.milestone_id,
+        sprint_id=req.sprint_id or plan.sprint_id,
+        requirement_ids=round_reqs,
+        estimated_hours=req.estimated_hours if req.estimated_hours is not None else plan.estimated_hours,
         round_no=next_r,
         suite_kind=req.suite_kind or "full",
         platform_type=plat,
@@ -895,6 +1090,8 @@ async def create_plan_round(
         case_set_id=req.case_set_id,
         platform_type=suite.platform_type,
         assignee_id=req.assignee_id,
+        requirement_ids=round_reqs,
+        auto_include_req_cases=req.auto_include_req_cases,
     )
     if plan.status == "planned":
         plan.status = "in_progress"
@@ -938,9 +1135,13 @@ async def attach_standalone_suite_to_plan(
         await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    from sqlalchemy.orm import selectinload
+
     suite = (
         await db.execute(
-            select(ExecutionSuite).where(
+            select(ExecutionSuite)
+            .options(selectinload(ExecutionSuite.versions))
+            .where(
                 ExecutionSuite.id == req.suite_id,
                 ExecutionSuite.tenant_id == tid,
                 ExecutionSuite.is_deleted == False,  # noqa: E712
@@ -955,8 +1156,150 @@ async def attach_standalone_suite_to_plan(
         raise HTTPException(status_code=400, detail="已结轮锁定的套件不可归入测试计划")
 
     suite.plan_id = plan.id
+    if suite.project_id is None and plan.project_id is not None:
+        suite.project_id = plan.project_id
+    if plan.version_ids:
+        v_uuids: list[UUID] = []
+        for vid in plan.version_ids:
+            try:
+                v_uuids.append(UUID(str(vid)))
+            except ValueError:
+                continue
+        if v_uuids:
+            p_vers = list(
+                (await db.execute(select(Version).where(Version.id.in_(v_uuids), Version.tenant_id == tid)))
+                .scalars()
+                .all()
+            )
+            existing_vids = {v.id for v in (suite.versions or [])}
+            for pv in p_vers:
+                if pv.id not in existing_vids:
+                    suite.versions.append(pv)
     suite.round_no = await _next_plan_platform_round_no(db, tid, plan.id, suite.platform_type or "web")
     if suite.suite_kind == "standalone":
         suite.suite_kind = "full"
     await db.commit()
     return {"plan_id": str(plan.id), "suite_id": str(suite.id), "round_no": suite.round_no}
+
+
+class PlanIncludeRequirementReq(BaseModel):
+    requirement_id: UUID
+    sync_cases_to_open_rounds: bool = True
+
+
+@router.post("/{plan_id}/include-requirement")
+async def include_requirement_in_plan(
+    plan_id: UUID,
+    req: PlanIncludeRequirementReq,
+    db: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """防漏测一键补救：将未覆盖需求纳入本测试计划范围，并自动把该需求下已编写的有效用例追加入当前未结轮轮次"""
+    tid = current_user.tenant_id
+    plan = (
+        await db.execute(
+            select(TMTestPlan).where(
+                TMTestPlan.id == plan_id,
+                TMTestPlan.tenant_id == tid,
+                TMTestPlan.is_deleted == False,  # noqa: E712
+            )
+        )
+    ).scalar_one_or_none()
+    if plan is None:
+        raise HTTPException(status_code=404, detail="测试计划不存在")
+
+    if plan.project_id is not None:
+        try:
+            _has_plan_perm(current_user, "case:plan:edit", "case:suite:edit")
+        except HTTPException:
+            from app.modules.projects.facade import assert_project_access
+
+            try:
+                await assert_project_access(db, current_user, plan.project_id, module="test_management", action="write")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+    else:
+        _has_plan_perm(current_user, "case:plan:edit", "case:suite:edit")
+
+    req_str = str(req.requirement_id)
+    cur_reqs = [str(x) for x in (plan.requirement_ids or []) if x]
+    if req_str not in cur_reqs:
+        plan.requirement_ids = [*cur_reqs, req_str]
+
+    added_cases = 0
+    synced_rounds = 0
+    if req.sync_cases_to_open_rounds:
+        tcs = list(
+            (
+                await db.execute(
+                    select(TestCase).where(
+                        TestCase.tenant_id == tid,
+                        TestCase.is_deleted == False,  # noqa: E712
+                        TestCase.status != "deprecated",
+                        TestCase.requirement_id == req.requirement_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        open_rounds = list(
+            (
+                await db.execute(
+                    select(ExecutionSuite)
+                    .where(
+                        ExecutionSuite.tenant_id == tid,
+                        ExecutionSuite.plan_id == plan.id,
+                        ExecutionSuite.is_deleted == False,  # noqa: E712
+                    )
+                    .order_by(ExecutionSuite.round_no.desc(), ExecutionSuite.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        active_rounds = [r for r in open_rounds if normalize_suite_status(r.status) != "closed"]
+        if active_rounds:
+            target_round = active_rounds[0]
+            r_reqs = [str(x) for x in (target_round.requirement_ids or []) if x]
+            if req_str not in r_reqs:
+                target_round.requirement_ids = [*r_reqs, req_str]
+            if tcs:
+                existing_cids = set(
+                    (
+                        await db.execute(
+                            select(SuiteCase.case_id).where(
+                                SuiteCase.tenant_id == tid,
+                                SuiteCase.suite_id == target_round.id,
+                                SuiteCase.case_id.is_not(None),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for tc in tcs:
+                    if tc.id in existing_cids:
+                        continue
+                    db.add(
+                        SuiteCase(
+                            tenant_id=tid,
+                            suite_id=target_round.id,
+                            case_id=tc.id,
+                            assignee_id=target_round.responsible_person_id or target_round.owner_id,
+                            execution_status="not_executed",
+                            source="manual",
+                            review_status="none",
+                            **_build_snapshot_fields(tc),
+                        )
+                    )
+                    added_cases += 1
+                synced_rounds = 1
+
+    await db.commit()
+    return {
+        "plan_id": str(plan.id),
+        "requirement_id": req_str,
+        "added_cases": added_cases,
+        "synced_rounds": synced_rounds,
+    }

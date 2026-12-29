@@ -41,7 +41,25 @@ const router = useRouter()
 const briefLoading = ref(false)
 const brief = ref<ExecutiveBriefResponse | null>(null)
 const updates = ref<any[]>([])
-const myTodos = ref<any>({ milestones: [], defects: [], requirements: [], tasks: [] })
+const myTodos = ref<any>({
+  milestones: [],
+  defects: [],
+  requirements: [],
+  tasks: [],
+  self_tests: [],
+  test_rounds: [],
+  risks: [],
+})
+
+const sortedHealthReasons = computed(() => {
+  const list = [...(brief.value?.facts?.health_reasons || [])]
+  return list.sort((a, b) => (a.level === 'red' ? 0 : 1) - (b.level === 'red' ? 0 : 1))
+})
+const visibleHealthReasons = computed(() => sortedHealthReasons.value.slice(0, 3))
+const hiddenHealthReasons = computed(() => sortedHealthReasons.value.slice(3))
+
+const myDevTasks = computed(() => (myTodos.value.tasks || []).filter((t: any) => (t.task_type || 'dev') !== 'test'))
+const myQaTasks = computed(() => (myTodos.value.tasks || []).filter((t: any) => t.task_type === 'test'))
 
 // 健康脉冲发布抽屉
 const pulseModalOpen = ref(false)
@@ -66,7 +84,9 @@ async function loadAll(forceRefreshBrief = false) {
     const [b, u, todos] = await Promise.all([
       projectWorkspaceApi.getExecutiveBrief(props.projectId, { refresh: forceRefreshBrief, use_llm: forceRefreshBrief }),
       projectWorkspaceApi.listUpdates(props.projectId, 20),
-      projectWorkspaceApi.getMyTodos(props.projectId).catch(() => ({ milestones: [], defects: [], requirements: [], tasks: [] })),
+      projectWorkspaceApi
+        .getMyTodos(props.projectId)
+        .catch(() => ({ milestones: [], defects: [], requirements: [], tasks: [], self_tests: [], test_rounds: [], risks: [] })),
     ])
     brief.value = b
     updates.value = u
@@ -197,9 +217,13 @@ function goBlocker(url: string) {
   try {
     const u = new URL(url, window.location.origin)
     const tab = u.searchParams.get('tab')
-    const ms = u.searchParams.get('milestone')
     if (tab && ['overview', 'plan', 'work_items', 'releases', 'docs', 'settings'].includes(tab)) {
-      emit('navigate-tab', tab, ms ? { milestone: ms } : undefined)
+      const extra: Record<string, string> = {}
+      for (const k of ['milestone', 'req', 'task', 'defect', 'risk', 'sub']) {
+        const v = u.searchParams.get(k)
+        if (v) extra[k] = v
+      }
+      emit('navigate-tab', tab, Object.keys(extra).length ? extra : undefined)
       return
     }
   } catch {
@@ -213,7 +237,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
 
 <template>
   <div class="overview-wrap">
-    <!-- 顶部 KPI 四格卡 -->
+    <!-- 顶部 KPI 五格卡（产研测同频对齐：健康度 · 里程碑 · 研发需求任务 · 测试准备与去重通过率 · 缺陷） -->
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">
@@ -230,7 +254,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
         </div>
         <div class="reason-chips">
           <a-tag
-            v-for="(r, idx) in brief?.facts?.health_reasons || []"
+            v-for="(r, idx) in visibleHealthReasons"
             :key="idx"
             :color="r.level === 'red' ? 'error' : 'warning'"
             class="click-chip"
@@ -238,13 +262,32 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
           >
             {{ r.label }}
           </a-tag>
-          <span v-if="!(brief?.facts?.health_reasons || []).length" class="kpi-sub">全部健康指标正常</span>
+          <a-popover v-if="hiddenHealthReasons.length > 0" placement="bottomLeft">
+            <template #content>
+              <div style="display: flex; flex-direction: column; gap: 6px; max-width: 320px">
+                <div style="font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.75)">
+                  其余 {{ hiddenHealthReasons.length }} 项风险与关注指标（点击直达）
+                </div>
+                <a-tag
+                  v-for="(hr, hIdx) in hiddenHealthReasons"
+                  :key="hIdx"
+                  :color="hr.level === 'red' ? 'error' : 'warning'"
+                  class="click-chip"
+                  @click="emit('navigate-tab', hr.target_tab || 'plan', hr.target_id && (hr.target_tab || 'plan') === 'plan' ? { milestone: hr.target_id } : undefined)"
+                >
+                  {{ hr.label }}
+                </a-tag>
+              </div>
+            </template>
+            <a-tag color="default" class="click-chip">+{{ hiddenHealthReasons.length }} 项更多</a-tag>
+          </a-popover>
+          <span v-if="!sortedHealthReasons.length" class="kpi-sub">全部健康指标正常</span>
         </div>
       </div>
 
-      <div class="kpi-card">
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'plan')">
         <div class="kpi-label">
-          <span>综合进度（多段状态分布）</span>
+          <span>阶段里程碑进度</span>
           <strong>{{ brief?.facts?.progress_pct ?? 0 }}%</strong>
         </div>
         <div class="multi-progress" :title="`已完成 ${msDistribution.raw.completed} / 进行中 ${msDistribution.raw.in_progress} / 延期 ${msDistribution.raw.delayed} / 待开始 ${msDistribution.raw.pending}`">
@@ -253,8 +296,46 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
           <div class="mp-seg mp-delayed" :style="{ width: `${msDistribution.delayedPct}%` }" />
         </div>
         <div class="kpi-sub">
-          里程碑 {{ msDistribution.raw.completed }}/{{ msDistribution.total }} 已完成
-          <span v-if="msDistribution.raw.delayed" style="color: #dc2626"> · {{ msDistribution.raw.delayed }} 延期</span>
+          节点 {{ msDistribution.raw.completed }}/{{ msDistribution.total }} 完成
+          <span v-if="msDistribution.raw.delayed" style="color: #f87171"> · {{ msDistribution.raw.delayed }} 延期</span>
+        </div>
+      </div>
+
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'work_items')">
+        <div class="kpi-label">
+          <span>需求与研发任务进度</span>
+          <a-tag v-if="(brief?.facts?.metrics?.requirements?.scope_change || 0) > 0" color="volcano" size="small" style="margin: 0">
+            +{{ brief?.facts?.metrics?.requirements?.scope_change }} 变更
+          </a-tag>
+        </div>
+        <div class="kpi-big">
+          <span>{{ brief?.facts?.metrics?.tasks?.dev_done ?? brief?.facts?.metrics?.tasks?.done ?? 0 }}/{{ brief?.facts?.metrics?.tasks?.dev_total ?? brief?.facts?.metrics?.tasks?.total ?? 0 }}</span>
+          <span class="kpi-unit">研发任务</span>
+        </div>
+        <div class="kpi-sub">
+          需求 {{ brief?.facts?.metrics?.requirements?.done ?? 0 }}/{{ brief?.facts?.metrics?.requirements?.total ?? 0 }} 验收
+          <span v-if="(brief?.facts?.metrics?.requirements?.in_testing || 0) > 0" style="color: #a78bfa">
+            · {{ brief?.facts?.metrics?.requirements?.in_testing }} 提测中
+          </span>
+          <span v-if="(brief?.facts?.metrics?.tasks?.dev_hours_total || 0) > 0">
+            · {{ brief?.facts?.metrics?.tasks?.dev_hours_done ?? 0 }}/{{ brief?.facts?.metrics?.tasks?.dev_hours_total }}h
+          </span>
+        </div>
+      </div>
+
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'releases')">
+        <div class="kpi-label">
+          <span>测试准备与执行（去重终态）</span>
+        </div>
+        <div class="kpi-big">
+          <span>{{ brief?.facts?.metrics?.testing?.pass_rate ?? 0 }}%</span>
+          <span class="kpi-unit">通过率</span>
+        </div>
+        <div class="kpi-sub">
+          执行率 {{ brief?.facts?.metrics?.testing?.execution_rate ?? 0 }}%（{{ brief?.facts?.metrics?.testing?.plan_count ?? 0 }} 计划）
+          <span v-if="(brief?.facts?.metrics?.tasks?.qa_total || 0) > 0" style="color: #60a5fa">
+            · 测试任务 {{ brief?.facts?.metrics?.tasks?.qa_done ?? 0 }}/{{ brief?.facts?.metrics?.tasks?.qa_total }}
+          </span>
         </div>
       </div>
 
@@ -266,17 +347,6 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
           <a-tag v-if="(brief?.facts?.metrics?.defects?.p1 || 0) > 0" color="orange">P1: {{ brief?.facts?.metrics?.defects?.p1 }}</a-tag>
         </div>
         <div class="kpi-sub">累计 {{ brief?.facts?.metrics?.defects?.total ?? 0 }} 条，已关闭 {{ brief?.facts?.metrics?.defects?.closed ?? 0 }} 条</div>
-      </div>
-
-      <div class="kpi-card clickable" @click="emit('navigate-tab', 'releases')">
-        <div class="kpi-label">测试计划质量态势</div>
-        <div class="kpi-big">
-          <span>{{ brief?.facts?.metrics?.testing?.pass_rate ?? 0 }}%</span>
-          <span class="kpi-unit">通过率</span>
-        </div>
-        <div class="kpi-sub">
-          关联 {{ brief?.facts?.metrics?.testing?.plan_count ?? 0 }} 个测试计划 · 执行率 {{ brief?.facts?.metrics?.testing?.execution_rate ?? 0 }}%
-        </div>
       </div>
     </div>
 
@@ -396,10 +466,78 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
         <div class="panel-card">
           <div class="pc-head">
             <div class="pc-title">
-              <span>{{ roleView === 'qa' ? '测试聚焦' : roleView === 'dev' ? '研发待办' : '本项目我的待办' }}</span>
+              <span>
+                {{
+                  roleView === 'qa'
+                    ? '🧪 测试视角 · 我的测试与验收待办'
+                    : roleView === 'dev'
+                      ? '💻 研发视角 · 我的编码与修复待办'
+                      : roleView === 'exec'
+                        ? '📊 管理视角 · 关键节点与风险跟进'
+                        : '本项目我的待办'
+                }}
+              </span>
             </div>
           </div>
-          <div class="todo-sec">
+
+          <!-- 测试自测验收 & 活跃测试轮次待办（测试视角置顶，其他视角有数据自动显示） -->
+          <div
+            v-if="roleView === 'qa' || (myTodos.test_rounds?.length || 0) > 0 || (myTodos.self_tests?.length || 0) > 0"
+            class="todo-sec"
+            :style="{ order: roleView === 'qa' ? -2 : 2, marginBottom: '10px' }"
+          >
+            <div class="ts-label">
+              待办测试轮次与自测准入（{{ (myTodos.test_rounds?.length || 0) + (myTodos.self_tests?.length || 0) }}）
+            </div>
+            <div v-if="!myTodos.test_rounds?.length && !myTodos.self_tests?.length" class="ts-empty">
+              暂无待我执行的测试轮次或待验收自测单
+            </div>
+            <div
+              v-for="st in myTodos.self_tests || []"
+              :key="'st_' + st.id"
+              class="todo-row"
+              @click="router.push(`/testing/self-tests/${st.id}?from_project=${projectId}&tab=overview`)"
+            >
+              <span class="tr-name">
+                <a-tag size="small" :color="st.todo_role === 'review' ? 'gold' : 'cyan'">
+                  {{ st.todo_role === 'review' ? '待验收' : '待自测' }} · {{ st.code }}
+                </a-tag>
+                {{ st.name }}
+              </span>
+            </div>
+            <div
+              v-for="tr in myTodos.test_rounds || []"
+              :key="'tr_' + tr.id"
+              class="todo-row"
+              @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=overview`)"
+            >
+              <span class="tr-name">
+                <a-tag size="small" color="purple">R{{ tr.round_no }}</a-tag>
+                {{ tr.name }}
+              </span>
+              <span class="tr-date">待测 {{ tr.pending_cases }} 条 ({{ tr.execution_rate }}%)</span>
+            </div>
+          </div>
+
+          <div
+            v-if="roleView === 'qa' || myQaTasks.length > 0"
+            class="todo-sec"
+            :style="{ order: roleView === 'qa' ? -1 : 3, marginBottom: '10px' }"
+          >
+            <div class="ts-label">我的测试准备任务（{{ myQaTasks.length }}）</div>
+            <div v-if="!myQaTasks.length" class="ts-empty">暂无指派给我的未完成测试任务</div>
+            <div
+              v-for="t in myQaTasks"
+              :key="t.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'work_items', { sub: 'tasks', task: t.id })"
+            >
+              <span class="tr-name"><a-tag size="small" color="purple">测 · {{ t.code }}</a-tag> {{ t.title }}</span>
+              <span class="tr-date">{{ t.planned_end || '' }}</span>
+            </div>
+          </div>
+
+          <div class="todo-sec" :style="{ order: roleView === 'exec' ? -2 : 0, marginBottom: '10px' }">
             <div class="ts-label">我负责的未完成节点（{{ myTodos.milestones?.length || 0 }}）</div>
             <div v-if="!myTodos.milestones?.length" class="ts-empty">暂无指派给我的未完成里程碑</div>
             <div
@@ -412,50 +550,54 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
               <span class="tr-date">{{ m.planned_end || '未设' }}</span>
             </div>
           </div>
-          <div class="todo-sec" style="margin-top: 12px">
-            <div class="ts-label">我的研发任务（{{ myTodos.tasks?.length || 0 }}）</div>
-            <div v-if="!myTodos.tasks?.length" class="ts-empty">暂无指派给我的未完成任务</div>
+
+          <div class="todo-sec" :style="{ order: roleView === 'dev' ? -2 : 1, marginBottom: '10px' }">
+            <div class="ts-label">我的研发任务（{{ myDevTasks.length }}）</div>
+            <div v-if="!myDevTasks.length" class="ts-empty">暂无指派给我的未完成研发任务</div>
             <div
-              v-for="t in myTodos.tasks || []"
+              v-for="t in myDevTasks"
               :key="t.id"
               class="todo-row"
-              @click="emit('navigate-tab', 'work_items')"
+              @click="emit('navigate-tab', 'work_items', { sub: 'tasks', task: t.id })"
             >
-              <span class="tr-name"><a-tag size="small" color="blue">{{ t.code }}</a-tag> {{ t.title }}</span>
+              <span class="tr-name"><a-tag size="small" color="blue">研 · {{ t.code }}</a-tag> {{ t.title }}</span>
               <span class="tr-date">{{ t.planned_end || '' }}</span>
             </div>
           </div>
-          <div class="todo-sec" style="margin-top: 12px">
-            <div class="ts-label">我的待办需求（{{ myTodos.requirements?.length || 0 }}）</div>
-            <div v-if="!myTodos.requirements?.length" class="ts-empty">暂无负责中的需求</div>
-            <div
-              v-for="r in myTodos.requirements || []"
-              :key="r.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'work_items')"
-            >
-              <span class="tr-name"><a-tag size="small" color="cyan">{{ r.code }}</a-tag> {{ r.title }}</span>
-            </div>
-          </div>
-          <div class="todo-sec" style="margin-top: 12px">
+
+          <div class="todo-sec" :style="{ order: roleView === 'dev' ? -1 : 4, marginBottom: '10px' }">
             <div class="ts-label">指派给我的未闭环缺陷（{{ myTodos.defects?.length || 0 }}）</div>
             <div v-if="!myTodos.defects?.length" class="ts-empty">暂无指派给我的未闭环缺陷</div>
             <div
               v-for="d in myTodos.defects || []"
               :key="d.id"
               class="todo-row"
-              @click="emit('navigate-tab', 'work_items')"
+              @click="emit('navigate-tab', 'work_items', { sub: 'defects', defect: d.id })"
             >
               <span class="tr-name"><a-tag size="small" color="red">{{ d.severity }}</a-tag> {{ d.defect_num }} {{ d.title }}</span>
             </div>
           </div>
-          <div v-if="myTodos.risks?.length" class="todo-sec" style="margin-top: 12px">
+
+          <div class="todo-sec" :style="{ order: 5, marginBottom: '10px' }">
+            <div class="ts-label">我的待办需求（{{ myTodos.requirements?.length || 0 }}）</div>
+            <div v-if="!myTodos.requirements?.length" class="ts-empty">暂无负责中的需求</div>
+            <div
+              v-for="r in myTodos.requirements || []"
+              :key="r.id"
+              class="todo-row"
+              @click="emit('navigate-tab', 'work_items', { sub: 'requirements', req: r.id })"
+            >
+              <span class="tr-name"><a-tag size="small" color="cyan">{{ r.code }}</a-tag> {{ r.title }}</span>
+            </div>
+          </div>
+
+          <div v-if="myTodos.risks?.length" class="todo-sec" :style="{ order: roleView === 'exec' ? -1 : 6 }">
             <div class="ts-label">我跟进的 RAID 风险（{{ myTodos.risks.length }}）</div>
             <div
               v-for="rk in myTodos.risks"
               :key="rk.id"
               class="todo-row"
-              @click="emit('navigate-tab', 'docs')"
+              @click="emit('navigate-tab', 'docs', { risk: rk.id })"
             >
               <span class="tr-name"><a-tag size="small" color="volcano">{{ rk.level.toUpperCase() }}</a-tag> {{ rk.title }}</span>
             </div>
@@ -527,10 +669,15 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
 }
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
 }
-@media (max-width: 1100px) {
+@media (max-width: 1320px) {
+  .kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -639,6 +786,8 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
   border: 1px solid #303030;
   border-radius: 10px;
   padding: 16px;
+  display: flex;
+  flex-direction: column;
 }
 .ai-brief-card {
   border-color: rgba(59, 130, 246, 0.4);

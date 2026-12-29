@@ -24,7 +24,7 @@ from app.modules.work_items.shared.req_task_models import (
 
 
 class RequirementCreate(BaseModel):
-    project_id: uuid.UUID
+    project_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
@@ -38,7 +38,8 @@ class RequirementCreate(BaseModel):
     owner_id: uuid.UUID | None = None
     dev_owner_id: uuid.UUID | None = None
     qa_owner_id: uuid.UUID | None = None
-    story_points: float | None = 1.0
+    story_points: float | None = 8.0
+    estimate_hours: float | None = None
     planned_start: date | None = None
     planned_end: date | None = None
     platform_tags: list[str] = Field(default_factory=list)
@@ -46,6 +47,7 @@ class RequirementCreate(BaseModel):
 
 
 class RequirementUpdate(BaseModel):
+    project_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
@@ -60,6 +62,7 @@ class RequirementUpdate(BaseModel):
     dev_owner_id: uuid.UUID | None = None
     qa_owner_id: uuid.UUID | None = None
     story_points: float | None = None
+    estimate_hours: float | None = None
     planned_start: date | None = None
     planned_end: date | None = None
     actual_end: date | None = None
@@ -70,6 +73,7 @@ class RequirementUpdate(BaseModel):
 
 class RequirementBatchUpdate(BaseModel):
     ids: list[uuid.UUID] = Field(..., min_length=1, max_length=100)
+    project_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
@@ -96,7 +100,7 @@ class SplitTasksRequest(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    project_id: uuid.UUID
+    project_id: uuid.UUID | None = None
     requirement_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
@@ -116,6 +120,7 @@ class TaskCreate(BaseModel):
 
 
 class TaskUpdate(BaseModel):
+    project_id: uuid.UUID | None = None
     requirement_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
@@ -130,15 +135,18 @@ class TaskUpdate(BaseModel):
     estimate_hours: float | None = None
     actual_hours: float | None = None
     story_points: float | None = None
+    estimate_hours: float | None = None
     planned_start: date | None = None
     planned_end: date | None = None
 
 
 class TaskBatchUpdate(BaseModel):
     ids: list[uuid.UUID] = Field(..., min_length=1, max_length=100)
+    project_id: uuid.UUID | None = None
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
+    task_type: str | None = None
     status: str | None = None
     priority: str | None = None
     assignee_id: uuid.UUID | None = None
@@ -166,16 +174,22 @@ def serialize_requirement(
     *,
     task_total: int = 0,
     task_done: int = 0,
+    dev_task_total: int = 0,
+    dev_task_done: int = 0,
+    qa_task_total: int = 0,
+    qa_task_done: int = 0,
+    tasks_hours_total: float = 0.0,
     defect_total: int = 0,
     open_defect_count: int = 0,
     tasks_preview: list[dict[str, Any]] | None = None,
     comment_count: int = 0,
 ) -> dict[str, Any]:
+    est_h = float(req.story_points) if req.story_points is not None else 0.0
     return {
         "id": str(req.id),
         "seq": req.seq,
         "req_code": req.req_code,
-        "project_id": str(req.project_id),
+        "project_id": str(req.project_id) if req.project_id else None,
         "version_id": str(req.version_id) if req.version_id else None,
         "sprint_id": str(req.sprint_id) if req.sprint_id else None,
         "milestone_id": str(req.milestone_id) if req.milestone_id else None,
@@ -192,7 +206,9 @@ def serialize_requirement(
         "owner": _user_brief(req.owner),
         "dev_owner": _user_brief(req.dev_owner),
         "qa_owner": _user_brief(req.qa_owner),
-        "story_points": float(req.story_points) if req.story_points is not None else 0.0,
+        "story_points": est_h,
+        "estimate_hours": est_h,
+        "tasks_hours_total": round(tasks_hours_total, 1),
         "planned_start": req.planned_start.isoformat() if req.planned_start else None,
         "planned_end": req.planned_end.isoformat() if req.planned_end else None,
         "actual_end": req.actual_end.isoformat() if req.actual_end else None,
@@ -201,6 +217,10 @@ def serialize_requirement(
         "is_scope_change": bool(req.is_scope_change),
         "task_total": task_total,
         "task_done": task_done,
+        "dev_task_total": dev_task_total,
+        "dev_task_done": dev_task_done,
+        "qa_task_total": qa_task_total,
+        "qa_task_done": qa_task_done,
         "defect_total": defect_total,
         "open_defect_count": open_defect_count,
         "tasks_preview": tasks_preview if tasks_preview is not None else [],
@@ -221,7 +241,7 @@ def serialize_task(
         "id": str(task.id),
         "seq": task.seq,
         "task_code": task.task_code,
-        "project_id": str(task.project_id),
+        "project_id": str(task.project_id) if task.project_id else None,
         "requirement_id": str(task.requirement_id) if task.requirement_id else None,
         "requirement_code": requirement_code,
         "requirement_title": requirement_title,
