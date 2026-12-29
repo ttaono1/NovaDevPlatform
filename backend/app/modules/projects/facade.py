@@ -397,6 +397,50 @@ async def is_project_baseline_locked(
     return locked_at is not None
 
 
+async def get_collaborate_project_ids(
+    db: AsyncSession,
+    user: User,
+    project_ids: Iterable[uuid.UUID | None],
+) -> set[uuid.UUID]:
+    """批量判定当前用户在哪些项目上拥有日常协作写权限（排除已归档/终止冻结项目、viewer 只读成员与无权限私密项目）"""
+    clean_ids = {pid for pid in project_ids if pid is not None}
+    if not clean_ids:
+        return set()
+    from app.modules.projects.models import PROJECT_ROLE_RANK
+    from app.modules.projects.scope import get_user_project_roles_batch, is_project_frozen
+
+    projs = list(
+        (
+            await db.execute(
+                select(Project).where(
+                    Project.id.in_(clean_ids),
+                    Project.tenant_id == user.tenant_id,
+                    Project.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not projs:
+        return set()
+    role_map = await get_user_project_roles_batch(db, user, projs)
+    editable: set[uuid.UUID] = set()
+    for p in projs:
+        if is_project_frozen(p):
+            continue
+        role = role_map.get(p.id)
+        if role == "superuser":
+            editable.add(p.id)
+            continue
+        if role == "viewer":
+            continue
+        if p.visibility == "members_only" and PROJECT_ROLE_RANK.get(role or "", 0) < PROJECT_ROLE_RANK["member"]:
+            continue
+        editable.add(p.id)
+    return editable
+
+
 async def assert_project_collaborate_by_id(
     db: AsyncSession,
     user: User,
@@ -476,6 +520,7 @@ __all__ = [
     "get_project_member_ids",
     "check_release_gate",
     "is_project_baseline_locked",
+    "get_collaborate_project_ids",
     "assert_project_collaborate_by_id",
     "assert_project_comment_by_id",
     "notify_project_metrics_dirty",

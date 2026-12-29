@@ -4,7 +4,7 @@
  *
  * 复用系统已装 vue-echarts 渲染：
  * - Scope Creep 燃尽图（理想参考线 + 实际剩余曲线 + 中途插单提示）
- * - 团队历史速率柱状图（承诺点数 vs 实际完成点数）
+ * - 团队历史速率柱状图（承诺工时 vs 实际完成工时）
  * - Backlog → Sprint 一键排入、启动冻结承诺、结束结转复盘弹窗
  */
 import { computed, onMounted, ref, watch } from 'vue'
@@ -62,7 +62,7 @@ const sprintForm = ref({
   goal: '',
   start_date: dayjs().format('YYYY-MM-DD'),
   end_date: dayjs().add(13, 'day').format('YYYY-MM-DD'),
-  capacity_points: 40,
+  capacity_points: 120,
 })
 
 // 结束结转弹窗
@@ -150,7 +150,7 @@ async function handleStartSprint() {
   if (!selectedSprint.value) return
   Modal.confirm({
     title: `启动迭代「${selectedSprint.value.name}」？`,
-    content: '启动瞬间将冻结当前迭代内工作项及点数作为承诺基线，后续新增单据将自动标示为 Scope Creep（中途插单）。',
+    content: '启动瞬间将冻结当前迭代内工作项及预估工时作为承诺基线，后续新增单据将自动标示为 Scope Creep（中途插单）。',
     onOk: async () => {
       try {
         await projectWorkspaceApi.startSprint(props.projectId, selectedSprint.value.id)
@@ -282,7 +282,7 @@ const burndownOption = computed(() => {
     },
     yAxis: {
       type: 'value',
-      name: 'pt',
+      name: '工时(h)',
       nameTextStyle: { fontSize: 11, color: 'rgba(255,255,255,0.55)' },
       axisLabel: { fontSize: 11, color: 'rgba(255,255,255,0.6)' },
       splitLine: { lineStyle: { color: '#2b2b2b' } },
@@ -329,13 +329,13 @@ const velocityOption = computed(() => {
     },
     yAxis: {
       type: 'value',
-      name: 'pt',
+      name: '工时(h)',
       nameTextStyle: { fontSize: 11, color: 'rgba(255,255,255,0.55)' },
       axisLabel: { fontSize: 11, color: 'rgba(255,255,255,0.6)' },
       splitLine: { lineStyle: { color: '#2b2b2b' } },
     },
     series: [
-      { name: '承诺点数', type: 'bar', data: list.map((v: any) => v.committed_points), itemStyle: { color: '#60a5fa' } },
+      { name: '承诺工时', type: 'bar', data: list.map((v: any) => v.committed_points), itemStyle: { color: '#60a5fa' } },
       { name: '实际完成', type: 'bar', data: list.map((v: any) => v.completed_points), itemStyle: { color: '#10b981' } },
     ],
   }
@@ -357,7 +357,7 @@ const velocityOption = computed(() => {
           </a-tag>
           <span class="sp-dates">{{ selectedSprint.start_date }} ~ {{ selectedSprint.end_date }}</span>
           <a-tag v-if="selectedSprint.added_points > 0" color="warning">
-            Scope Creep 插单 +{{ selectedSprint.added_points }} pt
+            Scope Creep 插单 +{{ selectedSprint.added_points }}h
           </a-tag>
         </template>
       </div>
@@ -386,7 +386,7 @@ const velocityOption = computed(() => {
           <div class="cc-title">
             <span>迭代燃尽图（含 Scope Creep 监测）</span>
             <span class="cc-meta">
-              完成 {{ selectedSprint.completed_points }}/{{ selectedSprint.total_points }} pt（初始承诺 {{ selectedSprint.committed_points }} pt）
+              完成 {{ selectedSprint.completed_points }}/{{ selectedSprint.total_points }}h（初始承诺 {{ selectedSprint.committed_points }}h）
             </span>
           </div>
           <VChart :option="burndownOption" autoresize style="height: 220px" />
@@ -409,7 +409,7 @@ const velocityOption = computed(() => {
             <div v-for="r in backlogReqs" :key="r.id" class="plan-item">
               <a-tag color="cyan">{{ r.req_code }}</a-tag>
               <span class="pi-title">{{ r.title }}</span>
-              <span class="pi-pt">{{ r.story_points }}pt</span>
+              <span class="pi-pt">{{ (r.tasks_hours_total && r.tasks_hours_total > 0) ? r.tasks_hours_total : (r.estimate_hours ?? r.story_points ?? 0) }}h</span>
               <a-button v-if="canEditItems && selectedSprint.status !== 'completed'" type="link" size="small" @click="assignReqToSelectedSprint(r)">
                 排入 <ArrowRightOutlined />
               </a-button>
@@ -417,7 +417,7 @@ const velocityOption = computed(() => {
             <div v-for="t in backlogTasks" :key="t.id" class="plan-item">
               <a-tag :color="t.task_type === 'test' ? 'purple' : 'blue'">{{ t.task_type === 'test' ? '测试' : '研发' }} · {{ t.task_code }}</a-tag>
               <span class="pi-title">{{ t.title }}</span>
-              <span class="pi-pt">{{ t.story_points }}pt</span>
+              <span class="pi-pt">{{ t.estimate_hours ?? t.story_points ?? 0 }}h</span>
               <a-button v-if="canEditItems && selectedSprint.status !== 'completed'" type="link" size="small" @click="assignTaskToSelectedSprint(t)">
                 排入 <ArrowRightOutlined />
               </a-button>
@@ -434,6 +434,7 @@ const velocityOption = computed(() => {
             <div v-for="r in selectedSprint.requirements || []" :key="r.id" class="plan-item" style="cursor: pointer" @click="goWorkItemDrawer('requirements', 'req', r.id)">
               <a-tag color="cyan">{{ r.code }}</a-tag>
               <span class="pi-title">{{ r.title }}</span>
+              <span class="pi-pt">{{ r.estimate_hours ?? r.story_points ?? 0 }}h</span>
               <a-tag :color="reqStatusMap[r.status]?.color || (r.done ? 'green' : 'default')">
                 {{ reqStatusMap[r.status]?.label || r.status }}
               </a-tag>
@@ -452,6 +453,7 @@ const velocityOption = computed(() => {
             <div v-for="t in selectedSprint.tasks || []" :key="t.id" class="plan-item" style="cursor: pointer" @click="goWorkItemDrawer('tasks', 'task', t.id)">
               <a-tag :color="t.task_type === 'test' ? 'purple' : 'blue'">{{ t.task_type === 'test' ? '测' : '研' }} · {{ t.code }}</a-tag>
               <span class="pi-title">{{ t.title }}</span>
+              <span class="pi-pt">{{ t.estimate_hours ?? t.story_points ?? 0 }}h</span>
               <span v-if="t.assignee_name" class="pi-pt">{{ t.assignee_name }}</span>
               <a-tag :color="taskStatusMap[t.status]?.color || (t.done ? 'green' : 'processing')">
                 {{ taskStatusMap[t.status]?.label || t.status }}
@@ -514,8 +516,8 @@ const velocityOption = computed(() => {
           <a-form-item label="结束日期">
             <a-input v-model:value="sprintForm.end_date" type="date" />
           </a-form-item>
-          <a-form-item label="容量上限 (pt)">
-            <a-input-number v-model:value="sprintForm.capacity_points" :min="1" style="width: 100%" />
+          <a-form-item label="容量上限 (h)">
+            <a-input-number v-model:value="sprintForm.capacity_points" :min="1" :step="8" style="width: 100%" />
           </a-form-item>
         </div>
       </a-form>

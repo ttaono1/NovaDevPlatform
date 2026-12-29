@@ -404,7 +404,7 @@ async def start_project_sprint(
         action_type="sprint_started",
         target_type="sprint",
         target_id=sp.id,
-        summary=f"{current_user.full_name or current_user.username} 启动迭代【{sp.name}】，冻结承诺点数 {scope_snap['committed_points']} pt（共 {len(scope_snap['item_keys'])} 项）",
+        summary=f"{current_user.full_name or current_user.username} 启动迭代【{sp.name}】，冻结承诺工时 {scope_snap['committed_points']}h（共 {len(scope_snap['item_keys'])} 项）",
         detail=scope_snap,
     )
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
@@ -571,7 +571,7 @@ async def complete_project_sprint(
         action_type="sprint_completed",
         target_type="sprint",
         target_id=sp.id,
-        summary=f"{current_user.full_name or current_user.username} 结束迭代【{sp.name}】：完成 {summary_snap['completed_points']}/{summary_snap['total_points']} pt，结转未完成 {carryover['total_carried']} 项",
+        summary=f"{current_user.full_name or current_user.username} 结束迭代【{sp.name}】：完成 {summary_snap['completed_points']}/{summary_snap['total_points']}h，结转未完成 {carryover['total_carried']} 项",
         detail=summary_snap,
     )
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)

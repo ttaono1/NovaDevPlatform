@@ -45,7 +45,8 @@ class TestV91PmDevQaAlignment(unittest.TestCase):
                     downs.add(part)
 
         heads = revs - downs
-        self.assertEqual(heads, {"v91_project_dev_qa_alignment"})
+        self.assertEqual(len(heads), 1, f"Alembic 必须保持单头迁移，实测 heads={heads}")
+        self.assertIn("v91_project_dev_qa_alignment", revs)
 
     def test_strict_modular_ast_boundaries(self) -> None:
         modules_dir = BACKEND_ROOT / "app" / "modules"

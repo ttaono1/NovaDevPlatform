@@ -2617,6 +2617,124 @@ async def get_my_project_testing_todos(
     return {"self_tests": self_tests_out, "test_rounds": rounds_out}
 
 
+async def get_requirement_testing_traceability(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    requirement_ids: list[uuid.UUID],
+    include_items: bool = False,
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """供 work_items 模块查询需求关联的测试用例（含最新执行结果）与研发自测提测单，严守模块边界"""
+    if not requirement_ids:
+        return {}
+    req_set = set(requirement_ids)
+    req_str_set = {str(r).lower() for r in req_set}
+    out: dict[uuid.UUID, dict[str, Any]] = {
+        rid: {
+            "case_total": 0,
+            "case_passed": 0,
+            "case_failed": 0,
+            "cases": [],
+            "self_tests": [],
+        }
+        for rid in req_set
+    }
+
+    cases = list(
+        (
+            await db.execute(
+                select(TestCase)
+                .where(
+                    TestCase.tenant_id == tenant_id,
+                    TestCase.requirement_id.in_(req_set),
+                    TestCase.is_deleted.is_(False),
+                )
+                .order_by(TestCase.case_number.asc(), TestCase.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    case_ids = [c.id for c in cases]
+    latest_exec_map: dict[uuid.UUID, str] = {}
+    if case_ids:
+        sc_rows = (
+            await db.execute(
+                select(SuiteCase.case_id, SuiteCase.execution_status, SuiteCase.updated_at)
+                .where(SuiteCase.tenant_id == tenant_id, SuiteCase.case_id.in_(case_ids))
+                .order_by(SuiteCase.updated_at.desc())
+            )
+        ).all()
+        for cid, est, _ in sc_rows:
+            if cid and cid not in latest_exec_map:
+                latest_exec_map[cid] = normalize_execution_status(est)
+
+    for c in cases:
+        if not c.requirement_id or c.requirement_id not in out:
+            continue
+        bucket = out[c.requirement_id]
+        bucket["case_total"] += 1
+        st = latest_exec_map.get(c.id, "not_executed")
+        if st == "pass":
+            bucket["case_passed"] += 1
+        elif st in ("fail", "blocked"):
+            bucket["case_failed"] += 1
+        if include_items and len(bucket["cases"]) < 100:
+            bucket["cases"].append(
+                {
+                    "id": str(c.id),
+                    "case_number": c.case_number,
+                    "title": c.title,
+                    "priority": c.priority.value if hasattr(c.priority, "value") else str(c.priority or "P2"),
+                    "module": c.module,
+                    "platforms": list(c.platforms or []),
+                    "latest_status": st,
+                }
+            )
+
+    if include_items:
+        from app.modules.test_management.models import TMSelfTest
+
+        st_rows = list(
+            (
+                await db.execute(
+                    select(TMSelfTest)
+                    .where(
+                        TMSelfTest.tenant_id == tenant_id,
+                        TMSelfTest.is_deleted.is_(False),
+                    )
+                    .order_by(TMSelfTest.created_at.desc())
+                    .limit(300)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for st_obj in st_rows:
+            rids_in = [str(x).lower() for x in (st_obj.requirement_ids or [])]
+            matched = req_str_set.intersection(rids_in)
+            for m_str in matched:
+                try:
+                    rid_uuid = uuid.UUID(m_str)
+                except ValueError:
+                    continue
+                if rid_uuid in out and len(out[rid_uuid]["self_tests"]) < 20:
+                    out[rid_uuid]["self_tests"].append(
+                        {
+                            "id": str(st_obj.id),
+                            "self_test_code": st_obj.self_test_code,
+                            "name": st_obj.name,
+                            "status": st_obj.status,
+                            "platform_type": st_obj.platform_type,
+                            "build_ref": st_obj.build_ref,
+                            "submitted_at": st_obj.submitted_at.isoformat() if st_obj.submitted_at else None,
+                            "accepted_at": st_obj.accepted_at.isoformat() if st_obj.accepted_at else None,
+                        }
+                    )
+
+    return out
+
+
 __all__ = [
     "normalize_execution_status",
     "normalize_suite_status",
@@ -2634,6 +2752,7 @@ __all__ = [
     "instantiate_test_from_milestone",
     "get_sprints_testing_rounds_batch",
     "get_my_project_testing_todos",
+    "get_requirement_testing_traceability",
     "QUALITY_GATE_KV_KEY",
     "DEFAULT_QUALITY_GATE",
     "get_quality_gate_config",

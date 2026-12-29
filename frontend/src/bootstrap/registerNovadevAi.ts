@@ -132,6 +132,55 @@ export function registerNovadevAi(): void {
   })
 
   registerDomainPreset({
+    entityType: 'wi_requirement',
+    displayLabel: '需求工作项',
+    prompts: [
+      {
+        label: '评审边界与漏洞',
+        desc: '识别需求模糊口径、异常分支与变更风险',
+        prompt: '请评审当前需求工作项的说明与验收标准，指出潜在的口径模糊点、异常边界条件、多端适配遗漏和跨模块影响风险。',
+      },
+      {
+        label: '生成验收标准 (DoD)',
+        desc: '输出可直接勾选的验收条目清单',
+        prompt: '请为当前需求补充一组清晰、可验证的验收标准（DoD），涵盖主流程、异常兜底与性能/安全底线。',
+      },
+      {
+        label: '拆解多端研测子任务',
+        desc: '按后端/前端/端侧/测试给出任务与工时估算',
+        prompt: '请将当前需求拆解为可执行的研发与测试子任务清单，注明建议端侧、预估工时（小时）及前置依赖顺序。',
+      },
+      {
+        label: '提炼核心测试点',
+        desc: '梳理功能主路径与高风险回归场景',
+        prompt: '基于当前需求工作项，提炼核心测试点清单（功能正常流、边界与异常流、权限与并发一致性）。',
+      },
+    ],
+  })
+
+  registerDomainPreset({
+    entityType: 'wi_task',
+    displayLabel: '研发/测试任务',
+    prompts: [
+      {
+        label: '拆解实现步骤清单',
+        desc: '生成可直接勾选的 Checklist 与 L2 子任务建议',
+        prompt: '请针对当前任务拆解具体的技术实现步骤检查清单（Checklist），标注关键改动点与注意事项。',
+      },
+      {
+        label: '排查阻塞与风险',
+        desc: '分析阻塞原因、上下游依赖与解阻方案',
+        prompt: '结合当前任务描述、阻塞信息与关联需求，分析主要技术/协作风险并给出具体的解阻应对建议。',
+      },
+      {
+        label: '生成自测验收清单',
+        desc: '提测前必查的自测验证项',
+        prompt: '为当前任务生成一份开发提测前自测检查清单（含联调点、回归影响面与边界数据验证）。',
+      },
+    ],
+  })
+
+  registerDomainPreset({
     entityType: 'project_plan',
     displayLabel: '项目计划',
     prompts: [

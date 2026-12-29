@@ -311,7 +311,277 @@ async def _search_defects(
     return out[:limit]
 
 
-def _build_providers() -> tuple[Any, Any]:
+async def _get_wi_requirement_snapshot(db: AsyncSession, user: User, entity_id: str) -> Any:
+    from app.modules.ai_platform.adapters.registry import EntityContextSnapshot
+    from app.modules.work_items.shared.req_task_models import WIComment, WIRequirement, WITask
+
+    rid = uuid.UUID(str(entity_id))
+    req = (
+        await db.execute(
+            select(WIRequirement)
+            .where(WIRequirement.id == rid, WIRequirement.tenant_id == user.tenant_id, WIRequirement.is_deleted.is_(False))
+            .options(
+                selectinload(WIRequirement.owner),
+                selectinload(WIRequirement.dev_owner),
+                selectinload(WIRequirement.qa_owner),
+            )
+        )
+    ).scalars().first()
+    if req is None:
+        raise ValueError(f"需求工作项不存在: {entity_id}")
+    await assert_project_access(db, user, req.project_id, module="work_items", action="read")
+
+    proj_map = await get_projects_map(db, user.tenant_id, [req.project_id]) if req.project_id else {}
+    proj_name = proj_map[req.project_id].name if req.project_id and req.project_id in proj_map else "未立项公共需求池"
+    tasks = list(
+        (
+            await db.execute(
+                select(WITask)
+                .where(WITask.tenant_id == user.tenant_id, WITask.requirement_id == req.id, WITask.is_deleted.is_(False))
+                .order_by(WITask.seq.asc())
+                .limit(30)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    comments = list(
+        (
+            await db.execute(
+                select(WIComment)
+                .where(
+                    WIComment.tenant_id == user.tenant_id,
+                    WIComment.entity_type == "requirement",
+                    WIComment.entity_id == req.id,
+                    WIComment.is_deleted.is_(False),
+                )
+                .order_by(WIComment.created_at.desc())
+                .limit(5)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    lines = [
+        f"### 当前需求工作项：[{req.req_code}] {req.title}（v{req.spec_version or 1}）",
+        f"- **归属项目**：{proj_name} | **类型**：`{req.req_type}` | **优先级**：`{req.priority}` | **状态**：`{req.status}` | **评审**：`{req.review_status}`",
+        f"- **来源**：`{req.source}` | **业务价值**：`{req.business_value}` | **预估工时**：{req.story_points or 0}h | **基线变更**：{'是' if req.is_scope_change else '否'}（变更 {req.change_count or 0} 次）",
+    ]
+    if req.platform_tags:
+        lines.append(f"- **涉及端侧**：{', '.join(req.platform_tags)}")
+    if req.description:
+        lines.append(f"- **需求详细说明**：\n{req.description[:2000]}")
+    if req.acceptance_criteria:
+        lines.append("- **验收标准（DoD）**：")
+        for ac in req.acceptance_criteria[:15]:
+            if isinstance(ac, dict):
+                mark = "[x]" if ac.get("done") else "[ ]"
+                lines.append(f"  - {mark} {ac.get('title', '')}")
+    if tasks:
+        lines.append(f"- **已拆分研发/测试子任务（{len(tasks)} 条）**：")
+        for t in tasks[:15]:
+            lines.append(f"  - [{t.task_code}] ({t.task_type}/{t.status}) {t.title} ({t.estimate_hours or 0}h)")
+    if comments:
+        lines.append("- **最近协作讨论**：")
+        for c in reversed(comments):
+            lines.append(f"  - {(c.content or '')[:220]}")
+
+    return EntityContextSnapshot(
+        entity_type="wi_requirement",
+        entity_id=str(req.id),
+        title=f"[{req.req_code}] {req.title}",
+        project_id=req.project_id,
+        markdown="\n".join(lines),
+        metadata={"req_code": req.req_code, "status": req.status, "priority": req.priority},
+        url_path=f"/requirements/{req.id}",
+    )
+
+
+async def _render_wi_requirement_dispatch(
+    db: AsyncSession, user: User, entity_ids: list[str], extra_instruction: str | None
+) -> dict[str, Any]:
+    snaps = [await _get_wi_requirement_snapshot(db, user, eid) for eid in entity_ids]
+    blocks = [s.markdown for s in snaps]
+    prompt = (
+        "你正在协助研发团队分析/实现 NovaDev 平台中的业务需求工作项，请结合代码库给出清晰的技术方案、实现改动或验收建议：\n\n"
+        + "\n\n---\n\n".join(blocks)
+    )
+    if extra_instruction and extra_instruction.strip():
+        prompt += f"\n\n### 额外指令\n{extra_instruction.strip()}"
+    first = snaps[0]
+    return {
+        "prompt": prompt,
+        "title": f"Claude 需求协作：{first.title}" if len(snaps) == 1 else f"Claude 批量需求协作（{len(snaps)} 项）",
+        "project_id": first.project_id,
+    }
+
+
+async def _on_wi_requirement_dispatch_finished(
+    db: AsyncSession, user: User, entity_ids: list[str], job_id: uuid.UUID, status: str, summary: str
+) -> None:
+    from app.modules.work_items.shared.req_task_models import WIComment, WIRequirement
+
+    tag = "✅ [Claude 需求分析/实施完成]" if status == "succeeded" else "⚠️ [Claude 需求任务异常]"
+    for eid in entity_ids:
+        try:
+            rid = uuid.UUID(str(eid))
+        except ValueError:
+            continue
+        req = (await db.execute(select(WIRequirement).where(WIRequirement.id == rid, WIRequirement.tenant_id == user.tenant_id))).scalars().first()
+        if not req:
+            continue
+        db.add(
+            WIComment(
+                tenant_id=user.tenant_id,
+                project_id=req.project_id,
+                entity_type="requirement",
+                entity_id=req.id,
+                author_id=user.id,
+                content=f"{tag}（Job `{str(job_id)[:8]}`）\n\n{(summary or '')[:3500]}",
+                mentioned_user_ids=[],
+            )
+        )
+    await db.commit()
+
+
+async def _get_wi_task_snapshot(db: AsyncSession, user: User, entity_id: str) -> Any:
+    from app.modules.ai_platform.adapters.registry import EntityContextSnapshot
+    from app.modules.work_items.shared.req_task_models import WIComment, WIRequirement, WITask
+
+    tid = uuid.UUID(str(entity_id))
+    task = (
+        await db.execute(
+            select(WITask)
+            .where(WITask.id == tid, WITask.tenant_id == user.tenant_id, WITask.is_deleted.is_(False))
+            .options(selectinload(WITask.assignee), selectinload(WITask.reporter))
+        )
+    ).scalars().first()
+    if task is None:
+        raise ValueError(f"任务工作项不存在: {entity_id}")
+    await assert_project_access(db, user, task.project_id, module="work_items", action="read")
+
+    proj_map = await get_projects_map(db, user.tenant_id, [task.project_id]) if task.project_id else {}
+    proj_name = proj_map[task.project_id].name if task.project_id and task.project_id in proj_map else "独立任务"
+    parent_req = None
+    if task.requirement_id:
+        parent_req = (
+            await db.execute(select(WIRequirement).where(WIRequirement.id == task.requirement_id, WIRequirement.tenant_id == user.tenant_id))
+        ).scalars().first()
+    subtasks = list(
+        (
+            await db.execute(
+                select(WITask)
+                .where(WITask.tenant_id == user.tenant_id, WITask.parent_id == task.id, WITask.is_deleted.is_(False))
+                .order_by(WITask.seq.asc())
+                .limit(20)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    comments = list(
+        (
+            await db.execute(
+                select(WIComment)
+                .where(
+                    WIComment.tenant_id == user.tenant_id,
+                    WIComment.entity_type == "task",
+                    WIComment.entity_id == task.id,
+                    WIComment.is_deleted.is_(False),
+                )
+                .order_by(WIComment.created_at.desc())
+                .limit(5)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    lines = [
+        f"### 当前任务工作项：[{task.task_code}] {task.title}",
+        f"- **归属项目**：{proj_name} | **类型**：`{task.task_type}` | **端侧**：`{task.platform_tag or '-'}` | **优先级**：`{task.priority}` | **状态**：`{task.status}`",
+        f"- **工时**：预估 {task.estimate_hours or 0}h / 实际 {task.actual_hours or 0}h | **阻塞态**：{'🚧 阻塞中：' + (task.blocked_reason or '') if task.is_blocked else '正常'}",
+    ]
+    if parent_req:
+        lines.append(f"- **关联需求**：[{parent_req.req_code}] {parent_req.title}（状态：{parent_req.status}）")
+    if task.branch_name or task.pr_url:
+        lines.append(f"- **代码交付**：分支 `{task.branch_name or '-'}` | PR `{task.pr_url or '-'}`")
+    if task.description:
+        lines.append(f"- **任务详细说明**：\n{task.description[:2000]}")
+    if task.checklist_json:
+        lines.append("- **执行检查清单**：")
+        for ck in task.checklist_json[:20]:
+            if isinstance(ck, dict):
+                lines.append(f"  - {'[x]' if ck.get('done') else '[ ]'} {ck.get('title', '')}")
+    if subtasks:
+        lines.append(f"- **下级子任务（{len(subtasks)} 条）**：")
+        for st in subtasks:
+            lines.append(f"  - [{st.task_code}] ({st.status}) {st.title} ({st.estimate_hours or 0}h)")
+    if comments:
+        lines.append("- **最近讨论**：")
+        for c in reversed(comments):
+            lines.append(f"  - {(c.content or '')[:220]}")
+
+    return EntityContextSnapshot(
+        entity_type="wi_task",
+        entity_id=str(task.id),
+        title=f"[{task.task_code}] {task.title}",
+        project_id=task.project_id,
+        markdown="\n".join(lines),
+        metadata={"task_code": task.task_code, "status": task.status, "task_type": task.task_type},
+        url_path=f"/tasks/{task.id}",
+    )
+
+
+async def _render_wi_task_dispatch(
+    db: AsyncSession, user: User, entity_ids: list[str], extra_instruction: str | None
+) -> dict[str, Any]:
+    snaps = [await _get_wi_task_snapshot(db, user, eid) for eid in entity_ids]
+    blocks = [s.markdown for s in snaps]
+    prompt = (
+        "你正在协助研发/测试团队执行 NovaDev 平台中的具体工作任务，请结合仓库代码给出实现方案、代码修改或排查结论：\n\n"
+        + "\n\n---\n\n".join(blocks)
+    )
+    if extra_instruction and extra_instruction.strip():
+        prompt += f"\n\n### 额外指令\n{extra_instruction.strip()}"
+    first = snaps[0]
+    return {
+        "prompt": prompt,
+        "title": f"Claude 任务协作：{first.title}" if len(snaps) == 1 else f"Claude 批量任务协作（{len(snaps)} 项）",
+        "project_id": first.project_id,
+    }
+
+
+async def _on_wi_task_dispatch_finished(
+    db: AsyncSession, user: User, entity_ids: list[str], job_id: uuid.UUID, status: str, summary: str
+) -> None:
+    from app.modules.work_items.shared.req_task_models import WIComment, WITask
+
+    tag = "✅ [Claude 任务处理结论]" if status == "succeeded" else "⚠️ [Claude 任务执行异常]"
+    for eid in entity_ids:
+        try:
+            tid = uuid.UUID(str(eid))
+        except ValueError:
+            continue
+        task = (await db.execute(select(WITask).where(WITask.id == tid, WITask.tenant_id == user.tenant_id))).scalars().first()
+        if not task:
+            continue
+        db.add(
+            WIComment(
+                tenant_id=user.tenant_id,
+                project_id=task.project_id,
+                entity_type="task",
+                entity_id=task.id,
+                author_id=user.id,
+                content=f"{tag}（Job `{str(job_id)[:8]}`）\n\n{(summary or '')[:3500]}",
+                mentioned_user_ids=[],
+            )
+        )
+    await db.commit()
+
+
+def _build_providers() -> tuple[Any, Any, Any, Any]:
     from app.modules.ai_platform.adapters.registry import EntityContextProvider, KnowledgeSourceProvider
 
     defect_provider = EntityContextProvider(
@@ -331,14 +601,30 @@ def _build_providers() -> tuple[Any, Any]:
         filter_visible_ids=_filter_visible_defects,
         search_documents=_search_defects,
     )
-    return defect_provider, defect_kb_provider
+    wi_req_provider = EntityContextProvider(
+        entity_type="wi_requirement",
+        display_label="需求工作项",
+        get_snapshot=_get_wi_requirement_snapshot,
+        render_dispatch_prompt=_render_wi_requirement_dispatch,
+        url_path=lambda eid: f"/requirements/{eid}",
+        on_dispatch_finished=_on_wi_requirement_dispatch_finished,
+    )
+    wi_task_provider = EntityContextProvider(
+        entity_type="wi_task",
+        display_label="研发/测试任务",
+        get_snapshot=_get_wi_task_snapshot,
+        render_dispatch_prompt=_render_wi_task_dispatch,
+        url_path=lambda eid: f"/tasks/{eid}",
+        on_dispatch_finished=_on_wi_task_dispatch_finished,
+    )
+    return defect_provider, defect_kb_provider, wi_req_provider, wi_task_provider
 
 
-DEFECT_PROVIDER, DEFECT_KB_PROVIDER = _build_providers()
+DEFECT_PROVIDER, DEFECT_KB_PROVIDER, WI_REQUIREMENT_PROVIDER, WI_TASK_PROVIDER = _build_providers()
 
 
 def register_work_items_ai_adapters() -> None:
-    """仅当 ai_platform 模块启用时向 domain_registry 注册缺陷实体与知识源"""
+    """仅当 ai_platform 模块启用时向 domain_registry 注册缺陷、需求与任务实体及知识源"""
     from app.core.module_registry import module_registry
 
     if not module_registry.is_enabled("ai_platform"):
@@ -352,6 +638,8 @@ def register_work_items_ai_adapters() -> None:
 
     domain_registry.register_entity_provider(DEFECT_PROVIDER)
     domain_registry.register_kb_provider(DEFECT_KB_PROVIDER)
+    domain_registry.register_entity_provider(WI_REQUIREMENT_PROVIDER)
+    domain_registry.register_entity_provider(WI_TASK_PROVIDER)
     for intent_type, label in (
         ("create_defect", "新建缺陷"),
         ("transition_defect", "缺陷状态流转"),
@@ -366,4 +654,10 @@ def register_work_items_ai_adapters() -> None:
         )
 
 
-__all__ = ["DEFECT_PROVIDER", "DEFECT_KB_PROVIDER", "register_work_items_ai_adapters"]
+__all__ = [
+    "DEFECT_PROVIDER",
+    "DEFECT_KB_PROVIDER",
+    "WI_REQUIREMENT_PROVIDER",
+    "WI_TASK_PROVIDER",
+    "register_work_items_ai_adapters",
+]

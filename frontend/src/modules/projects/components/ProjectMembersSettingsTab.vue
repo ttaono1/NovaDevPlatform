@@ -49,7 +49,7 @@ const AUTOMATION_RULE_ITEMS = [
   { key: 'milestone_overdue_daily_alert', title: '里程碑与高优风险到期每日聚合提醒', desc: '纳入统一通知中心每日汇总，防高频单条刷屏（归档/暂停项目自动静默）。' },
   { key: 'report_go_release_ready', title: '测试报告签发 GO 且 0 高危缺陷触发可发版提醒', desc: '测试报告发布 Go 结论且无未闭环 P0/P1 时，自动提醒 PM 前往发版中心体检发布。' },
   { key: 'milestone_auto_actual_dates', title: '节点状态流转自动回填实际起止时间', desc: '里程碑进入进行中或完成态时，自动填充 actual_start / actual_end。' },
-  { key: 'sprint_burndown_alert', title: '迭代燃尽滞后 >20% 每日告警', desc: '每日 23:55 冻结燃尽快照，若进行中 Sprint 剩余故事点落后理想线超过 20% 则自动告警。' },
+  { key: 'sprint_burndown_alert', title: '迭代燃尽滞后 >20% 每日告警', desc: '每日 23:55 冻结燃尽快照，若进行中 Sprint 剩余工时落后理想线超过 20% 则自动告警。' },
   { key: 'weekly_pulse_reminder', title: '每周健康脉冲撰写提醒', desc: '每周五在待办汇总中提醒项目管理员一键 AI 起草并发布项目脉冲。' },
 ]
 const loading = ref(false)

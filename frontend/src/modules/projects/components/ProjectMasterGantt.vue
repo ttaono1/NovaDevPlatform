@@ -593,6 +593,7 @@ interface FlatGanttRow {
 const flatRows = computed<FlatGanttRow[]>(() => {
   if (!plan.value) return []
   const rows: FlatGanttRow[] = []
+  const canDragCollab = (props.canManage || props.canCollaborate !== false) && !props.isFrozen
 
   if (groupBy.value === 'track') {
     // 轨 1：项目计划 · 关键里程碑
@@ -636,7 +637,6 @@ const flatRows = computed<FlatGanttRow[]>(() => {
     }
 
     // 轨 2：开发计划（支持协作拖拽调整迭代/需求/任务排期）
-    const canDragCollab = (props.canManage || props.canCollaborate !== false) && !props.isFrozen
     const devList = (plan.value.tracks.dev || []).filter(matchesFilter)
     if (devList.length) {
       rows.push({
@@ -826,7 +826,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: c.owner_id,
             planned_start: c.planned_start,
             planned_end: c.planned_end,
-            editable: false,
+            editable: canDragCollab,
             link_url: c.link_url,
             raw: c,
           })
@@ -843,7 +843,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: tp.owner_id,
             planned_start: tp.planned_start,
             planned_end: tp.planned_end,
-            editable: false,
+            editable: canDragCollab,
             link_url: tp.link_url,
             raw: tp,
           })
@@ -891,7 +891,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: c.owner_id,
             planned_start: c.planned_start,
             planned_end: c.planned_end,
-            editable: false,
+            editable: canDragCollab,
             link_url: c.link_url,
             raw: c,
           })
@@ -1395,7 +1395,7 @@ function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-star
     } else if (ds.mode === 'resize-start') {
       const cand = dayjs(ds.origStart).add(ds.deltaDays, 'day')
       newStart = (cand.isAfter(dayjs(ds.origEnd)) ? dayjs(ds.origEnd) : cand).format('YYYY-MM-DD')
-      newEnd = dragState?.value?.origEnd || ds.origEnd
+      newEnd = ds.origEnd
     } else {
       const cand = dayjs(ds.origEnd).add(ds.deltaDays, 'day')
       newStart = ds.origStart

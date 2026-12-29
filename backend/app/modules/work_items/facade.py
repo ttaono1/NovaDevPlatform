@@ -1089,11 +1089,13 @@ async def get_sprint_work_items_stats(
     )
 
     # 统一按「预估工时(h)」驱动迭代燃尽图、历史速率与 Scope Creep 插单：
-    # 有子任务的需求按子任务工时计入（避免重复计算），无子任务的需求按需求自身预估工时计入，缺陷每条折算 2.0h
+    # - 支持最多 3 级父子任务：若有子任务，仅叶子任务计入总工时（防止父子重复计数）；
+    # - 有子任务的需求按叶子子任务工时计入，无子任务的需求按需求自身预估工时计入，缺陷每条折算 2.0h
+    parent_task_ids_with_children = {t.parent_id for t in tasks if t.parent_id}
     req_ids_with_tasks = {t.requirement_id for t in tasks if t.requirement_id}
     req_task_hours_map: dict[uuid.UUID, float] = {}
     for t in tasks:
-        if t.requirement_id:
+        if t.requirement_id and t.id not in parent_task_ids_with_children:
             t_hrs = float(t.estimate_hours) if t.estimate_hours is not None else float(t.story_points or 0.0)
             req_task_hours_map[t.requirement_id] = req_task_hours_map.get(t.requirement_id, 0.0) + t_hrs
     items_for_points: list[tuple[str, str, float, bool, str | None, str | None]] = []
@@ -1125,11 +1127,13 @@ async def get_sprint_work_items_stats(
         done = t.status in TASK_DONE_STATUSES
         hrs = float(t.estimate_hours) if t.estimate_hours is not None else float(t.story_points or 0.0)
         comp_d = t.completed_at.date().isoformat() if t.completed_at else None
-        items_for_points.append((f"task:{t.id}", t.task_code, hrs, done, comp_d, str(t.requirement_id) if t.requirement_id else None))
+        if t.id not in parent_task_ids_with_children:
+            items_for_points.append((f"task:{t.id}", t.task_code, hrs, done, comp_d, str(t.requirement_id) if t.requirement_id else None))
         task_items_out.append(
             {
                 "id": str(t.id),
                 "code": t.task_code,
+                "parent_id": str(t.parent_id) if t.parent_id else None,
                 "title": t.title,
                 "task_type": t.task_type or "dev",
                 "status": t.status,
@@ -1139,6 +1143,7 @@ async def get_sprint_work_items_stats(
                 "story_points": hrs,
                 "estimate_hours": hrs,
                 "done": done,
+                "is_blocked": bool(t.is_blocked),
                 "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
                 "completed_at": t.completed_at.isoformat() if t.completed_at else None,
             }

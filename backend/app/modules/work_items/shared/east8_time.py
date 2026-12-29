@@ -21,6 +21,11 @@ def today_start_east8(now_utc: datetime | None = None) -> datetime:
     return now_local.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def east8_today(now_utc: datetime | None = None) -> date:
+    """东八区当日自然日 date"""
+    return today_start_east8(now_utc).date()
+
+
 def format_due_date_east8(dt: datetime | None) -> str:
     """将 UTC 或 naive datetime 格式化为东八区 YYYY-MM-DD（空返回 '无'）"""
     if not dt:

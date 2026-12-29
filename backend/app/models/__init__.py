@@ -78,7 +78,14 @@ from app.models.defect import (
     UserDefectView,
 )
 from app.modules.work_items.shared.link_models import WorkItemLink
-from app.modules.work_items.shared.req_task_models import WIRequirement, WITask, WIComment
+from app.modules.work_items.shared.req_task_models import (
+    WIRequirement,
+    WITask,
+    WIComment,
+    WIHistory,
+    WIWorklog,
+    WIRequirementChange,
+)
 from app.modules.test_management.models import (
     TMTestPlan,
     TMCaseSet,

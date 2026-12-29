@@ -82,7 +82,15 @@ from app.modules.work_items.facade import (
     get_project_req_task_summary,
 )
 from app.modules.work_items.shared.link_models import WorkItemLink
-from app.modules.work_items.shared.req_task_models import WIRequirement, WITask, next_wi_seq
+from app.modules.work_items.shared.req_task_models import (
+    WIComment,
+    WIHistory,
+    WIRequirement,
+    WIRequirementChange,
+    WITask,
+    WIWorklog,
+    next_wi_seq,
+)
 
 DEMO_CODES = ("demo-nebula-v3", "demo-tianshu-v22")
 DEMO_BACKLOG_PREFIX = "[预研池演示]"
@@ -138,6 +146,10 @@ async def cleanup_previous_demo(db, tenant_id: uuid.UUID) -> None:
         await db.execute(delete(TestCase).where(TestCase.project_id.in_(pids)))
         await db.execute(delete(TMCaseModule).where(TMCaseModule.project_id.in_(pids)))
         await db.execute(delete(Defect).where(Defect.project_id.in_(pids)))
+        await db.execute(delete(WIWorklog).where(WIWorklog.project_id.in_(pids)))
+        await db.execute(delete(WIRequirementChange).where(WIRequirementChange.project_id.in_(pids)))
+        await db.execute(delete(WIHistory).where(WIHistory.project_id.in_(pids)))
+        await db.execute(delete(WIComment).where(WIComment.project_id.in_(pids)))
         await db.execute(delete(WITask).where(WITask.project_id.in_(pids)))
         await db.execute(delete(WIRequirement).where(WIRequirement.project_id.in_(pids)))
         await db.execute(
@@ -212,8 +224,8 @@ async def main() -> None:
         # 0. 全局未立项公共需求池（2 条 project_id=None，验证立项前需求先行入池）
         # =========================================================================
         for title, prio, pts in [
-            (f"{DEMO_BACKLOG_PREFIX} AI 跨端崩溃日志实时聚类与自动建单评估", "P1", 5.0),
-            (f"{DEMO_BACKLOG_PREFIX} 海外多语言离线语音包热更新调研", "P2", 3.0),
+            (f"{DEMO_BACKLOG_PREFIX} AI 跨端崩溃日志实时聚类与自动建单评估", "P1", 24.0),
+            (f"{DEMO_BACKLOG_PREFIX} 海外多语言离线语音包热更新调研", "P2", 16.0),
         ]:
             db.add(
                 WIRequirement(
@@ -373,8 +385,8 @@ async def main() -> None:
             end_date=today - timedelta(days=10),
             started_at=dt_utc(today - timedelta(days=20)),
             closed_at=dt_utc(today - timedelta(days=10), 18),
-            capacity_points=24,
-            summary_snapshot_json={"committed_points": 21.0, "total_points": 21.0, "completed_points": 21.0, "added_points": 0.0, "completion_rate": 100.0},
+            capacity_points=80,
+            summary_snapshot_json={"committed_points": 44.0, "total_points": 44.0, "completed_points": 44.0, "added_points": 0.0, "completion_rate": 100.0},
             created_by_id=pm_user.id,
         )
         sp_a2 = ProjectSprint(
@@ -387,19 +399,19 @@ async def main() -> None:
             start_date=today - timedelta(days=9),
             end_date=today + timedelta(days=2),
             started_at=dt_utc(today - timedelta(days=9)),
-            capacity_points=26,
+            capacity_points=100,
             created_by_id=pm_user.id,
         )
         db.add_all([sp_a1, sp_a2])
         await db.flush()
 
-        # 项目 A 5 条需求（4 条 v3.0.0 核心需求 + 1 条基线后插单需求）
+        # 项目 A 5 条需求（4 条 v3.0.0 核心需求 + 1 条基线后插单需求，工作量统一为小时 h）
         req_a_specs = [
-            ("BLE 5.0 智能设备一键极速配网与断线自愈", "P0", "accepted", sp_a1.id, ms_a_objs[3].id, ver_a30.id, 8.0, False, ["android", "ios", "backend"]),
-            ("统一多端会员订阅收银台（微信/支付宝/Apple Pay）", "P0", "accepted", sp_a2.id, ms_a_objs[2].id, ver_a30.id, 8.0, False, ["web", "android", "ios", "api"]),
-            ("Web 运营控制台实时设备在线遥测大屏", "P1", "testing", sp_a2.id, ms_a_objs[3].id, ver_a30.id, 5.0, False, ["web", "backend"]),
-            ("【基线后插单】设备固件静默差分升级防变砖校验", "P1", "testing", sp_a2.id, ms_a_objs[4].id, ver_a30.id, 3.0, True, ["android", "backend"]),
-            ("v3.1 家庭多成员设备共享细粒度权限模型", "P2", "ready", None, None, ver_a31.id, 5.0, False, ["web", "android", "ios"]),
+            ("BLE 5.0 智能设备一键极速配网与断线自愈", "P0", "accepted", sp_a1.id, ms_a_objs[3].id, ver_a30.id, 44.0, False, ["android", "ios", "backend"]),
+            ("统一多端会员订阅收银台（微信/支付宝/Apple Pay）", "P0", "accepted", sp_a2.id, ms_a_objs[2].id, ver_a30.id, 46.0, False, ["web", "android", "ios", "api"]),
+            ("Web 运营控制台实时设备在线遥测大屏", "P1", "testing", sp_a2.id, ms_a_objs[3].id, ver_a30.id, 14.0, False, ["web", "backend"]),
+            ("【基线后插单】设备固件静默差分升级防变砖校验", "P1", "testing", sp_a2.id, ms_a_objs[4].id, ver_a30.id, 16.0, True, ["android", "backend"]),
+            ("v3.1 家庭多成员设备共享细粒度权限模型", "P2", "ready", None, None, ver_a31.id, 24.0, False, ["web", "android", "ios"]),
         ]
         reqs_a: list[WIRequirement] = []
         for rtitle, prio, rst, spid, msid, vid, pts, is_sc, ptags in req_a_specs:
@@ -422,6 +434,19 @@ async def main() -> None:
                 planned_end=today - timedelta(days=5),
                 actual_end=today - timedelta(days=1) if rst == "accepted" else None,
                 platform_tags=ptags,
+                tags=["核心版本", "多端联调"] if not is_sc else ["基线变更", "安全校验"],
+                source="customer" if is_sc else "product_plan",
+                business_value="high" if prio == "P0" else "medium",
+                review_status="approved",
+                reviewed_by_id=pm_user.id,
+                reviewed_at=dt_utc(today - timedelta(days=16)),
+                review_note="需求边界与多端验收标准已评审定稿。",
+                acceptance_criteria=[
+                    {"id": f"ac_{prio}_1", "title": "多端主流程联调通过且状态实时同步", "done": rst in ("accepted", "testing")},
+                    {"id": f"ac_{prio}_2", "title": "异常弱网/重试兜底逻辑覆盖且接口 P95 < 200ms", "done": rst == "accepted"},
+                ],
+                spec_version=2 if is_sc else 1,
+                change_count=1 if is_sc else 0,
                 is_scope_change=is_sc,
                 created_by_id=pm_user.id,
                 updated_by_id=pm_user.id,
@@ -429,6 +454,49 @@ async def main() -> None:
             db.add(r_obj)
             reqs_a.append(r_obj)
         await db.flush()
+
+        # 为项目 A 的插单需求 reqs_a[3] 补全一条已生效的正式需求变更记录（CR-v2）及历史审计
+        db.add(
+            WIRequirementChange(
+                tenant_id=tid,
+                project_id=proj_a.id,
+                requirement_id=reqs_a[3].id,
+                change_version=2,
+                change_type="scope",
+                reason="硬件安全评审要求差分升级包必须追加端云双签名 SHA256 校验，防止弱网篡改变砖",
+                impact_summary="新增后端签名与端侧校验共 6h，补充 2 条异常用例",
+                impact_hours=6.0,
+                impact_days=1,
+                before_snapshot={
+                    "title": "设备固件静默差分升级基础校验",
+                    "priority": "P2",
+                    "estimate_hours": 10.0,
+                    "planned_end": (today - timedelta(days=6)).isoformat(),
+                },
+                after_snapshot={
+                    "title": reqs_a[3].title,
+                    "priority": "P1",
+                    "estimate_hours": 16.0,
+                    "planned_end": (today - timedelta(days=5)).isoformat(),
+                },
+                status="approved",
+                proposer_id=pm_user.id,
+                approver_id=dev_user.id,
+                approved_at=dt_utc(today - timedelta(days=6), 14),
+                approve_note="方案清晰，已在 Sprint 2 吸收消化",
+            )
+        )
+        db.add(
+            WIHistory(
+                tenant_id=tid,
+                project_id=proj_a.id,
+                entity_type="requirement",
+                entity_id=reqs_a[3].id,
+                operator_id=pm_user.id,
+                action_type="req_change",
+                summary="需求变更 CR-v2（范围变更）已生效，规格升至 v2：追加端云双签名 SHA256 校验",
+            )
+        )
 
         # 项目 A 研发任务（8 条 dev）+ 测试准备任务（3 条 test）
         task_a_specs = [
@@ -463,7 +531,13 @@ async def main() -> None:
                 reporter_id=pm_user.id,
                 estimate_hours=hrs,
                 actual_hours=hrs,
-                story_points=pts,
+                story_points=hrs,
+                checklist_json=[
+                    {"id": "ck1", "title": "接口契约与错误码对齐", "done": tst == "done"},
+                    {"id": "ck2", "title": "核心边界单元测试与自测通过", "done": tst == "done"},
+                ],
+                branch_name=f"feat/nebula-{ptag}-{len(tasks_a) + 1}",
+                pr_url=f"https://github.com/ttaono1/NovaDevPlatform/pull/{101 + len(tasks_a)}",
                 planned_start=today - timedelta(days=14),
                 planned_end=today - timedelta(days=5),
                 completed_at=dt_utc(today - timedelta(days=5)) if tst == "done" else None,
@@ -474,11 +548,52 @@ async def main() -> None:
             tasks_a.append(tk)
         await db.flush()
 
-        # 冻结 Sprint 2 初始承诺范围（把插单需求 reqs_a[3] 及其子任务排除在初始承诺之外，真实呈现 Scope Creep +4.0pt！）
+        # 为项目 A 首条收银台任务补充每日工时登记明细与 3 级评论示例
+        db.add_all([
+            WIWorklog(tenant_id=tid, project_id=proj_a.id, task_id=tasks_a[4].id, user_id=dev_user.id, work_date=today - timedelta(days=7), hours=8.0, note="完成收银台幂等订单表与支付回调验签"),
+            WIWorklog(tenant_id=tid, project_id=proj_a.id, task_id=tasks_a[4].id, user_id=dev_user.id, work_date=today - timedelta(days=6), hours=8.0, note="完成三端沙箱联调与并发重放压测"),
+        ])
+        cm_root = WIComment(
+            tenant_id=tid,
+            project_id=proj_a.id,
+            entity_type="requirement",
+            entity_id=reqs_a[1].id,
+            author_id=pm_user.id,
+            content="<p>请研发与测试确认 Apple Pay 沙箱续费回调的超时重试策略。</p>",
+            mentioned_user_ids=[str(dev_user.id), str(qa_user.id)],
+        )
+        db.add(cm_root)
+        await db.flush()
+        cm_l2 = WIComment(
+            tenant_id=tid,
+            project_id=proj_a.id,
+            entity_type="requirement",
+            entity_id=reqs_a[1].id,
+            parent_id=cm_root.id,
+            author_id=dev_user.id,
+            content="<p>已接入指数退避 3 次重试与幂等订单号锁，并发重放安全。</p>",
+            mentioned_user_ids=[str(pm_user.id)],
+        )
+        db.add(cm_l2)
+        await db.flush()
+        db.add(
+            WIComment(
+                tenant_id=tid,
+                project_id=proj_a.id,
+                entity_type="requirement",
+                entity_id=reqs_a[1].id,
+                parent_id=cm_l2.id,
+                author_id=qa_user.id,
+                content="<p>R2 复测 10 次并发回调已 100% 验证通过。</p>",
+                mentioned_user_ids=[],
+            )
+        )
+
+        # 冻结 Sprint 2 初始承诺范围（把插单需求 reqs_a[3] 及其子任务排除在初始承诺之外，真实呈现 Scope Creep +16h！）
         committed_tasks_s2 = [t for t in tasks_a if t.sprint_id == sp_a2.id and t.requirement_id != reqs_a[3].id]
         sp_a2.committed_scope_json = {
             "frozen_at": dt_utc(today - timedelta(days=9)).isoformat(),
-            "committed_points": sum(float(t.story_points or 0) for t in committed_tasks_s2),
+            "committed_points": sum(float(t.estimate_hours or 0) for t in committed_tasks_s2),
             "item_keys": [f"task:{t.id}" for t in committed_tasks_s2],
             "req_ids": [str(reqs_a[1].id), str(reqs_a[2].id)],
         }
@@ -765,7 +880,7 @@ async def main() -> None:
                 project_id=proj_a.id,
                 item_type="decision",
                 title="【架构决策】v3.0 差分 OTA 增加端云双签名防篡改校验",
-                description="虽在基线锁定后新增 3pt 工作量，但消除了弱网刷机变砖风险，已在 Sprint 2 按期消化。",
+                description="虽在基线锁定后新增 16h 工作量，但消除了弱网刷机变砖风险，已在 Sprint 2 按期消化。",
                 level="medium",
                 status="resolved",
                 owner_id=dev_user.id,
@@ -889,7 +1004,7 @@ async def main() -> None:
             if deps:
                 ms_b_objs[idx].depends_on_ids = deps
 
-        # 项目 B 活跃冲刺（燃尽滞后 + 挤压测试窗口）
+        # 项目 B 活跃冲刺（燃尽滞后 + 挤压测试窗口，容量与承诺统一为小时 h）
         sp_b1 = ProjectSprint(
             tenant_id=tid,
             project_id=proj_b.id,
@@ -900,8 +1015,8 @@ async def main() -> None:
             start_date=today - timedelta(days=10),
             end_date=today + timedelta(days=2),
             started_at=dt_utc(today - timedelta(days=10)),
-            capacity_points=24,
-            committed_scope_json={"frozen_at": dt_utc(today - timedelta(days=10)).isoformat(), "committed_points": 22.0, "item_keys": [], "req_ids": []},
+            capacity_points=100,
+            committed_scope_json={"frozen_at": dt_utc(today - timedelta(days=10)).isoformat(), "committed_points": 86.0, "item_keys": [], "req_ids": []},
             created_by_id=pm_user.id,
         )
         db.add(sp_b1)
@@ -909,10 +1024,10 @@ async def main() -> None:
 
         # 项目 B 4 条需求（3 条已提测 testing，其中第 3 条故意不挂测试计划，验证「未覆盖已提测需求防漏预警」！）
         req_b_specs = [
-            ("Modbus-TCP 多从站毫秒级轮询与寄存器映射配置", "P0", "testing", 8.0, ["backend", "web"]),
-            ("边缘网关断网本地 SQLite 环形缓存与恢复续传", "P0", "testing", 6.0, ["backend", "api"]),
-            ("【防漏测演示】网关 SNMP v3 安全陷阱告警推送（已提测但未建用例入轮）", "P1", "testing", 5.0, ["api", "web"]),
-            ("Web 控制台通道报文实时十六进制抓包诊断器", "P1", "in_progress", 5.0, ["web"]),
+            ("Modbus-TCP 多从站毫秒级轮询与寄存器映射配置", "P0", "testing", 28.0, ["backend", "web"]),
+            ("边缘网关断网本地 SQLite 环形缓存与恢复续传", "P0", "testing", 16.0, ["backend", "api"]),
+            ("【防漏测演示】网关 SNMP v3 安全陷阱告警推送（已提测但未建用例入轮）", "P1", "testing", 16.0, ["api", "web"]),
+            ("Web 控制台通道报文实时十六进制抓包诊断器", "P1", "in_progress", 26.0, ["web"]),
         ]
         reqs_b: list[WIRequirement] = []
         for rtitle, prio, rst, pts, ptags in req_b_specs:
@@ -933,12 +1048,48 @@ async def main() -> None:
                 planned_start=today - timedelta(days=12),
                 planned_end=today + timedelta(days=1),
                 platform_tags=ptags,
+                source="customer" if prio == "P0" else "internal",
+                business_value="high" if prio == "P0" else "medium",
+                review_status="approved" if rst == "testing" else "pending",
+                acceptance_criteria=[
+                    {"id": f"acb_{prio}_1", "title": "72h 连续运行无内存泄漏与数据丢失", "done": False},
+                    {"id": f"acb_{prio}_2", "title": "异常断网恢复后按时间戳严格保序补传", "done": False},
+                ],
                 created_by_id=pm_user.id,
                 updated_by_id=pm_user.id,
             )
             db.add(rb)
             reqs_b.append(rb)
         await db.flush()
+
+        # 项目 B 需求 reqs_b[1] 挂一条「待确认」的需求变更单（CR-v2），方便在界面直接体验 Diff 对比与确认生效
+        db.add(
+            WIRequirementChange(
+                tenant_id=tid,
+                project_id=proj_b.id,
+                requirement_id=reqs_b[1].id,
+                change_version=2,
+                change_type="acceptance",
+                reason="产线现场要求断网本地缓存时长由 2 小时提升至 6 小时，并增加 SQLite WAL 防锁冲突模式",
+                impact_summary="需增加环形缓冲分区配额并补跑 6h 断网续传压测，预计增时 +8h",
+                impact_hours=8.0,
+                impact_days=2,
+                before_snapshot={
+                    "title": reqs_b[1].title,
+                    "priority": "P0",
+                    "estimate_hours": 16.0,
+                    "planned_end": (today + timedelta(days=1)).isoformat(),
+                },
+                after_snapshot={
+                    "title": "边缘网关断网 6h 本地 SQLite WAL 环形缓存与恢复续传",
+                    "priority": "P0",
+                    "estimate_hours": 24.0,
+                    "planned_end": (today + timedelta(days=3)).isoformat(),
+                },
+                status="pending",
+                proposer_id=pm_user.id,
+            )
+        )
 
         # 项目 B 6 条研发任务 + 2 条测试准备任务（覆盖 todo / in_progress / in_review / done 看板四列！）
         task_b_specs = [
@@ -969,7 +1120,14 @@ async def main() -> None:
                 assignee_id=aid,
                 reporter_id=pm_user.id,
                 estimate_hours=hrs,
-                story_points=pts,
+                story_points=hrs,
+                is_blocked=(len(tasks_b) == 2),
+                blocked_reason="SQLite 并发写入触发 database is locked 锁冲突（P0 DTS901 排查中）" if len(tasks_b) == 2 else None,
+                checklist_json=[
+                    {"id": "ckb1", "title": "协议仿真器联调验证", "done": tst == "done"},
+                    {"id": "ckb2", "title": "断网异常注入测试", "done": False},
+                ],
+                branch_name=f"fix/tianshu-{ptag}-{len(tasks_b) + 1}",
                 planned_start=today - timedelta(days=10),
                 planned_end=today + timedelta(days=2),
                 completed_at=dt_utc(today - timedelta(days=2)) if tst == "done" else None,
@@ -979,10 +1137,53 @@ async def main() -> None:
             db.add(tk)
             tasks_b.append(tk)
         await db.flush()
+
+        # 为项目 B 构造真实的 3 级父子任务树（L1 tasks_b[4] -> L2 tasks_b[5] -> L3 孙任务）并补充工时日志
+        tasks_b[5].parent_id = tasks_b[4].id
+        task_b_l3 = WITask(
+            tenant_id=tid,
+            seq=await next_wi_seq(db, "seq_wi_tasks_seq"),
+            project_id=proj_b.id,
+            requirement_id=reqs_b[3].id,
+            parent_id=tasks_b[5].id,
+            version_id=ver_b22.id,
+            sprint_id=sp_b1.id,
+            milestone_id=ms_b_objs[1].id,
+            title="[L3 孙任务] 抓包报文十六进制高亮解析与一键导出 pcap",
+            task_type="dev",
+            priority="P1",
+            status="todo",
+            platform_tag="web",
+            assignee_id=dev2_user.id,
+            reporter_id=dev_user.id,
+            estimate_hours=6.0,
+            story_points=6.0,
+            planned_start=today - timedelta(days=2),
+            planned_end=today + timedelta(days=2),
+            created_by_id=dev_user.id,
+            updated_by_id=dev_user.id,
+        )
+        db.add(task_b_l3)
+        tasks_b.append(task_b_l3)
+        await db.flush()
+        db.add(
+            WIWorklog(
+                tenant_id=tid,
+                project_id=proj_b.id,
+                task_id=tasks_b[2].id,
+                user_id=dev_user.id,
+                work_date=today - timedelta(days=1),
+                hours=6.5,
+                note="定位 SQLite 并发写锁堆栈，准备切换 WAL 模式",
+            )
+        )
+        tasks_b[2].actual_hours = 6.5
+
+        parent_b_ids = {t.parent_id for t in tasks_b if t.parent_id}
         sp_b1.committed_scope_json = {
             "frozen_at": dt_utc(today - timedelta(days=10)).isoformat(),
-            "committed_points": sum(float(t.story_points or 0) for t in tasks_b),
-            "item_keys": [f"task:{t.id}" for t in tasks_b],
+            "committed_points": sum(float(t.estimate_hours or 0) for t in tasks_b if t.id not in parent_b_ids),
+            "item_keys": [f"task:{t.id}" for t in tasks_b if t.id not in parent_b_ids],
             "req_ids": [str(r.id) for r in reqs_b],
         }
 
@@ -1245,9 +1446,9 @@ async def main() -> None:
         ), "项目 B 第二轮回归节点应处于待实例化(32h)状态"
         assert len(gantt_b["collisions"]) >= 1, f"项目 B 甘特图应检测到提测/冲刺挤压测试窗口碰撞带，实测: {gantt_b['collisions']}"
 
-        # 验证双轨任务拆分与需求漏测提醒
+        # 验证双轨任务拆分与需求漏测提醒（项目 B 含 L1->L2->L3 三级研发任务共 7 条）
         assert rt_a["dev_task_total"] == 8 and rt_a["qa_task_total"] == 3, f"项目 A 研/测双轨任务计数错误: {rt_a}"
-        assert rt_b["dev_task_total"] == 6 and rt_b["qa_task_total"] == 2, f"项目 B 研/测双轨任务计数错误: {rt_b}"
+        assert rt_b["dev_task_total"] == 7 and rt_b["qa_task_total"] == 2, f"项目 B 研/测双轨任务计数错误: {rt_b}"
         assert (
             cov_b["covered_count"] == 2
             and cov_b["uncovered_count"] == 2
@@ -1369,7 +1570,27 @@ async def verify_live_http(base_url: str = "http://127.0.0.1:9096/api/v1") -> No
             else:
                 assert pd["scope_summary"]["uncovered_count"] == 2, f"项目 B 计划详情应返回 2 条未覆盖需求预警: {pd['scope_summary']}"
 
-    print("✅ 9096 -> 8986 全栈 HTTP 26 项真实接口巡检 100% 零报错通过！（所有测试数据完好保留）")
+        # 5. v92 需求导出 Excel、需求变更管理 CR、3 级父子任务与防第 4 级越界校验
+        r_exp = await client.get("/requirements/export", params={"project_id": str(pa.id)})
+        assert r_exp.status_code == 200 and r_exp.content[:4] == b"PK\x03\x04", f"Excel 导出异常: {r_exp.status_code}"
+
+        reqs_a_list = (await client.get("/requirements", params={"project_id": str(pa.id)})).json()["items"]
+        changed_req = next((x for x in reqs_a_list if (x.get("change_count") or 0) >= 1), None)
+        assert changed_req is not None, "项目 A 应存在至少 1 条发生过正式变更(CR)的需求"
+        req_detail = (await client.get(f"/requirements/{changed_req['req_code']}")).json()
+        assert req_detail["spec_version"] >= 2 and len(req_detail.get("changes") or []) >= 1, req_detail
+        assert len(req_detail.get("linked_cases") or []) >= 1, "需求详情应经 test_management.facade 返回关联用例"
+
+        tasks_b_list = (await client.get("/tasks", params={"project_id": str(pb.id)})).json()["items"]
+        l1_with_sub = next((x for x in tasks_b_list if x.get("depth") == 1 and (x.get("subtask_total") or 0) >= 2), None)
+        l3_task = next((x for x in tasks_b_list if x.get("depth") == 3), None)
+        assert l1_with_sub is not None and l3_task is not None, "项目 B 应包含完整 L1 -> L2 -> L3 三级任务链"
+        t_detail = (await client.get(f"/tasks/{l1_with_sub['task_code']}")).json()
+        assert len(t_detail.get("subtasks") or []) >= 1 and len(t_detail["subtasks"][0].get("children") or []) >= 1, t_detail
+        r_l4 = await client.post("/tasks", json={"parent_id": l3_task["id"], "title": "非法第4级任务测试"})
+        assert r_l4.status_code == 400, f"超出 3 级任务上限应被 400 拦截，实测: {r_l4.status_code} {r_l4.text}"
+
+    print("✅ 9096 -> 8986 全栈 HTTP 31 项真实接口巡检（含 Excel 导出 / 需求变更 CR / 3 级任务防越界）100% 零报错通过！")
 
 
 async def verify_three_personas(base_url: str = "http://127.0.0.1:9096/api/v1") -> None:

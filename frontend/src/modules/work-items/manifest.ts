@@ -42,10 +42,22 @@ export const workItemsModuleManifest: FrontendModuleManifest = {
       meta: { title: '需求池', moduleCode: 'work_items' },
     },
     {
+      path: 'requirements/:id',
+      name: 'requirement-detail',
+      component: () => import('@/modules/work-items/requirements/views/RequirementDetail.vue'),
+      meta: { title: '需求详情', moduleCode: 'work_items' },
+    },
+    {
       path: 'tasks',
       name: 'task-list',
       component: () => import('@/modules/work-items/tasks/views/TaskList.vue'),
       meta: { title: '研发任务', moduleCode: 'work_items' },
+    },
+    {
+      path: 'tasks/:id',
+      name: 'task-detail',
+      component: () => import('@/modules/work-items/tasks/views/TaskDetail.vue'),
+      meta: { title: '任务详情', moduleCode: 'work_items' },
     },
   ],
 }

@@ -13,6 +13,7 @@ import { message, Modal } from 'ant-design-vue'
 import {
   BranchesOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   ImportOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -31,14 +32,16 @@ import {
 } from '@/modules/work-items/defects/api/defectApi'
 import DefectDetailContent from '@/modules/work-items/defects/components/DefectDetailContent.vue'
 import DefectQuickCreateModal from '@/modules/work-items/defects/components/DefectQuickCreateModal.vue'
+import RequirementDetailContent from '@/modules/work-items/requirements/components/RequirementDetailContent.vue'
+import TaskDetailContent from '@/modules/work-items/tasks/components/TaskDetailContent.vue'
 import {
   PLATFORM_TAG_OPTIONS,
+  REQ_REVIEW_OPTIONS,
   REQ_STATUS_OPTIONS,
   TASK_STATUS_OPTIONS,
   TASK_TYPE_OPTIONS,
   requirementApi,
   taskApi,
-  type WICommentItem,
   type WIRequirementItem,
   type WITaskItem,
 } from '@/modules/work-items/api/reqTaskApi'
@@ -153,17 +156,71 @@ const kanbanBuckets = ref<Record<string, WITaskItem[]>>({
   done: [],
 })
 
-// ==================== 通用 REQ/TASK 详情抽屉 + wi_comments ====================
+// ==================== 通用 REQ/TASK 统一双栏工作台抽屉（含返回导航栈） ====================
 const wiDrawerOpen = ref(false)
 const wiDrawerType = ref<'requirement' | 'task'>('requirement')
-const activeReq = ref<WIRequirementItem | null>(null)
-const activeTask = ref<WITaskItem | null>(null)
-const savingDrawer = ref(false)
-const reqEditForm = ref<any>({})
-const taskEditForm = ref<any>({})
-const wiComments = ref<WICommentItem[]>([])
-const wiCommentText = ref('')
-const wiMentionIds = ref<string[]>([])
+const activeReqId = ref('')
+const activeTaskId = ref('')
+const wiDrawerStack = ref<Array<{ type: 'requirement' | 'task'; id: string; label: string }>>([])
+const exportingReqs = ref(false)
+const expandedTaskKeys = ref<string[]>([])
+const taskTreeCollapsed = ref(false)
+
+// 项目内新建 L2/L3 子任务弹窗
+const projSubModalOpen = ref(false)
+const projSubParent = ref<WITaskItem | null>(null)
+const projSubTitle = ref('')
+const projSubHours = ref<number>(4)
+const projSubAssigneeId = ref<string | undefined>(undefined)
+const creatingProjSub = ref(false)
+
+const reviewMap = Object.fromEntries(REQ_REVIEW_OPTIONS.map((o) => [o.value, o]))
+const wiNavBackLabel = computed(() => {
+  const top = wiDrawerStack.value[wiDrawerStack.value.length - 1]
+  return top ? `返回 ${top.label}` : ''
+})
+
+// 项目内 3 级任务树组装
+const taskTree = computed<WITaskItem[]>(() => {
+  const map = new Map<string, WITaskItem & { children?: WITaskItem[] }>()
+  for (const t of tasks.value) map.set(t.id, { ...t, children: undefined })
+  const roots: WITaskItem[] = []
+  for (const t of tasks.value) {
+    const node = map.get(t.id)!
+    if (t.parent_id && map.has(t.parent_id)) {
+      const p = map.get(t.parent_id)!
+      if (!p.children) p.children = []
+      p.children.push(node)
+    } else {
+      roots.push(node)
+    }
+  }
+  return roots
+})
+
+const expandableTaskIds = computed<string[]>(() => {
+  const ids: string[] = []
+  const walk = (nodes: WITaskItem[]) => {
+    for (const n of nodes) {
+      if (n.children && n.children.length > 0) {
+        ids.push(n.id)
+        walk(n.children)
+      }
+    }
+  }
+  walk(taskTree.value)
+  return ids
+})
+
+function toggleProjTaskExpandAll() {
+  if (expandedTaskKeys.value.length > 0) {
+    taskTreeCollapsed.value = true
+    expandedTaskKeys.value = []
+  } else {
+    taskTreeCollapsed.value = false
+    expandedTaskKeys.value = [...expandableTaskIds.value]
+  }
+}
 
 // ==================== 3. 缺陷 DTS 状态 ====================
 const loading = ref(false)
@@ -247,6 +304,9 @@ async function loadTasks() {
     })
     tasks.value = res.items || []
     taskTotal.value = res.total || 0
+    if (!taskTreeCollapsed.value) {
+      expandedTaskKeys.value = [...expandableTaskIds.value]
+    }
     syncKanbanBuckets()
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '加载任务失败')
@@ -606,125 +666,119 @@ function deleteTask(row: WITaskItem) {
   })
 }
 
-// ==================== 详情抽屉与评论 ====================
-async function openReqDrawer(row: WIRequirementItem) {
+// ==================== 统一双栏工作台抽屉 ====================
+function currentWiSnapshot() {
+  if (!wiDrawerOpen.value) return null
+  if (wiDrawerType.value === 'requirement' && activeReqId.value) {
+    const found = reqs.value.find((r) => r.id === activeReqId.value)
+    return { type: 'requirement' as const, id: activeReqId.value, label: found?.req_code || '上一需求' }
+  }
+  if (wiDrawerType.value === 'task' && activeTaskId.value) {
+    const found = tasks.value.find((t) => t.id === activeTaskId.value)
+    return { type: 'task' as const, id: activeTaskId.value, label: found?.task_code || '上一任务' }
+  }
+  return null
+}
+
+function openReqDrawer(row: WIRequirementItem | { id: string }, fromDrawerJump = false) {
+  if (fromDrawerJump) {
+    const snap = currentWiSnapshot()
+    if (snap && !(snap.type === 'requirement' && snap.id === row.id)) {
+      wiDrawerStack.value.push(snap)
+    }
+  } else {
+    wiDrawerStack.value = []
+  }
   wiDrawerType.value = 'requirement'
-  const detail = await requirementApi.get(row.id)
-  activeReq.value = detail
-  reqEditForm.value = {
-    title: detail.title,
-    description: detail.description || '',
-    priority: detail.priority || 'P1',
-    status: detail.status || 'ready',
-    story_points: detail.story_points ?? 0,
-    owner_id: detail.owner_id || undefined,
-    dev_owner_id: detail.dev_owner_id || undefined,
-    qa_owner_id: detail.qa_owner_id || undefined,
-    sprint_id: detail.sprint_id || undefined,
-    milestone_id: detail.milestone_id || undefined,
-    version_id: detail.version_id || undefined,
-    planned_start: detail.planned_start || '',
-    planned_end: detail.planned_end || '',
-  }
-  wiComments.value = await requirementApi.listComments(row.id)
+  activeReqId.value = row.id
   wiDrawerOpen.value = true
 }
 
-async function openTaskDrawer(row: WITaskItem) {
+function openTaskDrawer(row: WITaskItem | { id: string }, fromDrawerJump = false) {
+  if (fromDrawerJump) {
+    const snap = currentWiSnapshot()
+    if (snap && !(snap.type === 'task' && snap.id === row.id)) {
+      wiDrawerStack.value.push(snap)
+    }
+  } else {
+    wiDrawerStack.value = []
+  }
   wiDrawerType.value = 'task'
-  const detail = await taskApi.get(row.id)
-  activeTask.value = detail
-  taskEditForm.value = {
-    title: detail.title,
-    description: detail.description || '',
-    task_type: detail.task_type || 'dev',
-    status: detail.status || 'todo',
-    platform_tag: detail.platform_tag || undefined,
-    story_points: detail.story_points ?? 0,
-    estimate_hours: detail.estimate_hours ?? undefined,
-    actual_hours: detail.actual_hours ?? undefined,
-    assignee_id: detail.assignee_id || undefined,
-    sprint_id: detail.sprint_id || undefined,
-    milestone_id: detail.milestone_id || undefined,
-    version_id: detail.version_id || undefined,
-    planned_start: detail.planned_start || '',
-    planned_end: detail.planned_end || '',
-  }
-  wiComments.value = await taskApi.listComments(row.id)
+  activeTaskId.value = row.id
   wiDrawerOpen.value = true
 }
 
-async function saveDrawerEdit() {
-  savingDrawer.value = true
-  try {
-    if (wiDrawerType.value === 'requirement' && activeReq.value) {
-      const updated = await requirementApi.update(activeReq.value.id, {
-        title: reqEditForm.value.title?.trim(),
-        description: reqEditForm.value.description,
-        priority: reqEditForm.value.priority,
-        status: reqEditForm.value.status,
-        story_points: reqEditForm.value.story_points ?? 0,
-        owner_id: reqEditForm.value.owner_id || null,
-        dev_owner_id: reqEditForm.value.dev_owner_id || null,
-        qa_owner_id: reqEditForm.value.qa_owner_id || null,
-        sprint_id: reqEditForm.value.sprint_id || null,
-        milestone_id: reqEditForm.value.milestone_id || null,
-        version_id: reqEditForm.value.version_id || null,
-        planned_start: reqEditForm.value.planned_start || null,
-        planned_end: reqEditForm.value.planned_end || null,
-      })
-      activeReq.value = updated
-      message.success('需求已保存')
-      await loadReqs()
-      emit('changed')
-    } else if (wiDrawerType.value === 'task' && activeTask.value) {
-      const updated = await taskApi.update(activeTask.value.id, {
-        title: taskEditForm.value.title?.trim(),
-        description: taskEditForm.value.description,
-        task_type: taskEditForm.value.task_type || 'dev',
-        status: taskEditForm.value.status,
-        platform_tag: taskEditForm.value.platform_tag || null,
-        story_points: taskEditForm.value.story_points ?? 0,
-        estimate_hours: taskEditForm.value.estimate_hours ?? null,
-        actual_hours: taskEditForm.value.actual_hours ?? null,
-        assignee_id: taskEditForm.value.assignee_id || null,
-        sprint_id: taskEditForm.value.sprint_id || null,
-        milestone_id: taskEditForm.value.milestone_id || null,
-        version_id: taskEditForm.value.version_id || null,
-        planned_start: taskEditForm.value.planned_start || null,
-        planned_end: taskEditForm.value.planned_end || null,
-      })
-      activeTask.value = updated
-      message.success('任务已保存')
-      await Promise.all([loadTasks(), loadReqs()])
-      emit('changed')
-    }
-  } catch (e: any) {
-    message.error(e?.response?.data?.detail || '保存失败')
-  } finally {
-    savingDrawer.value = false
+function popWiDrawerStack() {
+  const prev = wiDrawerStack.value.pop()
+  if (!prev) return
+  if (prev.type === 'requirement') {
+    wiDrawerType.value = 'requirement'
+    activeReqId.value = prev.id
+  } else {
+    wiDrawerType.value = 'task'
+    activeTaskId.value = prev.id
   }
 }
 
-async function submitWIComment() {
-  if (!wiCommentText.value.trim()) return
-  try {
-    const body = { content: wiCommentText.value.trim(), mentioned_user_ids: wiMentionIds.value }
-    const created =
-      wiDrawerType.value === 'requirement' && activeReq.value
-        ? await requirementApi.createComment(activeReq.value.id, body)
-        : activeTask.value
-          ? await taskApi.createComment(activeTask.value.id, body)
-          : null
-    if (created) {
-      wiComments.value.push(created)
-      wiCommentText.value = ''
-      wiMentionIds.value = []
-      message.success('评论已发送')
-    }
-  } catch (e: any) {
-    message.error(e?.response?.data?.detail || '发送失败')
+function openProjAddSubModal(parent: WITaskItem) {
+  projSubParent.value = parent
+  projSubTitle.value = ''
+  projSubHours.value = 4
+  projSubAssigneeId.value = parent.assignee_id || undefined
+  projSubModalOpen.value = true
+}
+
+async function confirmProjAddSubTask() {
+  if (!projSubParent.value || !projSubTitle.value.trim()) {
+    message.warning('请输入子任务标题')
+    return
   }
+  creatingProjSub.value = true
+  try {
+    const created = await taskApi.create({
+      parent_id: projSubParent.value.id,
+      project_id: props.projectId,
+      title: projSubTitle.value.trim(),
+      estimate_hours: projSubHours.value || 4,
+      assignee_id: projSubAssigneeId.value || null,
+    })
+    message.success(`已新增 L${created.depth || 2} 子任务 ${created.task_code}`)
+    projSubModalOpen.value = false
+    await Promise.all([loadTasks(), loadReqs()])
+    emit('changed')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '创建子任务失败')
+  } finally {
+    creatingProjSub.value = false
+  }
+}
+
+async function handleExportProjectReqs() {
+  exportingReqs.value = true
+  try {
+    await requirementApi.exportExcel({
+      project_id: props.projectId,
+      status: reqStatus.value || undefined,
+      scope_change_only: reqScopeOnly.value || undefined,
+      keyword: reqKeyword.value.trim() || undefined,
+    })
+    message.success('项目需求 Excel 报表已开始下载')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '导出失败')
+  } finally {
+    exportingReqs.value = false
+  }
+}
+
+async function onWiDrawerUpdated() {
+  await Promise.all([loadReqs(), loadTasks()])
+  emit('changed')
+}
+
+async function onWiDrawerDeleted() {
+  wiDrawerOpen.value = false
+  await Promise.all([loadReqs(), loadTasks()])
+  emit('changed')
 }
 
 // ==================== 缺陷抽屉 ====================
@@ -762,10 +816,10 @@ async function handleDeepLinkQuery() {
   }
   if (route.query.req) {
     subTab.value = 'requirements'
-    await openReqDrawer({ id: String(route.query.req) } as any).catch(() => {})
+    openReqDrawer({ id: String(route.query.req) })
   } else if (route.query.task) {
     subTab.value = 'tasks'
-    await openTaskDrawer({ id: String(route.query.task) } as any).catch(() => {})
+    openTaskDrawer({ id: String(route.query.task) })
   } else if (route.query.defect) {
     subTab.value = 'defects'
     const did = String(route.query.defect)
@@ -847,6 +901,9 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
           </a-select>
           <a-checkbox v-model:checked="reqScopeOnly" @change="loadReqs">仅基线变更</a-checkbox>
+          <a-button size="small" :loading="exportingReqs" @click="handleExportProjectReqs">
+            <template #icon><DownloadOutlined /></template>导出 Excel
+          </a-button>
           <a-button v-if="canEdit" size="small" @click="openPoolImportModal">
             <template #icon><ImportOutlined /></template>从公共需求池引入
           </a-button>
@@ -855,7 +912,10 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
 
         <!-- 任务工具栏 -->
         <div v-else-if="subTab === 'tasks'" class="wt-right">
-          <a-segmented v-model:value="taskView" size="small" :options="[{ label: '表格', value: 'table' }, { label: '看板', value: 'kanban' }]" />
+          <a-segmented v-model:value="taskView" size="small" :options="[{ label: '3级树表', value: 'table' }, { label: '看板', value: 'kanban' }]" />
+          <a-button v-if="taskView === 'table' && expandableTaskIds.length > 0" size="small" @click="toggleProjTaskExpandAll">
+            {{ expandedTaskKeys.length > 0 ? '折叠全部' : '展开全部' }}
+          </a-button>
           <a-select v-model:value="taskTypeFilter" size="small" allow-clear placeholder="任务类型" style="width: 105px" :options="TASK_TYPE_OPTIONS" @change="loadTasks" />
           <a-select v-model:value="taskPlatform" size="small" allow-clear placeholder="端侧" style="width: 95px" :options="PLATFORM_TAG_OPTIONS" @change="loadTasks" />
           <a-select v-model:value="taskStatus" size="small" allow-clear placeholder="状态" style="width: 100px" @change="loadTasks">
@@ -935,12 +995,14 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <div v-if="!record.tasks_preview?.length" class="sub-muted-txt">
                 暂无拆分任务，可在下方快建或点击右侧「拆任务」一键生成多端研发子任务
               </div>
-              <div v-for="t in record.tasks_preview || []" :key="t.id" class="exp-task-line">
+              <div v-for="t in record.tasks_preview || []" :key="t.id" class="exp-task-line" :style="{ paddingLeft: `${((t.depth || 1) - 1) * 18}px` }">
                 <a class="num-code" @click="openTaskDrawer(t)">{{ t.task_code }}</a>
+                <span v-if="(t.depth || 1) > 1" class="proj-depth-tag">L{{ t.depth }}</span>
                 <a-tag size="small" :color="t.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
                   {{ t.task_type === 'test' ? '测试' : '研发' }}
                 </a-tag>
                 <a-tag v-if="t.platform_tag" size="small" style="margin: 0">{{ t.platform_tag }}</a-tag>
+                <a-tag v-if="t.is_blocked" size="small" color="red" style="margin: 0">🚧 阻塞</a-tag>
                 <span style="flex: 1">{{ t.title }}</span>
                 <a-select :value="t.status" size="small" style="width: 100px" :disabled="!canEdit" @change="(v: any) => updateTaskField(t, { status: String(v) }, record)">
                   <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
@@ -986,13 +1048,26 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           </a-table-column>
           <a-table-column title="需求标题" key="title">
             <template #default="{ record }">
-              <a class="row-title" @click="openReqDrawer(record)">{{ record.title }}</a>
-              <a-tag v-if="record.is_scope_change" color="volcano" style="margin-left: 6px">基线变更</a-tag>
+              <a-space :size="4" wrap>
+                <a-tag v-if="record.req_type === 'epic'" color="purple" style="margin: 0">Epic</a-tag>
+                <a class="row-title" @click="openReqDrawer(record)">{{ record.title }}</a>
+                <a-tag v-if="(record.change_count || 0) > 0" color="orange" style="margin: 0">v{{ record.spec_version }}</a-tag>
+                <a-tag v-if="(record.pending_change_count || 0) > 0" color="red" style="margin: 0">待批CR</a-tag>
+                <a-tag v-if="record.is_scope_change" color="volcano" style="margin: 0">基线变更</a-tag>
+                <a-tag v-if="record.is_overdue" color="error" style="margin: 0">逾期</a-tag>
+              </a-space>
             </template>
           </a-table-column>
-          <a-table-column title="优先级" width="72">
+          <a-table-column title="优先级" width="66">
             <template #default="{ record }">
               <a-tag :color="record.priority === 'P0' ? 'red' : record.priority === 'P1' ? 'orange' : 'blue'">{{ record.priority }}</a-tag>
+            </template>
+          </a-table-column>
+          <a-table-column title="评审" width="84">
+            <template #default="{ record }">
+              <a-tag :color="reviewMap[record.review_status || 'pending']?.color || 'default'" style="margin: 0">
+                {{ reviewMap[record.review_status || 'pending']?.label || '待评审' }}
+              </a-tag>
             </template>
           </a-table-column>
           <a-table-column title="状态" width="115">
@@ -1076,22 +1151,33 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
 
         <a-table
           v-if="taskView === 'table'"
-          :data-source="tasks"
+          v-model:expanded-row-keys="expandedTaskKeys"
+          :data-source="taskTree"
           :loading="taskLoading"
           row-key="id"
           size="small"
           :row-selection="canEdit ? { selectedRowKeys: selectedTaskIds, onChange: (keys: any[]) => { selectedTaskIds = keys.map(String) } } : undefined"
           :pagination="{ pageSize: 20 }"
         >
-          <a-table-column title="编号" data-index="task_code" width="105">
+          <a-table-column title="编号" data-index="task_code" width="130">
             <template #default="{ record }">
               <a class="num-code" @click="openTaskDrawer(record)">{{ record.task_code }}</a>
+              <span v-if="(record.depth || 1) > 1" class="proj-depth-tag">L{{ record.depth }}</span>
             </template>
           </a-table-column>
           <a-table-column title="任务标题" key="title">
             <template #default="{ record }">
-              <a class="row-title" @click="openTaskDrawer(record)">{{ record.title }}</a>
-              <a-tag v-if="record.requirement_code" color="cyan" style="margin-left: 6px">{{ record.requirement_code }}</a-tag>
+              <a-space :size="4" wrap>
+                <a-tag v-if="record.is_blocked" color="red" style="margin: 0">🚧 阻塞</a-tag>
+                <a class="row-title" @click="openTaskDrawer(record)">{{ record.title }}</a>
+                <a-tag v-if="record.requirement_code" color="cyan" style="margin: 0; cursor: pointer" @click.stop="record.requirement_id && openReqDrawer({ id: record.requirement_id })">
+                  {{ record.requirement_code }}
+                </a-tag>
+                <a-tag v-if="(record.subtask_total || 0) > 0" color="purple" style="margin: 0">
+                  子 {{ record.subtask_done || 0 }}/{{ record.subtask_total }}
+                </a-tag>
+                <a-tag v-if="record.is_overdue" color="error" style="margin: 0">逾期</a-tag>
+              </a-space>
             </template>
           </a-table-column>
           <a-table-column title="类型" width="88">
@@ -1129,9 +1215,12 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           <a-table-column title="工时" width="85">
             <template #default="{ record }">{{ record.estimate_hours ?? '-' }}h<span v-if="record.actual_hours != null" style="color: rgba(255,255,255,0.45)"> / 实{{ record.actual_hours }}h</span></template>
           </a-table-column>
-          <a-table-column v-if="canEdit" title="操作" width="60">
+          <a-table-column v-if="canEdit" title="操作" width="108">
             <template #default="{ record }">
-              <a-button type="link" size="small" danger @click="deleteTask(record)"><DeleteOutlined /></a-button>
+              <a-space :size="2">
+                <a-button v-if="(record.depth || 1) < 3" type="link" size="small" style="padding: 0 4px" @click="openProjAddSubModal(record)">+子任务</a-button>
+                <a-button type="link" size="small" danger style="padding: 0 4px" @click="deleteTask(record)"><DeleteOutlined /></a-button>
+              </a-space>
             </template>
           </a-table-column>
         </a-table>
@@ -1152,10 +1241,14 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               @change="(e: any) => onKanbanDrop(col.key, e)"
             >
               <template #item="{ element }">
-                <div class="kb-card" @click="openTaskDrawer(element)">
+                <div class="kb-card" :class="{ 'proj-kb-blocked': element.is_blocked }" @click="openTaskDrawer(element)">
                   <div class="kbc-top">
-                    <span class="num-code">{{ element.task_code }}</span>
                     <a-space :size="4">
+                      <span class="num-code">{{ element.task_code }}</span>
+                      <span v-if="(element.depth || 1) > 1" class="proj-depth-tag">L{{ element.depth }}</span>
+                    </a-space>
+                    <a-space :size="4">
+                      <a-tag v-if="element.is_blocked" size="small" color="red" style="margin: 0">🚧 阻塞</a-tag>
                       <a-tag size="small" :color="element.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
                         {{ element.task_type === 'test' ? '测试' : '研发' }}
                       </a-tag>
@@ -1259,160 +1352,69 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
         </a-form>
       </a-modal>
 
-      <!-- 需求 / 任务可编辑详情 + wi_comments 抽屉 -->
+      <!-- 需求 / 任务统一双栏工作台分屏抽屉（与全局需求池/任务中心 100% 一致，含返回导航栈） -->
       <a-drawer
         v-model:open="wiDrawerOpen"
-        width="560"
-        :title="wiDrawerType === 'requirement' && activeReq ? `${activeReq.req_code} · 需求详情` : activeTask ? `${activeTask.task_code} · 任务详情` : '详情'"
+        width="68%"
+        :closable="false"
+        :header-style="{ display: 'none' }"
+        :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
+        destroy-on-close
+        @close="wiDrawerStack = []"
       >
-        <template v-if="wiDrawerType === 'requirement' && activeReq">
-          <a-form layout="vertical" size="small">
-            <a-form-item label="需求标题">
-              <a-input v-model:value="reqEditForm.title" :disabled="!canEdit" />
-            </a-form-item>
-            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
-              <a-form-item label="状态">
-                <a-select v-model:value="reqEditForm.status" :disabled="!canEdit">
-                  <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="优先级">
-                <a-select v-model:value="reqEditForm.priority" :disabled="!canEdit">
-                  <a-select-option value="P0">P0</a-select-option>
-                  <a-select-option value="P1">P1</a-select-option>
-                  <a-select-option value="P2">P2</a-select-option>
-                  <a-select-option value="P3">P3</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="预估工时 (h，需求自身粗估；有子任务时按子任务工时汇总)">
-                <a-input-number v-model:value="reqEditForm.story_points" :min="0" :step="4" :disabled="!canEdit" style="width: 100%" />
-              </a-form-item>
-              <a-form-item label="产品/总负责人">
-                <a-select v-model:value="reqEditForm.owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
-                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="研发负责人">
-                <a-select v-model:value="reqEditForm.dev_owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
-                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="测试负责人">
-                <a-select v-model:value="reqEditForm.qa_owner_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
-                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="所属迭代">
-                <a-select v-model:value="reqEditForm.sprint_id" allow-clear :disabled="!canEdit" placeholder="需求池">
-                  <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="关联里程碑节点">
-                <a-select v-model:value="reqEditForm.milestone_id" allow-clear :disabled="!canEdit" placeholder="不挂节点">
-                  <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="关联版本">
-                <a-select v-model:value="reqEditForm.version_id" allow-clear :disabled="!canEdit" placeholder="不关联">
-                  <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="计划开始">
-                <a-input v-model:value="reqEditForm.planned_start" type="date" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="计划结束">
-                <a-input v-model:value="reqEditForm.planned_end" type="date" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="基线变更">
-                <a-tag :color="activeReq.is_scope_change ? 'volcano' : 'default'">{{ activeReq.is_scope_change ? '基线后插单' : '正常规划' }}</a-tag>
-              </a-form-item>
-            </div>
-            <a-form-item label="需求描述与验收标准">
-              <a-textarea v-model:value="reqEditForm.description" :rows="3" :disabled="!canEdit" />
-            </a-form-item>
-            <a-button v-if="canEdit" type="primary" size="small" :loading="savingDrawer" @click="saveDrawerEdit">保存需求修改</a-button>
-          </a-form>
-        </template>
-        <template v-else-if="wiDrawerType === 'task' && activeTask">
-          <a-form layout="vertical" size="small">
-            <a-form-item label="任务标题">
-              <a-input v-model:value="taskEditForm.title" :disabled="!canEdit" />
-            </a-form-item>
-            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
-              <a-form-item label="任务类型">
-                <a-select v-model:value="taskEditForm.task_type" :options="TASK_TYPE_OPTIONS" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="状态">
-                <a-select v-model:value="taskEditForm.status" :disabled="!canEdit">
-                  <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="端侧">
-                <a-select v-model:value="taskEditForm.platform_tag" allow-clear :options="PLATFORM_TAG_OPTIONS" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="责任人">
-                <a-select v-model:value="taskEditForm.assignee_id" allow-clear show-search option-filter-prop="label" :disabled="!canEdit">
-                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="预估工时 (h)">
-                <a-input-number v-model:value="taskEditForm.estimate_hours" :min="0" :disabled="!canEdit" style="width: 100%" />
-              </a-form-item>
-              <a-form-item label="实际耗时 (h)">
-                <a-input-number v-model:value="taskEditForm.actual_hours" :min="0" :disabled="!canEdit" placeholder="完成自动回填" style="width: 100%" />
-              </a-form-item>
-              <a-form-item label="计划工作量 (h)">
-                <a-input-number v-model:value="taskEditForm.estimate_hours" :min="0" :step="2" :disabled="!canEdit" style="width: 100%" />
-              </a-form-item>
-              <a-form-item label="所属迭代">
-                <a-select v-model:value="taskEditForm.sprint_id" allow-clear :disabled="!canEdit" placeholder="需求池">
-                  <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="关联里程碑节点">
-                <a-select v-model:value="taskEditForm.milestone_id" allow-clear :disabled="!canEdit" placeholder="不挂节点">
-                  <a-select-option v-for="ms in milestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="关联版本">
-                <a-select v-model:value="taskEditForm.version_id" allow-clear :disabled="!canEdit" placeholder="不关联">
-                  <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
-                </a-select>
-              </a-form-item>
-              <a-form-item label="计划开始">
-                <a-input v-model:value="taskEditForm.planned_start" type="date" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="计划结束">
-                <a-input v-model:value="taskEditForm.planned_end" type="date" :disabled="!canEdit" />
-              </a-form-item>
-              <a-form-item label="关联需求">
-                <a-tag v-if="activeTask.requirement_code" color="cyan">{{ activeTask.requirement_code }}</a-tag>
-                <span v-else class="sub-muted-txt">无</span>
-              </a-form-item>
-            </div>
-            <a-form-item label="任务说明">
-              <a-textarea v-model:value="taskEditForm.description" :rows="3" :disabled="!canEdit" />
-            </a-form-item>
-            <a-button v-if="canEdit" type="primary" size="small" :loading="savingDrawer" @click="saveDrawerEdit">保存任务修改</a-button>
-          </a-form>
-        </template>
-
-        <a-divider>工作项协作评论（{{ wiComments.length }} · wi_comments）</a-divider>
-        <div v-for="c in wiComments" :key="c.id" class="cm-item">
-          <div class="cm-meta">
-            <strong>{{ c.author?.full_name || c.author?.username || '成员' }}</strong>
-            <span>{{ c.created_at ? dayjs(c.created_at).format('MM-DD HH:mm') : '' }}</span>
-          </div>
-          <div style="white-space: pre-wrap; font-size: 13px">{{ c.content }}</div>
-        </div>
-        <div v-if="!isFrozen" style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px">
-          <a-select v-model:value="wiMentionIds" mode="multiple" size="small" placeholder="@提醒同事（同步飞书）" allow-clear>
-            <a-select-option v-for="u in users" :key="u.id" :value="u.id">{{ u.full_name || u.username }}</a-select-option>
-          </a-select>
-          <a-textarea v-model:value="wiCommentText" :rows="2" placeholder="输入讨论、评审意见或验收说明..." />
-          <a-button type="primary" size="small" style="align-self: flex-end" @click="submitWIComment">发送评论</a-button>
-        </div>
+        <RequirementDetailContent
+          v-if="wiDrawerOpen && wiDrawerType === 'requirement' && activeReqId"
+          :requirement-id="activeReqId"
+          mode="drawer"
+          :readonly="!canEdit"
+          :nav-back-label="wiNavBackLabel"
+          @close="() => { wiDrawerOpen = false; wiDrawerStack = [] }"
+          @nav-back="popWiDrawerStack"
+          @open-fullscreen="(id: string) => router.push(`/requirements/${id}`)"
+          @open-requirement="(id: string) => openReqDrawer({ id }, true)"
+          @open-task="(id: string) => openTaskDrawer({ id }, true)"
+          @updated="onWiDrawerUpdated"
+          @deleted="onWiDrawerDeleted"
+        />
+        <TaskDetailContent
+          v-else-if="wiDrawerOpen && wiDrawerType === 'task' && activeTaskId"
+          :task-id="activeTaskId"
+          mode="drawer"
+          :readonly="!canEdit"
+          :nav-back-label="wiNavBackLabel"
+          @close="() => { wiDrawerOpen = false; wiDrawerStack = [] }"
+          @nav-back="popWiDrawerStack"
+          @open-fullscreen="(id: string) => router.push(`/tasks/${id}`)"
+          @open-task="(id: string) => openTaskDrawer({ id }, true)"
+          @open-requirement="(id: string) => openReqDrawer({ id }, true)"
+          @updated="onWiDrawerUpdated"
+          @deleted="onWiDrawerDeleted"
+        />
       </a-drawer>
+
+      <!-- 项目内新建 L2 / L3 子任务弹窗 -->
+      <a-modal
+        v-model:open="projSubModalOpen"
+        :title="`为 ${projSubParent?.task_code} 新建 L${(projSubParent?.depth || 1) + 1} 子任务`"
+        :confirm-loading="creatingProjSub"
+        @ok="confirmProjAddSubTask"
+      >
+        <a-form layout="vertical" size="small">
+          <a-form-item label="子任务标题" required>
+            <a-input v-model:value="projSubTitle" placeholder="输入子任务标题..." @press-enter="confirmProjAddSubTask" />
+          </a-form-item>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+            <a-form-item label="责任人">
+              <a-select v-model:value="projSubAssigneeId" allow-clear show-search option-filter-prop="label">
+                <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+              </a-select>
+            </a-form-item>
+            <a-form-item label="预估工时 (h)">
+              <a-input-number v-model:value="projSubHours" :min="0.5" :step="2" style="width: 100%" />
+            </a-form-item>
+          </div>
+        </a-form>
+      </a-modal>
 
       <!-- 缺陷原地分屏抽屉连刷 -->
       <a-drawer
@@ -1498,6 +1500,17 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.proj-depth-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border-radius: 3px;
+  background: rgba(168, 85, 247, 0.2);
+  color: #c084fc;
+}
+.proj-kb-blocked {
+  border-color: rgba(239, 68, 68, 0.55) !important;
 }
 .wi-toolbar {
   display: flex;
