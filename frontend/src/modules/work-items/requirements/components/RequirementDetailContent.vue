@@ -196,9 +196,9 @@
       <div class="split-body">
         <div
           class="left-col-shell"
-          @dragenter.prevent="isDraggingFiles = true"
+          @dragenter.prevent="onDragEnterFiles"
           @dragover.prevent
-          @dragleave.prevent="isDraggingFiles = false"
+          @dragleave.prevent="onDragLeaveFiles"
           @drop.prevent="onDropFiles"
         >
           <div v-if="isDraggingFiles && !isReadonly" class="drag-overlay">
@@ -458,7 +458,7 @@
                 <a-tab-pane key="links" :tab="`文档与关联 ${(req.links || []).length + (req.linked_doc ? 1 : 0)}`">
                   <div v-if="req.linked_doc" class="sub-line" style="margin-bottom: 6px">
                     <a-tag color="blue" style="margin: 0">PRD</a-tag>
-                    <a v-if="req.linked_doc.link" :href="req.linked_doc.link" target="_blank" rel="noopener" class="sub-title">
+                    <a v-if="safeExtUrl(req.linked_doc.link)" :href="safeExtUrl(req.linked_doc.link)" target="_blank" rel="noopener noreferrer" class="sub-title">
                       {{ req.linked_doc.code ? `[${req.linked_doc.code}] ` : '' }}{{ req.linked_doc.title }}
                     </a>
                     <span v-else class="sub-title">{{ req.linked_doc.code ? `[${req.linked_doc.code}] ` : '' }}{{ req.linked_doc.title }}</span>
@@ -466,7 +466,7 @@
                   <div v-for="lk in req.links || []" :key="lk.id" class="sub-line">
                     <a-tag style="margin: 0">{{ linkRelationLabel(lk.relation_type) }}</a-tag>
                     <a-tag color="geekblue" style="margin: 0">{{ linkTypeLabel(lk.target_type) }}</a-tag>
-                    <a v-if="lk.target_meta?.url" :href="lk.target_meta.url" target="_blank" rel="noopener" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
+                    <a v-if="safeExtUrl(lk.target_meta?.url)" :href="safeExtUrl(lk.target_meta?.url)" target="_blank" rel="noopener noreferrer" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
                     <a v-else-if="['requirement', 'task', 'defect'].includes(lk.target_type)" class="sub-title" style="cursor: pointer; color: #60a5fa" @click="navigateLinkTarget(lk)">
                       {{ lk.target_meta?.title || lk.target_id }}
                     </a>
@@ -533,6 +533,7 @@
             </div>
             <div v-else @keydown.ctrl.enter.prevent="submitDockComment" @keydown.meta.enter.prevent="submitDockComment">
               <MentionEditor
+                ref="dockEditorRef"
                 v-model:content="dockHtml"
                 :users="mentionUsers"
                 :editor-key="dockKey"
@@ -641,11 +642,25 @@
               </div>
               <div class="prop-item">
                 <label>计划开始</label>
-                <a-input :value="req.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_start: e.target.value || null }) }" />
+                <a-input
+                  :value="req.planned_start || ''"
+                  type="date"
+                  size="small"
+                  :disabled="isReadonly"
+                  @blur="(e: any) => commitDateField('planned_start', e.target.value)"
+                  @press-enter="(e: any) => commitDateField('planned_start', e.target.value)"
+                />
               </div>
               <div class="prop-item">
                 <label>计划截止</label>
-                <a-input :value="req.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_end: e.target.value || null }) }" />
+                <a-input
+                  :value="req.planned_end || ''"
+                  type="date"
+                  size="small"
+                  :disabled="isReadonly"
+                  @blur="(e: any) => commitDateField('planned_end', e.target.value)"
+                  @press-enter="(e: any) => commitDateField('planned_end', e.target.value)"
+                />
               </div>
             </div>
             <div v-if="scheduleSyncHint" class="schedule-sync-hint">{{ scheduleSyncHint }}</div>
@@ -710,7 +725,7 @@
                       {{ d.code ? `[${d.code}] ` : '' }}{{ d.title }}
                     </a-select-option>
                   </a-select>
-                  <a-button v-if="req.linked_doc?.link" size="small" :href="req.linked_doc.link" target="_blank"><LinkOutlined /></a-button>
+                  <a-button v-if="safeExtUrl(req.linked_doc?.link)" size="small" :href="safeExtUrl(req.linked_doc?.link)" target="_blank" rel="noopener noreferrer"><LinkOutlined /></a-button>
                 </div>
               </div>
               <div class="prop-grid-2">
@@ -1128,8 +1143,29 @@ const users = computed(() => projectStore.users)
 const mentionUsers = computed<MentionUser[]>(() =>
   users.value.map((u) => ({ id: u.id, value: u.full_name || u.username, username: u.username }))
 )
+const dockEditorRef = ref<any>(null)
+let dragDepth = 0
+
+function safeExtUrl(url?: string | null): string | undefined {
+  const s = (url || '').trim()
+  if (!s) return undefined
+  if (/^https?:\/\//i.test(s) || s.startsWith('/')) return s
+  return undefined
+}
+
+function formatDescToHtml(raw?: string | null): string {
+  const s = raw || ''
+  if (!s) return ''
+  if (/<[a-z][\s\S]*>/i.test(s)) return s
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r?\n/g, '<br>')
+}
+
 const acItems = computed(() => req.value?.acceptance_criteria || [])
-const safeDescHtml = computed(() => sanitizeHtml(req.value?.description || '', { highlightMentions: true }))
+const safeDescHtml = computed(() => sanitizeHtml(formatDescToHtml(req.value?.description), { highlightMentions: true }))
 
 const canAssignToMe = computed(() => {
   const myId = userStore.userInfo?.id
@@ -1358,9 +1394,18 @@ async function saveTitle() {
   await patchField({ title: t })
 }
 
+async function commitDateField(field: 'planned_start' | 'planned_end', rawVal: string) {
+  if (!req.value || isReadonly.value) return
+  const nextVal = (rawVal || '').trim() || null
+  const curVal = (req.value[field] || null) as string | null
+  if (nextVal === curVal) return
+  scheduleSyncHint.value = ''
+  await patchField({ [field]: nextVal })
+}
+
 function startEditDesc() {
   if (!req.value) return
-  descDraft.value = req.value.description || ''
+  descDraft.value = formatDescToHtml(req.value.description)
   editingDesc.value = true
 }
 
@@ -1400,7 +1445,10 @@ async function submitDockComment() {
   }
 }
 function focusComment() {
-  if (!isReadonly.value) dockExpanded.value = true
+  if (!isReadonly.value) {
+    dockExpanded.value = true
+    nextTick(() => dockEditorRef.value?.focus?.())
+  }
 }
 defineExpose({ focusComment })
 
@@ -1453,7 +1501,16 @@ function handleFileInput(e: Event) {
   input.value = ''
   uploadFiles(list)
 }
+function onDragEnterFiles() {
+  dragDepth++
+  isDraggingFiles.value = true
+}
+function onDragLeaveFiles() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) isDraggingFiles.value = false
+}
 function onDropFiles(e: DragEvent) {
+  dragDepth = 0
   isDraggingFiles.value = false
   const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : []
   if (list.length) uploadFiles(list)

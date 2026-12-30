@@ -52,7 +52,17 @@ export function resolveRouteAiContext(route: RouteLocationNormalizedLoaded): Res
   } else if (name === 'SuiteExecution' || /^\/cases\/suites\/[^/]+\/execute$/.test(path) || /^\/testing\/suites\/[^/]+$/.test(path)) {
     entityType = 'suite'
     entityId = paramId
-  } else if (name === 'AIDocuments' || path.startsWith('/ai/documents') || path.startsWith('/requirements')) {
+  } else if (/^\/requirements\/[^/]+$/.test(path)) {
+    entityType = 'wi_requirement'
+    entityId = paramId
+  } else if (path.startsWith('/requirements')) {
+    entityType = 'wi_requirement'
+  } else if (/^\/tasks\/[^/]+$/.test(path)) {
+    entityType = 'wi_task'
+    entityId = paramId
+  } else if (path.startsWith('/tasks')) {
+    entityType = 'wi_task'
+  } else if (name === 'AIDocuments' || path.startsWith('/ai/documents')) {
     entityType = 'requirement'
   } else if (name === 'defect-list' || path.startsWith('/defects')) {
     entityType = 'defect'

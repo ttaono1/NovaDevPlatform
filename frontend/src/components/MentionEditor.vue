@@ -320,6 +320,11 @@ function getAvatarColor(name: string) {
 // 暴露方法给父组件
 defineExpose({
   getQuill: () => quillInstance,
+  focus: () => {
+    if (quillInstance) {
+      quillInstance.focus()
+    }
+  },
   clear: () => {
     internalContent.value = ''
     if (quillInstance) quillInstance.setText('')
@@ -409,5 +414,89 @@ defineExpose({
   cursor: default;
   user-select: all;
   white-space: nowrap;
+}
+
+/* ======= Quill Snow 全局暗色主题适配 ======= */
+.mention-editor-wrapper .ql-toolbar.ql-snow {
+  background: #262626;
+  border: 1px solid #303030;
+  border-bottom-color: #303030;
+  border-radius: 6px 6px 0 0;
+}
+
+.mention-editor-wrapper .ql-container.ql-snow {
+  background: #1a1a1a;
+  border: 1px solid #303030;
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 13.5px;
+}
+
+.mention-editor-wrapper .ql-editor {
+  min-height: 96px;
+  color: rgba(255, 255, 255, 0.88);
+  line-height: 1.65;
+}
+
+.mention-editor-wrapper .ql-editor.ql-blank::before {
+  color: rgba(255, 255, 255, 0.35);
+  font-style: normal;
+}
+
+.mention-editor-wrapper .ql-snow .ql-stroke {
+  stroke: rgba(255, 255, 255, 0.72);
+}
+
+.mention-editor-wrapper .ql-snow .ql-fill,
+.mention-editor-wrapper .ql-snow .ql-stroke.ql-fill {
+  fill: rgba(255, 255, 255, 0.72);
+}
+
+.mention-editor-wrapper .ql-snow .ql-picker {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.mention-editor-wrapper .ql-snow .ql-picker-label:hover,
+.mention-editor-wrapper .ql-snow .ql-picker-label.ql-active,
+.mention-editor-wrapper .ql-snow button:hover,
+.mention-editor-wrapper .ql-snow button.ql-active {
+  color: #60a5fa;
+}
+
+.mention-editor-wrapper .ql-snow button:hover .ql-stroke,
+.mention-editor-wrapper .ql-snow button.ql-active .ql-stroke,
+.mention-editor-wrapper .ql-snow .ql-picker-label:hover .ql-stroke,
+.mention-editor-wrapper .ql-snow .ql-picker-label.ql-active .ql-stroke {
+  stroke: #60a5fa;
+}
+
+.mention-editor-wrapper .ql-snow button:hover .ql-fill,
+.mention-editor-wrapper .ql-snow button.ql-active .ql-fill {
+  fill: #60a5fa;
+}
+
+.mention-editor-wrapper .ql-snow .ql-picker-options {
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  color: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+}
+
+.mention-editor-wrapper .ql-snow .ql-tooltip {
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  color: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+}
+
+.mention-editor-wrapper .ql-snow .ql-tooltip input[type='text'] {
+  background: #141414;
+  border: 1px solid #434343;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.mention-editor-wrapper .ql-snow a {
+  color: #60a5fa;
 }
 </style>

@@ -370,12 +370,19 @@ export const agentApi = {
 
 export const documentApi = {
     ...createCrudApi<any>('/documents'),
-    upload: (file: File, projectId?: string, isAi: boolean = false, source: string = 'library') => {
+    upload: (
+        file: File,
+        projectId?: string,
+        isAi: boolean = false,
+        source: string = 'library',
+        overwrite: boolean = false
+    ) => {
         const formData = new FormData()
         formData.append('file', file)
         if (projectId) formData.append('project_id', projectId)
         formData.append('is_ai', String(isAi))
         formData.append('source', source)
+        if (overwrite) formData.append('overwrite', 'true')
         return http.post('/documents/upload', formData, {
             headers: { 'Content-Type': undefined }
         })

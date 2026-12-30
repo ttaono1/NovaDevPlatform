@@ -35,6 +35,7 @@ from app.core.module_registry import module_registry
 from app.models.base import utc_now
 from app.models.requirement_document import RequirementDocument
 from app.models.user import User
+from app.models.version import Version
 from app.modules.projects.facade import (
     ScheduleContainerMeta,
     apply_project_scope_filter,
@@ -46,6 +47,7 @@ from app.modules.projects.facade import (
     get_schedule_container_meta,
     get_versions_map,
     get_visible_project_ids,
+    invalidate_project_brief_cache,
     is_project_baseline_locked,
     notify_project_metrics_dirty,
 )
@@ -151,15 +153,57 @@ async def _load_req(db: AsyncSession, tenant_id: uuid.UUID, req_id_or_code: str 
     return row
 
 
+def _safe_excel_cell(val: Any) -> Any:
+    """防 Excel 公式注入（CSV/XLSX Formula Injection）：对以 =/+/-/ @ / Tab / CR 开头的文本前加单引号"""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
+async def _validate_req_users_and_version(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    user_ids: list[uuid.UUID | None] | None = None,
+    version_id: uuid.UUID | None = None,
+) -> dict[uuid.UUID, str]:
+    """校验需求干系人归属同租户、关联版本归属同租户且与当前项目一致"""
+    uid_names: dict[uuid.UUID, str] = {}
+    clean_uids = list({u for u in (user_ids or []) if u is not None})
+    if clean_uids:
+        u_rows = (
+            await db.execute(select(User).where(User.id.in_(clean_uids), User.tenant_id == tenant_id))
+        ).scalars().all()
+        uid_names = {u.id: (u.full_name or u.username) for u in u_rows}
+        for cand in clean_uids:
+            if cand not in uid_names:
+                raise HTTPException(status_code=404, detail="指定负责人不存在或不属于当前租户")
+    if version_id is not None:
+        v_conds = [
+            Version.id == version_id,
+            Version.tenant_id == tenant_id,
+            Version.is_deleted.is_(False),
+        ]
+        if project_id is not None:
+            v_conds.append(Version.project_id == project_id)
+        valid_v = (await db.execute(select(Version.id).where(*v_conds))).scalar_one_or_none()
+        if not valid_v:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
+    return uid_names
+
+
 async def _validate_req_parent_and_doc(
     db: AsyncSession,
     *,
+    current_user: User,
     tenant_id: uuid.UUID,
     parent_id: uuid.UUID | None = None,
     requirement_doc_id: uuid.UUID | None = None,
     self_req_id: uuid.UUID | None = None,
+    target_project_id: uuid.UUID | None = None,
 ) -> None:
-    """校验父需求（跨租户隔离 + 防自环与祖先循环引用）与关联 PRD 文档合法性"""
+    """校验父需求（跨租户隔离 + 私密项目权限 + 防自环与祖先循环引用）与关联 PRD 文档合法性"""
     if parent_id is not None:
         if self_req_id is not None and parent_id == self_req_id:
             raise HTTPException(status_code=400, detail="父需求不能指向自身")
@@ -174,6 +218,13 @@ async def _validate_req_parent_and_doc(
         ).scalars().first()
         if not p_obj:
             raise HTTPException(status_code=404, detail="指定的父需求不存在")
+        if p_obj.project_id is not None:
+            try:
+                await assert_project_access(db, current_user, p_obj.project_id, module="work_items", action="read")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            if target_project_id is not None and p_obj.project_id != target_project_id:
+                raise HTTPException(status_code=400, detail="父需求不属于当前项目")
 
         cur_pid = p_obj.parent_id
         visited: set[uuid.UUID] = {p_obj.id}
@@ -224,17 +275,22 @@ async def _validate_req_parent_and_doc(
                 frontier = nxt
 
     if requirement_doc_id is not None:
-        doc_exists = (
+        doc_row = (
             await db.execute(
-                select(RequirementDocument.id).where(
+                select(RequirementDocument.id, RequirementDocument.project_id).where(
                     RequirementDocument.id == requirement_doc_id,
                     RequirementDocument.tenant_id == tenant_id,
                     RequirementDocument.is_deleted.is_(False),
                 )
             )
-        ).scalar_one_or_none()
-        if not doc_exists:
+        ).first()
+        if not doc_row:
             raise HTTPException(status_code=404, detail="关联的 PRD 需求文档不存在")
+        if doc_row[1] is not None:
+            try:
+                await assert_project_access(db, current_user, doc_row[1], module="work_items", action="read")
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
 
 
 async def _apply_req_container_inheritance(
@@ -806,6 +862,7 @@ async def export_requirements_excel(
     unassigned_project: bool = Query(False),
     version_id: uuid.UUID | None = Query(None),
     sprint_id: uuid.UUID | None = Query(None),
+    unassigned_sprint: bool = Query(False),
     milestone_id: uuid.UUID | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
     priority: str | None = Query(None),
@@ -832,6 +889,7 @@ async def export_requirements_excel(
         unassigned_project=unassigned_project,
         version_id=version_id,
         sprint_id=sprint_id,
+        unassigned_sprint=unassigned_sprint,
         milestone_id=milestone_id,
         status_filter=status_filter,
         priority=priority,
@@ -951,7 +1009,7 @@ async def export_requirements_excel(
             (it.get("created_at") or "")[:16].replace("T", " "),
         ]
         for col_idx, v in enumerate(vals, start=1):
-            c = ws.cell(row=row_idx, column=col_idx, value=v)
+            c = ws.cell(row=row_idx, column=col_idx, value=_safe_excel_cell(v))
             c.alignment = Alignment(vertical="center", wrap_text=(col_idx == 2))
 
     buf = io.BytesIO()
@@ -975,12 +1033,6 @@ async def create_requirement(
     await assert_project_collaborate_by_id(db, current_user, body.project_id)
     if body.status not in REQ_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法需求状态: {body.status}")
-    await _validate_req_parent_and_doc(
-        db,
-        tenant_id=current_user.tenant_id,
-        parent_id=body.parent_id,
-        requirement_doc_id=body.requirement_doc_id,
-    )
 
     eff_pid, eff_vid, eff_start, eff_end = await _apply_req_container_inheritance(
         db,
@@ -997,6 +1049,21 @@ async def create_requirement(
     )
     if eff_pid and eff_pid != body.project_id:
         await assert_project_collaborate_by_id(db, current_user, eff_pid)
+    await _validate_req_parent_and_doc(
+        db,
+        current_user=current_user,
+        tenant_id=current_user.tenant_id,
+        parent_id=body.parent_id,
+        requirement_doc_id=body.requirement_doc_id,
+        target_project_id=eff_pid,
+    )
+    await _validate_req_users_and_version(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=eff_pid,
+        user_ids=[body.owner_id, body.dev_owner_id, body.qa_owner_id],
+        version_id=eff_vid,
+    )
 
     seq = await next_wi_seq(db, "seq_wi_requirements_seq")
     baseline_locked = (
@@ -1056,6 +1123,7 @@ async def create_requirement(
     )
     await db.commit()
     loaded = await _load_req(db, current_user.tenant_id, req.id)
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_created")
     return serialize_requirement(loaded)
 
@@ -1086,6 +1154,17 @@ async def batch_update_requirements(
         raise HTTPException(status_code=400, detail=f"非法需求状态: {body.status}")
     if "review_status" in fields_set and body.review_status and body.review_status not in REQ_REVIEW_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法评审状态: {body.review_status}")
+    await _validate_req_users_and_version(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=body.project_id if ("project_id" in fields_set and body.project_id is not None) else None,
+        user_ids=[
+            body.owner_id if "owner_id" in fields_set else None,
+            body.dev_owner_id if "dev_owner_id" in fields_set else None,
+            body.qa_owner_id if "qa_owner_id" in fields_set else None,
+        ],
+        version_id=body.version_id if "version_id" in fields_set else None,
+    )
 
     checked_pids: set[uuid.UUID] = set()
     if "project_id" in fields_set and body.project_id is not None:
@@ -1105,6 +1184,7 @@ async def batch_update_requirements(
         changes: list[dict[str, Any]] = []
         if "project_id" in fields_set and r.project_id != body.project_id:
             r.project_id = body.project_id
+            r.parent_id = None
             if body.project_id is None:
                 r.version_id = None
                 r.sprint_id = None
@@ -1171,7 +1251,9 @@ async def batch_update_requirements(
             elif body.status in ("ready", "in_progress", "testing", "accepted", "released") and (r.review_status or "pending") == "pending":
                 r.review_status = "approved"
             if body.status in REQ_DONE_STATUSES and not r.actual_end:
-                r.actual_end = date.today()
+                r.actual_end = east8_today()
+            elif body.status not in REQ_DONE_STATUSES:
+                r.actual_end = None
             changes.append({
                 "field": "status",
                 "label": "状态",
@@ -1214,6 +1296,7 @@ async def batch_update_requirements(
 
     await db.commit()
     for pid in checked_pids:
+        await invalidate_project_brief_cache(current_user.tenant_id, pid)
         notify_project_metrics_dirty(current_user.tenant_id, pid, "requirement_batch_updated")
     return {"updated": len(rows)}
 
@@ -1559,6 +1642,7 @@ async def update_requirement(
             data["story_points"] = est_val
     if "project_id" in data and data["project_id"] != old_project_id:
         await assert_project_collaborate_by_id(db, current_user, data["project_id"])
+        data.setdefault("parent_id", None)
         if data["project_id"] is None:
             data.setdefault("version_id", None)
             data.setdefault("sprint_id", None)
@@ -1602,22 +1686,21 @@ async def update_requirement(
     if "parent_id" in data or "requirement_doc_id" in data:
         await _validate_req_parent_and_doc(
             db,
+            current_user=current_user,
             tenant_id=current_user.tenant_id,
             parent_id=data.get("parent_id"),
             requirement_doc_id=data.get("requirement_doc_id"),
             self_req_id=req.id,
+            target_project_id=data.get("project_id", req.project_id),
         )
 
-    uid_names: dict[uuid.UUID, str] = {}
-    uid_candidates = [data.get(k) for k in ("owner_id", "dev_owner_id", "qa_owner_id") if data.get(k) is not None]
-    if uid_candidates:
-        u_rows = (
-            await db.execute(select(User).where(User.id.in_(uid_candidates), User.tenant_id == current_user.tenant_id))
-        ).scalars().all()
-        uid_names = {u.id: (u.full_name or u.username) for u in u_rows}
-        for cand in uid_candidates:
-            if cand not in uid_names:
-                raise HTTPException(status_code=404, detail="指定负责人不存在")
+    uid_names = await _validate_req_users_and_version(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=data.get("project_id", req.project_id),
+        user_ids=[data.get(k) for k in ("owner_id", "dev_owner_id", "qa_owner_id") if data.get(k) is not None],
+        version_id=data.get("version_id") if "version_id" in data else None,
+    )
 
     old_status = req.status
     old_owners = (req.owner_id, req.dev_owner_id, req.qa_owner_id)
@@ -1683,7 +1766,7 @@ async def update_requirement(
         elif data["status"] in ("draft", "reviewing") and "review_status" not in data and req.review_status == "approved":
             req.review_status = "pending"
         if data["status"] in REQ_DONE_STATUSES:
-            req.actual_end = req.actual_end or date.today()
+            req.actual_end = req.actual_end or east8_today()
         else:
             req.actual_end = None
     await _cascade_sync_req_tasks(
@@ -1751,9 +1834,18 @@ async def update_requirement(
     await db.commit()
     loaded = await _load_req(db, current_user.tenant_id, req.id)
     if old_project_id and old_project_id != req.project_id:
+        await invalidate_project_brief_cache(current_user.tenant_id, old_project_id)
         notify_project_metrics_dirty(current_user.tenant_id, old_project_id, "requirement_moved_out")
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_updated")
-    return serialize_requirement(loaded)
+    enriched = await _enrich_requirements_batch(
+        db,
+        tenant_id=current_user.tenant_id,
+        rows=[loaded],
+        include_tasks=True,
+        current_user=current_user,
+    )
+    return enriched[0] if enriched else serialize_requirement(loaded)
 
 
 @router.delete("/{req_id}")
@@ -1787,6 +1879,7 @@ async def delete_requirement(
     req.deleted_at = utc_now()
     req.updated_by_id = current_user.id
     await db.commit()
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_deleted")
     return {"status": "deleted", "id": str(req.id)}
 
@@ -1853,8 +1946,16 @@ async def review_requirement(
     )
     await db.commit()
     loaded = await _load_req(db, current_user.tenant_id, req.id)
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_reviewed")
-    return serialize_requirement(loaded)
+    enriched = await _enrich_requirements_batch(
+        db,
+        tenant_id=current_user.tenant_id,
+        rows=[loaded],
+        include_tasks=True,
+        current_user=current_user,
+    )
+    return enriched[0] if enriched else serialize_requirement(loaded)
 
 
 # ==============================================================================
@@ -1961,10 +2062,12 @@ async def list_requirement_changes(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     req = await _load_req(db, current_user.tenant_id, req_id)
-    try:
-        await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (req.owner_id, req.dev_owner_id, req.qa_owner_id, req.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (
@@ -2084,6 +2187,7 @@ async def create_requirement_change(
             .options(selectinload(WIRequirementChange.proposer), selectinload(WIRequirementChange.approver))
         )
     ).scalars().first()
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_change_created")
     return serialize_requirement_change(loaded_ch or ch)
 
@@ -2157,6 +2261,7 @@ async def decide_requirement_change(
             .options(selectinload(WIRequirementChange.proposer), selectinload(WIRequirementChange.approver))
         )
     ).scalars().first()
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_change_decided")
     return serialize_requirement_change(reloaded or ch)
 
@@ -2193,6 +2298,13 @@ async def split_requirement_tasks(
                     "planned_end": req.planned_end,
                 }
             )
+
+    await _validate_req_users_and_version(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=req.project_id,
+        user_ids=[sp.get("assignee_id") for sp in specs if sp.get("assignee_id")],
+    )
 
     created_ids: list[uuid.UUID] = []
     for sp in specs:
@@ -2251,6 +2363,7 @@ async def split_requirement_tasks(
         .scalars()
         .all()
     )
+    await invalidate_project_brief_cache(current_user.tenant_id, req.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, req.project_id, "requirement_split_tasks")
     return {
         "requirement_id": str(req.id),
@@ -2266,10 +2379,12 @@ async def list_requirement_histories(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     req = await _load_req(db, current_user.tenant_id, req_id)
-    try:
-        await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (req.owner_id, req.dev_owner_id, req.qa_owner_id, req.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (
@@ -2298,10 +2413,12 @@ async def list_requirement_links(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     req = await _load_req(db, current_user.tenant_id, req_id)
-    try:
-        await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (req.owner_id, req.dev_owner_id, req.qa_owner_id, req.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
     visible_pids = await get_visible_project_ids(db, current_user, module="work_items", action="read")
     links = await list_links_for_entity(
         db, tenant_id=current_user.tenant_id, entity_type="requirement", entity_id=req.id, visible_project_ids=visible_pids
@@ -2377,10 +2494,12 @@ async def list_requirement_comments(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     req = await _load_req(db, current_user.tenant_id, req_id)
-    try:
-        await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (req.owner_id, req.dev_owner_id, req.qa_owner_id, req.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, req.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (

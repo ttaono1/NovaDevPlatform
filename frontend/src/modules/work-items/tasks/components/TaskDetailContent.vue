@@ -227,9 +227,9 @@
       <div class="split-body">
         <div
           class="left-col-shell"
-          @dragenter.prevent="isDraggingFiles = true"
+          @dragenter.prevent="onDragEnterFiles"
           @dragover.prevent
-          @dragleave.prevent="isDraggingFiles = false"
+          @dragleave.prevent="onDragLeaveFiles"
           @drop.prevent="onDropFiles"
         >
           <div v-if="isDraggingFiles && !isReadonly" class="drag-overlay">
@@ -434,7 +434,7 @@
                 <div class="git-kv-row">
                   <span class="git-lbl">PR / MR</span>
                   <a-input v-model:value="gitDraft.pr_url" size="small" :disabled="isReadonly" placeholder="https://github.com/.../pull/123" @blur="saveGitFields" />
-                  <a-button v-if="gitDraft.pr_url" size="small" :href="gitDraft.pr_url" target="_blank"><LinkOutlined /></a-button>
+                  <a-button v-if="safeExtUrl(gitDraft.pr_url)" size="small" :href="safeExtUrl(gitDraft.pr_url)" target="_blank" rel="noopener noreferrer"><LinkOutlined /></a-button>
                 </div>
                 <div class="git-kv-row">
                   <span class="git-lbl">Commit</span>
@@ -453,7 +453,7 @@
               <div v-for="lk in task.links || []" :key="lk.id" class="sub-line">
                 <a-tag style="margin: 0">{{ linkRelationLabel(lk.relation_type) }}</a-tag>
                 <a-tag color="geekblue" style="margin: 0">{{ linkTypeLabel(lk.target_type) }}</a-tag>
-                <a v-if="lk.target_meta?.url" :href="lk.target_meta.url" target="_blank" rel="noopener" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
+                <a v-if="safeExtUrl(lk.target_meta?.url)" :href="safeExtUrl(lk.target_meta?.url)" target="_blank" rel="noopener noreferrer" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
                 <a v-else-if="['requirement', 'task', 'defect'].includes(lk.target_type)" class="sub-title" style="cursor: pointer; color: #60a5fa" @click="navigateLinkTarget(lk)">
                   {{ lk.target_meta?.title || lk.target_id }}
                 </a>
@@ -513,6 +513,7 @@
             </div>
             <div v-else @keydown.ctrl.enter.prevent="submitDockComment" @keydown.meta.enter.prevent="submitDockComment">
               <MentionEditor
+                ref="dockEditorRef"
                 v-model:content="dockHtml"
                 :users="mentionUsers"
                 :editor-key="dockKey"
@@ -628,11 +629,25 @@
               </div>
               <div class="prop-item">
                 <label>计划开始</label>
-                <a-input :value="task.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_start: e.target.value || null }) }" />
+                <a-input
+                  :value="task.planned_start || ''"
+                  type="date"
+                  size="small"
+                  :disabled="isReadonly"
+                  @blur="(e: any) => commitDateField('planned_start', e.target.value)"
+                  @press-enter="(e: any) => commitDateField('planned_start', e.target.value)"
+                />
               </div>
               <div class="prop-item">
                 <label>计划截止</label>
-                <a-input :value="task.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_end: e.target.value || null }) }" />
+                <a-input
+                  :value="task.planned_end || ''"
+                  type="date"
+                  size="small"
+                  :disabled="isReadonly"
+                  @blur="(e: any) => commitDateField('planned_end', e.target.value)"
+                  @press-enter="(e: any) => commitDateField('planned_end', e.target.value)"
+                />
               </div>
             </div>
             <div v-if="scheduleSyncHint" class="schedule-sync-hint">{{ scheduleSyncHint }}</div>
@@ -897,8 +912,29 @@ const users = computed(() => projectStore.users)
 const mentionUsers = computed<MentionUser[]>(() =>
   users.value.map((u) => ({ id: u.id, value: u.full_name || u.username, username: u.username }))
 )
+const dockEditorRef = ref<any>(null)
+let dragDepth = 0
+
+function safeExtUrl(url?: string | null): string | undefined {
+  const s = (url || '').trim()
+  if (!s) return undefined
+  if (/^https?:\/\//i.test(s) || s.startsWith('/')) return s
+  return undefined
+}
+
+function formatDescToHtml(raw?: string | null): string {
+  const s = raw || ''
+  if (!s) return ''
+  if (/<[a-z][\s\S]*>/i.test(s)) return s
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r?\n/g, '<br>')
+}
+
 const checklist = computed(() => task.value?.checklist_json || [])
-const safeDescHtml = computed(() => sanitizeHtml(task.value?.description || '', { highlightMentions: true }))
+const safeDescHtml = computed(() => sanitizeHtml(formatDescToHtml(task.value?.description), { highlightMentions: true }))
 const taskTypeLabel = computed(() => TASK_TYPE_OPTIONS.find((o) => o.value === task.value?.task_type)?.label || '研发任务')
 
 const canAssignToMe = computed(() => {
@@ -1185,9 +1221,18 @@ async function saveTitle() {
   await patchField({ title: t })
 }
 
+async function commitDateField(field: 'planned_start' | 'planned_end', rawVal: string) {
+  if (!task.value || isReadonly.value) return
+  const nextVal = (rawVal || '').trim() || null
+  const curVal = (task.value[field] || null) as string | null
+  if (nextVal === curVal) return
+  scheduleSyncHint.value = ''
+  await patchField({ [field]: nextVal })
+}
+
 function startEditDesc() {
   if (!task.value) return
-  descDraft.value = task.value.description || ''
+  descDraft.value = formatDescToHtml(task.value.description)
   editingDesc.value = true
 }
 async function saveDesc() {
@@ -1226,7 +1271,10 @@ async function submitDockComment() {
   }
 }
 function focusComment() {
-  if (!isReadonly.value) dockExpanded.value = true
+  if (!isReadonly.value) {
+    dockExpanded.value = true
+    nextTick(() => dockEditorRef.value?.focus?.())
+  }
 }
 defineExpose({ focusComment })
 
@@ -1410,7 +1458,16 @@ function handleFileInput(e: Event) {
   input.value = ''
   uploadFiles(list)
 }
+function onDragEnterFiles() {
+  dragDepth++
+  isDraggingFiles.value = true
+}
+function onDragLeaveFiles() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) isDraggingFiles.value = false
+}
 function onDropFiles(e: DragEvent) {
+  dragDepth = 0
   isDraggingFiles.value = false
   const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : []
   if (list.length) uploadFiles(list)

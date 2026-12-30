@@ -293,7 +293,22 @@ const assigneeLanes = computed(() => {
   return Array.from(groups.values()).sort((a, b) => b.estHours - a.estHours)
 })
 
-const activeIdx = computed(() => items.value.findIndex((x) => x.id === activeTaskId.value))
+const flatVisibleTasks = computed<WITaskItem[]>(() => {
+  const expSet = new Set(expandedRowKeys.value)
+  const out: WITaskItem[] = []
+  const walk = (nodes: WITaskItem[]) => {
+    for (const n of nodes) {
+      out.push(n)
+      if (n.children && n.children.length > 0 && expSet.has(n.id)) {
+        walk(n.children)
+      }
+    }
+  }
+  walk(treeItems.value)
+  return out
+})
+
+const activeIdx = computed(() => flatVisibleTasks.value.findIndex((x) => x.id === activeTaskId.value))
 
 function syncBuckets() {
   const next: Record<string, WITaskItem[]> = { todo: [], in_progress: [], in_review: [], done: [] }
@@ -609,7 +624,12 @@ async function updateTaskInline(row: WITaskItem, patch: Record<string, any>) {
   const prevEnd = row.planned_end
   try {
     const res = await taskApi.update(row.id, patch)
-    Object.assign(row, res)
+    const idx = items.value.findIndex((x) => x.id === row.id)
+    if (idx >= 0) {
+      items.value[idx] = { ...items.value[idx], ...res }
+    } else {
+      Object.assign(row, res)
+    }
     syncBuckets()
     if ('sprint_id' in patch && patch.sprint_id && !prevEnd && res.planned_end) {
       message.success(`已排入迭代并自动同步截止日 ${res.planned_end}`)
@@ -826,6 +846,7 @@ function isEditableTarget(el: EventTarget | null): boolean {
 }
 function handleKeydown(e: KeyboardEvent) {
   if (!drawerOpen.value || hasVisibleModal() || isEditableTarget(e.target)) return
+  if (e.metaKey || e.ctrlKey || e.altKey) return
   if (e.key === 'Escape') {
     closeDrawer()
   } else if (e.key === 'c' || e.key === 'C') {
@@ -833,12 +854,12 @@ function handleKeydown(e: KeyboardEvent) {
     if (drawerEntity.value === 'task') taskDetailRef.value?.focusComment()
     else reqDetailRef.value?.focusComment()
   } else if (drawerEntity.value === 'task' && (e.key === 'j' || e.key === 'J')) {
-    if (activeIdx.value >= 0 && activeIdx.value < items.value.length - 1) {
-      openTaskDrawer(items.value[activeIdx.value + 1].id)
+    if (activeIdx.value >= 0 && activeIdx.value < flatVisibleTasks.value.length - 1) {
+      openTaskDrawer(flatVisibleTasks.value[activeIdx.value + 1].id)
     }
   } else if (drawerEntity.value === 'task' && (e.key === 'k' || e.key === 'K')) {
     if (activeIdx.value > 0) {
-      openTaskDrawer(items.value[activeIdx.value - 1].id)
+      openTaskDrawer(flatVisibleTasks.value[activeIdx.value - 1].id)
     }
   }
 }
@@ -1111,8 +1132,8 @@ onBeforeUnmount(() => {
         <a-table-column title="类型 / 端侧" key="type" width="118">
           <template #default="{ record }">
             <a-space :size="4">
-              <a-tag :color="record.task_type === 'test' ? 'purple' : record.task_type === 'design' ? 'cyan' : 'blue'" style="margin: 0">
-                {{ record.task_type === 'test' ? '测' : record.task_type === 'design' ? '设' : record.task_type === 'ops' ? '运' : '研' }}
+              <a-tag :color="record.task_type === 'test' ? 'purple' : record.task_type === 'design' ? 'cyan' : record.task_type === 'ops' ? 'orange' : record.task_type === 'doc' ? 'geekblue' : 'blue'" style="margin: 0">
+                {{ record.task_type === 'test' ? '测' : record.task_type === 'design' ? '设' : record.task_type === 'ops' ? '运' : record.task_type === 'doc' ? '文' : '研' }}
               </a-tag>
               <a-tag v-if="record.platform_tag" style="margin: 0">{{ record.platform_tag }}</a-tag>
             </a-space>

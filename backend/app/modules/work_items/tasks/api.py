@@ -24,6 +24,7 @@ from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
 from app.models.base import utc_now
 from app.models.user import User
+from app.models.version import Version
 from app.modules.projects.facade import (
     ScheduleContainerMeta,
     apply_project_scope_filter,
@@ -33,6 +34,7 @@ from app.modules.projects.facade import (
     get_collaborate_project_ids,
     get_schedule_container_meta,
     get_visible_project_ids,
+    invalidate_project_brief_cache,
     notify_project_metrics_dirty,
 )
 from app.modules.work_items.shared.east8_time import east8_today
@@ -401,15 +403,15 @@ async def list_tasks(
         ).all()
         req_map = {rid: (f"REQ-{int(seq or 0):03d}", title) for rid, seq, title in r_rows}
 
-    # 为计算准确层级（L1/L2/L3）和子任务汇总，一次批量查出同租户所有未删任务的轻量骨架
-    skel_rows = (
-        await db.execute(
-            select(WITask.id, WITask.seq, WITask.title, WITask.parent_id, WITask.status, WITask.estimate_hours).where(
-                WITask.tenant_id == current_user.tenant_id,
-                WITask.is_deleted.is_(False),
-            )
-        )
-    ).all()
+    # 为计算准确层级（L1/L2/L3）和子任务汇总，按当前项目/可见域轻量拉取骨架（避免无界扫描全租户任务）
+    skel_stmt = _base_scope_stmt().with_only_columns(
+        WITask.id, WITask.seq, WITask.title, WITask.parent_id, WITask.status, WITask.estimate_hours
+    )
+    if project_id:
+        skel_stmt = skel_stmt.where(WITask.project_id == project_id)
+    elif unassigned_project:
+        skel_stmt = skel_stmt.where(WITask.project_id.is_(None))
+    skel_rows = (await db.execute(skel_stmt)).all()
     skel_by_id: dict[uuid.UUID, tuple[int, str, uuid.UUID | None, str, float | None]] = {}
     children_map: dict[uuid.UUID, list[uuid.UUID]] = {}
     for sid, sseq, stitle, spid, sst, shrs in skel_rows:
@@ -596,10 +598,15 @@ async def create_task(
         if not valid_u:
             raise HTTPException(status_code=404, detail="指定的责任人不存在")
 
-    # 校验 3 级父子任务限制并自动继承父任务上下文
+    # 校验 3 级父子任务限制并严格校验父任务归属项目写权限与项目一致性
     parent_task, new_depth = await _validate_and_get_parent_task(
         db, tenant_id=current_user.tenant_id, parent_id=body.parent_id
     )
+    if parent_task is not None:
+        if parent_task.project_id is not None:
+            await assert_project_collaborate_by_id(db, current_user, parent_task.project_id)
+        if body.project_id is not None and parent_task.project_id != body.project_id:
+            raise HTTPException(status_code=400, detail="父任务与所选项目不一致，禁止跨项目挂接子任务")
 
     eff_project_id = body.project_id or (parent_task.project_id if parent_task else None)
     if eff_project_id and eff_project_id != body.project_id:
@@ -655,6 +662,18 @@ async def create_task(
             eff_start = c_meta.start_date
         if eff_end is None and c_meta.end_date is not None:
             eff_end = c_meta.end_date
+
+    if version_id is not None:
+        v_conds = [
+            Version.id == version_id,
+            Version.tenant_id == current_user.tenant_id,
+            Version.is_deleted.is_(False),
+        ]
+        if eff_project_id is not None:
+            v_conds.append(Version.project_id == eff_project_id)
+        valid_v = (await db.execute(select(Version.id).where(*v_conds))).scalar_one_or_none()
+        if not valid_v:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
 
     seq = await next_wi_seq(db, "seq_wi_tasks_seq")
     est_h = body.estimate_hours if body.estimate_hours is not None else body.story_points
@@ -732,6 +751,7 @@ async def create_task(
         )
     await db.commit()
     loaded = await _load_task(db, current_user.tenant_id, task.id)
+    await invalidate_project_brief_cache(current_user.tenant_id, task.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, task.project_id, "task_created")
     return serialize_task(
         loaded,
@@ -767,6 +787,25 @@ async def batch_update_tasks(
     fields_set = body.model_fields_set
     if "status" in fields_set and body.status and body.status not in TASK_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法任务状态: {body.status}")
+    if "assignee_id" in fields_set and body.assignee_id is not None:
+        valid_u = (
+            await db.execute(
+                select(User.id).where(User.id == body.assignee_id, User.tenant_id == current_user.tenant_id)
+            )
+        ).scalar_one_or_none()
+        if not valid_u:
+            raise HTTPException(status_code=404, detail="指定的责任人不存在")
+    if "version_id" in fields_set and body.version_id is not None:
+        v_conds_b = [
+            Version.id == body.version_id,
+            Version.tenant_id == current_user.tenant_id,
+            Version.is_deleted.is_(False),
+        ]
+        if "project_id" in fields_set and body.project_id is not None:
+            v_conds_b.append(Version.project_id == body.project_id)
+        valid_vb = (await db.execute(select(Version.id).where(*v_conds_b))).scalar_one_or_none()
+        if not valid_vb:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
 
     checked_pids: set[uuid.UUID] = set()
     if "project_id" in fields_set and body.project_id is not None:
@@ -783,6 +822,9 @@ async def batch_update_tasks(
         if "project_id" in fields_set:
             if t.project_id != body.project_id:
                 t.project_id = body.project_id
+                t.requirement_id = None
+                if t.parent_id and t.parent_id not in {x.id for x in rows}:
+                    t.parent_id = None
                 if body.project_id is None:
                     t.version_id = None
                     t.sprint_id = None
@@ -889,8 +931,9 @@ async def batch_update_tasks(
                 anc_cur = anc_obj.parent_id
             if anc_src is not None:
                 if "project_id" in fields_set:
+                    orig_proj_id = dt.project_id
                     dt.project_id = anc_src.project_id
-                    if dt.requirement_id and anc_src.project_id != dt.project_id:
+                    if dt.requirement_id and orig_proj_id != anc_src.project_id:
                         dt.requirement_id = anc_src.requirement_id
                     dt.version_id = anc_src.version_id
                     dt.sprint_id = anc_src.sprint_id
@@ -925,6 +968,7 @@ async def batch_update_tasks(
 
     await db.commit()
     for pid in checked_pids:
+        await invalidate_project_brief_cache(current_user.tenant_id, pid)
         notify_project_metrics_dirty(current_user.tenant_id, pid, "task_batch_updated")
     return {"updated": len(rows)}
 
@@ -1203,8 +1247,11 @@ async def update_task(
             db, tenant_id=current_user.tenant_id, parent_id=data["parent_id"], self_task_id=task.id
         )
         if new_parent_obj is not None:
-            if "project_id" not in data and task.project_id != new_parent_obj.project_id:
+            if new_parent_obj.project_id is not None:
                 await assert_project_collaborate_by_id(db, current_user, new_parent_obj.project_id)
+            if "project_id" in data and data["project_id"] != new_parent_obj.project_id:
+                raise HTTPException(status_code=400, detail="父任务不属于目标项目，禁止跨项目挂接")
+            if "project_id" not in data and task.project_id != new_parent_obj.project_id:
                 data["project_id"] = new_parent_obj.project_id
                 data.setdefault("version_id", new_parent_obj.version_id)
                 data.setdefault("sprint_id", new_parent_obj.sprint_id)
@@ -1258,9 +1305,24 @@ async def update_task(
         ]
         if target_proj_id is not None:
             r_conds.append(or_(WIRequirement.project_id == target_proj_id, WIRequirement.project_id.is_(None)))
-        valid_req = (await db.execute(select(WIRequirement.id).where(*r_conds))).scalar_one_or_none()
-        if not valid_req:
+        req_match = (
+            await db.execute(select(WIRequirement.id, WIRequirement.project_id).where(*r_conds))
+        ).first()
+        if not req_match:
             raise HTTPException(status_code=404, detail="关联需求不存在或不属于当前项目")
+        if target_proj_id is None and req_match[1] is not None:
+            raise HTTPException(status_code=400, detail="无归属独立任务不能直接关联其他项目下的需求，请先归入对应项目")
+    if "version_id" in data and data["version_id"] is not None:
+        v_conds_u = [
+            Version.id == data["version_id"],
+            Version.tenant_id == current_user.tenant_id,
+            Version.is_deleted.is_(False),
+        ]
+        if target_proj_id is not None:
+            v_conds_u.append(Version.project_id == target_proj_id)
+        valid_vu = (await db.execute(select(Version.id).where(*v_conds_u))).scalar_one_or_none()
+        if not valid_vu:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
     assignee_name_new: str | None = None
     if "assignee_id" in data and data["assignee_id"] is not None:
         u_obj = (
@@ -1450,9 +1512,81 @@ async def update_task(
     await db.commit()
     loaded = await _load_task(db, current_user.tenant_id, task.id)
     if old_project_id and old_project_id != task.project_id:
+        await invalidate_project_brief_cache(current_user.tenant_id, old_project_id)
         notify_project_metrics_dirty(current_user.tenant_id, old_project_id, "task_moved_out")
+    await invalidate_project_brief_cache(current_user.tenant_id, task.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, task.project_id, "task_updated")
-    res = serialize_task(loaded)
+
+    # 补全内联更新后的关联需求/父子层级/工时日志与评论计数，避免前端列表回写丢失徽章
+    u_req_code = parent_req.req_code if parent_req else None
+    u_req_title = parent_req.title if parent_req else None
+    u_parent_code, u_parent_title, u_depth = None, None, 1
+    if loaded.parent_id:
+        cur_p_id: uuid.UUID | None = loaded.parent_id
+        seen_p: set[uuid.UUID] = {loaded.id}
+        while cur_p_id and cur_p_id not in seen_p and u_depth < 5:
+            seen_p.add(cur_p_id)
+            p_row = (
+                await db.execute(
+                    select(WITask.seq, WITask.title, WITask.parent_id).where(
+                        WITask.id == cur_p_id,
+                        WITask.tenant_id == current_user.tenant_id,
+                        WITask.is_deleted.is_(False),
+                    )
+                )
+            ).first()
+            if not p_row:
+                break
+            if u_parent_code is None:
+                u_parent_code = f"TASK-{int(p_row[0] or 0):03d}"
+                u_parent_title = p_row[1]
+            u_depth += 1
+            cur_p_id = p_row[2]
+    u_desc = await _collect_descendant_tasks(db, tenant_id=current_user.tenant_id, root_ids={loaded.id})
+    u_active_desc = [d for d in u_desc if d.status != "cancelled"]
+    u_desc_parents = {d.parent_id for d in u_active_desc if d.parent_id}
+    u_sub_tot = len(u_active_desc)
+    u_sub_done = sum(1 for d in u_active_desc if d.status in TASK_DONE_STATUSES)
+    u_sub_hrs = sum(float(d.estimate_hours or 0.0) for d in u_active_desc if d.id not in u_desc_parents)
+    u_wl_cnt = int(
+        (
+            await db.scalar(
+                select(func.count(WIWorklog.id)).where(
+                    WIWorklog.tenant_id == current_user.tenant_id,
+                    WIWorklog.task_id == loaded.id,
+                    WIWorklog.is_deleted.is_(False),
+                )
+            )
+        )
+        or 0
+    )
+    u_cm_cnt = int(
+        (
+            await db.scalar(
+                select(func.count(WIComment.id)).where(
+                    WIComment.tenant_id == current_user.tenant_id,
+                    WIComment.entity_type == "task",
+                    WIComment.entity_id == loaded.id,
+                    WIComment.is_deleted.is_(False),
+                )
+            )
+        )
+        or 0
+    )
+    res = serialize_task(
+        loaded,
+        requirement_code=u_req_code,
+        requirement_title=u_req_title,
+        parent_code=u_parent_code,
+        parent_title=u_parent_title,
+        depth=u_depth,
+        subtask_total=u_sub_tot,
+        subtask_done=u_sub_done,
+        subtask_hours_total=u_sub_hrs,
+        worklog_count=u_wl_cnt,
+        comment_count=u_cm_cnt,
+        can_edit=True,
+    )
     res["all_dev_tasks_done"] = all_dev_tasks_done
     return res
 
@@ -1479,6 +1613,7 @@ async def delete_task(
     task.deleted_at = utc_now()
     task.updated_by_id = current_user.id
     await db.commit()
+    await invalidate_project_brief_cache(current_user.tenant_id, task.project_id)
     notify_project_metrics_dirty(current_user.tenant_id, task.project_id, "task_deleted")
     return {"status": "deleted", "id": str(task.id)}
 
@@ -1495,10 +1630,12 @@ async def list_task_worklogs(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     task = await _load_task(db, current_user.tenant_id, task_id)
-    try:
-        await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (task.assignee_id, task.reporter_id, task.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (
@@ -1580,6 +1717,7 @@ async def create_task_worklog(
         summary=f"登记工时 +{wl.hours}h（{w_date.isoformat()}，累计实际 {new_total}h）" + (f"：{wl.note}" if wl.note else ""),
     )
     await db.commit()
+    await invalidate_project_brief_cache(current_user.tenant_id, task.project_id)
     loaded = (
         await db.execute(select(WIWorklog).where(WIWorklog.id == wl.id).options(selectinload(WIWorklog.user)))
     ).scalars().first()
@@ -1627,6 +1765,7 @@ async def delete_task_worklog(
         summary=f"删除工时记录 -{wl.hours}h（{wl.work_date.isoformat()}，累计实际 {new_total}h）",
     )
     await db.commit()
+    await invalidate_project_brief_cache(current_user.tenant_id, task.project_id)
     return {"status": "deleted", "id": str(wl.id), "task_actual_hours": new_total}
 
 
@@ -1642,10 +1781,12 @@ async def list_task_histories(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     task = await _load_task(db, current_user.tenant_id, task_id)
-    try:
-        await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (task.assignee_id, task.reporter_id, task.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (
@@ -1674,10 +1815,12 @@ async def list_task_links(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     task = await _load_task(db, current_user.tenant_id, task_id)
-    try:
-        await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (task.assignee_id, task.reporter_id, task.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
     visible_pids = await get_visible_project_ids(db, current_user, module="work_items", action="read")
     links = await list_links_for_entity(
         db, tenant_id=current_user.tenant_id, entity_type="task", entity_id=task.id, visible_project_ids=visible_pids
@@ -1748,10 +1891,12 @@ async def list_task_comments(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     task = await _load_task(db, current_user.tenant_id, task_id)
-    try:
-        await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    is_collab = current_user.id in (task.assignee_id, task.reporter_id, task.created_by_id)
+    if not is_collab:
+        try:
+            await assert_project_access(db, current_user, task.project_id, module="work_items", action="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     rows = list(
         (

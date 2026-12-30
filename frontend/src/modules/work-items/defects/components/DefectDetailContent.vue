@@ -773,6 +773,7 @@ const props = withDefaults(
   defineProps<{
     defectId: string
     mode?: 'drawer' | 'page'
+    readonly?: boolean
     initialRow?: Partial<Defect> | null
     sharedLookups?: DefectSharedLookups | null
     prefetchedDetail?: Defect | null
@@ -782,6 +783,7 @@ const props = withDefaults(
   }>(),
   {
     mode: 'drawer',
+    readonly: false,
     initialRow: null,
     sharedLookups: null,
     prefetchedDetail: null,
@@ -805,7 +807,7 @@ const emit = defineEmits<{
 const userStore = useUserStore()
 const mediaPreviewRef = ref<InstanceType<typeof DefectMediaPreviewModal> | null>(null)
 const propsPanelRef = ref<InstanceType<typeof DefectPropsSidePanel> | null>(null)
-const canEdit = computed(() => userStore.hasPermission('defect:list:edit'))
+const canEdit = computed(() => !props.readonly && userStore.hasPermission('defect:list:edit'))
 const loadErrorMsg = ref('')
 
 // ---------- 字典数据源（优先复用 sharedLookups，仅独立 page 访问时自拉一次） ----------
@@ -920,6 +922,7 @@ const projectName = computed(() => {
 })
 
 const canDelete = computed(() => {
+  if (props.readonly) return false
   const d = displayDefect.value
   const me = userStore.userInfo
   if (!d || !me) return false

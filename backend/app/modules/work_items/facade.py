@@ -843,8 +843,13 @@ async def get_project_req_task_summary(
     )
     req_active = [r for r in reqs if r.status != "rejected"]
     task_active = [t for t in tasks if t.status != "cancelled"]
+    # 3 级父子任务防重复计数：仅统计叶子任务工时与点数
+    parent_task_ids = {t.parent_id for t in task_active if t.parent_id}
+    leaf_tasks = [t for t in task_active if t.id not in parent_task_ids]
     dev_tasks = [t for t in task_active if (t.task_type or "dev") != "test"]
     qa_tasks = [t for t in task_active if (t.task_type or "dev") == "test"]
+    dev_leaf_tasks = [t for t in leaf_tasks if (t.task_type or "dev") != "test"]
+    qa_leaf_tasks = [t for t in leaf_tasks if (t.task_type or "dev") == "test"]
     return {
         "req_total": len(req_active),
         "req_done": sum(1 for r in req_active if r.status in REQ_DONE_STATUSES),
@@ -856,23 +861,23 @@ async def get_project_req_task_summary(
         "task_open": sum(1 for t in task_active if t.status not in TASK_CLOSED_STATUSES),
         "dev_task_total": len(dev_tasks),
         "dev_task_done": sum(1 for t in dev_tasks if t.status in TASK_DONE_STATUSES),
-        "dev_hours_total": round(sum(float(t.estimate_hours or 0) for t in dev_tasks), 1),
+        "dev_hours_total": round(sum(float(t.estimate_hours or 0) for t in dev_leaf_tasks), 1),
         "dev_hours_done": round(
-            sum(float(t.estimate_hours or 0) for t in dev_tasks if t.status in TASK_DONE_STATUSES), 1
+            sum(float(t.estimate_hours or 0) for t in dev_leaf_tasks if t.status in TASK_DONE_STATUSES), 1
         ),
         "qa_task_total": len(qa_tasks),
         "qa_task_done": sum(1 for t in qa_tasks if t.status in TASK_DONE_STATUSES),
-        "qa_hours_total": round(sum(float(t.estimate_hours or 0) for t in qa_tasks), 1),
+        "qa_hours_total": round(sum(float(t.estimate_hours or 0) for t in qa_leaf_tasks), 1),
         "qa_hours_done": round(
-            sum(float(t.estimate_hours or 0) for t in qa_tasks if t.status in TASK_DONE_STATUSES), 1
+            sum(float(t.estimate_hours or 0) for t in qa_leaf_tasks if t.status in TASK_DONE_STATUSES), 1
         ),
         "req_points_total": round(sum(float(r.story_points or 0) for r in req_active), 1),
         "req_points_done": round(
             sum(float(r.story_points or 0) for r in req_active if r.status in REQ_DONE_STATUSES), 1
         ),
-        "task_points_total": round(sum(float(t.story_points or 0) for t in task_active), 1),
+        "task_points_total": round(sum(float(t.story_points or 0) for t in leaf_tasks), 1),
         "task_points_done": round(
-            sum(float(t.story_points or 0) for t in task_active if t.status in TASK_DONE_STATUSES), 1
+            sum(float(t.story_points or 0) for t in leaf_tasks if t.status in TASK_DONE_STATUSES), 1
         ),
     }
 
@@ -1122,6 +1127,7 @@ async def get_sprint_work_items_stats(
                 "estimate_hours": eff_hrs,
                 "done": done,
                 "is_scope_change": bool(r.is_scope_change),
+                "owner_id": str(r.owner_id) if r.owner_id else None,
                 "owner_name": (r.owner.full_name or r.owner.username) if r.owner else None,
             }
         )
@@ -1148,6 +1154,7 @@ async def get_sprint_work_items_stats(
                 "estimate_hours": hrs,
                 "done": done,
                 "is_blocked": bool(t.is_blocked),
+                "assignee_id": str(t.assignee_id) if t.assignee_id else None,
                 "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else None,
                 "completed_at": t.completed_at.isoformat() if t.completed_at else None,
             }
@@ -1168,6 +1175,7 @@ async def get_sprint_work_items_stats(
                 "severity": d.severity,
                 "status": d.status,
                 "done": done,
+                "assignee_ids": [str(u.id) for u in (d.assignees or [])],
                 "assignees": [u.full_name or u.username for u in (d.assignees or [])],
             }
         )
@@ -1480,15 +1488,18 @@ async def get_member_workload_matrix(
                     WITask.tenant_id == tenant_id,
                     WITask.project_id.in_(list(project_ids)),
                     WITask.is_deleted.is_(False),
-                    WITask.assignee_id.is_not(None),
                 )
             )
         )
         .scalars()
         .all()
     )
+    # 3 级父子任务防重复负载计数：仅叶子任务计入成员工时负载
+    parent_ids_in_scope = {t.parent_id for t in tasks if t.parent_id and t.status != "cancelled"}
     for t in tasks:
         if t.status in TASK_CLOSED_STATUSES or not t.assignee_id:
+            continue
+        if t.id in parent_ids_in_scope:
             continue
         b = _bucket(t.assignee_id)
         pb = _proj_bucket(b, t.project_id)
@@ -1893,22 +1904,29 @@ async def advance_requirements_lifecycle(
     *,
     tenant_id: uuid.UUID,
     requirement_ids: Sequence[str | uuid.UUID] | None = None,
+    project_id: uuid.UUID | None = None,
     version_id: uuid.UUID | None = None,
+    sprint_ids: Sequence[uuid.UUID] | None = None,
     target_stage: str = "testing",
 ) -> int:
     """
     跨模块自动推进需求生命周期（v2.5 产研测同频）：
     - target_stage == "testing"：自测验收通过或测试轮次启动时，将关联需求从 draft/reviewing/ready/in_progress 推进为 testing；
-    - target_stage == "released"：版本正式发布时，将该版本下已验收（accepted）的需求自动归档为 released。
+    - target_stage == "released"：版本正式发布时，将该版本（含经迭代间接归属）下已验收（accepted）的需求自动归档为 released；
+    - 自动跳过已归档/已终止冻结项目，并按东八区日期写入 actual_end。
     """
-    from datetime import date
-    from app.modules.projects.facade import notify_project_metrics_dirty
+    from sqlalchemy import and_, or_
+    from app.models.project import Project, ProjectStatus
+    from app.modules.projects.facade import invalidate_project_brief_cache, notify_project_metrics_dirty
+    from app.modules.work_items.shared.east8_time import east8_today
     from app.modules.work_items.shared.req_task_models import WIRequirement
 
     conds = [
         WIRequirement.tenant_id == tenant_id,
         WIRequirement.is_deleted.is_(False),
     ]
+    if project_id is not None:
+        conds.append(WIRequirement.project_id == project_id)
     if requirement_ids:
         uuids: list[uuid.UUID] = []
         for raw in requirement_ids:
@@ -1920,14 +1938,44 @@ async def advance_requirements_lifecycle(
             return 0
         conds.append(WIRequirement.id.in_(uuids))
     elif version_id:
-        conds.append(WIRequirement.version_id == version_id)
+        sp_list = list(sprint_ids or [])
+        if sp_list:
+            conds.append(
+                or_(
+                    WIRequirement.version_id == version_id,
+                    and_(WIRequirement.version_id.is_(None), WIRequirement.sprint_id.in_(sp_list)),
+                )
+            )
+        else:
+            conds.append(WIRequirement.version_id == version_id)
     else:
         return 0
 
     rows = list((await db.execute(select(WIRequirement).where(*conds))).scalars().all())
+    if not rows:
+        return 0
+
+    # 跳过已归档/终止冻结项目，避免修改历史冻结项目工作项
+    cand_pids = {r.project_id for r in rows if r.project_id}
+    frozen_pids: set[uuid.UUID] = set()
+    if cand_pids:
+        f_rows = (
+            await db.execute(
+                select(Project.id).where(
+                    Project.id.in_(cand_pids),
+                    Project.tenant_id == tenant_id,
+                    Project.status.in_([ProjectStatus.ARCHIVED, ProjectStatus.TERMINATED]),
+                )
+            )
+        ).scalars().all()
+        frozen_pids = set(f_rows)
+
+    today_e8 = east8_today()
     dirty_pids: set[uuid.UUID] = set()
     updated = 0
     for r in rows:
+        if r.project_id and r.project_id in frozen_pids:
+            continue
         if target_stage == "testing" and r.status in ("draft", "reviewing", "ready", "in_progress"):
             r.status = "testing"
             updated += 1
@@ -1935,15 +1983,44 @@ async def advance_requirements_lifecycle(
                 dirty_pids.add(r.project_id)
         elif target_stage == "released" and r.status == "accepted":
             r.status = "released"
-            r.actual_end = r.actual_end or date.today()
+            r.actual_end = r.actual_end or today_e8
             updated += 1
             if r.project_id:
                 dirty_pids.add(r.project_id)
     if updated:
         await db.flush()
         for pid in dirty_pids:
+            await invalidate_project_brief_cache(tenant_id, pid)
             notify_project_metrics_dirty(tenant_id, pid, f"req_auto_{target_stage}")
     return updated
+
+
+async def resolve_valid_requirement_id(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    raw_req_id: Any,
+    project_id: uuid.UUID | None = None,
+) -> uuid.UUID | None:
+    """跨模块安全校验需求 ID 归属同租户（且若指定 project_id 则必须属于该项目或公共池），供 test_management 消费"""
+    if not raw_req_id:
+        return None
+    try:
+        rid = raw_req_id if isinstance(raw_req_id, uuid.UUID) else uuid.UUID(str(raw_req_id))
+    except (ValueError, TypeError):
+        return None
+    from sqlalchemy import or_
+    from app.modules.work_items.shared.req_task_models import WIRequirement
+
+    conds = [
+        WIRequirement.id == rid,
+        WIRequirement.tenant_id == tenant_id,
+        WIRequirement.is_deleted.is_(False),
+    ]
+    if project_id is not None:
+        conds.append(or_(WIRequirement.project_id == project_id, WIRequirement.project_id.is_(None)))
+    found = (await db.execute(select(WIRequirement.id).where(*conds))).scalar_one_or_none()
+    return found
 
 
 async def get_plan_requirements_coverage(
@@ -2190,6 +2267,9 @@ async def list_project_intrinsic_blockers(
         for t in blocked_tasks_rows
     ]
 
+    # 在 SQL 层直接过滤未关闭 P0/P1 高优缺陷，避免拉取全量 120 条任意状态缺陷后在 Python 遗漏旧 P0/P1
+    closed_all_lower = {s.lower() for s in closed_defect_states} | set(CLOSED_DEFECT_STATE_NAMES)
+    high_sev_upper = ("P0", "P1", "CRITICAL", "HIGH", "致命", "阻塞", "严重")
     defects_rows = list(
         (
             await db.execute(
@@ -2197,10 +2277,12 @@ async def list_project_intrinsic_blockers(
                 .where(
                     DefectModel.tenant_id == tenant_id,
                     DefectModel.project_id == project_id,
+                    ~func.lower(func.coalesce(DefectModel.status, "")).in_(list(closed_all_lower)),
+                    func.upper(func.coalesce(DefectModel.severity, "")).in_(list(high_sev_upper)),
                 )
                 .options(selectinload(DefectModel.assignees))
                 .order_by(DefectModel.updated_at.desc())
-                .limit(120)
+                .limit(30)
             )
         )
         .scalars()
@@ -2208,12 +2290,7 @@ async def list_project_intrinsic_blockers(
     )
     high_defects: list[dict[str, Any]] = []
     for d in defects_rows:
-        st_c = (d.status or "").strip()
-        if st_c in closed_defect_states or st_c.lower() in CLOSED_DEFECT_STATE_NAMES:
-            continue
         sev_up = str(d.severity or "").strip().upper()
-        if sev_up not in ("P0", "P1", "CRITICAL", "HIGH", "致命", "阻塞", "严重"):
-            continue
         assignees = [u.full_name or u.username for u in (d.assignees or [])]
         assignee_ids = [str(u.id) for u in (d.assignees or [])]
         high_defects.append(
@@ -2227,8 +2304,6 @@ async def list_project_intrinsic_blockers(
                 "assignee_name": "、".join(assignees) if assignees else "未指派",
             }
         )
-        if len(high_defects) >= 30:
-            break
 
     cr_rows = (
         await db.execute(
@@ -2300,6 +2375,7 @@ __all__ = [
     "create_requirement_or_task_via_facade",
     "get_milestone_work_items_progress_batch",
     "advance_requirements_lifecycle",
+    "resolve_valid_requirement_id",
     "get_plan_requirements_coverage",
     "get_versions_requirement_summary",
     "list_project_intrinsic_blockers",

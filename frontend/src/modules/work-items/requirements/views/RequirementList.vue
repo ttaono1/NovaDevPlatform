@@ -529,7 +529,12 @@ async function updateReqInline(row: WIRequirementItem, patch: Record<string, any
   const prevEnd = row.planned_end
   try {
     const updated = await requirementApi.update(row.id, patch)
-    Object.assign(row, updated)
+    const idx = items.value.findIndex((x) => x.id === row.id)
+    if (idx >= 0) {
+      items.value[idx] = { ...items.value[idx], ...updated }
+    } else {
+      Object.assign(row, updated)
+    }
     if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
       message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
     }
@@ -715,6 +720,7 @@ function isEditableTarget(el: EventTarget | null): boolean {
 
 function handleKeydown(e: KeyboardEvent) {
   if (!drawerOpen.value || hasVisibleModal() || isEditableTarget(e.target)) return
+  if (e.metaKey || e.ctrlKey || e.altKey) return
   if (e.key === 'Escape') {
     closeDrawer()
   } else if (e.key === 'c' || e.key === 'C') {

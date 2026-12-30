@@ -664,8 +664,8 @@ async def _extract_mentioned_user_ids(
 ) -> list[uuid.UUID]:
     out: set[uuid.UUID] = set(explicit_ids or [])
     plain = _strip_html(content)
-    # 兼容 MentionEditor 嵌入的 data-id="..." 与纯文本 @姓名 / @username
-    for raw_uid in re.findall(r'data-id=["\']([0-9a-fA-F-]{36})["\']', content or ""):
+    # 兼容 MentionEditor 嵌入的 data-user-id="..." / data-id="..." 与纯文本 @姓名 / @username
+    for raw_uid in re.findall(r'data-(?:user-)?id=["\']([0-9a-fA-F-]{36})["\']', content or ""):
         try:
             out.add(uuid.UUID(raw_uid))
         except ValueError:
