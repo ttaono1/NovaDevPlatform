@@ -141,7 +141,7 @@ export const testManagementModuleManifest: FrontendModuleManifest = {
       name: 'CaseManagement',
       component: { render: () => h(RouterView) },
       meta: { title: '测试用例库', moduleCode: 'test_management' },
-      redirect: '/cases/list',
+      redirect: (to: any) => ({ path: '/cases/list', query: to.query }),
       children: [
         {
           path: 'list',

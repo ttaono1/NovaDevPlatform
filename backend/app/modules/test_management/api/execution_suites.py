@@ -118,6 +118,10 @@ async def create_execution_suite(
     db: AsyncSession = Depends(get_async_session),
 ):
     """创建执行套件或测试轮次"""
+    if suite_data.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, suite_data.project_id)
     versions: list[Version] = []
     if suite_data.version_ids:
         vl_result = await db.execute(
@@ -204,6 +208,10 @@ async def execute_suite(
 ):
     """开始执行套件/轮次（安全切换为 in_progress，绝不清空已有执行结果历史！）"""
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id)
+    if suite.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, suite.project_id)
     _ensure_suite_not_closed(suite)
     if normalize_suite_status(suite.status) in ("waiting_build", "pending"):
         now = datetime.now(timezone.utc)
@@ -222,6 +230,7 @@ async def execute_suite(
                 await advance_requirements_lifecycle(
                     db,
                     tenant_id=current_user.tenant_id,
+                    project_id=suite.project_id,
                     requirement_ids=list(suite.requirement_ids or []),
                     target_stage="testing",
                 )
@@ -424,6 +433,14 @@ async def update_execution_suite(
 ):
     """更新执行套件/轮次（支持 Reopen 校验）"""
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id, with_meta=True)
+    if suite.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, suite.project_id)
+    if suite_data.project_id is not None and suite_data.project_id != suite.project_id:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, suite_data.project_id)
     was_closed = normalize_suite_status(suite.status) == "closed"
     target_status = normalize_suite_status(suite_data.status) if suite_data.status is not None else None
 
@@ -466,6 +483,7 @@ async def update_execution_suite(
                     await advance_requirements_lifecycle(
                         db,
                         tenant_id=current_user.tenant_id,
+                        project_id=suite.project_id,
                         requirement_ids=list(suite.requirement_ids or []),
                         target_stage="testing",
                     )
@@ -498,6 +516,10 @@ async def delete_execution_suite(
 ):
     """删除执行套件（软删除）"""
     suite = await _get_tenant_suite_or_404(db, suite_id, current_user.tenant_id)
+    if suite.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, suite.project_id)
     suite.is_deleted = True
     suite.deleted_at = datetime.now(timezone.utc)
     suite.updated_by_id = current_user.id

@@ -11,7 +11,9 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
+from datetime import date
+from sqlalchemy import Text, cast, func, or_, select, update
+from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.module_registry import module_registry
@@ -1495,13 +1497,20 @@ async def get_project_master_plan_testing_track(
     from app.modules.test_management.models import TMSelfTest, TMTestPlan, TMTestReport
 
     ver_str_set = {str(v) for v in (version_ids or [])}
-    all_plans = list(
+    plan_filter = TMTestPlan.project_id == project_id
+    if ver_str_set:
+        plan_filter = or_(
+            plan_filter,
+            func.jsonb_exists_any(TMTestPlan.version_ids, cast(list(ver_str_set), PG_ARRAY(Text))),
+        )
+    matched_plans = list(
         (
             await db.execute(
                 select(TMTestPlan)
                 .where(
                     TMTestPlan.tenant_id == tenant_id,
                     TMTestPlan.is_deleted == False,  # noqa: E712
+                    plan_filter,
                 )
                 .order_by(TMTestPlan.start_at.asc().nullslast(), TMTestPlan.created_at.desc())
             )
@@ -1509,12 +1518,6 @@ async def get_project_master_plan_testing_track(
         .scalars()
         .all()
     )
-    matched_plans = [
-        p
-        for p in all_plans
-        if p.project_id == project_id
-        or (ver_str_set and bool(ver_str_set & {str(x) for x in (p.version_ids or [])}))
-    ]
     plan_ids = [p.id for p in matched_plans]
 
     owner_ids = {p.owner_id for p in matched_plans if p.owner_id}
@@ -1586,6 +1589,7 @@ async def get_project_master_plan_testing_track(
 
     plan_items: list[dict[str, Any]] = []
     all_project_suite_ids: list[uuid.UUID] = []
+    today_d = date.today()
     for p in matched_plans:
         p_suites = suites_by_plan.get(p.id, [])
         p_sids = [s.id for s in p_suites]
@@ -1594,6 +1598,8 @@ async def get_project_master_plan_testing_track(
         p_tot = p_dedup["total"]
         p_exec_rate = p_dedup["execution_rate"]
         p_pass_rate = p_dedup["pass_rate"]
+        p_failed = int(p_dedup.get("failed", 0) or 0)
+        p_blocked = int(p_dedup.get("blocked", 0) or 0)
 
         # 若计划未填计划/实际起止，按子轮次派生
         p_start = p.start_at
@@ -1617,6 +1623,52 @@ async def get_project_master_plan_testing_track(
             if cands:
                 p_act_end = max(cands)
 
+        round_items: list[dict[str, Any]] = []
+        max_round_delay = 0
+        for s in p_suites:
+            st_norm = normalize_suite_status(s.status)
+            r_end_d = s.end_at.date() if getattr(s, "end_at", None) else None
+            r_delay = max(0, (today_d - r_end_d).days) if (r_end_d and st_norm != "closed" and today_d > r_end_d) else 0
+            if r_delay > max_round_delay:
+                max_round_delay = r_delay
+            round_items.append(
+                {
+                    "id": str(s.id),
+                    "name": s.name,
+                    "round_no": getattr(s, "round_no", 1),
+                    "platform_type": getattr(s, "platform_type", "web"),
+                    "status": st_norm,
+                    "milestone_id": str(s.milestone_id) if getattr(s, "milestone_id", None) else None,
+                    "sprint_id": str(s.sprint_id) if getattr(s, "sprint_id", None) else None,
+                    "requirement_ids": [str(x) for x in (getattr(s, "requirement_ids", None) or [])],
+                    "estimated_hours": float(s.estimated_hours) if getattr(s, "estimated_hours", None) is not None else None,
+                    "owner_id": str(s.responsible_person_id) if getattr(s, "responsible_person_id", None) else None,
+                    "owner_name": (
+                        (s.responsible_person.full_name or s.responsible_person.username)
+                        if getattr(s, "responsible_person", None)
+                        else None
+                    ),
+                    "planned_start": s.start_at.date().isoformat() if getattr(s, "start_at", None) else None,
+                    "planned_end": r_end_d.isoformat() if r_end_d else None,
+                    "actual_start": s.actual_start_at.date().isoformat() if getattr(s, "actual_start_at", None) else None,
+                    "actual_end": s.actual_end_at.date().isoformat() if getattr(s, "actual_end_at", None) else None,
+                    "execution_rate": stats_map.get(s.id, {}).get("execution_rate", 0.0),
+                    "pass_rate": stats_map.get(s.id, {}).get("pass_rate", 0.0),
+                    "failed": stats_map.get(s.id, {}).get("failed", 0),
+                    "blocked": stats_map.get(s.id, {}).get("blocked", 0),
+                    "delay_days": r_delay,
+                    "total_cases": stats_map.get(s.id, {}).get("total", 0),
+                }
+            )
+
+        p_end_d = p_end.date() if p_end else None
+        p_delay = max(
+            max_round_delay,
+            max(0, (today_d - p_end_d).days)
+            if (p_end_d and p.status not in ("completed", "archived") and today_d > p_end_d)
+            else 0,
+        )
+
         plan_items.append(
             {
                 "id": str(p.id),
@@ -1631,11 +1683,14 @@ async def get_project_master_plan_testing_track(
                 "owner_id": str(p.owner_id) if p.owner_id else None,
                 "owner_name": owner_map.get(p.owner_id) if p.owner_id else None,
                 "planned_start": p_start.date().isoformat() if p_start else None,
-                "planned_end": p_end.date().isoformat() if p_end else None,
+                "planned_end": p_end_d.isoformat() if p_end_d else None,
                 "actual_start": p_act_start.date().isoformat() if p_act_start else None,
                 "actual_end": p_act_end.date().isoformat() if p_act_end else None,
                 "execution_rate": p_exec_rate,
                 "pass_rate": p_pass_rate,
+                "failed": p_failed,
+                "blocked": p_blocked,
+                "delay_days": p_delay,
                 "total_cases": p_tot,
                 "self_tests": [
                     {
@@ -1650,35 +1705,7 @@ async def get_project_master_plan_testing_track(
                     }
                     for st in st_by_plan.get(p.id, [])
                 ],
-                "rounds": [
-                    {
-                        "id": str(s.id),
-                        "name": s.name,
-                        "round_no": getattr(s, "round_no", 1),
-                        "platform_type": getattr(s, "platform_type", "web"),
-                        "status": normalize_suite_status(s.status),
-                        "milestone_id": str(s.milestone_id) if getattr(s, "milestone_id", None) else None,
-                        "sprint_id": str(s.sprint_id) if getattr(s, "sprint_id", None) else None,
-                        "requirement_ids": [str(x) for x in (getattr(s, "requirement_ids", None) or [])],
-                        "estimated_hours": float(s.estimated_hours) if getattr(s, "estimated_hours", None) is not None else None,
-                        "owner_id": str(s.responsible_person_id) if getattr(s, "responsible_person_id", None) else None,
-                        "owner_name": (
-                            (s.responsible_person.full_name or s.responsible_person.username)
-                            if getattr(s, "responsible_person", None)
-                            else None
-                        ),
-                        "planned_start": s.start_at.date().isoformat() if getattr(s, "start_at", None) else None,
-                        "planned_end": s.end_at.date().isoformat() if getattr(s, "end_at", None) else None,
-                        "actual_start": s.actual_start_at.date().isoformat() if getattr(s, "actual_start_at", None) else None,
-                        "actual_end": s.actual_end_at.date().isoformat() if getattr(s, "actual_end_at", None) else None,
-                        "execution_rate": stats_map.get(s.id, {}).get("execution_rate", 0.0),
-                        "pass_rate": stats_map.get(s.id, {}).get("pass_rate", 0.0),
-                        "failed": stats_map.get(s.id, {}).get("failed", 0),
-                        "blocked": stats_map.get(s.id, {}).get("blocked", 0),
-                        "total_cases": stats_map.get(s.id, {}).get("total", 0),
-                    }
-                    for s in p_suites
-                ],
+                "rounds": round_items,
             }
         )
 
@@ -1735,6 +1762,10 @@ async def get_projects_test_summary_batch(
     for proj_id in plan_to_proj.values():
         out[proj_id]["plan_count"] += 1
 
+    suite_scope = ExecutionSuite.project_id.in_(project_ids)
+    if plan_to_proj:
+        suite_scope = or_(suite_scope, ExecutionSuite.plan_id.in_(list(plan_to_proj.keys())))
+
     suites = list(
         (
             await db.execute(
@@ -1748,7 +1779,7 @@ async def get_projects_test_summary_batch(
                 ).where(
                     ExecutionSuite.tenant_id == tenant_id,
                     ExecutionSuite.is_deleted == False,  # noqa: E712
-                    ExecutionSuite.project_id.in_(project_ids),
+                    suite_scope,
                 )
             )
         ).all()
@@ -1774,7 +1805,7 @@ async def get_projects_test_summary_batch(
                 SuiteCase.case_id,
                 SuiteCase.snap_case_number,
                 SuiteCase.snap_title,
-                SuiteCase.env_key,
+                SuiteCase.env_label,
                 SuiteCase.execution_status,
                 SuiteCase.source,
                 SuiteCase.review_status,
@@ -2166,7 +2197,7 @@ async def instantiate_test_from_milestone(
     end_dt = _to_dt(planned_end, True)
     req_id_strs = [str(x) for x in (requirement_ids or []) if x]
 
-    # 1. 直接绑定既有轮次/计划
+    # 1. 直接绑定既有轮次/计划（严守同项目边界，防止跨项目越权改绑）
     if mode == "bind_existing" and (suite_id or plan_id):
         target_plan = None
         target_suite = None
@@ -2182,7 +2213,8 @@ async def instantiate_test_from_milestone(
             ).scalar_one_or_none()
             if not target_suite:
                 raise ValueError("要绑定的测试轮次不存在")
-            target_suite.milestone_id = milestone_id
+            if target_suite.project_id is not None and target_suite.project_id != project_id:
+                raise ValueError("要绑定的测试轮次不属于当前项目")
             if target_suite.plan_id:
                 plan_id = target_suite.plan_id
         if plan_id:
@@ -2197,8 +2229,16 @@ async def instantiate_test_from_milestone(
             ).scalar_one_or_none()
             if not target_plan:
                 raise ValueError("要绑定的测试计划不存在")
-            if not target_suite and not target_plan.milestone_id:
-                target_plan.milestone_id = milestone_id
+            if target_plan.project_id is not None and target_plan.project_id != project_id:
+                raise ValueError("要绑定的测试计划不属于当前项目")
+            if target_plan.project_id is None:
+                raise ValueError("跨项目公共测试计划不允许直接改绑单项目里程碑")
+        if target_suite:
+            if target_suite.project_id is None and (target_plan is None or target_plan.project_id != project_id):
+                raise ValueError("要绑定的测试轮次未归属当前项目")
+            target_suite.milestone_id = milestone_id
+        if target_plan and not target_suite and not target_plan.milestone_id:
+            target_plan.milestone_id = milestone_id
         await db.flush()
         return {
             "test_plan_id": str(target_plan.id) if target_plan else None,
@@ -2217,10 +2257,13 @@ async def instantiate_test_from_milestone(
                 select(TMTestPlan).where(
                     TMTestPlan.id == plan_id,
                     TMTestPlan.tenant_id == tid,
+                    TMTestPlan.project_id == project_id,
                     TMTestPlan.is_deleted == False,  # noqa: E712
                 )
             )
         ).scalar_one_or_none()
+        if target_plan is None:
+            raise ValueError("指定的测试计划不存在或不属于当前项目")
     elif mode != "new_plan":
         existing_plans = list(
             (
@@ -2327,7 +2370,7 @@ async def instantiate_test_from_milestone(
     db.add(suite)
     await db.flush()
 
-    # 4. 自动圈选关联需求（requirement_ids）与回归集（case_set_id）下的有效用例入轮
+    # 4. 自动圈选关联需求（requirement_ids）与回归集（case_set_id）下的有效用例入轮（严守当前项目/公共库范围）
     candidate_ids: list[uuid.UUID] = []
     if req_id_strs:
         req_uuids = []
@@ -2343,6 +2386,7 @@ async def instantiate_test_from_milestone(
                         TestCase.tenant_id == tid,
                         TestCase.is_deleted == False,  # noqa: E712
                         TestCase.status != "deprecated",
+                        or_(TestCase.project_id == project_id, TestCase.project_id.is_(None)),
                         TestCase.requirement_id.in_(req_uuids),
                     )
                 )
@@ -2355,6 +2399,7 @@ async def instantiate_test_from_milestone(
                 select(TMCaseSet).where(
                     TMCaseSet.id == case_set_id,
                     TMCaseSet.tenant_id == tid,
+                    or_(TMCaseSet.project_id == project_id, TMCaseSet.project_id.is_(None)),
                     TMCaseSet.is_deleted == False,  # noqa: E712
                 )
             )
@@ -2374,6 +2419,7 @@ async def instantiate_test_from_milestone(
                 select(TestCase).where(
                     TestCase.tenant_id == tid,
                     TestCase.is_deleted == False,  # noqa: E712
+                    or_(TestCase.project_id == project_id, TestCase.project_id.is_(None)),
                     TestCase.id.in_(list(set(candidate_ids))),
                 )
             )
@@ -2661,13 +2707,24 @@ async def get_requirement_testing_traceability(
         sc_rows = (
             await db.execute(
                 select(SuiteCase.case_id, SuiteCase.execution_status, SuiteCase.updated_at)
-                .where(SuiteCase.tenant_id == tenant_id, SuiteCase.case_id.in_(case_ids))
+                .join(ExecutionSuite, ExecutionSuite.id == SuiteCase.suite_id)
+                .where(
+                    SuiteCase.tenant_id == tenant_id,
+                    SuiteCase.case_id.in_(case_ids),
+                    ExecutionSuite.tenant_id == tenant_id,
+                    ExecutionSuite.is_deleted.is_(False),
+                )
                 .order_by(SuiteCase.updated_at.desc())
             )
         ).all()
         for cid, est, _ in sc_rows:
-            if cid and cid not in latest_exec_map:
-                latest_exec_map[cid] = normalize_execution_status(est)
+            if not cid:
+                continue
+            norm_st = normalize_execution_status(est)
+            prev_st = latest_exec_map.get(cid)
+            # 优先采用最新已执行结果，避免新建尚未执行的回归轮次覆盖历史最新执行结论
+            if prev_st is None or (prev_st == "not_executed" and norm_st != "not_executed"):
+                latest_exec_map[cid] = norm_st
 
     for c in cases:
         if not c.requirement_id or c.requirement_id not in out:
@@ -2692,7 +2749,7 @@ async def get_requirement_testing_traceability(
                 }
             )
 
-    if include_items:
+    if include_items and req_str_set:
         from app.modules.test_management.models import TMSelfTest
 
         st_rows = list(
@@ -2702,9 +2759,13 @@ async def get_requirement_testing_traceability(
                     .where(
                         TMSelfTest.tenant_id == tenant_id,
                         TMSelfTest.is_deleted.is_(False),
+                        func.jsonb_exists_any(
+                            TMSelfTest.requirement_ids,
+                            cast(list(req_str_set), PG_ARRAY(Text)),
+                        ),
                     )
                     .order_by(TMSelfTest.created_at.desc())
-                    .limit(300)
+                    .limit(200)
                 )
             )
             .scalars()
@@ -2735,6 +2796,48 @@ async def get_requirement_testing_traceability(
     return out
 
 
+async def clear_milestone_testing_references(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    milestone_id: uuid.UUID,
+) -> None:
+    """删除里程碑节点后，经门面清理测试计划与执行轮次的悬空 milestone_id 引用"""
+    from app.modules.test_management.models import TMTestPlan
+
+    await db.execute(
+        update(TMTestPlan)
+        .where(TMTestPlan.tenant_id == tenant_id, TMTestPlan.milestone_id == milestone_id)
+        .values(milestone_id=None)
+    )
+    await db.execute(
+        update(ExecutionSuite)
+        .where(ExecutionSuite.tenant_id == tenant_id, ExecutionSuite.milestone_id == milestone_id)
+        .values(milestone_id=None)
+    )
+
+
+async def clear_sprint_testing_references(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    sprint_id: uuid.UUID,
+) -> None:
+    """删除迭代后，经门面清理测试计划与执行轮次的悬空 sprint_id 引用"""
+    from app.modules.test_management.models import TMTestPlan
+
+    await db.execute(
+        update(TMTestPlan)
+        .where(TMTestPlan.tenant_id == tenant_id, TMTestPlan.sprint_id == sprint_id)
+        .values(sprint_id=None)
+    )
+    await db.execute(
+        update(ExecutionSuite)
+        .where(ExecutionSuite.tenant_id == tenant_id, ExecutionSuite.sprint_id == sprint_id)
+        .values(sprint_id=None)
+    )
+
+
 __all__ = [
     "normalize_execution_status",
     "normalize_suite_status",
@@ -2753,6 +2856,8 @@ __all__ = [
     "get_sprints_testing_rounds_batch",
     "get_my_project_testing_todos",
     "get_requirement_testing_traceability",
+    "clear_milestone_testing_references",
+    "clear_sprint_testing_references",
     "QUALITY_GATE_KV_KEY",
     "DEFAULT_QUALITY_GATE",
     "get_quality_gate_config",

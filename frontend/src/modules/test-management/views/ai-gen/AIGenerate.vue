@@ -39,6 +39,7 @@ const isScheduled = ref(false)
 const scheduleTime = ref<any>(null)
 const generationProgress = ref({ current: 0, total: 0, currentDocName: '' })
 const isStreaming = ref(false) // 是否正在维护流式连接
+const lastRecordId = ref<string | null>(null)
 
 // AI 模型列表
 const models = ref<any[]>([])
@@ -164,7 +165,11 @@ async function prefillFromRequirementQuery() {
 watch(
   () => route.query.requirementId,
   (val) => {
-    if (val) prefillFromRequirementQuery()
+    if (val) {
+      prefillFromRequirementQuery()
+    } else {
+      linkedRequirement.value = null
+    }
   }
 )
 
@@ -196,15 +201,16 @@ async function handleStartGeneration() {
 
   loading.value = true
   streamingContent.value = ''
+  lastRecordId.value = null
 
   try {
     let docIds: string[] = []
     
     if (inputMode.value === 'manual') {
-      // 手动输入模式：统一先创建文档
+      // 手动输入模式：统一先创建文档（允许同名覆盖，避免基于同一需求二次生成报 409 冲突）
       try {
         const file = new File([requirementText.value], manualDocName.value + '.md', { type: 'text/markdown' })
-        const doc = await documentApi.upload(file, projectId, true, 'ai') as any
+        const doc = await documentApi.upload(file, projectId, true, 'ai', true) as any
         message.success('需求文档已自动创建: ' + doc.name)
         docIds = [doc.id]
       } catch (e: any) {
@@ -313,6 +319,7 @@ async function streamDocumentGeneration(docIds: string[], projectId: string) {
           try {
             const data = JSON.parse(dataStr)
             if (data.record_id) {
+               lastRecordId.value = String(data.record_id)
                streamingContent.value += `\n[任务 ID: ${data.record_id}]\n`
             }
             if (data.info) {
@@ -509,7 +516,17 @@ function goHistory() {
         <a-col :span="14">
           <a-card title="✨ 生成预览" size="small" class="guide-card">
             <template #extra>
-              <a-tag v-if="loading" color="processing">正在实时输出...</a-tag>
+              <a-space :size="8">
+                <a-tag v-if="loading" color="processing">正在实时输出...</a-tag>
+                <a-button
+                  v-if="lastRecordId && !isStreaming"
+                  type="primary"
+                  size="small"
+                  @click="router.push(`/ai/records/${lastRecordId}`)"
+                >
+                  查看并采纳生成记录 →
+                </a-button>
+              </a-space>
             </template>
             
             <div v-if="streamingContent || loading" class="streaming-preview">
@@ -650,18 +667,19 @@ function goHistory() {
 
     .guide-content {
       padding: 12px;
-      h4 { margin-bottom: 8px; color: #333; font-weight: 600; }
-      p { color: #555; line-height: 1.6; margin-bottom: 20px; }
+      h4 { margin-bottom: 8px; color: rgba(255, 255, 255, 0.88); font-weight: 600; }
+      p { color: rgba(255, 255, 255, 0.65); line-height: 1.6; margin-bottom: 20px; }
     }
   }
 
   .stat-item {
     text-align: center;
-    background: #f8f9fa;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     padding: 16px;
     border-radius: 8px;
-    .stat-val { font-size: 20px; font-weight: bold; color: #722ed1; }
-    .stat-label { font-size: 12px; color: #8c8c8c; margin-top: 4px; }
+    .stat-val { font-size: 20px; font-weight: bold; color: #a78bfa; }
+    .stat-label { font-size: 12px; color: rgba(255, 255, 255, 0.55); margin-top: 4px; }
   }
 }
 </style>

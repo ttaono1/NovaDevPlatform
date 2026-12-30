@@ -109,7 +109,7 @@ async function ensureLookups() {
   if (isModuleEnabled('work_items')) {
     tasks.push(
       requirementApi
-        .list({ project_id: formState.value.project_id || props.initialProjectId || undefined, limit: 200 })
+        .list({ project_id: formState.value.project_id || props.initialProjectId || undefined, include_tasks: false, limit: 200 })
         .then((res) => {
           localRequirements.value = res.items || []
         })
@@ -121,10 +121,13 @@ async function ensureLookups() {
 
 watch(
   () => formState.value.project_id,
-  (pid) => {
+  (pid, oldPid) => {
     if (!props.open || !isModuleEnabled('work_items')) return
+    if (oldPid && pid !== oldPid) {
+      formState.value.requirement_id = undefined
+    }
     requirementApi
-      .list({ project_id: pid || undefined, limit: 200 })
+      .list({ project_id: pid || undefined, include_tasks: false, limit: 200 })
       .then((res) => {
         localRequirements.value = res.items || []
       })

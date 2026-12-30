@@ -796,9 +796,21 @@ async function applyRouteQuery() {
   }
   if (q.quickCreate === '1' && canEdit.value) {
     editingCaseId.value = undefined
+    pendingRequirementId.value = typeof q.requirementId === 'string' && q.requirementId ? q.requirementId : null
     formModalOpen.value = true
+    const nextQ = { ...route.query }
+    delete nextQ.quickCreate
+    delete nextQ.requirementId
+    router.replace({ query: nextQ })
   }
 }
+
+const pendingRequirementId = ref<string | null>(null)
+watch(formModalOpen, (opened) => {
+  if (!opened) {
+    pendingRequirementId.value = null
+  }
+})
 
 watch(
   () => route.query.caseId,
@@ -1203,7 +1215,7 @@ onBeforeUnmount(() => {
       v-model:open="formModalOpen"
       :case-id="editingCaseId"
       :initial-project-id="effectiveProjectId || null"
-      :initial-requirement-id="typeof route.query.requirementId === 'string' ? route.query.requirementId : null"
+      :initial-requirement-id="pendingRequirementId"
       :initial-module-id="treeMode === 'module' && !unassignedModule ? selectedModuleId || null : null"
       :initial-doc-id="treeMode === 'document' ? selectedDocumentId || null : null"
       :modules="modules"

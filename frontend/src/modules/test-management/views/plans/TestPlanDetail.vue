@@ -195,7 +195,7 @@ async function fetchDetail() {
     detail.value = await tmPlanApi.get(planId.value)
     if (detail.value?.project_id && isModuleEnabled('work_items')) {
       requirementApi
-        .list({ project_id: detail.value.project_id, limit: 200 })
+        .list({ project_id: detail.value.project_id, include_tasks: false, limit: 200 })
         .then((r) => {
           projectRequirements.value = r.items || []
         })
@@ -560,7 +560,7 @@ onMounted(() => {
                   :key="rq.id"
                   color="blue"
                   style="margin: 0; cursor: pointer"
-                  @click="detail.project_id && router.push(`/management/projects/${detail.project_id}?tab=work_items`)"
+                  @click="detail.project_id && router.push(`/management/projects/${detail.project_id}?tab=work_items&sub=requirements&req=${rq.id}`)"
                 >
                   {{ rq.req_code }} {{ rq.title }}
                   <span v-if="rq.case_count > 0" style="opacity: 0.85">({{ rq.case_count }}用例)</span>
@@ -600,7 +600,7 @@ onMounted(() => {
                         type="link"
                         size="small"
                         style="padding: 0 4px; height: 20px; font-size: 12px"
-                        @click="router.push({ path: '/cases', query: { projectId: detail.project_id || undefined, requirementId: ur.id, quickCreate: '1' } })"
+                        @click="router.push({ path: '/cases/list', query: { projectId: detail.project_id || undefined, requirementId: ur.id, quickCreate: '1' } })"
                       >
                         去补用例
                       </a-button>

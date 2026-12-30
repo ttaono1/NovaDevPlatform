@@ -678,16 +678,10 @@ async def create_self_test(
     """创建开发自测单（ST-001）并派发通知"""
     tid = current_user.tenant_id
     if req.project_id is not None:
-        try:
-            _require_self_test_perm(current_user, "case:self_test:edit", "case:self_test:submit", "case:suite:edit")
-        except HTTPException:
-            from app.modules.projects.facade import assert_project_access
+        from app.modules.projects.facade import assert_project_collaborate_by_id
 
-            try:
-                await assert_project_access(db, current_user, req.project_id, module="test_management", action="write")
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc))
-    else:
+        await assert_project_collaborate_by_id(db, current_user, req.project_id)
+    elif req.plan_id is None:
         _require_self_test_perm(current_user, "case:self_test:edit", "case:self_test:submit", "case:suite:edit")
 
     raw_assignees = _parse_uuids(req.assignee_ids)
@@ -707,6 +701,12 @@ async def create_self_test(
         plan = await db.get(TMTestPlan, effective_plan_id)
         if plan and plan.tenant_id == tid:
             project_id = plan.project_id
+        if project_id is not None:
+            from app.modules.projects.facade import assert_project_collaborate_by_id
+
+            await assert_project_collaborate_by_id(db, current_user, project_id)
+        else:
+            _require_self_test_perm(current_user, "case:self_test:edit", "case:self_test:submit", "case:suite:edit")
     elif project_id is not None and effective_plan_id is None:
         # 自动匹配同项目（优先匹配同版本）的活跃测试计划，确保自测单自动出现在测试计划详情与测试负责人待办中
         cand_plans = list(
@@ -1221,6 +1221,7 @@ async def accept_self_test(
             await advance_requirements_lifecycle(
                 db,
                 tenant_id=current_user.tenant_id,
+                project_id=st.project_id,
                 requirement_ids=list(st.requirement_ids or []),
                 target_stage="testing",
             )

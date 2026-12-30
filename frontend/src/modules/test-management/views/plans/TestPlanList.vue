@@ -98,7 +98,7 @@ async function loadProjectVersions(projectId?: string) {
     ]
     if (isModuleEnabled('work_items')) {
       tasks.push(
-        requirementApi.list({ project_id: projectId, limit: 200 }).then((r) => {
+        requirementApi.list({ project_id: projectId, include_tasks: false, limit: 200 }).then((r) => {
           projectRequirements.value = r.items || []
         })
       )

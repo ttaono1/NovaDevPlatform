@@ -506,6 +506,10 @@ async def create_test_plan(
     _has_plan_perm(current_user, "case:plan:edit", "case:suite:edit")
     tid = current_user.tenant_id
     await _ensure_project_in_tenant(db, tid, req.project_id)
+    if req.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, req.project_id)
     await _ensure_user_in_tenant(db, tid, req.owner_id, "负责人")
     seq = await next_atomic_seq(
         db,
@@ -900,13 +904,13 @@ async def update_test_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
-    from app.modules.projects.facade import assert_project_access
+    from app.modules.projects.facade import assert_project_collaborate_by_id
 
-    try:
-        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    if plan.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, plan.project_id)
     await _ensure_project_in_tenant(db, current_user.tenant_id, req.project_id)
+    if req.project_id is not None and req.project_id != plan.project_id:
+        await assert_project_collaborate_by_id(db, current_user, req.project_id)
     await _ensure_user_in_tenant(db, current_user.tenant_id, req.owner_id, "负责人")
     upd = req.model_dump(exclude_unset=True)
     now = datetime.now(timezone.utc)
@@ -982,12 +986,10 @@ async def delete_test_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
-    from app.modules.projects.facade import assert_project_access
+    from app.modules.projects.facade import assert_project_collaborate_by_id
 
-    try:
-        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    if plan.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, plan.project_id)
     plan.is_deleted = True
     plan.deleted_at = datetime.now(timezone.utc)
     await db.commit()
@@ -1014,12 +1016,10 @@ async def create_plan_round(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
-    from app.modules.projects.facade import assert_project_access
+    from app.modules.projects.facade import assert_project_collaborate_by_id
 
-    try:
-        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    if plan.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, plan.project_id)
     await _ensure_user_in_tenant(db, tid, req.owner_id, "轮次负责人")
     await _ensure_user_in_tenant(db, tid, req.responsible_person_id, "测试责任人")
     await _ensure_user_in_tenant(db, tid, req.assignee_id, "默认执行人")
@@ -1129,12 +1129,10 @@ async def attach_standalone_suite_to_plan(
     ).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="测试计划不存在")
-    from app.modules.projects.facade import assert_project_access
+    from app.modules.projects.facade import assert_project_collaborate_by_id
 
-    try:
-        await assert_project_access(db, current_user, plan.project_id, module="test_management", action="read")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    if plan.project_id is not None:
+        await assert_project_collaborate_by_id(db, current_user, plan.project_id)
     from sqlalchemy.orm import selectinload
 
     suite = (
@@ -1150,6 +1148,8 @@ async def attach_standalone_suite_to_plan(
     ).scalar_one_or_none()
     if suite is None:
         raise HTTPException(status_code=404, detail="执行套件不存在")
+    if suite.project_id is not None and suite.project_id != plan.project_id:
+        await assert_project_collaborate_by_id(db, current_user, suite.project_id)
     if suite.plan_id is not None and suite.plan_id != plan.id:
         raise HTTPException(status_code=409, detail="该执行套件已归属其他测试计划，不可重复归入")
     if normalize_suite_status(suite.status) == "closed":
@@ -1209,15 +1209,9 @@ async def include_requirement_in_plan(
         raise HTTPException(status_code=404, detail="测试计划不存在")
 
     if plan.project_id is not None:
-        try:
-            _has_plan_perm(current_user, "case:plan:edit", "case:suite:edit")
-        except HTTPException:
-            from app.modules.projects.facade import assert_project_access
+        from app.modules.projects.facade import assert_project_collaborate_by_id
 
-            try:
-                await assert_project_access(db, current_user, plan.project_id, module="test_management", action="write")
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc))
+        await assert_project_collaborate_by_id(db, current_user, plan.project_id)
     else:
         _has_plan_perm(current_user, "case:plan:edit", "case:suite:edit")
 

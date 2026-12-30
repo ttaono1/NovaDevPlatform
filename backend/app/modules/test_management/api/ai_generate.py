@@ -102,6 +102,7 @@ async def stream_generate_manual(
             pass
 
     record = AICaseGenerationRecord(
+        tenant_id=current_user.tenant_id,
         project_id=project_id,
         document_ids=[],
         created_by_id=current_user.id,
@@ -311,6 +312,7 @@ async def stream_generate_document(
                             pass
 
                     record = AICaseGenerationRecord(
+                        tenant_id=current_user.tenant_id,
                         project_id=project_id,
                         document_ids=[doc_id_str],
                         created_by_id=current_user.id,
@@ -558,6 +560,7 @@ async def create_generation_task(
                 pass
 
         record = AICaseGenerationRecord(
+            tenant_id=current_user.tenant_id,
             project_id=project_id,
             document_ids=[doc_id_str],
             created_by_id=current_user.id,
@@ -600,6 +603,7 @@ async def create_generation_task(
 
         # Create a single record for manual input
         record = AICaseGenerationRecord(
+            tenant_id=current_user.tenant_id,
             project_id=project_id,
             document_ids=[],
             created_by_id=current_user.id,
@@ -631,7 +635,10 @@ async def list_generation_records(
     current_user: User = Depends(get_current_user),
 ):
     """查询生成历史记录 - 如果提供了 project_id 则过滤（同时包含无项目关联的任务），否则返回全部"""
-    stmt = select(AICaseGenerationRecord).where(AICaseGenerationRecord.is_deleted == False)
+    stmt = select(AICaseGenerationRecord).where(
+        AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+        AICaseGenerationRecord.is_deleted == False,
+    )
     if project_id:
         from sqlalchemy import or_
         # 返回匹配项目 ID 的，以及无项目关联（全局）的记录
@@ -651,6 +658,16 @@ async def list_generated_cases(
     current_user: User = Depends(get_current_user),
 ):
     """查询特定记录生成的用例详情"""
+    rec = (
+        await db.execute(
+            select(AICaseGenerationRecord.id).where(
+                AICaseGenerationRecord.id == record_id,
+                AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Record not found")
     stmt = select(AIGeneratedCase).where(AIGeneratedCase.record_id == record_id).order_by(AIGeneratedCase.sort_order.asc())
     result = await db.execute(stmt)
     return result.scalars().all()
@@ -665,7 +682,10 @@ async def download_xmind(
     current_user: User = Depends(get_current_user),
 ):
     """下载测试分析文件（OPML/XMind格式）"""
-    stmt = select(AICaseGenerationRecord).where(AICaseGenerationRecord.id == record_id)
+    stmt = select(AICaseGenerationRecord).where(
+        AICaseGenerationRecord.id == record_id,
+        AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+    )
     result = await db.execute(stmt)
     record = result.scalar_one_or_none()
     
@@ -699,7 +719,14 @@ async def update_generated_case(
     current_user: User = Depends(get_current_user),
 ):
     """编辑 AI 生成的待审用例"""
-    stmt = select(AIGeneratedCase).where(AIGeneratedCase.id == case_id)
+    stmt = (
+        select(AIGeneratedCase)
+        .join(AICaseGenerationRecord, AICaseGenerationRecord.id == AIGeneratedCase.record_id)
+        .where(
+            AIGeneratedCase.id == case_id,
+            AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+        )
+    )
     result = await db.execute(stmt)
     case = result.scalar_one_or_none()
     if not case:
@@ -720,7 +747,10 @@ async def manage_batch_task(
     current_user: User = Depends(get_current_user),
 ):
     """控制生成任务：暂停、继续、终止"""
-    stmt = select(AICaseGenerationRecord).where(AICaseGenerationRecord.id == record_id)
+    stmt = select(AICaseGenerationRecord).where(
+        AICaseGenerationRecord.id == record_id,
+        AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+    )
     result = await db.execute(stmt)
     record = result.scalar_one_or_none()
     if not record:
@@ -750,10 +780,18 @@ async def accept_generation_results(
     current_user: User = Depends(get_current_user),
 ):
     """部分采纳：只将标记为"保留"（非弃用）的用例导入主库并创建关联文档"""
-    # 1. 获取记录和保留的用例
-    record_stmt = select(AICaseGenerationRecord).where(AICaseGenerationRecord.id == record_id)
+    # 1. 获取记录和保留的用例（严格多租户隔离与项目写权限校验）
+    record_stmt = select(AICaseGenerationRecord).where(
+        AICaseGenerationRecord.id == record_id,
+        AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+    )
     record = (await db.execute(record_stmt)).scalar_one_or_none()
-    if not record: raise HTTPException(404, "Record not found")
+    if not record:
+        raise HTTPException(404, "Record not found")
+    if record.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, record.project_id)
     
     cases_stmt = select(AIGeneratedCase).where(
         AIGeneratedCase.record_id == record_id,
@@ -781,12 +819,19 @@ async def accept_generation_results(
         # 改进命名逻辑：优先从原始文档获取，其次从记录元数据获取，最后使用默认值
         base_name = "AI生成需求"
         if orig_doc_id:
-            orig_doc = await db.get(RequirementDocument, orig_doc_id)
+            orig_doc = (
+                await db.execute(
+                    select(RequirementDocument).where(
+                        RequirementDocument.id == orig_doc_id,
+                        RequirementDocument.tenant_id == current_user.tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
             if orig_doc:
                 base_name = orig_doc.name
             else:
                 # 尝试从 record.extra_config 中查找备份的名称
-                base_name = record.extra_config.get("doc_name", base_name)
+                base_name = (record.extra_config or {}).get("doc_name", base_name)
         elif record.extra_config and record.extra_config.get("doc_name"):
             base_name = record.extra_config.get("doc_name")
         
@@ -794,6 +839,7 @@ async def accept_generation_results(
         doc_code = "AI" + str(uuid.uuid4())[:4].upper()
         
         new_doc = RequirementDocument(
+            tenant_id=current_user.tenant_id,
             project_id=record.project_id,
             name=doc_name,
             code=doc_code,
@@ -832,16 +878,21 @@ async def accept_generation_results(
             except (ValueError, IndexError):
                 current_num = 1
         
-        # 3. 迁移用例（若从关联需求发起 AI 生成，采纳时自动回绑 TestCase.requirement_id）
+        # 3. 迁移用例（若从关联需求发起 AI 生成，校验同租户/同项目归属后自动回绑 TestCase.requirement_id）
+        from app.core.module_registry import module_registry
         from app.modules.test_management.service import CaseStepsCodec
 
         linked_req_uuid: uuid.UUID | None = None
         raw_req_id = (record.extra_config or {}).get("requirement_id") if isinstance(record.extra_config, dict) else None
-        if raw_req_id:
-            try:
-                linked_req_uuid = uuid.UUID(str(raw_req_id))
-            except (ValueError, TypeError):
-                linked_req_uuid = None
+        if raw_req_id and module_registry.is_enabled("work_items"):
+            from app.modules.work_items.facade import resolve_valid_requirement_id
+
+            linked_req_uuid = await resolve_valid_requirement_id(
+                db,
+                tenant_id=current_user.tenant_id,
+                raw_req_id=raw_req_id,
+                project_id=record.project_id,
+            )
 
         for ac in cases:
             case_number = f"{prefix}{current_num:03d}"
@@ -886,10 +937,18 @@ async def accept_all_generation_results(
     current_user: User = Depends(get_current_user),
 ):
     """全部采纳：将所有用例（不区分保留/弃用标记）导入主库并创建关联文档"""
-    # 1. 获取记录和所有用例
-    record_stmt = select(AICaseGenerationRecord).where(AICaseGenerationRecord.id == record_id)
+    # 1. 获取记录和所有用例（严格多租户隔离与项目写权限校验）
+    record_stmt = select(AICaseGenerationRecord).where(
+        AICaseGenerationRecord.id == record_id,
+        AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+    )
     record = (await db.execute(record_stmt)).scalar_one_or_none()
-    if not record: raise HTTPException(404, "Record not found")
+    if not record:
+        raise HTTPException(404, "Record not found")
+    if record.project_id is not None:
+        from app.modules.projects.facade import assert_project_collaborate_by_id
+
+        await assert_project_collaborate_by_id(db, current_user, record.project_id)
     
     cases_stmt = select(AIGeneratedCase).where(
         AIGeneratedCase.record_id == record_id
@@ -911,11 +970,18 @@ async def accept_all_generation_results(
         # 改进命名逻辑
         base_name = "AI生成需求"
         if orig_doc_id:
-            orig_doc = await db.get(RequirementDocument, orig_doc_id)
+            orig_doc = (
+                await db.execute(
+                    select(RequirementDocument).where(
+                        RequirementDocument.id == orig_doc_id,
+                        RequirementDocument.tenant_id == current_user.tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
             if orig_doc:
                 base_name = orig_doc.name
             else:
-                base_name = record.extra_config.get("doc_name", base_name)
+                base_name = (record.extra_config or {}).get("doc_name", base_name)
         elif record.extra_config and record.extra_config.get("doc_name"):
             base_name = record.extra_config.get("doc_name")
             
@@ -923,6 +989,7 @@ async def accept_all_generation_results(
         doc_code = "AI" + str(uuid.uuid4())[:4].upper()
         
         new_doc = RequirementDocument(
+            tenant_id=current_user.tenant_id,
             project_id=record.project_id,
             name=doc_name,
             code=doc_code,
@@ -958,15 +1025,20 @@ async def accept_all_generation_results(
             except (ValueError, IndexError):
                 current_num = 1
         
+        from app.core.module_registry import module_registry
         from app.modules.test_management.service import CaseStepsCodec
 
         linked_req_uuid_all: uuid.UUID | None = None
         raw_req_id_all = (record.extra_config or {}).get("requirement_id") if isinstance(record.extra_config, dict) else None
-        if raw_req_id_all:
-            try:
-                linked_req_uuid_all = uuid.UUID(str(raw_req_id_all))
-            except (ValueError, TypeError):
-                linked_req_uuid_all = None
+        if raw_req_id_all and module_registry.is_enabled("work_items"):
+            from app.modules.work_items.facade import resolve_valid_requirement_id
+
+            linked_req_uuid_all = await resolve_valid_requirement_id(
+                db,
+                tenant_id=current_user.tenant_id,
+                raw_req_id=raw_req_id_all,
+                project_id=record.project_id,
+            )
 
         for ac in cases:
             case_number = f"{prefix}{current_num:03d}"
@@ -1009,7 +1081,10 @@ async def cleanup_stuck_tasks(
     """清理所有处于进行中(in_progress)或排队中(queuing)的任务，将其标记为失败"""
     stmt = (
         update(AICaseGenerationRecord)
-        .where(AICaseGenerationRecord.status.in_([AITaskStatus.IN_PROGRESS, AITaskStatus.QUEUING]))
+        .where(
+            AICaseGenerationRecord.tenant_id == current_user.tenant_id,
+            AICaseGenerationRecord.status.in_([AITaskStatus.IN_PROGRESS, AITaskStatus.QUEUING]),
+        )
         .values(
             status=AITaskStatus.FAILED,
             extra_config={"error": "任务被手动清理或系统重置。请重试。"}
