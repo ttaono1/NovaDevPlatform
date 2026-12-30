@@ -827,10 +827,9 @@ async def upsert_model_route(
     row.enabled = req.enabled
     await db.commit()
     await db.refresh(row)
-    if row.is_default_chat and row.enabled:
-        from app.modules.ai_platform.host.api import sync_tenant_default_model_to_hosts
+    from app.modules.ai_platform.host.api import sync_tenant_default_model_to_hosts
 
-        await sync_tenant_default_model_to_hosts(db, current_user.tenant_id)
+    await sync_tenant_default_model_to_hosts(db, current_user.tenant_id)
     return row.to_dict()
 
 
@@ -853,6 +852,9 @@ async def delete_model_route(
         raise HTTPException(status_code=404, detail="路由不存在")
     await db.delete(row)
     await db.commit()
+    from app.modules.ai_platform.host.api import sync_tenant_default_model_to_hosts
+
+    await sync_tenant_default_model_to_hosts(db, current_user.tenant_id)
     return {"deleted": True}
 
 

@@ -179,6 +179,18 @@ class GatewayEngine:
                         bucket=bucket,
                     )
                 )
+            # 若显式命中了路由别名但其所有目标 Provider 均已禁用/不存在，禁止静默跨厂商兜底串台
+            if not candidates and effective_alias and matched_route.alias.lower() == effective_alias.lower():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": f"模型路由 [{matched_route.alias}] 绑定的上游 Provider 均已禁用或不存在，请在「LLM 网关管理」中重新绑定可用 Provider",
+                        },
+                    },
+                )
 
         # 3. 若未配置路由，按优先级直接使用已启用的 AIGatewayProvider
         if not candidates and providers_by_id:

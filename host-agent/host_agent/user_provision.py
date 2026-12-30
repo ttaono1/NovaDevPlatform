@@ -192,6 +192,10 @@ async def provision_linux_user(payload: dict[str, Any]) -> dict[str, Any]:
     env_map.pop("ANTHROPIC_API_KEY", None)
     if default_model:
         env_map["ANTHROPIC_MODEL"] = default_model
+        # 同步覆盖内置 opus/sonnet/haiku 别名，防止内部子任务请求不存在的原生 Claude 模型名
+        env_map["ANTHROPIC_DEFAULT_OPUS_MODEL"] = default_model
+        env_map["ANTHROPIC_DEFAULT_SONNET_MODEL"] = default_model
+        env_map["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = default_model
     else:
         env_map.setdefault("ANTHROPIC_MODEL", "default")
     env_map.setdefault("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
@@ -200,6 +204,12 @@ async def provision_linux_user(payload: dict[str, Any]) -> dict[str, Any]:
     existing_cfg["env"] = env_map
     if existing_cfg.get("model") == "default":
         existing_cfg.pop("model", None)
+    if isinstance(payload.get("available_models"), list):
+        avail = [str(x).strip() for x in payload["available_models"] if str(x).strip()]
+        if avail:
+            existing_cfg["availableModels"] = list(dict.fromkeys(avail))
+        else:
+            existing_cfg.pop("availableModels", None)
     if isinstance(payload.get("permissions"), dict):
         perms = payload["permissions"]
         existing_cfg["permissions"] = {
@@ -207,36 +217,187 @@ async def provision_linux_user(payload: dict[str, Any]) -> dict[str, Any]:
             "deny": [str(x).strip() for x in (perms.get("deny") or []) if str(x).strip()],
         }
 
-    # 写入 Claude Code 原生 statusLine 脚本：常驻展示当前模型名、上下文使用率、本步与总会话 Token 统计
+    # 写入 Claude Code 原生 statusLine 脚本：常驻展示当前模型名、上下文使用率、真实会话累计 Token 与配额已用/限额
     statusline_path = claude_dir / "statusline.py"
-    statusline_code = (
-        "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        "def fmt_k(n):\n"
-        "    n = int(n or 0)\n"
-        "    return f'{n/1000:.1f}k' if n >= 1000 else str(n)\n"
-        "try:\n"
-        "    d = json.load(sys.stdin)\n"
-        "except Exception:\n"
-        "    sys.exit(0)\n"
-        "m = d.get('model') or {}\n"
-        "model_name = m.get('display_name') or m.get('id') or 'unknown'\n"
-        "cw = d.get('context_window') or {}\n"
-        "pct = cw.get('used_percentage')\n"
-        "pct_str = f'{float(pct):.1f}%' if pct is not None else '0.0%'\n"
-        "tot_in = int(cw.get('total_input_tokens') or 0)\n"
-        "tot_out = int(cw.get('total_output_tokens') or 0)\n"
-        "tot_all = tot_in + tot_out\n"
-        "cu = cw.get('current_usage') or {}\n"
-        "step_tok = int(cu.get('input_tokens') or 0) + int(cu.get('output_tokens') or 0) + int(cu.get('cache_read_input_tokens') or 0)\n"
-        "parts = [\n"
-        "    f'\\033[36m模型: {model_name}\\033[0m',\n"
-        "    f'\\033[33m上下文: {pct_str}\\033[0m',\n"
-        "    f'本步: {fmt_k(step_tok)} tok',\n"
-        "    f'会话累计: {fmt_k(tot_all)} tok (↑{fmt_k(tot_in)} ↓{fmt_k(tot_out)})',\n"
-        "]\n"
-        "print(' | '.join(parts))\n"
-    )
+    statusline_code = '''#!/usr/bin/env python3
+import json, os, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+
+def fmt_k(n):
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n/1_000_000:.2f}M"
+    return f"{n/1000:.1f}k" if n >= 1000 else str(n)
+
+def fmt_usd(v):
+    v = float(v or 0.0)
+    if v == 0:
+        return "$0"
+    if v < 0.01:
+        return f"${v:.4f}"
+    if v < 10:
+        return f"${v:.2f}"
+    return f"${v:.1f}"
+
+def fmt_lim(v):
+    v = float(v or 0.0)
+    if v <= 0:
+        return "不限"
+    if abs(v - round(v)) < 1e-6:
+        return f"${int(round(v))}"
+    return f"${v:.2f}"
+
+def load_transcript_totals(transcript_path, cache_file):
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return 0, 0
+    try:
+        st = os.stat(transcript_path)
+        sig = f"{transcript_path}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return 0, 0
+    try:
+        if cache_file.is_file():
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cached.get("sig") == sig:
+                return int(cached.get("tot_in") or 0), int(cached.get("tot_out") or 0)
+    except Exception:
+        pass
+    seen = {}
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if '"usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") != "assistant":
+                    continue
+                msg = obj.get("message") or {}
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                key = str(msg.get("id") or obj.get("requestId") or f"line:{idx}")
+                in_t = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                )
+                out_t = int(usage.get("output_tokens") or 0)
+                prev = seen.get(key)
+                if prev is None or (in_t + out_t) >= (prev[0] + prev[1]):
+                    seen[key] = (in_t, out_t)
+    except Exception:
+        return 0, 0
+    tot_in = sum(v[0] for v in seen.values())
+    tot_out = sum(v[1] for v in seen.values())
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"sig": sig, "tot_in": tot_in, "tot_out": tot_out}), encoding="utf-8")
+        os.chmod(cache_file, 0o600)
+    except Exception:
+        pass
+    return tot_in, tot_out
+
+def load_quota(model_id, novadev_dir):
+    settings_path = Path.home() / ".claude" / "settings.json"
+    if not settings_path.is_file():
+        return None
+    try:
+        cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+        env = cfg.get("env") or {}
+        base = str(env.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+        token = str(env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    except Exception:
+        return None
+    if not base or not token:
+        return None
+    cache_file = novadev_dir / "quota_cache.json"
+    now = time.time()
+    cached = None
+    try:
+        if cache_file.is_file():
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cached.get("model") == model_id and (now - float(cached.get("ts") or 0)) < 15.0:
+                return cached.get("data")
+    except Exception:
+        cached = None
+    url = f"{base}/v1/quota"
+    if model_id and model_id != "unknown":
+        url += f"?model={urllib.parse.quote(model_id)}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"ts": now, "model": model_id, "data": data}), encoding="utf-8")
+        os.chmod(cache_file, 0o600)
+        return data
+    except Exception:
+        return cached.get("data") if isinstance(cached, dict) else None
+
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+m = d.get("model") or {}
+model_id = str(m.get("id") or m.get("display_name") or "unknown")
+model_name = str(m.get("display_name") or m.get("id") or "unknown")
+cw = d.get("context_window") or {}
+pct = cw.get("used_percentage")
+pct_str = f"{float(pct):.1f}%" if pct is not None else "0.0%"
+
+cu = cw.get("current_usage") or {}
+step_in = (
+    int(cu.get("input_tokens") or 0)
+    + int(cu.get("cache_read_input_tokens") or 0)
+    + int(cu.get("cache_creation_input_tokens") or 0)
+)
+step_out = int(cu.get("output_tokens") or 0)
+step_tok = step_in + step_out
+
+novadev_dir = Path.home() / ".novadev"
+tot_in, tot_out = load_transcript_totals(d.get("transcript_path"), novadev_dir / "transcript_tok_cache.json")
+if tot_in == 0 and tot_out == 0:
+    tot_in = int(cw.get("total_input_tokens") or 0)
+    tot_out = int(cw.get("total_output_tokens") or 0)
+tot_all = tot_in + tot_out
+
+parts = [
+    f"\\033[36m模型: {model_name}\\033[0m",
+    f"\\033[33m上下文: {pct_str}\\033[0m",
+    f"本步: {fmt_k(step_tok)} tok",
+    f"会话累计: {fmt_k(tot_all)} tok (↑{fmt_k(tot_in)} ↓{fmt_k(tot_out)})",
+]
+
+quota = load_quota(model_id, novadev_dir)
+if isinstance(quota, dict):
+    periods = quota.get("periods") or {}
+    daily = periods.get("daily") or {}
+    monthly = periods.get("monthly") or {}
+    t_lims = quota.get("token_limits") or {}
+    d_lim = float(daily.get("effective_limit_usd") or 0.0)
+    d_used = float(daily.get("used_cost_usd") or 0.0)
+    m_lim = float(monthly.get("effective_limit_usd") or 0.0)
+    m_used = float(monthly.get("used_cost_usd") or 0.0)
+    q_segs = []
+    if d_lim > 0:
+        q_segs.append(f"日:{fmt_usd(d_used)}/{fmt_lim(d_lim)}")
+    if m_lim > 0:
+        q_segs.append(f"月:{fmt_usd(m_used)}/{fmt_lim(m_lim)}")
+    dt_lim = int(t_lims.get("daily") or 0)
+    dt_used = int(daily.get("used_tokens") or 0)
+    if dt_lim > 0:
+        q_segs.append(f"日tok:{fmt_k(dt_used)}/{fmt_k(dt_lim)}")
+    if q_segs:
+        parts.append(f"\\033[35m限额: {' '.join(q_segs)}\\033[0m")
+    elif d_used > 0:
+        parts.append(f"\\033[35m日用: {fmt_usd(d_used)}/不限\\033[0m")
+
+print(" | ".join(parts))
+'''
     statusline_path.write_text(statusline_code, encoding="utf-8")
     os.chmod(statusline_path, 0o700)
     if os.geteuid() == 0:

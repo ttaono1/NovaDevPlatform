@@ -15,14 +15,22 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_async_session
 from app.modules.ai_platform.gateway.auth import GatewayCaller, authenticate_gateway_caller
+from app.modules.ai_platform.gateway.quota import (
+    get_user_bucket_quota_snapshot,
+    infer_default_bucket,
+)
 from app.modules.ai_platform.gateway.router_engine import gateway_engine
-from app.modules.ai_platform.models.gateway import AIGatewayModelRoute, AIGatewayProvider
+from app.modules.ai_platform.models.gateway import (
+    AIGatewayModelRoute,
+    AIGatewayProvider,
+    AIGatewayTenantQuotaDefault,
+)
 
 router = APIRouter(tags=["AI Gateway Protocol"])
 
@@ -76,31 +84,42 @@ async def list_gateway_models_endpoint(
     caller: GatewayCaller = Depends(authenticate_gateway_caller),
     db: AsyncSession = Depends(get_async_session),
 ):
-    """返回当前租户可见的逻辑路由别名与已启用默认模型列表"""
+    """返回当前租户可见且绑定了已启用 Provider 的逻辑路由别名与默认模型列表"""
+    prov_stmt = select(AIGatewayProvider).where(
+        AIGatewayProvider.tenant_id == caller.tenant_id,
+        AIGatewayProvider.enabled.is_(True),
+    )
+    enabled_provs = list((await db.execute(prov_stmt)).scalars().all())
+    enabled_pids = {str(p.id) for p in enabled_provs}
+
     route_stmt = select(AIGatewayModelRoute).where(
         AIGatewayModelRoute.tenant_id == caller.tenant_id,
         AIGatewayModelRoute.enabled.is_(True),
     )
     routes = list((await db.execute(route_stmt)).scalars().all())
     now = int(time.time())
-    data = [
-        {
-            "id": r.alias,
-            "object": "model",
-            "created": now,
-            "owned_by": f"novadev:{r.bucket}",
-            "is_default_chat": r.is_default_chat,
-            "is_default_fast": r.is_default_fast,
-            "is_default_embedding": r.is_default_embedding,
-        }
-        for r in routes
-    ]
-    if not data:
-        prov_stmt = select(AIGatewayProvider).where(
-            AIGatewayProvider.tenant_id == caller.tenant_id,
-            AIGatewayProvider.enabled.is_(True),
+    data = []
+    for r in routes:
+        all_targets = list(r.targets or []) + list(r.fallback_targets or [])
+        has_active_provider = any(
+            isinstance(t, dict) and str(t.get("provider_id") or "") in enabled_pids
+            for t in all_targets
         )
-        for p in (await db.execute(prov_stmt)).scalars().all():
+        if not has_active_provider:
+            continue
+        data.append(
+            {
+                "id": r.alias,
+                "object": "model",
+                "created": now,
+                "owned_by": f"novadev:{r.bucket}",
+                "is_default_chat": r.is_default_chat,
+                "is_default_fast": r.is_default_fast,
+                "is_default_embedding": r.is_default_embedding,
+            }
+        )
+    if not data:
+        for p in enabled_provs:
             if p.default_model:
                 data.append(
                     {
@@ -111,3 +130,51 @@ async def list_gateway_models_endpoint(
                     }
                 )
     return {"object": "list", "data": data}
+
+
+@router.get("/v1/quota")
+async def get_gateway_caller_quota_endpoint(
+    model: str | None = Query(default=None, description="可选模型名或路由别名，用于推断配额桶"),
+    caller: GatewayCaller = Depends(authenticate_gateway_caller),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """返回当前调用者在对应配额桶上的日/周/月已用额度与有效限额（供终端 statusLine 展示）"""
+    bucket: str | None = None
+    m_name = (model or "").strip()
+    if m_name:
+        rt_stmt = select(AIGatewayModelRoute).where(
+            AIGatewayModelRoute.tenant_id == caller.tenant_id,
+            AIGatewayModelRoute.enabled.is_(True),
+        )
+        for r in (await db.execute(rt_stmt)).scalars().all():
+            if r.alias.lower() == m_name.lower():
+                bucket = r.bucket
+                break
+        if not bucket:
+            bucket = infer_default_bucket(m_name)
+    if not bucket:
+        def_rt = (
+            await db.execute(
+                select(AIGatewayModelRoute).where(
+                    AIGatewayModelRoute.tenant_id == caller.tenant_id,
+                    AIGatewayModelRoute.enabled.is_(True),
+                    AIGatewayModelRoute.is_default_chat.is_(True),
+                )
+            )
+        ).scalars().first()
+        bucket = def_rt.bucket if def_rt else "thirdparty"
+
+    snap = await get_user_bucket_quota_snapshot(db, caller.tenant_id, caller.user_id, bucket)
+    tenant_def = (
+        await db.execute(
+            select(AIGatewayTenantQuotaDefault).where(
+                AIGatewayTenantQuotaDefault.tenant_id == caller.tenant_id,
+                AIGatewayTenantQuotaDefault.bucket == bucket,
+            )
+        )
+    ).scalars().first()
+    snap["token_limits"] = {
+        "daily": int(getattr(tenant_def, "daily_token_limit", 0) or 0),
+        "monthly": int(getattr(tenant_def, "monthly_token_limit", 0) or 0),
+    }
+    return snap

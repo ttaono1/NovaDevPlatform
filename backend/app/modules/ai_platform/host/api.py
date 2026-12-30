@@ -884,10 +884,62 @@ async def _resolve_tenant_default_model(db: AsyncSession, tenant_id: uuid.UUID) 
     return (rt.alias if rt else "") or "default"
 
 
+async def _resolve_tenant_available_models(db: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
+    """返回当前租户已启用且绑定了可用 Provider 的对话路由别名列表（供 Claude Code /model 白名单使用）"""
+    from app.modules.ai_platform.models.gateway import AIGatewayModelRoute, AIGatewayProvider
+
+    enabled_pids = {
+        str(pid)
+        for pid in (
+            await db.execute(
+                select(AIGatewayProvider.id).where(
+                    AIGatewayProvider.tenant_id == tenant_id,
+                    AIGatewayProvider.enabled.is_(True),
+                )
+            )
+        ).scalars().all()
+    }
+    routes = (
+        await db.execute(
+            select(AIGatewayModelRoute)
+            .where(
+                AIGatewayModelRoute.tenant_id == tenant_id,
+                AIGatewayModelRoute.enabled.is_(True),
+                AIGatewayModelRoute.is_default_embedding.is_(False),
+            )
+            .order_by(AIGatewayModelRoute.is_default_chat.desc(), AIGatewayModelRoute.alias.asc())
+        )
+    ).scalars().all()
+
+    aliases: list[str] = []
+    has_default = False
+    for r in routes:
+        if r.bucket == "embedding":
+            continue
+        all_targets = list(r.targets or []) + list(r.fallback_targets or [])
+        if not any(
+            isinstance(t, dict) and str(t.get("provider_id") or "") in enabled_pids
+            for t in all_targets
+        ):
+            continue
+        a = (r.alias or "").strip()
+        if not a:
+            continue
+        if a.lower() == "default":
+            has_default = True
+            continue
+        if a not in aliases:
+            aliases.append(a)
+    if not aliases and has_default:
+        aliases.append("default")
+    return aliases
+
+
 async def sync_tenant_default_model_to_hosts(db: AsyncSession, tenant_id: uuid.UUID) -> int:
-    """将租户最新默认模型同步推送到所有在线宿主机的已开通用户 ~/.claude/settings.json"""
+    """将租户最新默认模型与可用模型白名单同步推送到所有在线宿主机的已开通用户 ~/.claude/settings.json"""
     default_model = await _resolve_tenant_default_model(db, tenant_id)
-    if not default_model or default_model == "default":
+    available_models = await _resolve_tenant_available_models(db, tenant_id)
+    if (not default_model or default_model == "default") and not available_models:
         return 0
 
     mappings = (
@@ -911,6 +963,7 @@ async def sync_tenant_default_model_to_hosts(db: AsyncSession, tenant_id: uuid.U
                     "linux_username": m.linux_username,
                     "home_dir": m.home_dir,
                     "default_model": default_model,
+                    "available_models": available_models,
                 },
                 timeout=15.0,
             )
@@ -1143,6 +1196,7 @@ async def _auto_provision_user_on_server(
     initial_password = secrets.token_urlsafe(14)
     base_url = settings.public_base_url.rstrip("/")
     default_model = await _resolve_tenant_default_model(db, target_user.tenant_id)
+    available_models = await _resolve_tenant_available_models(db, target_user.tenant_id)
     from app.modules.ai_platform.governance.policy_engine import load_global_default_policy
     from app.modules.ai_platform.models.governance import AIUserPolicy
 
@@ -1167,6 +1221,7 @@ async def _auto_provision_user_on_server(
             "anthropic_base_url": f"{base_url}/gw",
             "anthropic_auth_token": gw_raw,
             "default_model": default_model,
+            "available_models": available_models,
             "permissions": permissions,
             "mcp_url": f"{base_url}/api/v1/mcp",
             "mcp_token": mcp_raw,
@@ -1445,6 +1500,7 @@ async def provision_user_isolated_environment(
         )
     ).scalars().first()
     permissions = build_claude_permissions_from_policy(user_policy, global_policy)
+    available_models = await _resolve_tenant_available_models(db, current_user.tenant_id)
     if await host_agent_hub.is_online_async(srv.id):
         rpc_res = await host_agent_hub.send_rpc(
             srv.id,
@@ -1456,6 +1512,7 @@ async def provision_user_isolated_environment(
                 "anthropic_base_url": f"{settings.public_base_url.rstrip('/')}/gw",
                 "anthropic_auth_token": gw_raw,
                 "default_model": default_model,
+                "available_models": available_models,
                 "permissions": permissions,
                 "mcp_url": f"{settings.public_base_url.rstrip('/')}/api/v1/mcp",
                 "mcp_token": mcp_raw,
