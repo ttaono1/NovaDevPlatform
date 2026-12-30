@@ -302,6 +302,7 @@ async def update_milestone(
             "owner_id",
             "planned_start",
             "planned_end",
+            "planned_hours",
             "sort_order",
             "gate_binding_json",
         }
@@ -503,7 +504,10 @@ async def toggle_milestone_checklist(
             ms.actual_start = date.today()
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
-    return _serialize_milestone(ms)
+    bt_map, wi_map = await load_milestones_linked_progress(
+        db, tenant_id=current_user.tenant_id, project_id=proj.id, milestones=[ms]
+    )
+    return _serialize_milestone(ms, bound_test=bt_map.get(ms.id), wi_info=wi_map.get(ms.id))
 
 
 @router.post("/{project_id}/milestones/reorder")
@@ -640,6 +644,10 @@ async def delete_milestone(
         from app.modules.work_items.facade import clear_milestone_references
 
         await clear_milestone_references(db, tenant_id=current_user.tenant_id, milestone_id=ms.id)
+    if module_registry.is_enabled("test_management"):
+        from app.modules.test_management.facade import clear_milestone_testing_references
+
+        await clear_milestone_testing_references(db, tenant_id=current_user.tenant_id, milestone_id=ms.id)
     # 清理其他节点对已删节点的依赖引用
     others = list(
         (

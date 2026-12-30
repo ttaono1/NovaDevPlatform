@@ -603,7 +603,12 @@ async function updateReqField(row: WIRequirementItem, patch: Record<string, any>
   const prevEnd = row.planned_end
   try {
     const updated = await requirementApi.update(row.id, patch)
-    Object.assign(row, updated)
+    const idx = reqs.value.findIndex((r) => r.id === row.id)
+    if (idx >= 0) {
+      reqs.value[idx] = { ...reqs.value[idx], ...updated }
+    } else {
+      Object.assign(row, updated)
+    }
     if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
       message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
     } else if (patch.status === 'testing') {
@@ -659,6 +664,7 @@ async function openPoolImportModal() {
   selectedPoolReqIds.value = []
   poolTargetVersionId.value = versionFilter.value || undefined
   poolTargetSprintId.value = sprintFilter.value && sprintFilter.value !== '__backlog__' ? sprintFilter.value : undefined
+  poolTargetMilestoneId.value = undefined
   if (poolTargetSprintId.value) {
     onSprintAutoVersion(poolTargetSprintId.value, 'pool')
   }
@@ -689,7 +695,7 @@ async function confirmImportPoolReqs() {
     await requirementApi.batchUpdate(payload)
     message.success(`已将 ${selectedPoolReqIds.value.length} 条公共池需求引入当前项目`)
     poolModalOpen.value = false
-    await loadReqs()
+    await Promise.all([loadReqs(), loadTasks()])
     emit('changed')
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '引入需求失败')
@@ -735,7 +741,8 @@ async function handleKanbanQuickCreate(colStatus: string) {
       version_id: versionFilter.value || undefined,
       sprint_id: sprintFilter.value && sprintFilter.value !== '__backlog__' ? sprintFilter.value : undefined,
       title,
-      platform_tag: quickTaskPlatform.value,
+      task_type: quickTaskType.value || 'dev',
+      platform_tag: quickTaskType.value === 'test' ? 'qa' : quickTaskPlatform.value,
       status: colStatus,
     })
     message.success(`已创建 ${t.task_code}`)
@@ -864,7 +871,7 @@ async function confirmLaunchSelfTest() {
     })
     selfTestModalOpen.value = false
     message.success(`已创建自测提测单 ${created.self_test_code}（自动带入关联用例）`)
-    router.push(`/testing/self-tests/${created.id}?from_project=${props.projectId}`)
+    router.push(`/testing/self-tests/${created.id}?from_project=${props.projectId}&tab=work_items`)
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '创建自测单失败')
   } finally {
@@ -903,7 +910,12 @@ async function updateTaskField(row: WITaskItem, patch: Record<string, any>, pare
   const prevEnd = row.planned_end
   try {
     const updated = await taskApi.update(row.id, patch)
-    Object.assign(row, updated)
+    const idx = tasks.value.findIndex((t) => t.id === row.id)
+    if (idx >= 0) {
+      tasks.value[idx] = { ...tasks.value[idx], ...updated }
+    } else {
+      Object.assign(row, updated)
+    }
     if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
       message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
     }
@@ -1459,8 +1471,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <div v-for="t in record.tasks_preview || []" :key="t.id" class="exp-task-line" :style="{ paddingLeft: `${((t.depth || 1) - 1) * 18}px` }">
                 <a class="num-code" @click="openTaskDrawer(t)">{{ t.task_code }}</a>
                 <span v-if="(t.depth || 1) > 1" class="proj-depth-tag">L{{ t.depth }}</span>
-                <a-tag size="small" :color="t.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
-                  {{ t.task_type === 'test' ? '测试' : '研发' }}
+                <a-tag size="small" :color="t.task_type === 'test' ? 'purple' : t.task_type === 'design' ? 'cyan' : t.task_type === 'ops' ? 'orange' : t.task_type === 'doc' ? 'geekblue' : 'blue'" style="margin: 0">
+                  {{ t.task_type === 'test' ? '测试' : t.task_type === 'design' ? '设计' : t.task_type === 'ops' ? '运维' : t.task_type === 'doc' ? '文档' : '研发' }}
                 </a-tag>
                 <a-tag v-if="t.platform_tag" size="small" style="margin: 0">{{ t.platform_tag }}</a-tag>
                 <a-tag v-if="t.is_blocked" size="small" color="red" style="margin: 0">🚧 阻塞</a-tag>
@@ -1800,8 +1812,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           <a-table-column title="类型 / 端侧" width="118">
             <template #default="{ record }">
               <a-space :size="4">
-                <a-tag :color="record.task_type === 'test' ? 'purple' : record.task_type === 'design' ? 'cyan' : record.task_type === 'ops' ? 'orange' : 'blue'" style="margin: 0">
-                  {{ record.task_type === 'test' ? '测试' : record.task_type === 'design' ? '设计' : record.task_type === 'ops' ? '运维' : '研发' }}
+                <a-tag :color="record.task_type === 'test' ? 'purple' : record.task_type === 'design' ? 'cyan' : record.task_type === 'ops' ? 'orange' : record.task_type === 'doc' ? 'geekblue' : 'blue'" style="margin: 0">
+                  {{ record.task_type === 'test' ? '测试' : record.task_type === 'design' ? '设计' : record.task_type === 'ops' ? '运维' : record.task_type === 'doc' ? '文档' : '研发' }}
                 </a-tag>
                 <span v-if="record.platform_tag" style="font-size: 11px; color: rgba(255,255,255,0.55)">{{ record.platform_tag }}</span>
               </a-space>
@@ -1992,8 +2004,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
                     </a-space>
                     <a-space :size="4">
                       <a-tag v-if="element.is_blocked" size="small" color="red" style="margin: 0">🚧 阻塞</a-tag>
-                      <a-tag size="small" :color="element.task_type === 'test' ? 'purple' : 'blue'" style="margin: 0">
-                        {{ element.task_type === 'test' ? '测试' : '研发' }}
+                      <a-tag size="small" :color="element.task_type === 'test' ? 'purple' : element.task_type === 'design' ? 'cyan' : element.task_type === 'ops' ? 'orange' : element.task_type === 'doc' ? 'geekblue' : 'blue'" style="margin: 0">
+                        {{ element.task_type === 'test' ? '测试' : element.task_type === 'design' ? '设计' : element.task_type === 'ops' ? '运维' : element.task_type === 'doc' ? '文档' : '研发' }}
                       </a-tag>
                       <a-tag v-if="element.platform_tag" size="small" style="margin: 0">{{ element.platform_tag }}</a-tag>
                     </a-space>
@@ -2104,7 +2116,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
       <!-- 需求开发完成后一键发起自测提测弹窗 -->
       <a-modal
         v-model:open="selfTestModalOpen"
-        title="发起研发自测准入单（自动流转提测并带入需求关联用例）"
+        title="发起研发自测准入单（创建自测单并自动带入需求关联用例）"
         :confirm-loading="creatingSelfTest"
         @ok="confirmLaunchSelfTest"
       >

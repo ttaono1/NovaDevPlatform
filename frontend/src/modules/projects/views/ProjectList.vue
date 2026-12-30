@@ -605,7 +605,7 @@ const healthSummaryCounts = computed(() => ({
           <template v-if="column.key === 'fav'">
             <a-button type="text" size="small" @click.stop="handleToggleFavorite(record)">
               <StarFilled v-if="record.is_favorite" style="color: #f59e0b" />
-              <StarOutlined v-else style="color: #cbd5e1" />
+              <StarOutlined v-else style="color: rgba(255, 255, 255, 0.3)" />
             </a-button>
           </template>
           <template v-else-if="column.key === 'name'">
@@ -634,7 +634,7 @@ const healthSummaryCounts = computed(() => ({
                 :key="idx"
                 :color="r.level === 'red' ? 'error' : 'warning'"
                 style="cursor: pointer; margin: 0; font-size: 11px"
-                @click.stop="openWorkspace(record, r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+                @click.stop="openWorkspace(record, r.code === 'sprint_burndown_lag' ? 'plan' : (r.code === 'high_risk_overdue' || r.code === 'high_risk_open') ? 'docs' : (r.code === 'open_p0_defects' || r.code === 'open_p1_defects') ? 'work_items' : (r.target_tab || 'plan'), r.code === 'sprint_burndown_lag' ? (r.target_id ? { view: 'sprints', sprint: r.target_id } : { view: 'sprints' }) : (r.code === 'high_risk_overdue' || r.code === 'high_risk_open') ? (r.target_id ? { risk: r.target_id } : undefined) : (r.code === 'open_p0_defects' || r.code === 'open_p1_defects') ? { sub: 'defects' } : (r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined))"
               >
                 {{ r.label }}
               </a-tag>
@@ -741,7 +741,7 @@ const healthSummaryCounts = computed(() => ({
           <div class="pc-top">
             <div class="pc-name-wrap">
               <StarFilled v-if="p.is_favorite" style="color: #f59e0b" @click.stop="handleToggleFavorite(p)" />
-              <StarOutlined v-else style="color: #cbd5e1" @click.stop="handleToggleFavorite(p)" />
+              <StarOutlined v-else style="color: rgba(255, 255, 255, 0.3)" @click.stop="handleToggleFavorite(p)" />
               <span class="pc-name">{{ p.name }}</span>
             </div>
             <a-tag :color="p.health_status === 'red' ? 'red' : p.health_status === 'yellow' ? 'orange' : 'green'" style="margin: 0">
@@ -769,7 +769,7 @@ const healthSummaryCounts = computed(() => ({
               :color="r.level === 'red' ? 'error' : 'warning'"
               size="small"
               style="margin: 0; cursor: pointer"
-              @click.stop="openWorkspace(p, r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+              @click.stop="openWorkspace(p, r.code === 'sprint_burndown_lag' ? 'plan' : (r.code === 'high_risk_overdue' || r.code === 'high_risk_open') ? 'docs' : (r.code === 'open_p0_defects' || r.code === 'open_p1_defects') ? 'work_items' : (r.target_tab || 'plan'), r.code === 'sprint_burndown_lag' ? (r.target_id ? { view: 'sprints', sprint: r.target_id } : { view: 'sprints' }) : (r.code === 'high_risk_overdue' || r.code === 'high_risk_open') ? (r.target_id ? { risk: r.target_id } : undefined) : (r.code === 'open_p0_defects' || r.code === 'open_p1_defects') ? { sub: 'defects' } : (r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined))"
             >
               {{ r.label }}
             </a-tag>
@@ -844,7 +844,7 @@ const healthSummaryCounts = computed(() => ({
 
         <div class="create-more-wrap">
           <button type="button" class="create-more-toggle" @click="showCreateMore = !showCreateMore">
-            <span>更多可选设置（负责人 / 起止日期 / 可见性 / 编码 `{{ formModel.code }}`）</span>
+            <span>更多可选设置（负责人 / 起止日期 / 可见性 / 编码 {{ formModel.code }}）</span>
             <span>{{ showCreateMore ? '▴ 收起' : '▾ 展开微调' }}</span>
           </button>
 

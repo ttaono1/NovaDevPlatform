@@ -9,9 +9,10 @@
  * - 防误触：单击打开右侧分屏抽屉（节点详情/Checklist/催办/评论）；仅管理员悬停手柄拖拽调期（超基线强制原因）
  * - 测试计划轨严格只读展示，点击直达测试管理页并携带 ?from_project 返回面包屑
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
+import { useUserStore } from '@/stores/user'
 import {
   AimOutlined,
   ArrowDownOutlined,
@@ -64,11 +65,14 @@ const emit = defineEmits<{
 
 const route = useRoute()
 const router = useRouter()
+const userStore = useUserStore()
 
 const loading = ref(false)
 const plan = ref<MasterPlanResponse | null>(null)
 const templates = ref<ProjectTemplateItem[]>([])
 const ganttInitContainers = ref(true)
+const sprintsTabRef = ref<any>(null)
+const workloadRef = ref<any>(null)
 
 function resolveViewFromQuery(q?: unknown): 'gantt' | 'dag' | 'sprints' | 'workload' | null {
   const v = q ? String(q) : ''
@@ -79,12 +83,13 @@ function resolveViewFromQuery(q?: unknown): 'gantt' | 'dag' | 'sprints' | 'workl
 
 const viewMode = ref<'gantt' | 'dag' | 'sprints' | 'workload'>(
   resolveViewFromQuery(route.query.view) ||
-    (props.project?.management_mode === 'milestone' ? 'dag' : 'gantt')
+    (route.query.sprint ? 'sprints' : props.project?.management_mode === 'milestone' ? 'dag' : 'gantt')
 )
-const focusSprintId = ref<string | null>(null)
+const focusSprintId = ref<string | null>(route.query.sprint ? String(route.query.sprint) : null)
 function openSprintBoard(sprintId: string) {
   focusSprintId.value = sprintId
   viewMode.value = 'sprints'
+  router.replace({ query: { ...route.query, view: 'sprints', sprint: sprintId } })
 }
 const groupBy = ref<'track' | 'version'>('track')
 const zoom = ref<'day' | 'week' | 'month' | 'quarter'>('day')
@@ -131,6 +136,16 @@ watch(
     const mapped = resolveViewFromQuery(qView)
     if (mapped && mapped !== viewMode.value) {
       viewMode.value = mapped
+    }
+  }
+)
+
+watch(
+  () => route.query.sprint,
+  (qSp) => {
+    if (qSp) {
+      focusSprintId.value = String(qSp)
+      if (viewMode.value !== 'sprints') viewMode.value = 'sprints'
     }
   }
 )
@@ -494,9 +509,27 @@ function openCreateMilestoneModal(afterMs?: MilestoneNode | null) {
   }
   createModalOpen.value = true
 }
+let activeDragCleanup: (() => void) | null = null
+
+function onGanttKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && isFullscreen.value) {
+    isFullscreen.value = false
+    emit('toggle-fullscreen', false)
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onGanttKeydown)
   await loadData()
   nextTick(scrollToToday)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGanttKeydown)
+  if (activeDragCleanup) {
+    activeDragCleanup()
+    activeDragCleanup = null
+  }
 })
 
 // 时间轴日期数组
@@ -546,7 +579,7 @@ function dateToX(iso?: string | null): number | null {
 }
 
 function getBarGeometry(row: any) {
-  let ps = row.planned_start
+  let ps = row.planned_start || row.planned_end
   let pe = row.planned_end || row.planned_start
   if (dragState.value && dragState.value.row.id === row.id && dragState.value.axis !== 'v') {
     const dd = dragState.value.deltaDays
@@ -580,7 +613,8 @@ function getBarGeometry(row: any) {
 
   // 逾期斜纹延伸（未完成且今日 > planned_end）
   let overdueWidth = 0
-  if (plan.value && row.status !== 'completed' && row.status !== 'closed' && row.status !== 'accepted') {
+  const closedStatuses = ['completed', 'closed', 'accepted', 'done', 'cancelled', 'released', 'rejected', 'published']
+  if (plan.value && !closedStatuses.includes(String(row.status || '').toLowerCase())) {
     const todayD = dayjs(plan.value.today)
     const endD = dayjs(pe)
     if (todayD.isAfter(endD)) {
@@ -591,9 +625,9 @@ function getBarGeometry(row: any) {
   return { left: x1, width, baselineWidth, overdueWidth, startIso: ps, endIso: pe }
 }
 
-// 过滤匹配逻辑（顶部“只看我的”与工具栏“仅看延期/风险”正交可叠加）
+// 过滤匹配逻辑（顶部“只看我的”与工具栏“仅看延期/风险”正交可叠加；树节点任一子孙命中则保留父容器）
 function matchesFilter(node: any): boolean {
-  if (props.onlyMine && props.currentUserId && node.owner_id && node.owner_id !== props.currentUserId) {
+  if (props.onlyMine && props.currentUserId && node.owner_id !== props.currentUserId) {
     return false
   }
   if (riskOnly.value) {
@@ -606,6 +640,12 @@ function matchesFilter(node: any): boolean {
     return isDelayedOrBlocked
   }
   return true
+}
+
+function matchesTreeNode(node: any): boolean {
+  if (matchesFilter(node)) return true
+  const kids = Array.isArray(node?.children) ? node.children : []
+  return kids.some((k: any) => matchesTreeNode(k))
 }
 
 // 展平树形行用于同步渲染
@@ -637,7 +677,12 @@ interface FlatGanttRow {
 const flatRows = computed<FlatGanttRow[]>(() => {
   if (!plan.value) return []
   const rows: FlatGanttRow[] = []
+  const canDragMs = props.canManage && !props.isFrozen
   const canDragCollab = (props.canManage || props.canCollaborate !== false) && !props.isFrozen
+  const canDragTestPlan =
+    !props.isFrozen &&
+    (props.canManage || userStore.hasPermission('case:plan:edit') || userStore.hasPermission('case:suite:edit'))
+  const canDragTestSuite = !props.isFrozen && (props.canManage || userStore.hasPermission('case:suite:edit'))
 
   if (groupBy.value === 'track') {
     // 轨 1：项目计划 · 关键里程碑
@@ -674,14 +719,14 @@ const flatRows = computed<FlatGanttRow[]>(() => {
           delay_days: m.delay_days,
           stay_days: m.stay_days,
           platform_tags: m.platform_tags,
-          editable: true,
+          editable: canDragMs,
           raw: m,
         })
       }
     }
 
     // 轨 2：开发计划（支持协作拖拽调整迭代/需求/任务排期）
-    const devList = (plan.value.tracks.dev || []).filter(matchesFilter)
+    const devList = (plan.value.tracks.dev || []).filter(matchesTreeNode)
     if (devList.length) {
       rows.push({
         id: 'track_dev',
@@ -692,7 +737,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       })
       if (expandedIds.value.has('track_dev')) {
         for (const d of devList) {
-          const children = d.children || []
+          const children = (d.children || []).filter(matchesTreeNode)
           rows.push({
             id: d.id,
             level: 1,
@@ -706,12 +751,11 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             planned_start: d.planned_start,
             planned_end: d.planned_end,
             hasChildren: children.length > 0,
-            editable: canDragCollab && d.node_type === 'sprint' && d.status !== 'completed',
+            editable: canDragMs && d.node_type === 'sprint' && d.status !== 'completed',
             raw: d,
           })
           if (expandedIds.value.has(d.id)) {
             for (const c of children) {
-              if (!matchesFilter(c)) continue
               const subTasks = (c.children || []).filter(matchesFilter)
               rows.push({
                 id: c.id,
@@ -757,7 +801,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
     }
 
     // 轨 3：测试计划（支持在甘特图直接拖拽调整未结轮测试计划/轮次排期）
-    const testPlans = (plan.value.tracks.testing || []).filter(matchesFilter)
+    const testPlans = (plan.value.tracks.testing || []).filter(matchesTreeNode)
     rows.push({
       id: 'track_testing',
       level: 0,
@@ -767,7 +811,9 @@ const flatRows = computed<FlatGanttRow[]>(() => {
     })
     if (expandedIds.value.has('track_testing')) {
       for (const tp of testPlans) {
-        const children = tp.children || []
+        const children = (tp.children || []).filter((ch: any) =>
+          !props.onlyMine && !riskOnly.value ? true : matchesFilter(ch) || matchesFilter(tp)
+        )
         rows.push({
           id: tp.id,
           level: 1,
@@ -782,9 +828,10 @@ const flatRows = computed<FlatGanttRow[]>(() => {
           planned_end: tp.planned_end,
           actual_start: tp.actual_start,
           actual_end: tp.actual_end,
+          delay_days: tp.delay_days,
           pass_rate: tp.pass_rate,
           hasChildren: children.length > 0,
-          editable: canDragCollab && tp.status !== 'archived',
+          editable: canDragTestPlan && tp.status !== 'archived',
           link_url: tp.link_url,
           raw: tp,
         })
@@ -804,9 +851,10 @@ const flatRows = computed<FlatGanttRow[]>(() => {
               planned_end: ch.planned_end,
               actual_start: ch.actual_start,
               actual_end: ch.actual_end,
+              delay_days: ch.delay_days,
               pass_rate: ch.pass_rate,
               platform_tags: ch.platform_tags,
-              editable: canDragCollab && ch.node_type !== 'self_test' && ch.status !== 'closed',
+              editable: canDragTestSuite && ch.node_type !== 'self_test' && ch.status !== 'closed',
               link_url: ch.link_url,
               raw: ch,
             })
@@ -815,7 +863,7 @@ const flatRows = computed<FlatGanttRow[]>(() => {
       }
     }
   } else {
-    // 按版本分组（完整聚合：里程碑 + 开发需求/任务/迭代 + 测试计划）
+    // 按版本分组（完整聚合：里程碑 + 开发需求及其子任务 + 测试计划及其轮次）
     const versions = plan.value.versions || []
     const allDevItems: any[] = []
     for (const d of plan.value.tracks.dev || []) {
@@ -826,8 +874,8 @@ const flatRows = computed<FlatGanttRow[]>(() => {
     for (const v of versions) {
       const gid = `ver_${v.id}`
       const vMs = (plan.value.tracks.project || []).filter((m) => m.version_id === v.id && matchesFilter(m))
-      const vDev = allDevItems.filter((c) => c.version_id === v.id && matchesFilter(c))
-      const vTp = (plan.value.tracks.testing || []).filter((tp) => (tp.version_ids || []).includes(v.id) && matchesFilter(tp))
+      const vDev = allDevItems.filter((c) => c.version_id === v.id && matchesTreeNode(c))
+      const vTp = (plan.value.tracks.testing || []).filter((tp) => (tp.version_ids || []).includes(v.id) && matchesTreeNode(tp))
       rows.push({
         id: gid,
         level: 0,
@@ -854,13 +902,15 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             planned_end: m.planned_end,
             baseline_end: m.baseline_end,
             delay_days: m.delay_days,
-            editable: true,
+            editable: canDragMs,
             raw: m,
           })
         }
         for (const c of vDev) {
+          const subTasks = (c.children || []).filter(matchesFilter)
+          const rowId = `vdev_${v.id}_${c.id}`
           rows.push({
-            id: `vdev_${v.id}_${c.id}`,
+            id: rowId,
             level: 1,
             kind: 'dev_item',
             label: `${c.code} ${c.name}`,
@@ -870,12 +920,35 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: c.owner_id,
             planned_start: c.planned_start,
             planned_end: c.planned_end,
+            hasChildren: subTasks.length > 0,
             editable: canDragCollab,
             link_url: c.link_url,
             raw: c,
           })
+          if (expandedIds.value.has(rowId)) {
+            for (const tk of subTasks) {
+              rows.push({
+                id: `vdev_tk_${v.id}_${tk.id}`,
+                level: 2,
+                kind: 'dev_item',
+                label: `↳ ${tk.code} ${tk.name}`,
+                status: tk.status,
+                progress_pct: tk.progress_pct,
+                owner_name: tk.owner_name,
+                owner_id: tk.owner_id,
+                planned_start: tk.planned_start,
+                planned_end: tk.planned_end,
+                editable: canDragCollab,
+                link_url: tk.link_url,
+                raw: tk,
+              })
+            }
+          }
         }
         for (const tp of vTp) {
+          const tpKids = (tp.children || []).filter((ch: any) =>
+            !props.onlyMine && !riskOnly.value ? true : matchesFilter(ch) || matchesFilter(tp)
+          )
           rows.push({
             id: tp.id,
             level: 1,
@@ -887,15 +960,39 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: tp.owner_id,
             planned_start: tp.planned_start,
             planned_end: tp.planned_end,
-            editable: canDragCollab,
+            delay_days: tp.delay_days,
+            hasChildren: tpKids.length > 0,
+            editable: canDragTestPlan && tp.status !== 'archived',
             link_url: tp.link_url,
             raw: tp,
           })
+          if (expandedIds.value.has(tp.id)) {
+            for (const ch of tpKids) {
+              rows.push({
+                id: `vtp_${v.id}_${ch.id}`,
+                level: 2,
+                kind: ch.node_type === 'self_test' ? 'self_test' : 'test_round',
+                label: ch.name,
+                subLabel: ch.code,
+                status: ch.status,
+                progress_pct: ch.progress_pct,
+                owner_name: ch.owner_name,
+                owner_id: ch.owner_id,
+                planned_start: ch.planned_start,
+                planned_end: ch.planned_end,
+                delay_days: ch.delay_days,
+                pass_rate: ch.pass_rate,
+                editable: canDragTestSuite && ch.node_type !== 'self_test' && ch.status !== 'closed',
+                link_url: ch.link_url,
+                raw: ch,
+              })
+            }
+          }
         }
       }
     }
     const unassigned = (plan.value.tracks.project || []).filter((m) => !m.version_id && matchesFilter(m))
-    const unassignedDev = allDevItems.filter((c) => !c.version_id && matchesFilter(c))
+    const unassignedDev = allDevItems.filter((c) => !c.version_id && matchesTreeNode(c))
     if (unassigned.length || unassignedDev.length) {
       rows.push({
         id: 'ver_none',
@@ -919,13 +1016,15 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             planned_end: m.planned_end,
             baseline_end: m.baseline_end,
             delay_days: m.delay_days,
-            editable: true,
+            editable: canDragMs,
             raw: m,
           })
         }
         for (const c of unassignedDev) {
+          const subTasks = (c.children || []).filter(matchesFilter)
+          const rowId = `udev_${c.id}`
           rows.push({
-            id: `udev_${c.id}`,
+            id: rowId,
             level: 1,
             kind: 'dev_item',
             label: `${c.code} ${c.name}`,
@@ -935,10 +1034,30 @@ const flatRows = computed<FlatGanttRow[]>(() => {
             owner_id: c.owner_id,
             planned_start: c.planned_start,
             planned_end: c.planned_end,
+            hasChildren: subTasks.length > 0,
             editable: canDragCollab,
             link_url: c.link_url,
             raw: c,
           })
+          if (expandedIds.value.has(rowId)) {
+            for (const tk of subTasks) {
+              rows.push({
+                id: `udev_tk_${tk.id}`,
+                level: 2,
+                kind: 'dev_item',
+                label: `↳ ${tk.code} ${tk.name}`,
+                status: tk.status,
+                progress_pct: tk.progress_pct,
+                owner_name: tk.owner_name,
+                owner_id: tk.owner_id,
+                planned_start: tk.planned_start,
+                planned_end: tk.planned_end,
+                editable: canDragCollab,
+                link_url: tk.link_url,
+                raw: tk,
+              })
+            }
+          }
         }
       }
     }
@@ -1330,13 +1449,13 @@ async function commitOtherTrackScheduleUpdate(row: FlatGanttRow, plannedStart: s
       }
     } else if (row.kind === 'test_plan' && row.raw) {
       await tmPlanApi.update(row.raw.id, {
-        start_at: `${plannedStart}T09:00:00Z`,
-        end_at: `${plannedEnd}T18:00:00Z`,
+        start_at: `${plannedStart}T09:00:00+08:00`,
+        end_at: `${plannedEnd}T18:00:00+08:00`,
       })
     } else if (row.kind === 'test_round' && row.raw) {
       await tmSuiteApi.update(row.raw.id, {
-        start_at: `${plannedStart}T09:00:00Z`,
-        end_at: `${plannedEnd}T18:00:00Z`,
+        start_at: `${plannedStart}T09:00:00+08:00`,
+        end_at: `${plannedEnd}T18:00:00+08:00`,
       })
     }
     message.success(`已更新「${row.label}」排期`)
@@ -1352,9 +1471,15 @@ async function commitOtherTrackScheduleUpdate(row: FlatGanttRow, plannedStart: s
 function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-start' | 'resize-end') {
   if (!row.editable || !row.raw || props.isFrozen) return
   if (row.kind === 'milestone' && !props.canManage) return
-  if (!row.planned_start) return
+  const effStart = row.planned_start || row.planned_end
+  const effEnd = row.planned_end || row.planned_start
+  if (!effStart || !effEnd) return
   e.stopPropagation()
   e.preventDefault()
+  if (activeDragCleanup) {
+    activeDragCleanup()
+    activeDragCleanup = null
+  }
   const origRowIdx = flatRows.value.findIndex((r) => r.id === row.id)
   dragState.value = {
     milestone: row.kind === 'milestone' ? row.raw : null,
@@ -1367,8 +1492,8 @@ function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-star
     offsetY: 0,
     origRowIdx,
     targetMsId: null,
-    origStart: row.planned_start,
-    origEnd: row.planned_end || row.planned_start,
+    origStart: effStart,
+    origEnd: effEnd,
     deltaDays: 0,
   }
 
@@ -1410,8 +1535,13 @@ function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-star
     }
   }
   const onUp = async () => {
-    window.removeEventListener('mousemove', onMove)
-    window.removeEventListener('mouseup', onUp)
+    if (activeDragCleanup) {
+      activeDragCleanup()
+      activeDragCleanup = null
+    } else {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
     const ds = dragState.value
     dragState.value = null
     dragOverMsId.value = null
@@ -1470,6 +1600,12 @@ function startDrag(e: MouseEvent, row: FlatGanttRow, mode: 'move' | 'resize-star
     await commitScheduleUpdate(ds.milestone.id, newStart, newEnd)
   }
 
+  activeDragCleanup = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    dragState.value = null
+    dragOverMsId.value = null
+  }
   window.addEventListener('mousemove', onMove)
   window.addEventListener('mouseup', onUp)
 }
@@ -1805,7 +1941,13 @@ async function confirmInstantiateTest() {
   }
 }
 
-defineExpose({ reload: loadData })
+  async function reloadAllViews() {
+    await loadData()
+    if (viewMode.value === 'sprints') sprintsTabRef.value?.reload?.()
+    else if (viewMode.value === 'workload') workloadRef.value?.reload?.()
+  }
+
+  defineExpose({ reload: reloadAllViews })
 </script>
 
 <template>
@@ -1922,6 +2064,7 @@ defineExpose({ reload: loadData })
     <!-- 视图 3：开发迭代冲刺（Sprint + 燃尽图 + 速率） -->
     <ProjectSprintsTab
       v-if="viewMode === 'sprints'"
+      ref="sprintsTabRef"
       :project-id="projectId"
       :can-manage="canManage"
       :can-collaborate="canCollaborate"
@@ -1936,6 +2079,7 @@ defineExpose({ reload: loadData })
     <!-- 视图 4：本项目人员负载热力图 -->
     <PortfolioViewsPanel
       v-else-if="viewMode === 'workload'"
+      ref="workloadRef"
       mode="workload"
       :project-id="projectId"
     />
@@ -2126,10 +2270,10 @@ defineExpose({ reload: loadData })
               <svg class="dep-svg" :width="totalTimelineWidth" :height="flatRows.length * ROW_HEIGHT">
                 <defs>
                   <marker id="dep-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                    <path d="M0,0 L6,3 L0,6 Z" fill="#94a3b8" />
+                    <path d="M0,0 L6,3 L0,6 Z" fill="#64748b" />
                   </marker>
                   <marker id="dep-arrow-hi" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                    <path d="M0,0 L6,3 L0,6 Z" fill="#2563eb" />
+                    <path d="M0,0 L6,3 L0,6 Z" fill="#3b82f6" />
                   </marker>
                 </defs>
                 <path
@@ -2137,7 +2281,7 @@ defineExpose({ reload: loadData })
                   :key="ln.id"
                   :d="ln.path"
                   fill="none"
-                  :stroke="ln.highlighted ? '#2563eb' : '#cbd5e1'"
+                  :stroke="ln.highlighted ? '#3b82f6' : 'rgba(148, 163, 184, 0.45)'"
                   :stroke-width="ln.highlighted ? 2 : 1.25"
                   :marker-end="ln.highlighted ? 'url(#dep-arrow-hi)' : 'url(#dep-arrow)'"
                 />
@@ -2235,14 +2379,16 @@ defineExpose({ reload: loadData })
                   />
                 </template>
 
-                <!-- 未设起止日期的工作项/节点轻量虚线引导（单击原地开抽屉或进迭代面板补齐排期） -->
+                <!-- 未设起止日期的工作项/节点轻量虚线引导（隐藏 backlog_group 虚拟行，横坐标夹紧在画布内） -->
                 <div
-                  v-else-if="row.kind !== 'group'"
+                  v-else-if="row.kind !== 'group' && row.raw?.node_type !== 'backlog_group'"
                   class="unscheduled-bar-hint"
-                  :style="{ left: `${todayOffsetPx > 24 ? todayOffsetPx + 8 : 24}px` }"
+                  :style="{
+                    left: `${Math.min(Math.max(todayOffsetPx > 24 ? todayOffsetPx + 8 : 24, 16), Math.max(16, totalTimelineWidth - 180))}px`,
+                  }"
                   @click="row.kind === 'dev_item' && row.raw?.node_type === 'sprint' ? openSprintBoard(row.raw.id) : handleRowClick(row)"
                 >
-                  + 未设排期（点击设置）
+                  {{ row.editable && !isFrozen ? '+ 未设排期（点击设置）' : '未设排期' }}
                 </div>
               </div>
             </div>
@@ -2536,7 +2682,7 @@ defineExpose({ reload: loadData })
             <div v-for="rq in msLinkedReqs" :key="rq.id" class="chk-row" style="font-size: 12px">
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
                 <a-tag size="small" color="cyan">{{ rq.req_code }}</a-tag>
-                <a @click="emit('open-work-item', 'requirement', rq.id)">{{ rq.title }}</a>
+                <a @click="drawerOpen = false; emit('open-work-item', 'requirement', rq.id)">{{ rq.title }}</a>
               </span>
               <a-space :size="4">
                 <a-tag size="small">{{ rq.status }}</a-tag>
@@ -2546,7 +2692,7 @@ defineExpose({ reload: loadData })
             <div v-for="tk in msLinkedTasks" :key="tk.id" class="chk-row" style="font-size: 12px">
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
                 <a-tag size="small" :color="tk.task_type === 'test' ? 'purple' : 'blue'">{{ tk.task_type === 'test' ? '测' : '研' }} · {{ tk.task_code }}</a-tag>
-                <a @click="emit('open-work-item', 'task', tk.id)">{{ tk.title }}</a>
+                <a @click="drawerOpen = false; emit('open-work-item', 'task', tk.id)">{{ tk.title }}</a>
               </span>
               <a-space :size="4">
                 <a-tag size="small">{{ tk.status }}</a-tag>

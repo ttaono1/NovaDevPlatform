@@ -572,10 +572,33 @@ async def assert_project_comment_by_id(
         raise HTTPException(status_code=409, detail="项目已归档或终止，当前为只读冻结态")
 
 
-def notify_project_metrics_dirty(tenant_id: uuid.UUID, project_id: uuid.UUID | None, reason: str = "work_item_changed") -> None:
-    """非阻塞发布项目聚合指标脏标记事件（触发后台刷新 metrics_cache_json）"""
+async def invalidate_project_brief_cache(
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+) -> None:
+    """立即同步清除项目概览简报 Redis 缓存（防止工作项/里程碑写后立即读取简报命中旧缓存）"""
     if not project_id:
         return
+    try:
+        from app.core.redis import redis_client
+
+        if redis_client:
+            await redis_client.delete(f"proj:brief:{tenant_id}:{project_id}")
+    except Exception:
+        pass
+
+
+def notify_project_metrics_dirty(tenant_id: uuid.UUID, project_id: uuid.UUID | None, reason: str = "work_item_changed") -> None:
+    """非阻塞发布项目聚合指标脏标记事件（同时立即触发简报 Redis 缓存失效与后台刷新 metrics_cache_json）"""
+    if not project_id:
+        return
+    try:
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        loop.create_task(invalidate_project_brief_cache(tenant_id, project_id))
+    except Exception:
+        pass
     try:
         from app.core.event_bus import event_bus
         from app.modules.projects.events import ProjectMetricsDirtyEvent
@@ -603,6 +626,7 @@ __all__ = [
     "get_collaborate_project_ids",
     "assert_project_collaborate_by_id",
     "assert_project_comment_by_id",
+    "invalidate_project_brief_cache",
     "notify_project_metrics_dirty",
     "get_project_dashboard_stats",
     "get_visible_project_ids",

@@ -180,3 +180,40 @@ def downgrade() -> None:
         op.drop_table("wi_worklogs")
     if _table_exists("wi_histories"):
         op.drop_table("wi_histories")
+    if _table_exists("wi_comments"):
+        for col in ("deleted_by_id", "edited_by_id", "edited_at"):
+            if _column_exists("wi_comments", col):
+                op.drop_column("wi_comments", col)
+    if _table_exists("wi_tasks"):
+        if _index_exists("wi_tasks", "ix_wi_tasks_parent_id"):
+            op.drop_index("ix_wi_tasks_parent_id", table_name="wi_tasks")
+        for col in (
+            "commit_records",
+            "pr_url",
+            "branch_name",
+            "blocked_reason",
+            "is_blocked",
+            "checklist_json",
+            "watcher_ids",
+            "attachments",
+            "tags",
+            "parent_id",
+        ):
+            if _column_exists("wi_tasks", col):
+                op.drop_column("wi_tasks", col)
+    if _table_exists("wi_requirements"):
+        for col in (
+            "change_count",
+            "spec_version",
+            "reviewed_at",
+            "reviewed_by_id",
+            "review_note",
+            "review_status",
+            "watcher_ids",
+            "attachments",
+            "tags",
+            "business_value",
+            "source",
+        ):
+            if _column_exists("wi_requirements", col):
+                op.drop_column("wi_requirements", col)

@@ -165,11 +165,11 @@ async function handleBatchImport() {
   }
   batchSaving.value = true
   try {
-    const res = await projectWorkspaceApi.batchImportMembers(props.projectId, {
+    const res: any = await projectWorkspaceApi.batchImportMembers(props.projectId, {
       user_ids: batchUserIds.value,
       role: batchRole.value,
     })
-    message.success(`批量导入完成：新增 ${res.added ?? batchUserIds.value.length} 人`)
+    message.success(`批量导入完成：新增 ${res.added_count ?? res.added ?? batchUserIds.value.length} 人`)
     batchOpen.value = false
     batchUserIds.value = []
     await loadAll()
@@ -344,10 +344,14 @@ async function handleLifecycleStatus(nextStatus: ProjectStatus, label: string) {
         ? '归档后项目进入只读冻结态，不再触发逾期提醒且自动从活跃列表与负载视图中隐藏（所有者可随时恢复）。'
         : undefined,
     onOk: async () => {
-      await projectWorkspaceApi.updateProject(props.projectId, { status: nextStatus })
-      message.success(`项目已设为${label}`)
-      await loadAll()
-      emit('changed')
+      try {
+        await projectWorkspaceApi.updateProject(props.projectId, { status: nextStatus })
+        message.success(`项目已设为${label}`)
+        await loadAll()
+        emit('changed')
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || `设置项目状态失败`)
+      }
     },
   })
 }
@@ -371,11 +375,15 @@ async function handleToggleAutomationRule(key: string, checked: boolean) {
 }
 
 async function reloadActivities() {
-  activities.value = await projectWorkspaceApi.listActivities(props.projectId, {
-    action_type: activityFilter.value,
-    actor_id: activityActorFilter.value,
-    limit: 80,
-  })
+  try {
+    activities.value = await projectWorkspaceApi.listActivities(props.projectId, {
+      action_type: activityFilter.value,
+      actor_id: activityActorFilter.value,
+      limit: 80,
+    })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '刷新操作记录失败')
+  }
 }
 
 defineExpose({ reload: loadAll })
@@ -397,7 +405,7 @@ defineExpose({ reload: loadAll })
       <div class="vis-banner">
         <div>
           <div class="vb-title">
-            <LockOutlined v-if="project?.visibility === 'members_only'" style="color: #dc2626" />
+            <LockOutlined v-if="project?.visibility === 'members_only'" style="color: #f87171" />
             <UnlockOutlined v-else style="color: #10b981" />
             项目数据可见性：
             <strong>{{ project?.visibility === 'members_only' ? '仅项目成员可见（已隔离）' : '全租户公开可见（默认）' }}</strong>
@@ -499,7 +507,7 @@ defineExpose({ reload: loadAll })
     <div v-else-if="subSection === 'gate'" class="panel-card">
       <div class="sec-head">
         <div>
-          <SafetyCertificateOutlined style="color: #2563eb" />
+          <SafetyCertificateOutlined style="color: #60a5fa" />
           <strong> 项目统一质量门禁与自动化</strong>
           <a-tag color="blue" style="margin-left: 8px">单一真源：tm.quality_gate.default（当前命中：{{ gateScopeMatched || '平台默认' }}）</a-tag>
           <a-tag v-if="!canManage" color="default" style="margin-left: 6px">只读浏览（仅项目管理员可修改）</a-tag>

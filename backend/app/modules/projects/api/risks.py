@@ -296,6 +296,12 @@ async def update_project_risk(
         raise HTTPException(status_code=400, detail="非法 level")
     if "status" in data and data["status"] not in VALID_RISK_STATUSES:
         raise HTTPException(status_code=400, detail="非法 status")
+    if "owner_id" in data and data["owner_id"] is not None:
+        valid_owner = (
+            await db.execute(select(User.id).where(User.id == data["owner_id"], User.tenant_id == current_user.tenant_id))
+        ).scalar_one_or_none()
+        if not valid_owner:
+            raise HTTPException(status_code=404, detail="指定的风险责任人不存在")
 
     old_status = risk.status
     for k, v in data.items():

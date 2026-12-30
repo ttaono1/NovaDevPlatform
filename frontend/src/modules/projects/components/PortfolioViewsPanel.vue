@@ -6,7 +6,7 @@
  * - 在 ProjectList.vue 中承载「路线图」与「负载热力图」两个全局视角（严格排除 archived/terminated 项目）
  * - 在 ProjectMasterGantt.vue 中传入 projectId 承载单项目「人员负载视图」
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { FullscreenExitOutlined, FullscreenOutlined, LinkOutlined, ReloadOutlined, WarningOutlined } from '@ant-design/icons-vue'
@@ -118,8 +118,22 @@ function heatBg(cell: any) {
   return 'rgba(37, 99, 235, 0.22)'
 }
 
+function onPortfolioKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && isFullscreen.value) {
+    isFullscreen.value = false
+  }
+}
+
 watch(() => [props.mode, props.projectId], loadData)
-onMounted(loadData)
+onMounted(() => {
+  window.addEventListener('keydown', onPortfolioKeydown)
+  loadData()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onPortfolioKeydown)
+})
+
+defineExpose({ reload: loadData })
 </script>
 
 <template>

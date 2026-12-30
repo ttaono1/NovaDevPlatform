@@ -566,17 +566,33 @@ async def publish_version(
             detail={"version_number": ver.version_number, "overridden": overridden, "failed_count": len(failed_checks)},
         )
 
-    # 版本正式发布后，自动将该版本下已验收（accepted）的业务需求归档推进为已上线（released）
+    # 版本正式发布后，自动将该版本（含直绑与经迭代间接归属）下已验收（accepted）的业务需求推进为已上线（released）
     from app.core.module_registry import module_registry
 
     if module_registry.is_enabled("work_items"):
         try:
+            from app.modules.projects.models import ProjectSprint
             from app.modules.work_items.facade import advance_requirements_lifecycle
 
+            ver_sprint_ids = list(
+                (
+                    await db.execute(
+                        select(ProjectSprint.id).where(
+                            ProjectSprint.tenant_id == current_user.tenant_id,
+                            ProjectSprint.version_id == ver.id,
+                            ProjectSprint.is_deleted.is_(False),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
             await advance_requirements_lifecycle(
                 db,
                 tenant_id=current_user.tenant_id,
+                project_id=proj.id if proj else ver.project_id,
                 version_id=ver.id,
+                sprint_ids=ver_sprint_ids,
                 target_stage="released",
             )
         except Exception:
@@ -584,6 +600,9 @@ async def publish_version(
 
     await db.commit()
     if proj:
+        from app.modules.projects.facade import invalidate_project_brief_cache
+
+        await invalidate_project_brief_cache(current_user.tenant_id, proj.id)
         event_bus.publish_background(
             ProjectMetricsDirtyEvent(tenant_id=current_user.tenant_id, project_id=proj.id, trigger="version_published")
         )

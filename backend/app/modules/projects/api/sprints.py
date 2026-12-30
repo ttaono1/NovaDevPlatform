@@ -313,6 +313,21 @@ async def create_project_sprint(
     await assert_project_admin(db, current_user, proj)
     if body.start_date and body.end_date and body.end_date < body.start_date:
         raise HTTPException(status_code=400, detail="迭代结束日期不能早于开始日期")
+    if body.version_id is not None:
+        from app.models.version import Version as VersionModel
+
+        valid_ver = (
+            await db.execute(
+                select(VersionModel.id).where(
+                    VersionModel.id == body.version_id,
+                    VersionModel.tenant_id == current_user.tenant_id,
+                    VersionModel.project_id == proj.id,
+                    VersionModel.is_deleted.is_(False),
+                )
+            )
+        ).scalar_one_or_none()
+        if not valid_ver:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
 
     sp = ProjectSprint(
         tenant_id=current_user.tenant_id,
@@ -347,6 +362,21 @@ async def update_project_sprint(
         raise HTTPException(status_code=409, detail="已结束迭代的复盘数据已冻结，不可修改")
 
     data = body.model_dump(exclude_unset=True)
+    if "version_id" in data and data["version_id"] is not None:
+        from app.models.version import Version as VersionModel
+
+        valid_ver = (
+            await db.execute(
+                select(VersionModel.id).where(
+                    VersionModel.id == data["version_id"],
+                    VersionModel.tenant_id == current_user.tenant_id,
+                    VersionModel.project_id == proj.id,
+                    VersionModel.is_deleted.is_(False),
+                )
+            )
+        ).scalar_one_or_none()
+        if not valid_ver:
+            raise HTTPException(status_code=404, detail="关联版本不存在或不属于当前项目")
     for k, v in data.items():
         if k == "name" and v is not None:
             setattr(sp, k, v.strip())
@@ -375,6 +405,10 @@ async def delete_project_sprint(
         from app.modules.work_items.facade import clear_sprint_references
 
         await clear_sprint_references(db, tenant_id=current_user.tenant_id, sprint_id=sp.id)
+    if module_registry.is_enabled("test_management"):
+        from app.modules.test_management.facade import clear_sprint_testing_references
+
+        await clear_sprint_testing_references(db, tenant_id=current_user.tenant_id, sprint_id=sp.id)
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
     return {"status": "deleted", "id": str(sp.id)}

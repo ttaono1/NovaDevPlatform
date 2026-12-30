@@ -96,17 +96,22 @@ class WebtmuxClient:
             return cached
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, verify=not self.insecure_skip_verify) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=1.5, read=3.0, write=3.0, pool=3.0),
+                verify=not self.insecure_skip_verify,
+            ) as client:
                 resp = await client.get(
                     f"{self.base_url}/api/internal/webtmux/projects",
                     headers={"X-Internal-Secret": self.internal_secret},
                 )
         except httpx.HTTPError as e:
             logger.warning(f"ai-work-testing 拉取项目列表失败: {type(e).__name__}: {e}")
+            self._cache.set("projects:list", [], 60)
             return []
 
         if resp.status_code != 200:
             logger.warning(f"ai-work-testing 拉取项目列表失败: HTTP {resp.status_code}")
+            self._cache.set("projects:list", [], 60)
             return []
 
         data = resp.json()
@@ -129,13 +134,17 @@ class WebtmuxClient:
             return cached
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, verify=not self.insecure_skip_verify) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=1.5, read=3.0, write=3.0, pool=3.0),
+                verify=not self.insecure_skip_verify,
+            ) as client:
                 resp = await client.get(
                     f"{self.base_url}/api/internal/webtmux/projects/{webtmux_id}",
                     headers={"X-Internal-Secret": self.internal_secret},
                 )
         except httpx.HTTPError as e:
             logger.warning(f"ai-work-testing 拉取项目详情失败 ({webtmux_id}): {type(e).__name__}: {e}")
+            self._cache.set(cache_key, None, 30)
             return None
 
         if resp.status_code != 200:

@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import uuid
 from datetime import date
 from typing import Any
@@ -62,6 +64,40 @@ from app.services.webtmux_sync import upsert_shadow_project
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+_webtmux_sync_task: asyncio.Task[None] | None = None
+_webtmux_last_sync_ts: float = 0.0
+
+
+async def _bg_sync_webtmux_projects() -> None:
+    from app.core.database import async_session_factory
+
+    try:
+        items = await webtmux_client.list_projects()
+        if not items:
+            return
+        async with async_session_factory() as bg_db:
+            for item in items:
+                await _sync_shadow_project(bg_db, item)
+    except Exception:
+        logger.debug("后台 webtmux 影子项目同步跳过", exc_info=True)
+
+
+def _trigger_webtmux_shadow_sync() -> None:
+    global _webtmux_sync_task, _webtmux_last_sync_ts
+    if not webtmux_client.enabled:
+        return
+    now = time.monotonic()
+    if now - _webtmux_last_sync_ts < 30.0:
+        return
+    if _webtmux_sync_task is not None and not _webtmux_sync_task.done():
+        return
+    _webtmux_last_sync_ts = now
+    try:
+        _webtmux_sync_task = asyncio.get_running_loop().create_task(_bg_sync_webtmux_projects())
+    except RuntimeError:
+        pass
 
 
 async def _sync_shadow_project(db: AsyncSession, item: Any) -> None:
@@ -247,9 +283,7 @@ async def list_projects(
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
     """获取当前用户可见项目列表（租户隔离 + ProjectScopeResolver + 星标优先 + 快照零 N+1）"""
-    if webtmux_client.enabled:
-        for item in await webtmux_client.list_projects():
-            await _sync_shadow_project(db, item)
+    _trigger_webtmux_shadow_sync()
 
     visible_ids = await get_visible_project_ids(db, current_user, module="projects", action="read")
     stmt = (
@@ -320,15 +354,12 @@ async def list_projects(
     # 星标项目自然置顶，其余保持创建时间倒序
     projects.sort(key=lambda p: (0 if p.id in fav_ids else 1))
 
-    # 对从未刷新过缓存的新/老项目做轻量懒初始化（仅首次缺失时批量触发，避免每次 N+1）
-    stale_ids = [p.id for p in projects if p.metrics_refreshed_at is None][:10]
-    if stale_ids:
-        for spid in stale_ids:
-            try:
-                await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=spid)
-            except Exception:
-                pass
-        await db.commit()
+    # 对从未刷新过缓存的历史项目改为异步后台初始化，杜绝 GET /projects 同步阻塞（从 5s+ 降至 <200ms）
+    stale_ids = [p.id for p in projects if p.metrics_refreshed_at is None][:15]
+    for spid in stale_ids:
+        event_bus.publish_background(
+            ProjectMetricsDirtyEvent(tenant_id=current_user.tenant_id, project_id=spid, trigger="lazy_list_init")
+        )
 
     return [
         _serialize_project(p, is_favorite=(p.id in fav_ids), current_user_role=role_map.get(p.id))
@@ -1126,12 +1157,12 @@ async def get_project_brief_endpoint(
     """首屏 5 秒 AI 作战简报（确定性事实 + 优雅降级）"""
     proj = await _load_project_or_404(db, project_id, current_user.tenant_id)
     await assert_project_view(db, current_user, proj)
-    res = await get_project_executive_brief(
-        db, project=proj, user=current_user, force_refresh=refresh, use_llm=use_llm
-    )
     if refresh:
         await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
         await db.commit()
+    res = await get_project_executive_brief(
+        db, project=proj, user=current_user, force_refresh=refresh, use_llm=use_llm
+    )
     return res
 
 

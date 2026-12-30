@@ -76,8 +76,12 @@ const closeWorkspaceAi = () => {
   aiDrawerOpen.value = false
 }
 watch(aiDrawerOpen, (open) => {
-  if (open) notifyEntityPanelOpened(closeWorkspaceAi)
-  else unregisterEntityPanelCloser(closeWorkspaceAi)
+  if (open) {
+    if (wsDrawerOpen.value) closeWsDrawer()
+    notifyEntityPanelOpened(closeWorkspaceAi)
+  } else {
+    unregisterEntityPanelCloser(closeWorkspaceAi)
+  }
 })
 onBeforeUnmount(() => {
   unregisterEntityPanelCloser(closeWorkspaceAi)
@@ -133,6 +137,7 @@ function openWorkspaceWorkItem(type: WorkItemKind, id: string, fromStack = false
   }
   wsDrawerType.value = type
   wsActiveId.value = id
+  aiDrawerOpen.value = false
   wsDrawerOpen.value = true
 }
 
@@ -161,6 +166,7 @@ async function onWsWorkItemDeleted() {
 
 // ==================== 新项目 1→2→3 傻瓜式起步引导条（有数据或点 × 永久消失） ====================
 const guideDismissed = ref(false)
+const guideCreatedAny = ref(false)
 const guideQuickOpen = ref(false)
 const guideQuickKind = ref<'requirement' | 'task'>('requirement')
 const guideQuickTitle = ref('')
@@ -168,6 +174,7 @@ const guideQuickPriority = ref('P1')
 const guideCreating = ref(false)
 
 function syncGuideDismissState() {
+  guideCreatedAny.value = false
   if (!projectId.value) return
   guideDismissed.value = localStorage.getItem(`novadev_proj_guide_hide_${projectId.value}`) === '1'
 }
@@ -180,7 +187,7 @@ function dismissGuideBar() {
 }
 
 const showQuickStartGuide = computed(() => {
-  if (!project.value || isFrozen.value || !canCollaborate.value || guideDismissed.value) return false
+  if (!project.value || isFrozen.value || !canCollaborate.value || guideDismissed.value || guideCreatedAny.value) return false
   if (!isModuleEnabled('work_items')) return false
   const reqCnt = Number(project.value.metrics_cache_json?.requirements?.total || 0)
   const taskCnt = Number(project.value.metrics_cache_json?.tasks?.total || 0)
@@ -230,6 +237,7 @@ async function submitGuideQuickCreate() {
       })
       message.success(`已创建首个任务 ${created.task_code}`)
     }
+    guideCreatedAny.value = true
     guideQuickOpen.value = false
     await loadProject()
     activeTabRef.value?.reload?.()
@@ -283,24 +291,46 @@ async function loadProject() {
 
 async function toggleFavorite() {
   if (!project.value) return
-  const res = await projectWorkspaceApi.toggleFavorite(project.value.id)
-  project.value = { ...project.value, is_favorite: res.is_favorite }
-  message.success(res.is_favorite ? '已星标置顶该项目' : '已取消星标')
+  try {
+    const res = await projectWorkspaceApi.toggleFavorite(project.value.id)
+    project.value = { ...project.value, is_favorite: res.is_favorite }
+    message.success(res.is_favorite ? '已星标置顶该项目' : '已取消星标')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '收藏操作失败')
+  }
 }
 
 function switchProject(nextId: any) {
   if (!nextId || String(nextId) === projectId.value) return
   closeWsDrawer()
+  aiDrawerOpen.value = false
   router.push({ path: `/management/projects/${nextId}`, query: { tab: activeTab.value } })
 }
 
 function handleTabChange(k: any, extraQuery?: Record<string, string>) {
   const tab = String(k)
-  if (tab === 'work_items') {
-    closeWsDrawer()
-  }
+  closeWsDrawer()
   activeTab.value = tab
   router.replace({ path: `/management/projects/${projectId.value}`, query: { tab, ...(extraQuery || {}) } })
+}
+
+function handleHealthReasonClick(r: { code?: string; target_tab?: string; target_id?: string | null }) {
+  const code = String(r.code || '')
+  if (code === 'sprint_burndown_lag') {
+    handleTabChange('plan', r.target_id ? { view: 'sprints', sprint: r.target_id } : { view: 'sprints' })
+    return
+  }
+  if (code === 'high_risk_overdue' || code === 'high_risk_open') {
+    handleTabChange('docs', r.target_id ? { risk: r.target_id } : undefined)
+    return
+  }
+  if (code === 'open_p0_defects' || code === 'open_p1_defects') {
+    handleTabChange('work_items', { sub: 'defects' })
+    return
+  }
+  const tab = r.target_tab || 'plan'
+  const extra = r.target_id && tab === 'plan' ? { milestone: r.target_id } : undefined
+  handleTabChange(tab, extra)
 }
 
 function healthColor(h?: string | null) {
@@ -318,18 +348,28 @@ function healthText(h?: string | null) {
 watch(projectId, () => {
   syncGuideDismissState()
   closeWsDrawer()
+  aiDrawerOpen.value = false
   loadProject()
 })
 watch(
   () => route.query.tab,
   (t) => {
-    if (t && validTabs.includes(String(t))) activeTab.value = String(t)
+    if (t && validTabs.includes(String(t)) && String(t) !== activeTab.value) {
+      closeWsDrawer()
+      activeTab.value = String(t)
+    }
   }
 )
 
 function onWorkspaceKeydown(e: KeyboardEvent) {
   if (!wsDrawerOpen.value) return
-  if (document.querySelector('.ant-modal-wrap:not([style*="display: none"])')) return
+  if (
+    document.querySelector(
+      '.ant-modal-wrap:not([style*="display: none"]), .ant-select-dropdown:not(.ant-select-dropdown-hidden), .ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden)'
+    )
+  ) {
+    return
+  }
   const target = e.target as HTMLElement | null
   if (
     target &&
@@ -410,7 +450,7 @@ onMounted(async () => {
               :key="idx"
               :color="r.level === 'red' ? 'error' : 'warning'"
               style="cursor: pointer; margin: 0"
-              @click="handleTabChange(r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+              @click="handleHealthReasonClick(r)"
             >
               {{ r.label }}
             </a-tag>
@@ -640,6 +680,7 @@ onMounted(async () => {
           v-else-if="wsDrawerOpen && wsDrawerType === 'defect' && wsActiveId"
           :defect-id="wsActiveId"
           mode="drawer"
+          :readonly="!canCollaborate || isFrozen"
           @close="closeWsDrawer"
           @open-fullscreen="(id: string) => router.push(`/defects/${id}`)"
           @updated="onWsWorkItemUpdated"

@@ -102,6 +102,22 @@ const filteredBacklogTasks = computed(() => {
   return backlogTasks.value.filter((t) => t.assignee_id === props.currentUserId)
 })
 
+const filteredSprintReqs = computed(() => {
+  const list = selectedSprint.value?.requirements || []
+  if (!props.onlyMine || !props.currentUserId) return list
+  return list.filter((r: any) => r.owner_id === props.currentUserId)
+})
+const filteredSprintTasks = computed(() => {
+  const list = selectedSprint.value?.tasks || []
+  if (!props.onlyMine || !props.currentUserId) return list
+  return list.filter((t: any) => t.assignee_id === props.currentUserId)
+})
+const filteredSprintDefects = computed(() => {
+  const list = selectedSprint.value?.defects || []
+  if (!props.onlyMine || !props.currentUserId) return list
+  return list.filter((d: any) => Array.isArray(d.assignee_ids) && d.assignee_ids.includes(props.currentUserId))
+})
+
 async function loadAll() {
   if (!props.projectId) return
   loading.value = true
@@ -136,11 +152,14 @@ async function loadAll() {
   }
 }
 
+let burndownSeq = 0
 async function loadBurndown(sid: string) {
+  const seq = ++burndownSeq
   try {
-    burndownData.value = await projectWorkspaceApi.getSprintBurndown(props.projectId, sid)
+    const res = await projectWorkspaceApi.getSprintBurndown(props.projectId, sid)
+    if (seq === burndownSeq) burndownData.value = res
   } catch {
-    burndownData.value = null
+    if (seq === burndownSeq) burndownData.value = null
   }
 }
 
@@ -515,7 +534,7 @@ defineExpose({ reload: loadAll })
             当前迭代【{{ selectedSprint.name }}】工作项（{{ selectedSprint.completed_items_count }}/{{ selectedSprint.total_items_count }} 已完成）
           </div>
           <div class="pc-list">
-            <div v-for="r in selectedSprint.requirements || []" :key="r.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('requirement', r.id)">
+            <div v-for="r in filteredSprintReqs" :key="r.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('requirement', r.id)">
               <a-tag color="cyan">{{ r.code }}</a-tag>
               <span class="pi-title">{{ r.title }}</span>
               <span class="pi-pt">{{ r.estimate_hours ?? r.story_points ?? 0 }}h</span>
@@ -534,7 +553,7 @@ defineExpose({ reload: loadAll })
                 ×
               </a-button>
             </div>
-            <div v-for="t in selectedSprint.tasks || []" :key="t.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('task', t.id)">
+            <div v-for="t in filteredSprintTasks" :key="t.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('task', t.id)">
               <a-tag :color="t.task_type === 'test' ? 'purple' : 'blue'">{{ t.task_type === 'test' ? '测' : '研' }} · {{ t.code }}</a-tag>
               <span class="pi-title">{{ t.title }}</span>
               <span v-if="t.is_blocked"><a-tag color="red" size="small" style="margin: 0">🚧 阻塞</a-tag></span>
@@ -555,7 +574,7 @@ defineExpose({ reload: loadAll })
                 ×
               </a-button>
             </div>
-            <div v-for="d in selectedSprint.defects || []" :key="d.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('defect', d.id)">
+            <div v-for="d in filteredSprintDefects" :key="d.id" class="plan-item" style="cursor: pointer" @click="openItemDrawerInPlace('defect', d.id)">
               <a-tag color="red">{{ d.defect_num }}</a-tag>
               <span class="pi-title">{{ d.title }}</span>
               <a-tag>{{ d.status }}</a-tag>
@@ -569,7 +588,7 @@ defineExpose({ reload: loadAll })
                 :key="tr.id"
                 class="plan-item"
                 style="cursor: pointer; border: 1px solid rgba(167, 139, 250, 0.3)"
-                @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=plan`)"
+                @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=plan&view=sprints`)"
               >
                 <a-tag color="purple">R{{ tr.round_no }}</a-tag>
                 <span class="pi-title">{{ tr.name }}</span>
@@ -577,8 +596,8 @@ defineExpose({ reload: loadAll })
               </div>
             </template>
             <a-empty
-              v-if="!(selectedSprint.requirements?.length || selectedSprint.tasks?.length || selectedSprint.defects?.length)"
-              description="当前迭代尚无工作项，请从左侧待排期池一键排入"
+              v-if="!(filteredSprintReqs.length || filteredSprintTasks.length || filteredSprintDefects.length)"
+              :description="onlyMine ? '当前迭代暂无归属我的工作项' : '当前迭代尚无工作项，请从左侧待排期池一键排入'"
             />
           </div>
         </div>

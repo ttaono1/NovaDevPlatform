@@ -288,6 +288,36 @@ function goBlocker(b: { entity_type?: string; entity_id?: string; url: string })
   router.push(b.url)
 }
 
+function handleHealthReasonClick(r: { code?: string; target_tab?: string; target_id?: string | null }) {
+  const code = String(r.code || '')
+  if (code === 'sprint_burndown_lag') {
+    emit('navigate-tab', 'plan', r.target_id ? { view: 'sprints', sprint: r.target_id } : { view: 'sprints' })
+    return
+  }
+  if (code === 'high_risk_overdue' || code === 'high_risk_open') {
+    emit('navigate-tab', 'docs', r.target_id ? { risk: r.target_id } : undefined)
+    return
+  }
+  if (code === 'open_p0_defects' || code === 'open_p1_defects') {
+    emit('navigate-tab', 'work_items', { sub: 'defects' })
+    return
+  }
+  const tab = r.target_tab || 'plan'
+  const extra = r.target_id && tab === 'plan' ? { milestone: r.target_id } : undefined
+  emit('navigate-tab', tab, extra)
+}
+
+function handleBriefMdClick(e: MouseEvent) {
+  const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+  if (!target) return
+  const href = target.getAttribute('href') || ''
+  if (!href) return
+  if (href.startsWith('/')) {
+    e.preventDefault()
+    goBlocker({ url: href })
+  }
+}
+
 defineExpose({ reload: () => loadAll(false), openPulseDraft })
 </script>
 
@@ -314,7 +344,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
             :key="idx"
             :color="r.level === 'red' ? 'error' : 'warning'"
             class="click-chip"
-            @click="emit('navigate-tab', r.target_tab || 'plan', r.target_id && (r.target_tab || 'plan') === 'plan' ? { milestone: r.target_id } : undefined)"
+            @click="handleHealthReasonClick(r)"
           >
             {{ r.label }}
           </a-tag>
@@ -329,7 +359,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
                   :key="hIdx"
                   :color="hr.level === 'red' ? 'error' : 'warning'"
                   class="click-chip"
-                  @click="emit('navigate-tab', hr.target_tab || 'plan', hr.target_id && (hr.target_tab || 'plan') === 'plan' ? { milestone: hr.target_id } : undefined)"
+                  @click="handleHealthReasonClick(hr)"
                 >
                   {{ hr.label }}
                 </a-tag>
@@ -450,7 +480,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
 
           <!-- 态 1：实时态势简报 -->
           <a-spin v-if="leftMode === 'brief'" :spinning="briefLoading">
-            <div class="brief-md" v-html="renderedBrief" />
+            <div class="brief-md" v-html="renderedBrief" @click="handleBriefMdClick" />
           </a-spin>
 
           <!-- 态 2：项目周报归档（不可变冻结快照 + @提及评论） -->

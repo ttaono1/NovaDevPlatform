@@ -100,9 +100,7 @@ def upgrade() -> None:
         if not _column_exists("execution_suites", "estimated_hours"):
             op.add_column("execution_suites", sa.Column("estimated_hours", sa.Float(), nullable=True))
         if not _index_exists("execution_suites", "ix_execution_suites_milestone_id"):
-            op.create_index("execution_suites", ["milestone_id"]) if False else op.create_index(
-                "ix_execution_suites_milestone_id", "execution_suites", ["milestone_id"]
-            )
+            op.create_index("ix_execution_suites_milestone_id", "execution_suites", ["milestone_id"])
         if not _index_exists("execution_suites", "ix_execution_suites_sprint_id"):
             op.create_index("ix_execution_suites_sprint_id", "execution_suites", ["sprint_id"])
 

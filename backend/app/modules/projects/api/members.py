@@ -462,6 +462,25 @@ async def transfer_project_owner(
     if not target:
         raise HTTPException(status_code=404, detail="目标用户不存在")
 
+    # 将原 project_owner（除目标新所有者外）降级为 project_admin，防止转让后原所有者保留 Owner 权限
+    old_owners = list(
+        (
+            await db.execute(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == proj.id,
+                    ProjectMember.role == "project_owner",
+                    ProjectMember.user_id != target.id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    demoted_ids: list[uuid.UUID] = []
+    for old_m in old_owners:
+        old_m.role = "project_admin"
+        demoted_ids.append(old_m.user_id)
+
     m_new = (
         await db.execute(
             select(ProjectMember).where(ProjectMember.project_id == proj.id, ProjectMember.user_id == target.id)
@@ -490,15 +509,16 @@ async def transfer_project_owner(
         target_type="user",
         target_id=target.id,
         summary=f"{current_user.full_name or current_user.username} 将项目所有者转让给 {target.full_name or target.username}",
-        detail={"new_owner_user_id": str(target.id)},
+        detail={"new_owner_user_id": str(target.id), "demoted_owner_ids": [str(u) for u in demoted_ids]},
     )
     await db.commit()
+    affected = tuple(dict.fromkeys([current_user.id, target.id, *demoted_ids]))
     await event_bus.publish(
         ProjectAccessChangedEvent(
             tenant_id=current_user.tenant_id,
             project_id=proj.id,
             reason="owner_transferred",
-            affected_user_ids=(current_user.id, target.id),
+            affected_user_ids=affected,
         )
     )
     return {"status": "success", "new_owner_user_id": str(target.id)}

@@ -1198,6 +1198,14 @@ async def refresh_project_metrics_cache(
     ).scalars().first()
     if not proj:
         return None
+    # 先失效旧简报缓存，避免重算期间并发请求读到陈旧快照
+    try:
+        from app.core.redis import redis_client
+
+        if redis_client:
+            await redis_client.delete(f"proj:brief:{tenant_id}:{project_id}")
+    except Exception:
+        pass
     res = await evaluate_project_health_and_metrics(db, project=proj)
     proj.metrics_cache_json = res["metrics_cache"]
     proj.metrics_refreshed_at = utc_now()
@@ -1574,6 +1582,7 @@ async def build_project_master_plan(
                         "pass_rate": r.get("pass_rate", 0.0),
                         "failed": r.get("failed", 0),
                         "blocked": r.get("blocked", 0),
+                        "delay_days": r.get("delay_days", 0),
                         "total_cases": r.get("total_cases", 0),
                         "link_url": f"/testing/suites/{r['id']}?from_project={project.id}&tab=plan",
                     }
@@ -1602,6 +1611,9 @@ async def build_project_master_plan(
                     "actual_end": p.get("actual_end"),
                     "progress_pct": round(float(p.get("execution_rate") or 0)),
                     "pass_rate": p.get("pass_rate", 0.0),
+                    "failed": p.get("failed", 0),
+                    "blocked": p.get("blocked", 0),
+                    "delay_days": p.get("delay_days", 0),
                     "total_cases": p.get("total_cases", 0),
                     "link_url": f"/testing/plans/{p['id']}?from_project={project.id}",
                     "children": children,

@@ -112,6 +112,18 @@ def create_app(*, enabled_modules: str | None = None, reset_registry: bool = Fal
         os.makedirs("media")
     app.mount("/media", StaticFiles(directory="media"), name="media")
 
+    _SAFE_INLINE_MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".webm", ".mov")
+
+    @app.middleware("http")
+    async def harden_media_attachment_headers(request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/media/work-item-attachments/"):
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            low_path = request.url.path.lower()
+            if not low_path.endswith(_SAFE_INLINE_MEDIA_EXTS):
+                response.headers.setdefault("Content-Disposition", "attachment")
+        return response
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc):
         print(f"❌ Validation Error at {request.url.path}: {exc.errors()}")
