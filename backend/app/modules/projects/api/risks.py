@@ -30,7 +30,7 @@ from app.modules.projects.service import record_project_activity, refresh_projec
 
 router = APIRouter()
 
-VALID_RISK_TYPES = ("risk", "blocker", "decision")
+VALID_RISK_TYPES = ("risk", "blocker", "action", "decision")
 VALID_RISK_LEVELS = ("high", "medium", "low")
 VALID_RISK_STATUSES = ("open", "mitigating", "resolved", "closed")
 NUDGE_COOLDOWN_HOURS = 4
@@ -144,6 +144,7 @@ async def list_project_risks(
     item_type: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
     level: str | None = Query(None),
+    only_mine: bool = Query(False),
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_session),
 ) -> list[dict[str, Any]]:
@@ -165,8 +166,55 @@ async def list_project_risks(
         stmt = stmt.where(ProjectRisk.status == status_filter)
     if level:
         stmt = stmt.where(ProjectRisk.level == level)
+    if only_mine:
+        stmt = stmt.where(ProjectRisk.owner_id == current_user.id)
     rows = list((await db.execute(stmt.order_by(ProjectRisk.created_at.desc()))).scalars().all())
     return [_serialize_risk(r) for r in rows]
+
+
+@router.get("/{project_id}/intrinsic-blockers")
+async def get_project_intrinsic_blockers(
+    project_id: uuid.UUID,
+    only_mine: bool = Query(False),
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """聚合项目实时内生阻塞（阻塞任务 + 未关 P0/P1 缺陷 + 待确认需求变更 + 排期挤压冲突）"""
+    from app.modules.projects.service import build_project_master_plan
+
+    proj = await _get_project(db, project_id, current_user.tenant_id)
+    await assert_project_view(db, current_user, proj)
+
+    intr: dict[str, list[dict[str, Any]]] = {"blocked_tasks": [], "high_defects": [], "pending_changes": []}
+    if module_registry.is_enabled("work_items"):
+        try:
+            from app.modules.work_items.facade import list_project_intrinsic_blockers
+
+            intr = await list_project_intrinsic_blockers(
+                db, tenant_id=current_user.tenant_id, project_id=proj.id
+            )
+        except Exception:
+            pass
+
+    master = await build_project_master_plan(db, project=proj)
+    collisions = list(master.get("collisions") or [])
+
+    uid_str = str(current_user.id)
+    blocked_tasks = intr.get("blocked_tasks", [])
+    high_defects = intr.get("high_defects", [])
+    pending_changes = intr.get("pending_changes", [])
+    if only_mine:
+        blocked_tasks = [t for t in blocked_tasks if t.get("assignee_id") == uid_str]
+        high_defects = [d for d in high_defects if uid_str in (d.get("assignee_ids") or [])]
+        pending_changes = [c for c in pending_changes if c.get("owner_id") == uid_str]
+
+    return {
+        "blocked_tasks": blocked_tasks,
+        "high_defects": high_defects,
+        "pending_changes": pending_changes,
+        "collisions": collisions,
+        "total_count": len(blocked_tasks) + len(high_defects) + len(pending_changes) + len(collisions),
+    }
 
 
 @router.post("/{project_id}/risks", status_code=status.HTTP_201_CREATED)
@@ -179,7 +227,7 @@ async def create_project_risk(
     proj = await _get_project(db, project_id, current_user.tenant_id)
     await assert_project_collaborate(db, current_user, proj)
     if body.item_type not in VALID_RISK_TYPES:
-        raise HTTPException(status_code=400, detail="item_type 必须是 risk / blocker / decision")
+        raise HTTPException(status_code=400, detail="item_type 必须是 risk / blocker / action / decision")
     if body.level not in VALID_RISK_LEVELS:
         raise HTTPException(status_code=400, detail="level 必须是 high / medium / low")
     if body.status not in VALID_RISK_STATUSES:

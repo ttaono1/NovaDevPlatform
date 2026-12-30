@@ -34,7 +34,11 @@ const props = defineProps<{
   users: Array<{ id: string; username: string; full_name?: string | null }>
 }>()
 
-const emit = defineEmits<{ (e: 'changed'): void }>()
+const emit = defineEmits<{
+  (e: 'changed'): void
+  (e: 'navigate-tab', tab: string, extraQuery?: Record<string, string>): void
+  (e: 'open-work-item', type: 'requirement' | 'task' | 'defect', id: string): void
+}>()
 const router = useRouter()
 
 const loading = ref(false)
@@ -328,6 +332,8 @@ function goTestPlan(planId: string) {
 function goTestSuite(suiteId: string) {
   router.push(`/testing/suites/${suiteId}?from_project=${props.projectId}&tab=releases`)
 }
+
+defineExpose({ reload: loadAll })
 </script>
 
 <template>
@@ -374,6 +380,23 @@ function goTestSuite(suiteId: string) {
             </a-space>
           </div>
           <div class="vc-meta">
+            <a-tag
+              v-if="(v.requirement_metrics?.total || 0) > 0"
+              :color="v.requirement_metrics!.accepted === v.requirement_metrics!.total ? 'success' : 'processing'"
+              style="cursor: pointer; margin: 0"
+              title="点击查看本版本关联需求列表"
+              @click="emit('navigate-tab', 'work_items', { sub: 'requirements', version_id: v.id })"
+            >
+              交付需求：已验收 {{ v.requirement_metrics!.accepted }}/{{ v.requirement_metrics!.total }}
+            </a-tag>
+            <span
+              v-else
+              class="req-empty-link"
+              style="cursor: pointer; color: #60a5fa"
+              @click="emit('navigate-tab', 'work_items', { sub: 'requirements', version_id: v.id })"
+            >
+              交付需求：0（去关联）
+            </span>
             <span>计划发版：<b>{{ v.target_release_date || '未设' }}</b></span>
             <span>实际发版：<b>{{ v.actual_release_date || '-' }}</b></span>
             <span>PM：{{ v.project_manager || '-' }}</span>
@@ -434,6 +457,24 @@ function goTestSuite(suiteId: string) {
                 <span class="gr-actual">{{ c.actual }}</span>
                 <span v-if="c.threshold" class="gr-th">要求 {{ c.threshold }}</span>
               </div>
+            </div>
+          </div>
+
+          <!-- 本版本关联需求验收清单 -->
+          <div v-if="gateReport.requirement_metrics?.items?.length" class="linked-tm-box">
+            <div class="ltb-title">
+              本版本关联需求交付概况（已验收 {{ gateReport.requirement_metrics.accepted }} / {{ gateReport.requirement_metrics.total }}）
+            </div>
+            <div class="ltb-chips">
+              <a-tag
+                v-for="rq in gateReport.requirement_metrics.items"
+                :key="rq.id"
+                :color="rq.is_accepted ? 'green' : rq.status === 'testing' ? 'purple' : 'blue'"
+                style="cursor: pointer"
+                @click="gateDrawerOpen = false; emit('open-work-item', 'requirement', rq.id)"
+              >
+                {{ rq.is_accepted ? '✓' : '·' }} {{ rq.req_code }} {{ rq.title }}
+              </a-tag>
             </div>
           </div>
 

@@ -9,7 +9,7 @@
  * - P0/P1 左缘色条视觉分层 + 底部悬浮毛玻璃批量操作条（勾选不抖动表格）
  * - 高边界感无遮罩分屏抽屉（支持 J / K 连刷、C 键直达评论、Esc 关闭、跨实体返回栈）
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -22,6 +22,8 @@ import {
   ThunderboltOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
+import { isModuleEnabled } from '@/core/moduleRegistry'
+import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
 import { useProjectStore } from '@/stores/project'
 import { useUserStore } from '@/stores/user'
 import RequirementDetailContent from '@/modules/work-items/requirements/components/RequirementDetailContent.vue'
@@ -49,6 +51,12 @@ const facets = ref<Record<string, number>>({})
 const viewMode = ref<'table' | 'kanban'>('table')
 const activeScope = ref<'all' | 'unassigned' | 'mine' | 'pending_review' | 'scope_change' | 'changed' | 'overdue'>('all')
 const projectId = ref<string | undefined>(undefined)
+const versionFilter = ref<string | undefined>(undefined)
+const sprintFilter = ref<string | undefined>(undefined)
+const filterVersions = ref<any[]>([])
+const filterSprints = ref<any[]>([])
+const projectSprintsCache = reactive<Record<string, any[]>>({})
+const activeCell = ref<string | null>(null)
 const statusFilter = ref<string | undefined>(undefined)
 const priorityFilter = ref<string | undefined>(undefined)
 const ownerFilter = ref<string | undefined>(undefined)
@@ -63,12 +71,18 @@ const quickProjectId = ref<string | undefined>(undefined)
 const quickReqType = ref('feature')
 const quickPriority = ref('P1')
 const quickTitle = ref('')
+const quickInputRef = ref<any>(null)
 const creating = ref(false)
 
 const createModalOpen = ref(false)
 const creatingModal = ref(false)
+const modalVersions = ref<any[]>([])
+const modalSprints = ref<any[]>([])
+const createScheduleHint = ref('')
 const createForm = ref({
   project_id: undefined as string | undefined,
+  version_id: undefined as string | undefined,
+  sprint_id: undefined as string | undefined,
   title: '',
   req_type: 'feature',
   priority: 'P1',
@@ -83,9 +97,13 @@ const createForm = ref({
   description: '',
 })
 
-// 底部悬浮批量操作
+// 底部悬浮批量操作（选定项目后动态级联目标版本与迭代，一步完成立项排期）
 const selectedIds = ref<string[]>([])
 const batchProjectId = ref<string | undefined>(undefined)
+const batchVersionId = ref<string | undefined>(undefined)
+const batchSprintId = ref<string | undefined>(undefined)
+const batchVersions = ref<any[]>([])
+const batchSprints = ref<any[]>([])
 const batchStatus = ref<string | undefined>(undefined)
 const batchPriority = ref<string | undefined>(undefined)
 const batchOwnerId = ref<string | undefined>(undefined)
@@ -127,8 +145,38 @@ const projMap = computed(() => {
   for (const p of projectStore.projects) m[p.id] = p.name
   return m
 })
+const userNameMap = computed(() => {
+  const m: Record<string, string> = {}
+  for (const u of projectStore.users) m[u.id] = u.full_name || u.username
+  return m
+})
+const sprintNameLookup = computed(() => {
+  const m: Record<string, string> = {}
+  for (const list of Object.values(projectSprintsCache)) {
+    for (const sp of list || []) m[sp.id] = sp.name
+  }
+  return m
+})
 const typeMap = Object.fromEntries(REQ_TYPE_OPTIONS.map((o) => [o.value, o]))
 const taskStatusMap = Object.fromEntries(TASK_STATUS_OPTIONS.map((o) => [o.value, o.label]))
+
+function reqStatusMeta(st: string) {
+  return REQ_STATUS_OPTIONS.find((o) => o.value === st) || { value: st, label: st, color: 'default' }
+}
+
+async function ensureProjectSprints(pid?: string | null) {
+  if (!pid || !isModuleEnabled('projects') || projectSprintsCache[pid]) return
+  const res = await projectWorkspaceApi.listSprints(pid).catch(() => ({ items: [] }))
+  projectSprintsCache[pid] = res.items || []
+}
+
+async function activateCell(row: WIRequirementItem, key: string) {
+  if (row.can_edit === false) return
+  if (key.endsWith(':sprint') && row.project_id) {
+    await ensureProjectSprints(row.project_id)
+  }
+  activeCell.value = key
+}
 
 const activeIdx = computed(() => items.value.findIndex((x) => x.id === activeReqId.value))
 const moreFilterCount = computed(() => {
@@ -142,6 +190,8 @@ const hasActiveFilters = computed(() =>
   Boolean(
     activeScope.value !== 'all' ||
       projectId.value ||
+      versionFilter.value ||
+      sprintFilter.value ||
       statusFilter.value ||
       priorityFilter.value ||
       ownerFilter.value ||
@@ -164,9 +214,16 @@ function syncKanban() {
 function buildQueryParams() {
   const isUnassigned = activeScope.value === 'unassigned' || projectId.value === '__unassigned__'
   const effStatus = activeScope.value === 'pending_review' ? 'reviewing' : statusFilter.value || undefined
+  const hasSpecificProj = !isUnassigned && Boolean(projectId.value)
   return {
-    project_id: !isUnassigned && projectId.value ? projectId.value : undefined,
+    project_id: hasSpecificProj ? projectId.value : undefined,
     unassigned_project: isUnassigned || undefined,
+    version_id: hasSpecificProj && versionFilter.value ? versionFilter.value : undefined,
+    sprint_id:
+      hasSpecificProj && sprintFilter.value && sprintFilter.value !== '__backlog__'
+        ? sprintFilter.value
+        : undefined,
+    unassigned_sprint: hasSpecificProj && sprintFilter.value === '__backlog__' ? true : undefined,
     mine_only: activeScope.value === 'mine' || undefined,
     scope_change_only: activeScope.value === 'scope_change' || undefined,
     changed_only: activeScope.value === 'changed' || undefined,
@@ -190,6 +247,8 @@ async function fetchList() {
     total.value = res.total || 0
     facets.value = res.facets || {}
     syncKanban()
+    const pids = Array.from(new Set(items.value.filter((r) => r.sprint_id && r.project_id).map((r) => String(r.project_id))))
+    pids.slice(0, 6).forEach((pid) => ensureProjectSprints(pid))
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '加载需求列表失败')
   } finally {
@@ -199,22 +258,68 @@ async function fetchList() {
 
 function switchScope(sc: typeof activeScope.value) {
   activeScope.value = sc
-  if (sc === 'unassigned') projectId.value = undefined
-  else if (projectId.value === '__unassigned__') projectId.value = undefined
+  if (sc === 'unassigned') {
+    projectId.value = undefined
+    versionFilter.value = undefined
+    sprintFilter.value = undefined
+    filterVersions.value = []
+    filterSprints.value = []
+  } else if (projectId.value === '__unassigned__') {
+    projectId.value = undefined
+  }
   if (sc === 'pending_review') statusFilter.value = undefined
   fetchList()
 }
 
-function onProjectFilterChange() {
+async function onProjectFilterChange() {
+  versionFilter.value = undefined
+  sprintFilter.value = undefined
   if (projectId.value && activeScope.value === 'unassigned') {
     activeScope.value = 'all'
   }
+  if (projectId.value && projectId.value !== '__unassigned__') {
+    quickProjectId.value = projectId.value
+    if (isModuleEnabled('projects')) {
+      const pid = projectId.value
+      const [vList, spRes] = await Promise.all([
+        projectWorkspaceApi.listVersions(pid).catch(() => []),
+        projectWorkspaceApi.listSprints(pid).catch(() => ({ items: [] })),
+      ])
+      filterVersions.value = Array.isArray(vList) ? vList : []
+      filterSprints.value = spRes.items || []
+      projectSprintsCache[pid] = filterSprints.value
+    }
+  } else {
+    filterVersions.value = []
+    filterSprints.value = []
+  }
   fetchList()
+}
+
+async function onBatchProjectChange(pid?: string) {
+  batchVersionId.value = undefined
+  batchSprintId.value = undefined
+  if (pid && pid !== '__unassigned__' && isModuleEnabled('projects')) {
+    const [vList, spRes] = await Promise.all([
+      projectWorkspaceApi.listVersions(pid).catch(() => []),
+      projectWorkspaceApi.listSprints(pid).catch(() => ({ items: [] })),
+    ])
+    batchVersions.value = Array.isArray(vList) ? vList : []
+    batchSprints.value = spRes.items || []
+    projectSprintsCache[pid] = batchSprints.value
+  } else {
+    batchVersions.value = []
+    batchSprints.value = []
+  }
 }
 
 function resetFilters() {
   activeScope.value = 'all'
   projectId.value = undefined
+  versionFilter.value = undefined
+  sprintFilter.value = undefined
+  filterVersions.value = []
+  filterSprints.value = []
   statusFilter.value = undefined
   priorityFilter.value = undefined
   ownerFilter.value = undefined
@@ -237,13 +342,76 @@ async function handleExport() {
   }
 }
 
-function openCreateModal() {
+function onBatchSprintSelect(spId?: string) {
+  if (!spId) return
+  const sourceList = batchProjectId.value && batchProjectId.value !== '__unassigned__' ? batchSprints.value : filterSprints.value
+  const sp = sourceList.find((x: any) => x.id === spId)
+  if (sp?.version_id && !batchVersionId.value) {
+    batchVersionId.value = sp.version_id
+  }
+}
+
+async function loadCreateModalContainers(pid?: string) {
+  if (!pid || !isModuleEnabled('projects')) {
+    modalVersions.value = []
+    modalSprints.value = []
+    return
+  }
+  const [vList, spRes] = await Promise.all([
+    projectWorkspaceApi.listVersions(pid).catch(() => []),
+    projectWorkspaceApi.listSprints(pid).catch(() => ({ items: [] })),
+  ])
+  modalVersions.value = Array.isArray(vList) ? vList : []
+  modalSprints.value = spRes.items || []
+  projectSprintsCache[pid] = modalSprints.value
+}
+
+async function onCreateModalProjectChange(pid?: string) {
+  createForm.value.version_id = undefined
+  createForm.value.sprint_id = undefined
+  createScheduleHint.value = ''
+  await loadCreateModalContainers(pid)
+}
+
+function onCreateModalSprintChange(spId?: string) {
+  createScheduleHint.value = ''
+  if (!spId) return
+  const sp = modalSprints.value.find((x: any) => x.id === spId)
+  if (!sp) return
+  let synced = false
+  if (sp.version_id && !createForm.value.version_id) {
+    createForm.value.version_id = sp.version_id
+    synced = true
+  }
+  if (sp.start_date && !createForm.value.planned_start) {
+    createForm.value.planned_start = sp.start_date
+    synced = true
+  }
+  if (sp.end_date && !createForm.value.planned_end) {
+    createForm.value.planned_end = sp.end_date
+    synced = true
+  }
+  if (synced) {
+    createScheduleHint.value = '✨ 已即时带入所选迭代的关联版本与起止排期，可按需微调'
+  }
+}
+
+async function openCreateModal() {
   const defaultPid =
     activeScope.value === 'unassigned' || projectId.value === '__unassigned__'
       ? undefined
       : projectId.value || activeProjects.value[0]?.id
+  const matchFilteredProj = Boolean(defaultPid && defaultPid === projectId.value)
+  const initSprintId =
+    matchFilteredProj && sprintFilter.value && sprintFilter.value !== '__backlog__'
+      ? sprintFilter.value
+      : undefined
+  const initVersionId = matchFilteredProj && versionFilter.value ? versionFilter.value : undefined
+  createScheduleHint.value = ''
   createForm.value = {
     project_id: defaultPid,
+    version_id: initVersionId,
+    sprint_id: initSprintId,
     title: '',
     req_type: 'feature',
     priority: 'P1',
@@ -258,6 +426,10 @@ function openCreateModal() {
     description: '',
   }
   createModalOpen.value = true
+  await loadCreateModalContainers(defaultPid)
+  if (initSprintId) {
+    onCreateModalSprintChange(initSprintId)
+  }
 }
 
 async function submitCreateModal() {
@@ -269,6 +441,8 @@ async function submitCreateModal() {
   try {
     const created = await requirementApi.create({
       project_id: createForm.value.project_id || null,
+      version_id: createForm.value.project_id ? createForm.value.version_id || null : null,
+      sprint_id: createForm.value.project_id ? createForm.value.sprint_id || null : null,
       title: createForm.value.title.trim(),
       req_type: createForm.value.req_type,
       priority: createForm.value.priority,
@@ -300,7 +474,8 @@ async function submitCreateModal() {
 }
 
 async function handleQuickCreate() {
-  if (!quickTitle.value.trim()) {
+  const title = quickTitle.value.trim()
+  if (!title) {
     message.warning('请输入需求标题')
     return
   }
@@ -308,35 +483,47 @@ async function handleQuickCreate() {
     quickProjectId.value === '__unassigned__'
       ? null
       : (quickProjectId.value ?? (projectId.value && projectId.value !== '__unassigned__' ? projectId.value : null))
+  const matchActiveProj = Boolean(pid && pid === projectId.value)
+  quickTitle.value = ''
+  nextTick(() => quickInputRef.value?.focus?.())
   creating.value = true
   try {
     const created = await requirementApi.create({
       project_id: pid || null,
-      title: quickTitle.value.trim(),
+      version_id: matchActiveProj && versionFilter.value ? versionFilter.value : undefined,
+      sprint_id:
+        matchActiveProj && sprintFilter.value && sprintFilter.value !== '__backlog__'
+          ? sprintFilter.value
+          : undefined,
+      title,
       req_type: quickReqType.value,
       priority: quickPriority.value,
       status: 'ready',
     })
-    quickTitle.value = ''
     message.success(created.project_id ? `已创建 ${created.req_code}` : `已创建 ${created.req_code}（存入未立项池）`)
     await fetchList()
   } catch (e: any) {
+    quickTitle.value = title
     message.error(e?.response?.data?.detail || '创建需求失败')
   } finally {
     creating.value = false
   }
 }
 
-async function handleStatusChange(row: WIRequirementItem, status: string) {
+async function updateReqInline(row: WIRequirementItem, patch: Record<string, any>) {
+  activeCell.value = null
   try {
-    await requirementApi.update(row.id, { status })
-    row.status = status
+    const updated = await requirementApi.update(row.id, patch)
+    Object.assign(row, updated)
     syncKanban()
-    message.success('状态已更新')
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '更新失败')
     await fetchList()
   }
+}
+
+async function handleStatusChange(row: WIRequirementItem, status: string) {
+  await updateReqInline(row, { status })
 }
 
 async function onKanbanDrop(targetStatus: string, evt: any) {
@@ -354,6 +541,8 @@ async function applyBatch() {
   if (!selectedIds.value.length) return
   if (
     batchProjectId.value === undefined &&
+    batchVersionId.value === undefined &&
+    batchSprintId.value === undefined &&
     batchStatus.value === undefined &&
     batchPriority.value === undefined &&
     batchOwnerId.value === undefined
@@ -365,6 +554,8 @@ async function applyBatch() {
   try {
     const payload: any = { ids: selectedIds.value }
     if (batchProjectId.value !== undefined) payload.project_id = batchProjectId.value === '__unassigned__' ? null : batchProjectId.value || null
+    if (batchVersionId.value !== undefined) payload.version_id = batchVersionId.value || null
+    if (batchSprintId.value !== undefined) payload.sprint_id = batchSprintId.value || null
     if (batchStatus.value !== undefined) payload.status = batchStatus.value
     if (batchPriority.value !== undefined) payload.priority = batchPriority.value
     if (batchOwnerId.value !== undefined) payload.owner_id = batchOwnerId.value || null
@@ -372,6 +563,10 @@ async function applyBatch() {
     message.success(`已批量更新 ${res.updated} 条需求`)
     selectedIds.value = []
     batchProjectId.value = undefined
+    batchVersionId.value = undefined
+    batchSprintId.value = undefined
+    batchVersions.value = []
+    batchSprints.value = []
     batchStatus.value = undefined
     batchPriority.value = undefined
     batchOwnerId.value = undefined
@@ -466,7 +661,7 @@ function getCustomRow(record: WIRequirementItem) {
     style: { cursor: 'pointer' },
     onClick: (e: MouseEvent) => {
       const target = e.target as HTMLElement | null
-      if (target?.closest('.ant-table-selection-column, .ant-checkbox-wrapper, .ant-table-row-expand-icon, input, button, a, .ant-select, .ant-dropdown-trigger')) {
+      if (target?.closest('.inline-edit-wrap, .ant-table-selection-column, .ant-checkbox-wrapper, .ant-table-row-expand-icon, input, button, a, .ant-select, .ant-dropdown-trigger')) {
         return
       }
       openReqDrawer(record.id)
@@ -619,12 +814,37 @@ onBeforeUnmount(() => {
         show-search
         option-filter-prop="label"
         placeholder="所属项目"
-        style="width: 175px"
+        style="width: 170px"
         @change="onProjectFilterChange"
       >
         <a-select-option value="__unassigned__" label="未立项公共需求池">📥 未立项公共池</a-select-option>
         <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
       </a-select>
+      <template v-if="projectId && projectId !== '__unassigned__'">
+        <a-select
+          v-model:value="versionFilter"
+          size="small"
+          allow-clear
+          placeholder="全部版本"
+          style="width: 112px"
+          @change="fetchList"
+        >
+          <a-select-option v-for="v in filterVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+        </a-select>
+        <a-select
+          v-model:value="sprintFilter"
+          size="small"
+          allow-clear
+          placeholder="全部迭代"
+          style="width: 138px"
+          @change="fetchList"
+        >
+          <a-select-option value="__backlog__">📥 未排迭代 (Backlog)</a-select-option>
+          <a-select-option v-for="sp in filterSprints" :key="sp.id" :value="sp.id">
+            {{ sp.name }}{{ sp.status === 'active' ? ' (进行中)' : '' }}
+          </a-select-option>
+        </a-select>
+      </template>
       <a-select v-model:value="statusFilter" size="small" allow-clear placeholder="状态" style="width: 105px" @change="fetchList">
         <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
       </a-select>
@@ -688,7 +908,14 @@ onBeforeUnmount(() => {
         <a-select-option value="P2">P2</a-select-option>
         <a-select-option value="P3">P3</a-select-option>
       </a-select>
-      <a-input v-model:value="quickTitle" size="small" placeholder="输入需求标题按 Enter 连续快速录入..." style="flex: 1" @press-enter="handleQuickCreate" />
+      <a-input
+        ref="quickInputRef"
+        v-model:value="quickTitle"
+        size="small"
+        placeholder="输入需求标题按 Enter 连续快速录入（自动保持焦点）..."
+        style="flex: 1"
+        @press-enter="handleQuickCreate"
+      />
       <a-button type="primary" size="small" :loading="creating" @click="handleQuickCreate">录入</a-button>
     </div>
 
@@ -758,21 +985,86 @@ onBeforeUnmount(() => {
           </template>
         </a-table-column>
 
-        <a-table-column title="优先级" data-index="priority" width="68">
+        <a-table-column title="优先级" data-index="priority" width="72">
           <template #default="{ record }">
-            <a-tag :color="record.priority === 'P0' ? 'red' : record.priority === 'P1' ? 'orange' : 'blue'" style="margin: 0">{{ record.priority }}</a-tag>
+            <div class="inline-edit-wrap" @click.stop>
+              <a-select
+                v-if="activeCell === `req:${record.id}:priority`"
+                :value="record.priority"
+                size="small"
+                default-open
+                autofocus
+                style="width: 64px"
+                @change="(v: any) => updateReqInline(record, { priority: String(v) })"
+                @dropdown-visible-change="(o: boolean) => !o && (activeCell = null)"
+              >
+                <a-select-option value="P0">P0</a-select-option>
+                <a-select-option value="P1">P1</a-select-option>
+                <a-select-option value="P2">P2</a-select-option>
+                <a-select-option value="P3">P3</a-select-option>
+              </a-select>
+              <span v-else class="inline-cell-pill" :class="{ 'is-editable': record.can_edit !== false }" @click="activateCell(record, `req:${record.id}:priority`)">
+                <a-tag :color="record.priority === 'P0' ? 'red' : record.priority === 'P1' ? 'orange' : 'blue'" style="margin: 0">{{ record.priority }}</a-tag>
+              </span>
+            </div>
           </template>
         </a-table-column>
 
-        <a-table-column title="状态" key="status" width="114">
+        <a-table-column title="状态" key="status" width="102">
           <template #default="{ record }">
-            <a-select :value="record.status" size="small" style="width: 100px" :disabled="record.can_edit === false" @change="(v: any) => handleStatusChange(record, String(v))">
-              <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-            </a-select>
+            <div class="inline-edit-wrap" @click.stop>
+              <a-select
+                v-if="activeCell === `req:${record.id}:status`"
+                :value="record.status"
+                size="small"
+                default-open
+                autofocus
+                style="width: 96px"
+                @change="(v: any) => updateReqInline(record, { status: String(v) })"
+                @dropdown-visible-change="(o: boolean) => !o && (activeCell = null)"
+              >
+                <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+              </a-select>
+              <span v-else class="inline-cell-pill" :class="{ 'is-editable': record.can_edit !== false }" @click="activateCell(record, `req:${record.id}:status`)">
+                <a-tag :color="reqStatusMeta(record.status).color" style="margin: 0">{{ reqStatusMeta(record.status).label }}</a-tag>
+              </span>
+            </div>
           </template>
         </a-table-column>
 
-        <a-table-column title="执行与质量进度" key="progress" width="175">
+        <a-table-column title="所属迭代" key="sprint" width="122">
+          <template #default="{ record }">
+            <span v-if="!record.project_id" class="muted">-</span>
+            <div v-else class="inline-edit-wrap" @click.stop>
+              <a-select
+                v-if="activeCell === `req:${record.id}:sprint`"
+                :value="record.sprint_id || ''"
+                size="small"
+                default-open
+                autofocus
+                style="width: 114px"
+                @change="(v: any) => updateReqInline(record, { sprint_id: v || null })"
+                @dropdown-visible-change="(o: boolean) => !o && (activeCell = null)"
+              >
+                <a-select-option value="">📥 未排迭代</a-select-option>
+                <a-select-option v-for="sp in projectSprintsCache[record.project_id] || []" :key="sp.id" :value="sp.id">
+                  {{ sp.name }}
+                </a-select-option>
+              </a-select>
+              <span
+                v-else
+                class="inline-cell-pill"
+                :class="{ 'is-editable': record.can_edit !== false, 'is-empty': !record.sprint_id }"
+                @click="activateCell(record, `req:${record.id}:sprint`)"
+              >
+                <a-tag v-if="record.sprint_id" color="blue" style="margin: 0">{{ sprintNameLookup[record.sprint_id] || '已排迭代' }}</a-tag>
+                <span v-else>未排迭代</span>
+              </span>
+            </div>
+          </template>
+        </a-table-column>
+
+        <a-table-column title="执行与质量进度" key="progress" width="165">
           <template #default="{ record }">
             <a-space v-if="(record.task_total || 0) > 0 || (record.case_total || 0) > 0 || record.open_defect_count > 0" :size="4" wrap>
               <a-tag v-if="(record.dev_task_total ?? record.task_total) > 0" color="blue" style="margin: 0">
@@ -790,7 +1082,32 @@ onBeforeUnmount(() => {
           </template>
         </a-table-column>
 
-        <a-table-column title="工时" width="72">
+        <a-table-column title="截止日" key="end" width="114">
+          <template #default="{ record }">
+            <div class="inline-edit-wrap" @click.stop>
+              <a-input
+                v-if="activeCell === `req:${record.id}:end`"
+                :value="record.planned_end || ''"
+                type="date"
+                size="small"
+                autofocus
+                style="width: 108px"
+                @change="(e: any) => updateReqInline(record, { planned_end: e.target.value || null })"
+                @blur="activeCell = null"
+              />
+              <span
+                v-else
+                class="inline-cell-pill"
+                :class="{ 'is-editable': record.can_edit !== false, 'is-empty': !record.planned_end, 'is-overdue': record.is_overdue }"
+                @click="activateCell(record, `req:${record.id}:end`)"
+              >
+                {{ record.planned_end || '设截止日' }}
+              </span>
+            </div>
+          </template>
+        </a-table-column>
+
+        <a-table-column title="工时" width="66">
           <template #default="{ record }">
             <span :class="{ muted: !(record.tasks_hours_total || record.estimate_hours || record.story_points) }">
               {{ record.tasks_hours_total > 0 ? record.tasks_hours_total : (record.estimate_hours ?? record.story_points ?? 0) }}h
@@ -798,8 +1115,34 @@ onBeforeUnmount(() => {
           </template>
         </a-table-column>
 
-        <a-table-column title="负责人" key="owner" width="95" :ellipsis="true">
-          <template #default="{ record }">{{ record.owner?.full_name || record.owner?.username || '-' }}</template>
+        <a-table-column title="负责人" key="owner" width="102" :ellipsis="true">
+          <template #default="{ record }">
+            <div class="inline-edit-wrap" @click.stop>
+              <a-select
+                v-if="activeCell === `req:${record.id}:owner`"
+                :value="record.owner_id || undefined"
+                size="small"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                default-open
+                autofocus
+                style="width: 96px"
+                @change="(v: any) => updateReqInline(record, { owner_id: v || null })"
+                @dropdown-visible-change="(o: boolean) => !o && (activeCell = null)"
+              >
+                <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+              </a-select>
+              <span
+                v-else
+                class="inline-cell-pill"
+                :class="{ 'is-editable': record.can_edit !== false, 'is-empty': !record.owner_id }"
+                @click="activateCell(record, `req:${record.id}:owner`)"
+              >
+                {{ (record.owner_id && userNameMap[record.owner_id]) || record.owner?.full_name || record.owner?.username || '未指派' }}
+              </span>
+            </div>
+          </template>
         </a-table-column>
 
         <a-table-column title="操作" key="action" width="54" align="center">
@@ -842,10 +1185,37 @@ onBeforeUnmount(() => {
     <transition name="batch-float">
       <div v-if="selectedIds.length > 0 && viewMode === 'table'" class="floating-batch-bar">
         <span class="batch-cnt">已选 <strong>{{ selectedIds.length }}</strong> 项</span>
-        <a-select v-model:value="batchProjectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="归入项目 / 立项" style="width: 155px">
+        <a-select
+          v-model:value="batchProjectId"
+          size="small"
+          allow-clear
+          show-search
+          option-filter-prop="label"
+          placeholder="归入项目 / 立项"
+          style="width: 150px"
+          @change="(v: any) => onBatchProjectChange(v)"
+        >
           <a-select-option value="__unassigned__" label="退回未立项池">退回未立项池</a-select-option>
           <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
         </a-select>
+        <template v-if="batchProjectId && batchProjectId !== '__unassigned__'">
+          <a-select v-model:value="batchVersionId" size="small" allow-clear placeholder="目标版本" style="width: 108px">
+            <a-select-option v-for="v in batchVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="batchSprintId" size="small" allow-clear placeholder="直接排迭代" style="width: 126px" @change="(v: any) => onBatchSprintSelect(v)">
+            <a-select-option v-for="sp in batchSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+          </a-select>
+        </template>
+        <template v-else-if="projectId && projectId !== '__unassigned__' && !batchProjectId">
+          <a-select v-model:value="batchVersionId" size="small" allow-clear placeholder="归入版本" style="width: 108px">
+            <a-select-option value="">清除版本</a-select-option>
+            <a-select-option v-for="v in filterVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+          </a-select>
+          <a-select v-model:value="batchSprintId" size="small" allow-clear placeholder="排入迭代" style="width: 126px" @change="(v: any) => onBatchSprintSelect(v)">
+            <a-select-option value="">移出迭代</a-select-option>
+            <a-select-option v-for="sp in filterSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+          </a-select>
+        </template>
         <a-select v-model:value="batchStatus" size="small" allow-clear placeholder="修改状态" style="width: 102px">
           <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
         </a-select>
@@ -878,7 +1248,14 @@ onBeforeUnmount(() => {
         </a-form-item>
         <div style="display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px">
           <a-form-item label="归属项目（可留空存入未立项公共池）">
-            <a-select v-model:value="createForm.project_id" allow-clear show-search option-filter-prop="label" placeholder="📥 未立项公共需求池">
+            <a-select
+              v-model:value="createForm.project_id"
+              allow-clear
+              show-search
+              option-filter-prop="label"
+              placeholder="📥 未立项公共需求池"
+              @change="(v: any) => onCreateModalProjectChange(v)"
+            >
               <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
             </a-select>
           </a-form-item>
@@ -891,6 +1268,25 @@ onBeforeUnmount(() => {
               <a-select-option value="P1">P1</a-select-option>
               <a-select-option value="P2">P2</a-select-option>
               <a-select-option value="P3">P3</a-select-option>
+            </a-select>
+          </a-form-item>
+        </div>
+        <div v-if="createForm.project_id" style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <a-form-item label="排入迭代（选后自动带出版本与排期日）">
+            <a-select
+              v-model:value="createForm.sprint_id"
+              allow-clear
+              placeholder="暂留需求池（Backlog）"
+              @change="(v: any) => onCreateModalSprintChange(v)"
+            >
+              <a-select-option v-for="sp in modalSprints" :key="sp.id" :value="sp.id">
+                {{ sp.name }}{{ sp.status === 'active' ? ' (进行中)' : '' }}
+              </a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="关联交付版本">
+            <a-select v-model:value="createForm.version_id" allow-clear placeholder="不关联特定版本">
+              <a-select-option v-for="v in modalVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
             </a-select>
           </a-form-item>
         </div>
@@ -921,11 +1317,14 @@ onBeforeUnmount(() => {
             <a-input-number v-model:value="createForm.estimate_hours" :min="0" :step="4" style="width: 100%" />
           </a-form-item>
           <a-form-item label="计划开始">
-            <a-input v-model:value="createForm.planned_start" type="date" />
+            <a-input v-model:value="createForm.planned_start" type="date" @change="createScheduleHint = ''" />
           </a-form-item>
           <a-form-item label="计划截止">
-            <a-input v-model:value="createForm.planned_end" type="date" />
+            <a-input v-model:value="createForm.planned_end" type="date" @change="createScheduleHint = ''" />
           </a-form-item>
+        </div>
+        <div v-if="createScheduleHint" style="font-size: 12px; color: #38bdf8; margin: -4px 0 8px">
+          {{ createScheduleHint }}
         </div>
         <a-form-item label="涉及端侧">
           <a-select v-model:value="createForm.platform_tags" mode="multiple" placeholder="可选：如 Web 前端、后端服务、Android..." :options="PLATFORM_TAG_OPTIONS" />
@@ -1128,6 +1527,20 @@ onBeforeUnmount(() => {
 .exp-list { display: flex; flex-direction: column; gap: 4px; }
 .exp-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .muted { font-size: 12px; color: rgba(255, 255, 255, 0.42); }
+.inline-cell-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.86);
+  transition: background 0.14s;
+}
+.inline-cell-pill.is-editable { cursor: pointer; }
+.inline-cell-pill.is-editable:hover { background: rgba(255, 255, 255, 0.08); }
+.inline-cell-pill.is-empty { color: rgba(255, 255, 255, 0.38); }
+.inline-cell-pill.is-overdue { color: #ff7875; font-weight: 600; }
 
 .kanban-board {
   flex: 1;

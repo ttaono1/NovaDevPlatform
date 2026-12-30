@@ -226,7 +226,38 @@ async def list_versions(
         query = query.where(VersionModel.project_id == project_id)
 
     query = query.offset(skip).limit(limit).order_by(VersionModel.created_at.desc())
-    return list((await db.execute(query)).scalars().all())
+    rows = list((await db.execute(query)).scalars().all())
+    if rows:
+        from app.core.module_registry import module_registry
+
+        if module_registry.is_enabled("work_items"):
+            try:
+                from app.modules.projects.models import ProjectSprint
+                from app.modules.work_items.facade import get_versions_requirement_summary
+
+                vids = [v.id for v in rows]
+                sp_rows = (
+                    await db.execute(
+                        select(ProjectSprint.id, ProjectSprint.version_id).where(
+                            ProjectSprint.tenant_id == current_user.tenant_id,
+                            ProjectSprint.version_id.in_(vids),
+                            ProjectSprint.is_deleted.is_(False),
+                        )
+                    )
+                ).all()
+                sp_ver_map = {sid: vid for sid, vid in sp_rows if vid}
+                req_map = await get_versions_requirement_summary(
+                    db,
+                    tenant_id=current_user.tenant_id,
+                    project_id=project_id,
+                    version_ids=vids,
+                    sprint_version_map=sp_ver_map,
+                )
+                for v in rows:
+                    setattr(v, "requirement_metrics", req_map.get(v.id))
+            except Exception:
+                pass
+    return rows
 
 
 @router.post("", response_model=Version, status_code=status.HTTP_201_CREATED)
@@ -278,6 +309,33 @@ async def get_version(
     ver, proj = await _get_version_and_project(db, id, current_user.tenant_id)
     if proj:
         await assert_project_view(db, current_user, proj)
+    from app.core.module_registry import module_registry
+
+    if module_registry.is_enabled("work_items"):
+        try:
+            from app.modules.projects.models import ProjectSprint
+            from app.modules.work_items.facade import get_versions_requirement_summary
+
+            sp_rows = (
+                await db.execute(
+                    select(ProjectSprint.id, ProjectSprint.version_id).where(
+                        ProjectSprint.tenant_id == current_user.tenant_id,
+                        ProjectSprint.version_id == ver.id,
+                        ProjectSprint.is_deleted.is_(False),
+                    )
+                )
+            ).all()
+            sp_ver_map = {sid: vid for sid, vid in sp_rows if vid}
+            req_map = await get_versions_requirement_summary(
+                db,
+                tenant_id=current_user.tenant_id,
+                project_id=ver.project_id,
+                version_ids=[ver.id],
+                sprint_version_map=sp_ver_map,
+            )
+            setattr(ver, "requirement_metrics", req_map.get(ver.id))
+        except Exception:
+            pass
     return ver
 
 

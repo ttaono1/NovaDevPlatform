@@ -67,6 +67,7 @@ class Version(VersionBase):
     updated_by: UserSimple | None = None
     release_snapshot_json: dict[str, Any] | None = None
     gate_override_json: dict[str, Any] | None = None
+    requirement_metrics: dict[str, Any] | None = None
 
     class Config:
         from_attributes = True

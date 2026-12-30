@@ -1,13 +1,15 @@
 <script setup lang="ts">
 /**
- * 项目工作台 · 概览 & AI 作战简报 & Linear 健康脉冲流（ProjectOverviewTab）
+ * 项目工作台 · 概览（ProjectOverviewTab v2.3）
+ * - 首屏默认 use_llm=false (<50ms 秒出最新确定性数据，按需点 AI 润色梳理)
+ * - 左栏单卡双态合一：[实时态势简报 | 项目周报归档 (N)]，右上角直供「📤 一键发项目周报（推飞书）」（直接带入当前简报免二次等待 LLM）
+ * - 右栏「本项目我的待办」自动隐藏 0 条空分类，点击需求/任务/缺陷直接触发外壳 @open-work-item 原地滑出抽屉零跳 Tab
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import {
   CopyOutlined,
-  FireOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -28,12 +30,13 @@ const props = defineProps<{
   project: any
   canManage: boolean
   isFrozen?: boolean
-  roleView: 'overview' | 'dev' | 'qa' | 'exec'
+  roleView?: 'overview' | 'dev' | 'qa' | 'exec'
   users: Array<{ id: string; username: string; full_name?: string | null }>
 }>()
 
 const emit = defineEmits<{
   (e: 'navigate-tab', tab: string, extraQuery?: Record<string, string>): void
+  (e: 'open-work-item', type: 'requirement' | 'task' | 'defect', id: string): void
   (e: 'changed'): void
 }>()
 
@@ -41,6 +44,8 @@ const router = useRouter()
 const briefLoading = ref(false)
 const brief = ref<ExecutiveBriefResponse | null>(null)
 const updates = ref<any[]>([])
+const leftMode = ref<'brief' | 'history'>('brief')
+
 const myTodos = ref<any>({
   milestones: [],
   defects: [],
@@ -61,7 +66,21 @@ const hiddenHealthReasons = computed(() => sortedHealthReasons.value.slice(3))
 const myDevTasks = computed(() => (myTodos.value.tasks || []).filter((t: any) => (t.task_type || 'dev') !== 'test'))
 const myQaTasks = computed(() => (myTodos.value.tasks || []).filter((t: any) => t.task_type === 'test'))
 
-// 健康脉冲发布抽屉
+const totalMyTodosCount = computed(() => {
+  const m = myTodos.value
+  return (
+    (m.test_rounds?.length || 0) +
+    (m.self_tests?.length || 0) +
+    myDevTasks.value.length +
+    myQaTasks.value.length +
+    (m.defects?.length || 0) +
+    (m.milestones?.length || 0) +
+    (m.requirements?.length || 0) +
+    (m.risks?.length || 0)
+  )
+})
+
+// 项目周报发布弹窗
 const pulseModalOpen = ref(false)
 const draftingPulse = ref(false)
 const savingPulse = ref(false)
@@ -77,12 +96,15 @@ const expandedCommentPulseId = ref<string | null>(null)
 const healthModalOpen = ref(false)
 const healthForm = ref({ mode: 'auto' as 'auto' | 'manual', health_status: 'green', reason: '' })
 
-async function loadAll(forceRefreshBrief = false) {
+async function loadAll(forceAiRefresh = false) {
   if (!props.projectId) return
   briefLoading.value = true
   try {
     const [b, u, todos] = await Promise.all([
-      projectWorkspaceApi.getExecutiveBrief(props.projectId, { refresh: forceRefreshBrief, use_llm: forceRefreshBrief }),
+      projectWorkspaceApi.getExecutiveBrief(props.projectId, {
+        refresh: forceAiRefresh,
+        use_llm: forceAiRefresh,
+      }),
       projectWorkspaceApi.listUpdates(props.projectId, 20),
       projectWorkspaceApi
         .getMyTodos(props.projectId)
@@ -129,18 +151,32 @@ async function copyBriefMarkdown() {
   if (!brief.value?.brief_md) return
   try {
     await navigator.clipboard.writeText(brief.value.brief_md)
-    message.success('已复制项目简报 Markdown')
+    message.success('已复制态势简报 Markdown')
   } catch {
     message.error('复制失败')
   }
 }
 
+/**
+ * 零等待一键定稿发周报：直接将当前已渲染的态势简报秒填入周报弹窗（免去二次等待 LLM），也支持在弹窗内点 AI 重新起草
+ */
+function openQuickWeeklyReportFromBrief() {
+  const wk = dayjs().format('YYYY-MM-DD')
+  pulseForm.value = {
+    title: `${props.project?.name || ''} · 项目进展周报 (${wk})`,
+    health_status: brief.value?.facts?.health_status || 'green',
+    content_md: brief.value?.brief_md || '',
+    push_feishu: true,
+  }
+  pulseModalOpen.value = true
+}
+
 async function openPulseDraft(useAi = true) {
   pulseModalOpen.value = true
+  const wk = dayjs().format('YYYY-MM-DD')
   if (!useAi) {
-    const wk = dayjs().format('YYYY-MM-DD')
     pulseForm.value = {
-      title: `${props.project?.name || ''} · 项目进展脉冲 (${wk})`,
+      title: `${props.project?.name || ''} · 项目进展周报 (${wk})`,
       health_status: brief.value?.facts?.health_status || 'green',
       content_md: '',
       push_feishu: true,
@@ -157,7 +193,7 @@ async function openPulseDraft(useAi = true) {
       push_feishu: true,
     }
   } catch (e: any) {
-    message.error(e?.response?.data?.detail || 'AI 起草脉冲失败')
+    message.error(e?.response?.data?.detail || 'AI 起草周报失败')
   } finally {
     draftingPulse.value = false
   }
@@ -165,18 +201,19 @@ async function openPulseDraft(useAi = true) {
 
 async function submitPulse() {
   if (!pulseForm.value.title.trim() || !pulseForm.value.content_md.trim()) {
-    message.warning('请填写脉冲标题和进展正文')
+    message.warning('请填写周报标题和进展正文')
     return
   }
   savingPulse.value = true
   try {
     await projectWorkspaceApi.createPulse(props.projectId, pulseForm.value)
-    message.success('健康脉冲已发布并冻结本周数据快照' + (pulseForm.value.push_feishu ? '，已同步推送飞书' : ''))
+    message.success('项目周报已归档并冻结当期指标快照' + (pulseForm.value.push_feishu ? '，已同步推送飞书' : ''))
     pulseModalOpen.value = false
+    leftMode.value = 'history'
     await loadAll(false)
     emit('changed')
   } catch (e: any) {
-    message.error(e?.response?.data?.detail || '发布脉冲失败')
+    message.error(e?.response?.data?.detail || '发布周报失败')
   } finally {
     savingPulse.value = false
   }
@@ -200,7 +237,7 @@ async function submitHealthOverride() {
     await projectWorkspaceApi.overrideHealth(props.projectId, healthForm.value)
     message.success('项目健康度模式已更新')
     healthModalOpen.value = false
-    await loadAll(true)
+    await loadAll(false)
     emit('changed')
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '更新失败')
@@ -213,13 +250,32 @@ function healthTag(h?: string) {
   return { color: 'green', text: '🟢 正常推进' }
 }
 
-function goBlocker(url: string) {
+function goBlocker(b: { entity_type?: string; entity_id?: string; url: string }) {
+  if (b.entity_type && b.entity_id && ['requirement', 'task', 'defect'].includes(b.entity_type)) {
+    emit('open-work-item', b.entity_type as any, b.entity_id)
+    return
+  }
   try {
-    const u = new URL(url, window.location.origin)
+    const u = new URL(b.url, window.location.origin)
     const tab = u.searchParams.get('tab')
+    const taskQ = u.searchParams.get('task')
+    const reqQ = u.searchParams.get('req')
+    const defQ = u.searchParams.get('defect')
+    if (taskQ) {
+      emit('open-work-item', 'task', taskQ)
+      return
+    }
+    if (reqQ) {
+      emit('open-work-item', 'requirement', reqQ)
+      return
+    }
+    if (defQ) {
+      emit('open-work-item', 'defect', defQ)
+      return
+    }
     if (tab && ['overview', 'plan', 'work_items', 'releases', 'docs', 'settings'].includes(tab)) {
       const extra: Record<string, string> = {}
-      for (const k of ['milestone', 'req', 'task', 'defect', 'risk', 'sub']) {
+      for (const k of ['milestone', 'risk', 'sub']) {
         const v = u.searchParams.get(k)
         if (v) extra[k] = v
       }
@@ -229,7 +285,7 @@ function goBlocker(url: string) {
   } catch {
     // fallback
   }
-  router.push(url)
+  router.push(b.url)
 }
 
 defineExpose({ reload: () => loadAll(false), openPulseDraft })
@@ -237,7 +293,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
 
 <template>
   <div class="overview-wrap">
-    <!-- 顶部 KPI 五格卡（产研测同频对齐：健康度 · 里程碑 · 研发需求任务 · 测试准备与去重通过率 · 缺陷） -->
+    <!-- 顶部 KPI 五格卡 -->
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">
@@ -287,7 +343,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
 
       <div class="kpi-card clickable" @click="emit('navigate-tab', 'plan')">
         <div class="kpi-label">
-          <span>阶段里程碑进度</span>
+          <span>阶段节点进度</span>
           <strong>{{ brief?.facts?.progress_pct ?? 0 }}%</strong>
         </div>
         <div class="multi-progress" :title="`已完成 ${msDistribution.raw.completed} / 进行中 ${msDistribution.raw.in_progress} / 延期 ${msDistribution.raw.delayed} / 待开始 ${msDistribution.raw.pending}`">
@@ -339,7 +395,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
         </div>
       </div>
 
-      <div class="kpi-card clickable" @click="emit('navigate-tab', 'work_items')">
+      <div class="kpi-card clickable" @click="emit('navigate-tab', 'work_items', { sub: 'defects' })">
         <div class="kpi-label">未闭环缺陷（P0 / P1）</div>
         <div class="kpi-big">
           <span>{{ brief?.facts?.metrics?.defects?.open ?? 0 }}</span>
@@ -350,94 +406,99 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
       </div>
     </div>
 
-    <!-- 主体双栏：左 AI 作战简报 + 脉冲流；右 角色待办与高优阻塞 -->
+    <!-- 主体双栏：左「实时态势简报 | 项目周报归档」同卡双态合一；右 高优阻塞 + 去空我的待办 -->
     <div class="overview-columns">
       <div class="col-main">
-        <!-- 首屏 5 秒 AI 作战简报卡 -->
         <div class="panel-card ai-brief-card">
-          <div class="pc-head">
+          <div class="pc-head" style="flex-wrap: wrap">
             <div class="pc-title">
-              <RobotOutlined style="color: #2563eb" />
-              <span>AI 项目作战简报</span>
-              <a-tag v-if="brief?.ai_powered" color="blue" size="small">AI 润色 · {{ brief.ai_model }}</a-tag>
-              <a-tag v-else color="default" size="small">确定性事实卡片</a-tag>
+              <a-segmented
+                v-model:value="leftMode"
+                size="small"
+                :options="[
+                  { label: '实时态势简报', value: 'brief' },
+                  { label: `项目周报归档 (${updates.length})`, value: 'history' },
+                ]"
+              />
+              <template v-if="leftMode === 'brief'">
+                <a-tag v-if="brief?.ai_powered" color="blue" size="small">AI 润色 · {{ brief.ai_model }}</a-tag>
+                <a-tag v-else color="default" size="small">实时客观数据</a-tag>
+              </template>
             </div>
-            <a-space>
+
+            <a-space v-if="leftMode === 'brief'" wrap>
               <a-button size="small" @click="copyBriefMarkdown">
-                <template #icon><CopyOutlined /></template>复制 Markdown
+                <template #icon><CopyOutlined /></template>复制
               </a-button>
-              <a-button size="small" type="primary" ghost :loading="briefLoading" @click="loadAll(true)">
-                <template #icon><ReloadOutlined /></template>AI 重新梳理
+              <a-button size="small" :loading="briefLoading" @click="loadAll(true)">
+                <template #icon><ReloadOutlined /></template>AI 润色梳理
+              </a-button>
+              <a-button v-if="canManage && !isFrozen" size="small" type="primary" @click="openQuickWeeklyReportFromBrief">
+                <template #icon><SendOutlined /></template>📤 一键发项目周报（推飞书）
               </a-button>
             </a-space>
-          </div>
-          <a-spin :spinning="briefLoading">
-            <div class="brief-md" v-html="renderedBrief" />
-          </a-spin>
-        </div>
 
-        <!-- Linear 风格项目健康脉冲流 -->
-        <div class="panel-card">
-          <div class="pc-head">
-            <div class="pc-title">
-              <FireOutlined style="color: #f97316" />
-              <span>项目健康脉冲流（Weekly Pulse · 不可变快照）</span>
-            </div>
-            <a-space v-if="canManage">
-              <a-button size="small" type="primary" @click="openPulseDraft(true)">
-                <template #icon><RobotOutlined /></template>AI 起草本周脉冲
+            <a-space v-else-if="canManage && !isFrozen" wrap>
+              <a-button size="small" type="primary" @click="openQuickWeeklyReportFromBrief">
+                <template #icon><SendOutlined /></template>📤 定稿发本期周报
               </a-button>
               <a-button size="small" @click="openPulseDraft(false)">
-                <template #icon><PlusOutlined /></template>手动发布
+                <template #icon><PlusOutlined /></template>空白新建
               </a-button>
             </a-space>
           </div>
 
-          <div v-if="!updates.length" class="empty-box">
-            暂无历史健康脉冲。点击「AI 起草本周脉冲」可自动汇总三线进展、冻结当周指标快照并一键推送飞书群。
-          </div>
+          <!-- 态 1：实时态势简报 -->
+          <a-spin v-if="leftMode === 'brief'" :spinning="briefLoading">
+            <div class="brief-md" v-html="renderedBrief" />
+          </a-spin>
 
-          <div v-else class="pulse-timeline">
-            <div v-for="u in updates" :key="u.id" class="pulse-item">
-              <div class="pi-top">
-                <div class="pi-left">
-                  <a-tag :color="healthTag(u.health_status).color">{{ healthTag(u.health_status).text }}</a-tag>
-                  <strong class="pi-title">{{ u.title }}</strong>
+          <!-- 态 2：项目周报归档（不可变冻结快照 + @提及评论） -->
+          <template v-else>
+            <div v-if="!updates.length" class="empty-box">
+              暂无历史项目周报归档。点击右上角「📤 定稿发本期周报」即可秒填当前进展、冻结指标快照并一键推送飞书群。
+            </div>
+            <div v-else class="pulse-timeline">
+              <div v-for="u in updates" :key="u.id" class="pulse-item">
+                <div class="pi-top">
+                  <div class="pi-left">
+                    <a-tag :color="healthTag(u.health_status).color">{{ healthTag(u.health_status).text }}</a-tag>
+                    <strong class="pi-title">{{ u.title }}</strong>
+                  </div>
+                  <div class="pi-right">
+                    <span>{{ u.author?.full_name || u.author?.username || 'PM' }}</span>
+                    <span>·</span>
+                    <span>{{ u.created_at ? dayjs(u.created_at).format('YYYY-MM-DD HH:mm') : '' }}</span>
+                    <a-tag v-if="u.pushed_feishu_at" color="cyan" size="small">已推飞书</a-tag>
+                  </div>
                 </div>
-                <div class="pi-right">
-                  <span>{{ u.author?.full_name || u.author?.username || 'PM' }}</span>
-                  <span>·</span>
-                  <span>{{ u.created_at ? dayjs(u.created_at).format('YYYY-MM-DD HH:mm') : '' }}</span>
-                  <a-tag v-if="u.pushed_feishu_at" color="cyan" size="small">已推飞书</a-tag>
+                <div class="snapshot-strip">
+                  <span>进度 <b>{{ u.metrics_snapshot_json?.progress_pct ?? 0 }}%</b></span>
+                  <span>未关缺陷 <b>{{ u.metrics_snapshot_json?.defects?.open ?? 0 }}</b> (P0:{{ u.metrics_snapshot_json?.defects?.p0 ?? 0 }})</span>
+                  <span>测试通过率 <b>{{ u.metrics_snapshot_json?.testing?.pass_rate ?? 0 }}%</b></span>
+                  <span>阶段节点 <b>{{ u.metrics_snapshot_json?.milestones?.completed ?? 0 }}/{{ u.metrics_snapshot_json?.milestones?.total ?? 0 }}</b></span>
                 </div>
-              </div>
-              <!-- 冻结的不可变指标快照条 -->
-              <div class="snapshot-strip">
-                <span>进度 <b>{{ u.metrics_snapshot_json?.progress_pct ?? 0 }}%</b></span>
-                <span>未关缺陷 <b>{{ u.metrics_snapshot_json?.defects?.open ?? 0 }}</b> (P0:{{ u.metrics_snapshot_json?.defects?.p0 ?? 0 }})</span>
-                <span>测试通过率 <b>{{ u.metrics_snapshot_json?.testing?.pass_rate ?? 0 }}%</b></span>
-                <span>里程碑 <b>{{ u.metrics_snapshot_json?.milestones?.completed ?? 0 }}/{{ u.metrics_snapshot_json?.milestones?.total ?? 0 }}</b></span>
-              </div>
-              <div class="pi-body brief-md" v-html="renderMarkdown(u.content_md)" />
-              <div class="pi-foot">
-                <a-button
-                  type="link"
-                  size="small"
-                  style="padding: 0"
-                  @click="expandedCommentPulseId = expandedCommentPulseId === u.id ? null : u.id"
-                >
-                  {{ expandedCommentPulseId === u.id ? '收起协作评论' : '展开协作评论 / @提及' }}
-                </a-button>
-              </div>
-              <div v-if="expandedCommentPulseId === u.id" style="margin-top: 10px">
-                <ProjectCommentList :project-id="projectId" entity-type="pulse" :entity-id="u.id" :users="users" :disabled="isFrozen" />
+                <div class="pi-body brief-md" v-html="renderMarkdown(u.content_md)" />
+                <div class="pi-foot">
+                  <a-button
+                    type="link"
+                    size="small"
+                    style="padding: 0"
+                    @click="expandedCommentPulseId = expandedCommentPulseId === u.id ? null : u.id"
+                  >
+                    {{ expandedCommentPulseId === u.id ? '收起协作评论' : '展开协作评论 / @提及' }}
+                  </a-button>
+                </div>
+                <div v-if="expandedCommentPulseId === u.id" style="margin-top: 10px">
+                  <ProjectCommentList :project-id="projectId" entity-type="pulse" :entity-id="u.id" :users="users" :disabled="isFrozen" />
+                </div>
               </div>
             </div>
-          </div>
+          </template>
         </div>
       </div>
 
-      <!-- 右侧栏：高优阻塞 + 角色待办 -->
+      <!-- 右侧栏：高优阻塞 + 智能去空「本项目我的待办」 -->
       <div class="col-side">
         <div class="panel-card">
           <div class="pc-head">
@@ -447,7 +508,7 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
             </div>
           </div>
           <div v-if="!(brief?.facts?.top_blockers || []).length" class="empty-box">
-            🎉 当前无延期节点、窗口冲突或高优阻断缺陷
+            🎉 当前无延期节点、窗口冲突或高优阻塞项
           </div>
           <div v-else class="blocker-list">
             <div
@@ -455,10 +516,10 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
               :key="idx"
               class="blocker-item"
               :class="`sev-${b.severity}`"
-              @click="goBlocker(b.url)"
+              @click="goBlocker(b)"
             >
               <div class="bi-title">{{ b.title }}</div>
-              <div class="bi-meta">责任：{{ b.owner_name }} · 点击直达</div>
+              <div class="bi-meta">责任：{{ b.owner_name }} · 点击直达处理</div>
             </div>
           </div>
         </div>
@@ -466,157 +527,159 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
         <div class="panel-card">
           <div class="pc-head">
             <div class="pc-title">
-              <span>
-                {{
-                  roleView === 'qa'
-                    ? '🧪 测试视角 · 我的测试与验收待办'
-                    : roleView === 'dev'
-                      ? '💻 研发视角 · 我的编码与修复待办'
-                      : roleView === 'exec'
-                        ? '📊 管理视角 · 关键节点与风险跟进'
-                        : '本项目我的待办'
-                }}
-              </span>
+              <span>本项目我的待办</span>
+              <a-badge
+                v-if="totalMyTodosCount > 0"
+                :count="totalMyTodosCount"
+                :number-style="{ backgroundColor: '#2563eb', fontSize: '11px' }"
+              />
             </div>
           </div>
 
-          <!-- 测试自测验收 & 活跃测试轮次待办（测试视角置顶，其他视角有数据自动显示） -->
-          <div
-            v-if="roleView === 'qa' || (myTodos.test_rounds?.length || 0) > 0 || (myTodos.self_tests?.length || 0) > 0"
-            class="todo-sec"
-            :style="{ order: roleView === 'qa' ? -2 : 2, marginBottom: '10px' }"
-          >
-            <div class="ts-label">
-              待办测试轮次与自测准入（{{ (myTodos.test_rounds?.length || 0) + (myTodos.self_tests?.length || 0) }}）
-            </div>
-            <div v-if="!myTodos.test_rounds?.length && !myTodos.self_tests?.length" class="ts-empty">
-              暂无待我执行的测试轮次或待验收自测单
-            </div>
-            <div
-              v-for="st in myTodos.self_tests || []"
-              :key="'st_' + st.id"
-              class="todo-row"
-              @click="router.push(`/testing/self-tests/${st.id}?from_project=${projectId}&tab=overview`)"
-            >
-              <span class="tr-name">
-                <a-tag size="small" :color="st.todo_role === 'review' ? 'gold' : 'cyan'">
-                  {{ st.todo_role === 'review' ? '待验收' : '待自测' }} · {{ st.code }}
-                </a-tag>
-                {{ st.name }}
-              </span>
-            </div>
-            <div
-              v-for="tr in myTodos.test_rounds || []"
-              :key="'tr_' + tr.id"
-              class="todo-row"
-              @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=overview`)"
-            >
-              <span class="tr-name">
-                <a-tag size="small" color="purple">R{{ tr.round_no }}</a-tag>
-                {{ tr.name }}
-              </span>
-              <span class="tr-date">待测 {{ tr.pending_cases }} 条 ({{ tr.execution_rate }}%)</span>
-            </div>
+          <div v-if="totalMyTodosCount === 0" class="empty-box">
+            🎉 本项目下暂无待你处理的事项
           </div>
 
-          <div
-            v-if="roleView === 'qa' || myQaTasks.length > 0"
-            class="todo-sec"
-            :style="{ order: roleView === 'qa' ? -1 : 3, marginBottom: '10px' }"
-          >
-            <div class="ts-label">我的测试准备任务（{{ myQaTasks.length }}）</div>
-            <div v-if="!myQaTasks.length" class="ts-empty">暂无指派给我的未完成测试任务</div>
+          <template v-else>
+            <!-- 1. 待办测试轮次与自测准入 -->
             <div
-              v-for="t in myQaTasks"
-              :key="t.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'work_items', { sub: 'tasks', task: t.id })"
+              v-if="(myTodos.test_rounds?.length || 0) + (myTodos.self_tests?.length || 0) > 0"
+              class="todo-sec"
+              style="margin-bottom: 10px"
             >
-              <span class="tr-name"><a-tag size="small" color="purple">测 · {{ t.code }}</a-tag> {{ t.title }}</span>
-              <span class="tr-date">{{ t.planned_end || '' }}</span>
+              <div class="ts-label">
+                待办测试轮次与自测准入（{{ (myTodos.test_rounds?.length || 0) + (myTodos.self_tests?.length || 0) }}）
+              </div>
+              <div
+                v-for="st in myTodos.self_tests || []"
+                :key="'st_' + st.id"
+                class="todo-row"
+                @click="router.push(`/testing/self-tests/${st.id}?from_project=${projectId}&tab=overview`)"
+              >
+                <span class="tr-name">
+                  <a-tag size="small" :color="st.todo_role === 'review' ? 'gold' : 'cyan'">
+                    {{ st.todo_role === 'review' ? '待验收' : '待自测' }} · {{ st.code }}
+                  </a-tag>
+                  {{ st.name }}
+                </span>
+              </div>
+              <div
+                v-for="tr in myTodos.test_rounds || []"
+                :key="'tr_' + tr.id"
+                class="todo-row"
+                @click="router.push(`/testing/suites/${tr.id}?from_project=${projectId}&tab=overview`)"
+              >
+                <span class="tr-name">
+                  <a-tag size="small" color="purple">R{{ tr.round_no }}</a-tag>
+                  {{ tr.name }}
+                </span>
+                <span class="tr-date">待测 {{ tr.pending_cases }} 条 ({{ tr.execution_rate }}%)</span>
+              </div>
             </div>
-          </div>
 
-          <div class="todo-sec" :style="{ order: roleView === 'exec' ? -2 : 0, marginBottom: '10px' }">
-            <div class="ts-label">我负责的未完成节点（{{ myTodos.milestones?.length || 0 }}）</div>
-            <div v-if="!myTodos.milestones?.length" class="ts-empty">暂无指派给我的未完成里程碑</div>
-            <div
-              v-for="m in myTodos.milestones || []"
-              :key="m.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'plan', { milestone: m.id })"
-            >
-              <span class="tr-name">{{ m.name }}</span>
-              <span class="tr-date">{{ m.planned_end || '未设' }}</span>
+            <!-- 2. 指派给我的未闭环缺陷（原地滑出抽屉） -->
+            <div v-if="myTodos.defects?.length" class="todo-sec" style="margin-bottom: 10px">
+              <div class="ts-label">指派给我的未闭环缺陷（{{ myTodos.defects.length }}）</div>
+              <div
+                v-for="d in myTodos.defects"
+                :key="d.id"
+                class="todo-row"
+                @click="emit('open-work-item', 'defect', d.id)"
+              >
+                <span class="tr-name"><a-tag size="small" color="red">{{ d.severity }}</a-tag> {{ d.defect_num }} {{ d.title }}</span>
+              </div>
             </div>
-          </div>
 
-          <div class="todo-sec" :style="{ order: roleView === 'dev' ? -2 : 1, marginBottom: '10px' }">
-            <div class="ts-label">我的研发任务（{{ myDevTasks.length }}）</div>
-            <div v-if="!myDevTasks.length" class="ts-empty">暂无指派给我的未完成研发任务</div>
-            <div
-              v-for="t in myDevTasks"
-              :key="t.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'work_items', { sub: 'tasks', task: t.id })"
-            >
-              <span class="tr-name"><a-tag size="small" color="blue">研 · {{ t.code }}</a-tag> {{ t.title }}</span>
-              <span class="tr-date">{{ t.planned_end || '' }}</span>
+            <!-- 3. 我的研发任务（原地滑出抽屉） -->
+            <div v-if="myDevTasks.length > 0" class="todo-sec" style="margin-bottom: 10px">
+              <div class="ts-label">我的研发任务（{{ myDevTasks.length }}）</div>
+              <div
+                v-for="t in myDevTasks"
+                :key="t.id"
+                class="todo-row"
+                @click="emit('open-work-item', 'task', t.id)"
+              >
+                <span class="tr-name"><a-tag size="small" color="blue">研 · {{ t.code }}</a-tag> {{ t.title }}</span>
+                <span class="tr-date">{{ t.planned_end || '' }}</span>
+              </div>
             </div>
-          </div>
 
-          <div class="todo-sec" :style="{ order: roleView === 'dev' ? -1 : 4, marginBottom: '10px' }">
-            <div class="ts-label">指派给我的未闭环缺陷（{{ myTodos.defects?.length || 0 }}）</div>
-            <div v-if="!myTodos.defects?.length" class="ts-empty">暂无指派给我的未闭环缺陷</div>
-            <div
-              v-for="d in myTodos.defects || []"
-              :key="d.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'work_items', { sub: 'defects', defect: d.id })"
-            >
-              <span class="tr-name"><a-tag size="small" color="red">{{ d.severity }}</a-tag> {{ d.defect_num }} {{ d.title }}</span>
+            <!-- 4. 我的测试准备任务（原地滑出抽屉） -->
+            <div v-if="myQaTasks.length > 0" class="todo-sec" style="margin-bottom: 10px">
+              <div class="ts-label">我的测试准备任务（{{ myQaTasks.length }}）</div>
+              <div
+                v-for="t in myQaTasks"
+                :key="t.id"
+                class="todo-row"
+                @click="emit('open-work-item', 'task', t.id)"
+              >
+                <span class="tr-name"><a-tag size="small" color="purple">测 · {{ t.code }}</a-tag> {{ t.title }}</span>
+                <span class="tr-date">{{ t.planned_end || '' }}</span>
+              </div>
             </div>
-          </div>
 
-          <div class="todo-sec" :style="{ order: 5, marginBottom: '10px' }">
-            <div class="ts-label">我的待办需求（{{ myTodos.requirements?.length || 0 }}）</div>
-            <div v-if="!myTodos.requirements?.length" class="ts-empty">暂无负责中的需求</div>
-            <div
-              v-for="r in myTodos.requirements || []"
-              :key="r.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'work_items', { sub: 'requirements', req: r.id })"
-            >
-              <span class="tr-name"><a-tag size="small" color="cyan">{{ r.code }}</a-tag> {{ r.title }}</span>
+            <!-- 5. 我负责的阶段节点 -->
+            <div v-if="myTodos.milestones?.length" class="todo-sec" style="margin-bottom: 10px">
+              <div class="ts-label">我负责的未完成节点（{{ myTodos.milestones.length }}）</div>
+              <div
+                v-for="m in myTodos.milestones"
+                :key="m.id"
+                class="todo-row"
+                @click="emit('navigate-tab', 'plan', { milestone: m.id })"
+              >
+                <span class="tr-name">{{ m.name }}</span>
+                <span class="tr-date">{{ m.planned_end || '未设' }}</span>
+              </div>
             </div>
-          </div>
 
-          <div v-if="myTodos.risks?.length" class="todo-sec" :style="{ order: roleView === 'exec' ? -1 : 6 }">
-            <div class="ts-label">我跟进的 RAID 风险（{{ myTodos.risks.length }}）</div>
-            <div
-              v-for="rk in myTodos.risks"
-              :key="rk.id"
-              class="todo-row"
-              @click="emit('navigate-tab', 'docs', { risk: rk.id })"
-            >
-              <span class="tr-name"><a-tag size="small" color="volcano">{{ rk.level.toUpperCase() }}</a-tag> {{ rk.title }}</span>
+            <!-- 6. 我的待办需求（原地滑出抽屉） -->
+            <div v-if="myTodos.requirements?.length" class="todo-sec" style="margin-bottom: 10px">
+              <div class="ts-label">我的待办需求（{{ myTodos.requirements.length }}）</div>
+              <div
+                v-for="r in myTodos.requirements"
+                :key="r.id"
+                class="todo-row"
+                @click="emit('open-work-item', 'requirement', r.id)"
+              >
+                <span class="tr-name"><a-tag size="small" color="cyan">{{ r.code }}</a-tag> {{ r.title }}</span>
+              </div>
             </div>
-          </div>
+
+            <!-- 7. 我跟进的风险事项 -->
+            <div v-if="myTodos.risks?.length" class="todo-sec">
+              <div class="ts-label">我跟进的风险与阻塞（{{ myTodos.risks.length }}）</div>
+              <div
+                v-for="rk in myTodos.risks"
+                :key="rk.id"
+                class="todo-row"
+                @click="emit('navigate-tab', 'docs', { risk: rk.id })"
+              >
+                <span class="tr-name"><a-tag size="small" color="volcano">{{ rk.level.toUpperCase() }}</a-tag> {{ rk.title }}</span>
+              </div>
+            </div>
+          </template>
         </div>
       </div>
     </div>
 
-    <!-- 发布健康脉冲弹窗 -->
+    <!-- 定稿发布项目周报弹窗 -->
     <a-modal
       v-model:open="pulseModalOpen"
-      title="发布项目健康脉冲（自动冻结本周客观指标快照）"
+      title="定稿发布项目周报（自动冻结当期客观指标快照）"
       width="680px"
+      ok-text="发布周报并归档"
       :confirm-loading="savingPulse"
       @ok="submitPulse"
     >
       <a-spin :spinning="draftingPulse" tip="AI 正在汇总三线进展与风险...">
         <a-form layout="vertical">
-          <a-form-item label="脉冲标题" required>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
+            <span style="font-size: 12px; color: rgba(255,255,255,0.55)">已自动填入最新态势数据，可直接编辑定稿或调用 AI 重新润色</span>
+            <a-button size="small" :loading="draftingPulse" @click="openPulseDraft(true)">
+              <template #icon><RobotOutlined /></template>AI 重新起草
+            </a-button>
+          </div>
+          <a-form-item label="周报标题" required>
             <a-input v-model:value="pulseForm.title" />
           </a-form-item>
           <a-form-item label="本期健康灯">
@@ -939,10 +1002,6 @@ defineExpose({ reload: () => loadAll(false), openPulseDraft })
   font-size: 12px;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.72);
-}
-.ts-empty {
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.4);
 }
 .todo-row {
   display: flex;

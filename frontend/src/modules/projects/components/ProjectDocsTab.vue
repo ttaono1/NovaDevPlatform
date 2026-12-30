@@ -1,6 +1,9 @@
 <script setup lang="ts">
 /**
- * 项目工作台 · RAID 风险台账、PRD 文档与代码仓活跃快照 Tab（ProjectDocsTab v2.4）
+ * 项目工作台 · 风险与阻塞跟进、PRD 文档与代码仓活跃快照 Tab（ProjectDocsTab v2.3）
+ * - 全面去黑话白话化：风险与阻塞跟进（风险 / 阻塞问题 / 跟进行动 / 关键决策）
+ * - 顶部实时内生阻塞自动感知带：自动聚合阻塞中任务、高危未关缺陷、待确认变更与排期挤压，点击原地开抽屉解阻
+ * - 响应工作台顶栏 onlyMine 筛选本人负责项
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -8,11 +11,13 @@ import { message, Modal } from 'ant-design-vue'
 import {
   AlertOutlined,
   BellOutlined,
+  CheckCircleOutlined,
   CodeOutlined,
   DeleteOutlined,
   FileTextOutlined,
   LinkOutlined,
   PlusOutlined,
+  WarningOutlined,
 } from '@ant-design/icons-vue'
 import dayjs from 'dayjs'
 import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
@@ -25,12 +30,17 @@ const props = defineProps<{
   canCollaborate?: boolean
   canManage?: boolean
   isFrozen?: boolean
+  onlyMine?: boolean
   users?: Array<{ id: string; username: string; full_name?: string | null }>
 }>()
 
 const canEdit = computed(() => props.canCollaborate !== false && !props.isFrozen)
 
-const emit = defineEmits<{ (e: 'changed'): void }>()
+const emit = defineEmits<{
+  (e: 'changed'): void
+  (e: 'navigate-tab', tab: string, extraQuery?: Record<string, string>): void
+  (e: 'open-work-item', type: 'requirement' | 'task' | 'defect', id: string): void
+}>()
 
 const route = useRoute()
 const router = useRouter()
@@ -38,8 +48,28 @@ const loading = ref(false)
 const docs = ref<any[]>([])
 const risks = ref<any[]>([])
 const codeActivity = ref<any[]>([])
+const intrinsic = ref<{
+  blocked_tasks: any[]
+  high_defects: any[]
+  pending_changes: any[]
+  collisions: any[]
+  total_count: number
+}>({
+  blocked_tasks: [],
+  high_defects: [],
+  pending_changes: [],
+  collisions: [],
+  total_count: 0,
+})
 
-// RAID 登记弹窗
+const RISK_TYPE_META: Record<string, { label: string; color: string }> = {
+  risk: { label: '风险', color: 'orange' },
+  blocker: { label: '阻塞问题', color: 'red' },
+  action: { label: '跟进行动', color: 'blue' },
+  decision: { label: '关键决策', color: 'purple' },
+}
+
+// 风险登记弹窗
 const riskModalOpen = ref(false)
 const riskForm = ref({
   item_type: 'risk',
@@ -56,6 +86,7 @@ const riskDrawerOpen = ref(false)
 const activeRisk = ref<any | null>(null)
 const savingRiskEdit = ref(false)
 const riskEditForm = ref({
+  item_type: 'risk',
   level: 'high',
   status: 'open',
   owner_id: undefined as string | undefined,
@@ -67,14 +98,19 @@ async function loadAll() {
   if (!props.projectId) return
   loading.value = true
   try {
-    const [dList, rList, cList] = await Promise.all([
+    const mineParam = props.onlyMine ? { only_mine: true } : undefined
+    const [dList, rList, cList, intrRes] = await Promise.all([
       projectWorkspaceApi.listDocuments(props.projectId).catch(() => []),
-      projectWorkspaceApi.listRisks(props.projectId).catch(() => []),
+      projectWorkspaceApi.listRisks(props.projectId, mineParam).catch(() => []),
       projectWorkspaceApi.getCodeActivity(props.projectId).catch(() => []),
+      projectWorkspaceApi
+        .getIntrinsicBlockers(props.projectId, mineParam)
+        .catch(() => ({ blocked_tasks: [], high_defects: [], pending_changes: [], collisions: [], total_count: 0 })),
     ])
     docs.value = dList
     risks.value = rList
     codeActivity.value = cList
+    intrinsic.value = intrRes
     if (route.query.risk) {
       const hit = rList.find((r: any) => String(r.id) === String(route.query.risk))
       if (hit) openRiskDrawer(hit)
@@ -86,7 +122,7 @@ async function loadAll() {
 
 async function handleCreateRisk() {
   if (!riskForm.value.title.trim()) {
-    message.warning('请输入风险/阻塞标题')
+    message.warning('请输入标题')
     return
   }
   try {
@@ -94,7 +130,7 @@ async function handleCreateRisk() {
       ...riskForm.value,
       due_date: riskForm.value.due_date || null,
     })
-    message.success('已登记 RAID 风险/阻塞')
+    message.success('已登记跟进项')
     riskModalOpen.value = false
     riskForm.value = { item_type: 'risk', level: 'high', title: '', description: '', owner_id: undefined, due_date: '', mitigation_plan: '' }
     await loadAll()
@@ -140,6 +176,7 @@ function handleDeleteRisk(r: any) {
 function openRiskDrawer(r: any) {
   activeRisk.value = r
   riskEditForm.value = {
+    item_type: r.item_type || 'risk',
     level: r.level || 'high',
     status: r.status || 'open',
     owner_id: r.owner_id || undefined,
@@ -154,6 +191,7 @@ async function saveRiskEdit() {
   savingRiskEdit.value = true
   try {
     const updated = await projectWorkspaceApi.updateRisk(props.projectId, activeRisk.value.id, {
+      item_type: riskEditForm.value.item_type,
       level: riskEditForm.value.level,
       status: riskEditForm.value.status,
       owner_id: riskEditForm.value.owner_id || null,
@@ -161,7 +199,7 @@ async function saveRiskEdit() {
       mitigation_plan: riskEditForm.value.mitigation_plan,
     })
     activeRisk.value = updated
-    message.success('风险条目已更新')
+    message.success('已保存更新')
     await loadAll()
     emit('changed')
   } catch (e: any) {
@@ -171,7 +209,7 @@ async function saveRiskEdit() {
   }
 }
 
-watch(() => props.projectId, loadAll)
+watch(() => [props.projectId, props.onlyMine], loadAll)
 watch(
   () => route.query.risk,
   (rid) => {
@@ -181,31 +219,103 @@ watch(
   }
 )
 onMounted(loadAll)
+
+defineExpose({ reload: loadAll })
 </script>
 
 <template>
   <div class="docs-tab-wrap">
-    <!-- 1. RAID 风险 / 阻塞 / 决策台账 -->
+    <!-- 0. 实时内生阻塞自动感知带（无需手填自动聚合，点击原地滑出抽屉处理） -->
+    <div v-if="intrinsic.total_count > 0" class="intrinsic-strip">
+      <div class="is-head">
+        <span><WarningOutlined style="color: #f87171" /> 实时感知阻塞与高优关注（{{ intrinsic.total_count }} 项 · 点击原地处理）</span>
+        <span class="is-tip">由任务阻塞、未关 P0/P1 缺陷及排期冲突实时自动汇总</span>
+      </div>
+      <div class="is-grid">
+        <div
+          v-for="bt in intrinsic.blocked_tasks"
+          :key="'bt_' + bt.id"
+          class="is-card is-danger"
+          @click="emit('open-work-item', 'task', bt.id)"
+        >
+          <div class="isc-top">
+            <a-tag color="red" size="small" style="margin: 0">🚧 阻塞任务 · {{ bt.task_code }}</a-tag>
+            <span class="isc-owner">{{ bt.assignee_name }}</span>
+          </div>
+          <div class="isc-title">{{ bt.title }}</div>
+          <div class="isc-sub">原因：{{ bt.blocked_reason }}</div>
+        </div>
+
+        <div
+          v-for="df in intrinsic.high_defects"
+          :key="'df_' + df.id"
+          class="is-card"
+          :class="df.severity === 'P0' ? 'is-danger' : 'is-warn'"
+          @click="emit('open-work-item', 'defect', df.id)"
+        >
+          <div class="isc-top">
+            <a-tag :color="df.severity === 'P0' ? 'red' : 'orange'" size="small" style="margin: 0">
+              {{ df.severity }} 缺陷 · {{ df.defect_num }}
+            </a-tag>
+            <span class="isc-owner">{{ df.assignee_name }}</span>
+          </div>
+          <div class="isc-title">{{ df.title }}</div>
+          <div class="isc-sub">状态：{{ df.status }}</div>
+        </div>
+
+        <div
+          v-for="cr in intrinsic.pending_changes"
+          :key="'cr_' + cr.id"
+          class="is-card is-warn"
+          @click="emit('open-work-item', 'requirement', cr.requirement_id)"
+        >
+          <div class="isc-top">
+            <a-tag color="gold" size="small" style="margin: 0">待确认变更 · {{ cr.req_code }}</a-tag>
+          </div>
+          <div class="isc-title">{{ cr.title }}</div>
+          <div class="isc-sub">{{ cr.reason }}</div>
+        </div>
+
+        <div
+          v-for="(col, cIdx) in intrinsic.collisions"
+          :key="'col_' + cIdx"
+          class="is-card is-danger"
+          @click="emit('navigate-tab', 'plan')"
+        >
+          <div class="isc-top">
+            <a-tag color="volcano" size="small" style="margin: 0">排期冲突 · 挤压 {{ col.squeeze_days }} 天</a-tag>
+          </div>
+          <div class="isc-title">{{ col.source_name }} ➔ {{ col.target_name }}</div>
+          <div class="isc-sub">点击前往计划视图调整窗口</div>
+        </div>
+      </div>
+    </div>
+    <div v-else class="intrinsic-clean-bar">
+      <CheckCircleOutlined style="color: #10b981" />
+      <span>当前无阻塞任务、未闭环 P0/P1 高危缺陷或排期挤压冲突</span>
+    </div>
+
+    <!-- 1. 风险与阻塞跟进（外部依赖 / 关键决策补充登记） -->
     <div class="panel-card">
       <div class="pc-head">
-        <span><AlertOutlined style="color: #f87171" /> RAID 风险 / 阻塞 / 决策台账（{{ risks.length }}）</span>
+        <span><AlertOutlined style="color: #f87171" /> 风险与阻塞跟进（{{ risks.length }}）</span>
         <a-button v-if="canEdit" type="primary" size="small" @click="riskModalOpen = true">
-          <PlusOutlined /> 登记风险 / 阻塞
+          <PlusOutlined /> 登记风险 / 决策
         </a-button>
       </div>
-      <a-empty v-if="!risks.length" description="当前项目暂无登记的风险或阻塞项" />
+      <a-empty v-if="!risks.length" description="暂无手动登记的外部风险、跟进行动或关键决策" />
       <a-table v-else :data-source="risks" row-key="id" size="small" :pagination="false">
-        <a-table-column title="类型 / 级别" width="130">
+        <a-table-column title="分类 / 级别" width="145">
           <template #default="{ record }">
-            <a-tag :color="record.item_type === 'blocker' ? 'red' : record.item_type === 'decision' ? 'purple' : 'orange'">
-              {{ record.item_type === 'blocker' ? '阻塞' : record.item_type === 'decision' ? '决策' : '风险' }}
+            <a-tag :color="RISK_TYPE_META[record.item_type]?.color || 'orange'">
+              {{ RISK_TYPE_META[record.item_type]?.label || record.item_type }}
             </a-tag>
             <a-tag :color="record.level === 'high' ? 'error' : record.level === 'medium' ? 'warning' : 'default'">
-              {{ record.level.toUpperCase() }}
+              {{ record.level === 'high' ? '高' : record.level === 'medium' ? '中' : '低' }}
             </a-tag>
           </template>
         </a-table-column>
-        <a-table-column title="标题与应对措施">
+        <a-table-column title="事项标题与应对方案">
           <template #default="{ record }">
             <a class="risk-title-link" @click="openRiskDrawer(record)">{{ record.title }}</a>
             <div v-if="record.mitigation_plan" class="risk-mit-sub">应对：{{ record.mitigation_plan }}</div>
@@ -217,14 +327,14 @@ onMounted(loadAll)
         <a-table-column title="停留 / 逾期" width="125">
           <template #default="{ record }">
             <span class="risk-stay">停留 {{ record.stay_days }} 天</span>
-            <a-tag v-if="record.overdue_days > 0" color="red" style="margin-left: 4px">逾 {{ record.overdue_days }}d</a-tag>
+            <a-tag v-if="record.overdue_days > 0" color="red" style="margin-left: 4px">逾 {{ record.overdue_days }}天</a-tag>
           </template>
         </a-table-column>
         <a-table-column title="状态" width="115">
           <template #default="{ record }">
             <a-select :value="record.status" size="small" style="width: 102px" :disabled="!canEdit" @change="(v: any) => handleRiskStatus(record, String(v))">
               <a-select-option value="open">待处理</a-select-option>
-              <a-select-option value="mitigating">缓解中</a-select-option>
+              <a-select-option value="mitigating">跟进缓解中</a-select-option>
               <a-select-option value="resolved">已解决</a-select-option>
               <a-select-option value="closed">已关闭</a-select-option>
             </a-select>
@@ -247,7 +357,7 @@ onMounted(loadAll)
     <div class="panel-card">
       <div class="pc-head">
         <span><FileTextOutlined /> 本项目需求文档 / PRD 中心（{{ docs.length }}）</span>
-        <a-button size="small" @click="router.push('/testing/ai-studio')">前往文档中心上传 PRD</a-button>
+        <a-button size="small" @click="router.push('/testing/ai-studio?tab=docs')">前往文档中心上传 PRD</a-button>
       </div>
       <a-spin :spinning="loading">
         <a-empty v-if="!docs.length" description="本项目暂未关联 PRD 文档" />
@@ -291,26 +401,27 @@ onMounted(loadAll)
     </div>
 
     <!-- 登记风险弹窗 -->
-    <a-modal v-model:open="riskModalOpen" title="登记 RAID 风险 / 阻塞 / 决策" @ok="handleCreateRisk">
+    <a-modal v-model:open="riskModalOpen" title="登记风险与阻塞跟进" @ok="handleCreateRisk">
       <a-form layout="vertical">
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
-          <a-form-item label="条目类型">
+          <a-form-item label="事项分类">
             <a-select v-model:value="riskForm.item_type">
-              <a-select-option value="risk">风险 (Risk)</a-select-option>
-              <a-select-option value="blocker">阻塞 (Blocker)</a-select-option>
-              <a-select-option value="decision">决策 (Decision)</a-select-option>
+              <a-select-option value="risk">风险</a-select-option>
+              <a-select-option value="blocker">阻塞问题</a-select-option>
+              <a-select-option value="action">跟进行动</a-select-option>
+              <a-select-option value="decision">关键决策</a-select-option>
             </a-select>
           </a-form-item>
           <a-form-item label="严重级别">
             <a-select v-model:value="riskForm.level">
-              <a-select-option value="high">高 (HIGH)</a-select-option>
-              <a-select-option value="medium">中 (MEDIUM)</a-select-option>
-              <a-select-option value="low">低 (LOW)</a-select-option>
+              <a-select-option value="high">高优先级</a-select-option>
+              <a-select-option value="medium">中优先级</a-select-option>
+              <a-select-option value="low">低优先级</a-select-option>
             </a-select>
           </a-form-item>
         </div>
         <a-form-item label="标题" required>
-          <a-input v-model:value="riskForm.title" placeholder="简明描述风险或阻塞卡点" />
+          <a-input v-model:value="riskForm.title" placeholder="简明描述风险、外部阻塞或关键决策" />
         </a-form-item>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
           <a-form-item label="责任人">
@@ -324,28 +435,36 @@ onMounted(loadAll)
             <a-input v-model:value="riskForm.due_date" type="date" />
           </a-form-item>
         </div>
-        <a-form-item label="缓解/应对方案">
+        <a-form-item label="应对/缓解方案">
           <a-textarea v-model:value="riskForm.mitigation_plan" :rows="2" />
         </a-form-item>
       </a-form>
     </a-modal>
 
     <!-- 风险详情与 @提及 讨论抽屉 -->
-    <a-drawer v-model:open="riskDrawerOpen" :title="activeRisk?.title || '风险详情'" width="500">
+    <a-drawer v-model:open="riskDrawerOpen" :title="activeRisk?.title || '跟进详情'" width="500">
       <template v-if="activeRisk">
         <a-form layout="vertical" size="small">
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+            <a-form-item label="分类">
+              <a-select v-model:value="riskEditForm.item_type" :disabled="!canEdit">
+                <a-select-option value="risk">风险</a-select-option>
+                <a-select-option value="blocker">阻塞问题</a-select-option>
+                <a-select-option value="action">跟进行动</a-select-option>
+                <a-select-option value="decision">关键决策</a-select-option>
+              </a-select>
+            </a-form-item>
             <a-form-item label="级别">
               <a-select v-model:value="riskEditForm.level" :disabled="!canEdit">
-                <a-select-option value="high">高 (HIGH)</a-select-option>
-                <a-select-option value="medium">中 (MEDIUM)</a-select-option>
-                <a-select-option value="low">低 (LOW)</a-select-option>
+                <a-select-option value="high">高优先级</a-select-option>
+                <a-select-option value="medium">中优先级</a-select-option>
+                <a-select-option value="low">低优先级</a-select-option>
               </a-select>
             </a-form-item>
             <a-form-item label="状态">
               <a-select v-model:value="riskEditForm.status" :disabled="!canEdit">
                 <a-select-option value="open">待处理</a-select-option>
-                <a-select-option value="mitigating">缓解中</a-select-option>
+                <a-select-option value="mitigating">跟进缓解中</a-select-option>
                 <a-select-option value="resolved">已解决</a-select-option>
                 <a-select-option value="closed">已关闭</a-select-option>
               </a-select>
@@ -357,15 +476,15 @@ onMounted(loadAll)
                 </a-select-option>
               </a-select>
             </a-form-item>
-            <a-form-item label="期望解决日">
-              <a-input v-model:value="riskEditForm.due_date" type="date" :disabled="!canEdit" />
-            </a-form-item>
           </div>
+          <a-form-item label="期望解决日">
+            <a-input v-model:value="riskEditForm.due_date" type="date" :disabled="!canEdit" />
+          </a-form-item>
           <a-form-item label="应对/缓解方案">
             <a-textarea v-model:value="riskEditForm.mitigation_plan" :rows="3" :disabled="!canEdit" />
           </a-form-item>
           <a-button v-if="canEdit" type="primary" size="small" :loading="savingRiskEdit" @click="saveRiskEdit">
-            保存风险更新
+            保存更新
           </a-button>
         </a-form>
         <a-divider>讨论与跟进（@提及同步飞书）</a-divider>
@@ -387,6 +506,87 @@ onMounted(loadAll)
   flex-direction: column;
   gap: 14px;
   padding-bottom: 16px;
+}
+.intrinsic-strip {
+  background: rgba(239, 68, 68, 0.06);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.is-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.92);
+  margin-bottom: 10px;
+}
+.is-tip {
+  font-size: 12px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.5);
+}
+.is-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.is-card {
+  background: #1f1f1f;
+  border: 1px solid #303030;
+  border-left: 3px solid #f59e0b;
+  border-radius: 8px;
+  padding: 9px 11px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.is-card.is-danger {
+  border-left-color: #ef4444;
+}
+.is-card:hover {
+  border-color: #3b82f6;
+  transform: translateY(-1px);
+}
+.isc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.isc-owner {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.isc-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.isc-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.intrinsic-clean-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
 }
 .panel-card {
   background: #1f1f1f;
@@ -452,22 +652,21 @@ onMounted(loadAll)
 }
 .repo-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 10px;
   margin-bottom: 12px;
 }
 .repo-card {
   border: 1px solid #303030;
-  background: rgba(255, 255, 255, 0.04);
   border-radius: 8px;
   padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.04);
 }
 .rc-head {
   display: flex;
   align-items: center;
   gap: 6px;
   margin-bottom: 4px;
-  color: rgba(255, 255, 255, 0.92);
 }
 .rc-sub {
   font-size: 12px;

@@ -985,6 +985,8 @@ async def get_project_dev_track_for_gantt(
                         "completed_at": t.completed_at.isoformat() if t.completed_at else None,
                         "story_points": float(t.story_points or 0),
                         "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
+                        "is_blocked": bool(t.is_blocked),
+                        "blocked_reason": t.blocked_reason,
                     }
                     for t in tlist
                 ],
@@ -1011,6 +1013,8 @@ async def get_project_dev_track_for_gantt(
             "completed_at": t.completed_at.isoformat() if t.completed_at else None,
             "story_points": float(t.story_points or 0),
             "estimate_hours": float(t.estimate_hours) if t.estimate_hours is not None else None,
+            "is_blocked": bool(t.is_blocked),
+            "blocked_reason": t.blocked_reason,
         }
         for t in orphan_tasks
     ]
@@ -1220,6 +1224,49 @@ async def get_sprint_work_items_stats(
     }
 
 
+def _apply_carryover_schedule_shift(
+    obj: Any,
+    *,
+    to_sprint_id: uuid.UUID | None,
+    from_sprint_start: Any = None,
+    from_sprint_end: Any = None,
+    from_version_id: uuid.UUID | None = None,
+    to_sprint_start: Any = None,
+    to_sprint_end: Any = None,
+    to_version_id: uuid.UUID | None = None,
+) -> None:
+    """
+    结转至新迭代时的柔性排期顺延策略：
+    - 版本：原为空或跟随旧迭代版本时，自动切到新迭代关联版本；
+    - 截止日/开始日：仅对原本为空或与旧迭代边界一致（跟随容器）的字段顺延到新迭代，
+      严格保留人工单独精调过的子区间开始日或独立截止日，且保证 planned_start <= planned_end。
+    """
+    if to_sprint_id is None:
+        return
+    if to_version_id is not None and (
+        obj.version_id is None or (from_version_id is not None and obj.version_id == from_version_id)
+    ):
+        obj.version_id = to_version_id
+
+    orig_start = obj.planned_start
+    orig_end = obj.planned_end
+    is_end_following = orig_end is None or (from_sprint_end is not None and orig_end == from_sprint_end)
+    if is_end_following:
+        if to_sprint_end is not None:
+            obj.planned_end = to_sprint_end
+        is_start_following = orig_start is None or (
+            from_sprint_start is not None and orig_start == from_sprint_start
+        )
+        if to_sprint_start is not None and is_start_following:
+            obj.planned_start = to_sprint_start
+        elif (
+            obj.planned_start is not None
+            and obj.planned_end is not None
+            and obj.planned_start > obj.planned_end
+        ):
+            obj.planned_start = to_sprint_start if to_sprint_start is not None else obj.planned_end
+
+
 async def carryover_sprint_work_items(
     db: AsyncSession,
     *,
@@ -1227,8 +1274,18 @@ async def carryover_sprint_work_items(
     project_id: uuid.UUID,
     from_sprint_id: uuid.UUID,
     to_sprint_id: uuid.UUID | None = None,
+    from_sprint_start: Any = None,
+    from_sprint_end: Any = None,
+    from_version_id: uuid.UUID | None = None,
+    to_sprint_start: Any = None,
+    to_sprint_end: Any = None,
+    to_version_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    """迭代结束时将未完成的需求/任务/缺陷批量结转至目标迭代或需求池（to_sprint_id=None）"""
+    """
+    迭代结束时将未完成的需求/任务/缺陷批量结转至目标迭代或需求池（to_sprint_id=None）。
+    若结转至新迭代（to_sprint_id 非空），对原本处于空日期或与旧迭代边界同界跟随的工作项自动顺延起止日与版本，
+    彻底消除结转首日全员标红假逾期，同时严格保护人工精调过的不等界子区间排期。
+    """
     from app.modules.work_items.shared.req_task_models import (
         REQ_CLOSED_STATUSES,
         TASK_CLOSED_STATUSES,
@@ -1237,6 +1294,18 @@ async def carryover_sprint_work_items(
     )
 
     closed_defect_states = await _get_closed_defect_states(db, tenant_id)
+
+    def _shift_item_schedule(obj: Any) -> None:
+        _apply_carryover_schedule_shift(
+            obj,
+            to_sprint_id=to_sprint_id,
+            from_sprint_start=from_sprint_start,
+            from_sprint_end=from_sprint_end,
+            from_version_id=from_version_id,
+            to_sprint_start=to_sprint_start,
+            to_sprint_end=to_sprint_end,
+            to_version_id=to_version_id,
+        )
 
     reqs = list(
         (
@@ -1256,6 +1325,7 @@ async def carryover_sprint_work_items(
     for r in reqs:
         if r.status not in REQ_CLOSED_STATUSES:
             r.sprint_id = to_sprint_id
+            _shift_item_schedule(r)
             carried_reqs.append(r.req_code)
 
     tasks = list(
@@ -1276,6 +1346,7 @@ async def carryover_sprint_work_items(
     for t in tasks:
         if t.status not in TASK_CLOSED_STATUSES:
             t.sprint_id = to_sprint_id
+            _shift_item_schedule(t)
             carried_tasks.append(t.task_code)
 
     defects = list(
@@ -1981,6 +2052,217 @@ async def get_plan_requirements_coverage(
     }
 
 
+async def get_versions_requirement_summary(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    version_ids: Sequence[uuid.UUID],
+    project_id: uuid.UUID | None = None,
+    sprint_version_map: dict[uuid.UUID, uuid.UUID] | None = None,
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """
+    批量汇总各版本关联需求的验收与交付进度（零 N+1 查询）：
+    同时纳入 ① 直绑 version_id 的需求；② version_id IS NULL 但所属迭代归属该版本的存量需求。
+    """
+    from sqlalchemy import and_, or_
+    from app.modules.work_items.shared.req_task_models import REQ_DONE_STATUSES, WIRequirement
+
+    clean_vids = [v for v in version_ids if v is not None]
+    if not clean_vids:
+        return {}
+    out: dict[uuid.UUID, dict[str, Any]] = {
+        vid: {
+            "total": 0,
+            "accepted": 0,
+            "in_testing": 0,
+            "in_progress": 0,
+            "pending_review": 0,
+            "items": [],
+        }
+        for vid in clean_vids
+    }
+    sp_to_ver = {sid: vid for sid, vid in (sprint_version_map or {}).items() if vid in out}
+
+    or_clauses = [WIRequirement.version_id.in_(clean_vids)]
+    if sp_to_ver:
+        or_clauses.append(
+            and_(
+                WIRequirement.version_id.is_(None),
+                WIRequirement.sprint_id.in_(list(sp_to_ver.keys())),
+            )
+        )
+    conds = [
+        WIRequirement.tenant_id == tenant_id,
+        WIRequirement.is_deleted.is_(False),
+        WIRequirement.status != "rejected",
+        or_(*or_clauses),
+    ]
+    if project_id is not None:
+        conds.append(WIRequirement.project_id == project_id)
+
+    rows = list(
+        (
+            await db.execute(select(WIRequirement).where(*conds).order_by(WIRequirement.seq.asc()))
+        )
+        .scalars()
+        .all()
+    )
+    for r in rows:
+        target_vid = r.version_id if r.version_id in out else (sp_to_ver.get(r.sprint_id) if r.sprint_id else None)
+        if not target_vid or target_vid not in out:
+            continue
+        b = out[target_vid]
+        b["total"] += 1
+        is_accepted = r.status in REQ_DONE_STATUSES
+        if is_accepted:
+            b["accepted"] += 1
+        elif r.status == "testing":
+            b["in_testing"] += 1
+        elif r.status == "in_progress":
+            b["in_progress"] += 1
+        else:
+            b["pending_review"] += 1
+        b["items"].append(
+            {
+                "id": str(r.id),
+                "req_code": r.req_code,
+                "title": r.title,
+                "status": r.status,
+                "priority": r.priority,
+                "spec_version": int(r.spec_version or 1),
+                "is_accepted": is_accepted,
+            }
+        )
+    return out
+
+
+async def list_project_intrinsic_blockers(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    一次性聚合项目内生实时阻塞项（无需人工重复抄写进 RAID 表）：
+    1. 未完成且 is_blocked == True 的阻塞任务；
+    2. 未闭环 P0 / P1 高危缺陷；
+    3. 待确认的需求变更记录（WIRequirementChange.status == 'pending'）。
+    """
+    from app.modules.work_items.shared.req_task_models import (
+        TASK_CLOSED_STATUSES,
+        WIRequirement,
+        WIRequirementChange,
+        WITask,
+    )
+
+    closed_defect_states = await _get_closed_defect_states(db, tenant_id)
+
+    blocked_tasks_rows = list(
+        (
+            await db.execute(
+                select(WITask)
+                .where(
+                    WITask.tenant_id == tenant_id,
+                    WITask.project_id == project_id,
+                    WITask.is_deleted.is_(False),
+                    WITask.is_blocked.is_(True),
+                    ~WITask.status.in_(list(TASK_CLOSED_STATUSES)),
+                )
+                .options(selectinload(WITask.assignee))
+                .order_by(WITask.updated_at.desc())
+                .limit(30)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    blocked_tasks = [
+        {
+            "id": str(t.id),
+            "task_code": t.task_code,
+            "title": t.title,
+            "priority": t.priority,
+            "status": t.status,
+            "blocked_reason": t.blocked_reason or "任务标记为阻塞待协调",
+            "assignee_id": str(t.assignee_id) if t.assignee_id else None,
+            "assignee_name": (t.assignee.full_name or t.assignee.username) if t.assignee else "未指派",
+        }
+        for t in blocked_tasks_rows
+    ]
+
+    defects_rows = list(
+        (
+            await db.execute(
+                select(DefectModel)
+                .where(
+                    DefectModel.tenant_id == tenant_id,
+                    DefectModel.project_id == project_id,
+                )
+                .options(selectinload(DefectModel.assignees))
+                .order_by(DefectModel.updated_at.desc())
+                .limit(120)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    high_defects: list[dict[str, Any]] = []
+    for d in defects_rows:
+        st_c = (d.status or "").strip()
+        if st_c in closed_defect_states or st_c.lower() in CLOSED_DEFECT_STATE_NAMES:
+            continue
+        sev_up = str(d.severity or "").strip().upper()
+        if sev_up not in ("P0", "P1", "CRITICAL", "HIGH", "致命", "阻塞", "严重"):
+            continue
+        assignees = [u.full_name or u.username for u in (d.assignees or [])]
+        assignee_ids = [str(u.id) for u in (d.assignees or [])]
+        high_defects.append(
+            {
+                "id": str(d.id),
+                "defect_num": d.defect_num or str(d.id)[:8],
+                "title": d.title,
+                "severity": "P0" if sev_up in ("P0", "CRITICAL", "致命", "阻塞") else "P1",
+                "status": d.status,
+                "assignee_ids": assignee_ids,
+                "assignee_name": "、".join(assignees) if assignees else "未指派",
+            }
+        )
+        if len(high_defects) >= 30:
+            break
+
+    cr_rows = (
+        await db.execute(
+            select(WIRequirementChange, WIRequirement)
+            .join(WIRequirement, WIRequirement.id == WIRequirementChange.requirement_id)
+            .where(
+                WIRequirementChange.tenant_id == tenant_id,
+                WIRequirement.project_id == project_id,
+                WIRequirement.is_deleted.is_(False),
+                WIRequirementChange.status == "pending",
+            )
+            .order_by(WIRequirementChange.created_at.desc())
+            .limit(20)
+        )
+    ).all()
+    pending_changes = [
+        {
+            "id": str(ch.id),
+            "requirement_id": str(req.id),
+            "req_code": req.req_code,
+            "title": req.title,
+            "reason": ch.reason,
+            "owner_id": str(req.owner_id) if req.owner_id else None,
+        }
+        for ch, req in cr_rows
+    ]
+
+    return {
+        "blocked_tasks": blocked_tasks,
+        "high_defects": high_defects,
+        "pending_changes": pending_changes,
+    }
+
+
 __all__ = [
     "DefectBrief",
     "LinkCreateSpec",
@@ -2019,4 +2301,6 @@ __all__ = [
     "get_milestone_work_items_progress_batch",
     "advance_requirements_lifecycle",
     "get_plan_requirements_coverage",
+    "get_versions_requirement_summary",
+    "list_project_intrinsic_blockers",
 ]

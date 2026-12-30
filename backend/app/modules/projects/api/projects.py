@@ -31,7 +31,7 @@ from app.models.user import User
 from app.models.version import Version
 from app.modules.projects.events import ProjectAccessChangedEvent, ProjectMetricsDirtyEvent
 from app.modules.projects.facade import get_visible_project_ids
-from app.modules.projects.models import ProjectFavorite, ProjectMember, ProjectMilestone, ProjectTemplate
+from app.modules.projects.models import ProjectFavorite, ProjectMember, ProjectMilestone, ProjectSprint, ProjectTemplate
 from app.modules.projects.schemas import (
     ProjectBaselineLockRequest,
     ProjectHealthOverrideRequest,
@@ -441,9 +441,15 @@ async def create_project(
         actor_id=current_user.id,
     )
 
-    # 套用项目模板里程碑
+    # 套用项目模板里程碑（可选同步初始化默认首发版本 v1.0.0 与首期迭代 Sprint 1）
     if tpl and project.apply_template_milestones:
-        await apply_template_to_project(db, project=db_project, template=tpl, actor_id=current_user.id)
+        await apply_template_to_project(
+            db,
+            project=db_project,
+            template=tpl,
+            actor_id=current_user.id,
+            init_default_containers=bool(project.init_default_containers),
+        )
 
     await record_project_activity(
         db,
@@ -882,6 +888,7 @@ async def lock_project_baseline(
             "reason": (body.reason or "").strip() or None,
         },
     )
+    await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
     return {
         "project_id": str(proj.id),
@@ -1010,10 +1017,12 @@ async def save_project_as_template(
 async def apply_template_endpoint(
     project_id: uuid.UUID,
     template_id: uuid.UUID,
+    init_default_containers: bool = Query(False, description="是否同步初始化默认版本 v1.0.0 与首期迭代 Sprint 1"),
+    body: dict[str, Any] | None = None,
     current_user: User = Depends(check_permission("mgmt:project:edit")),
     db: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """在空白项目甘特 Smart Empty State 中一键套用模板生成里程碑"""
+    """在空白项目甘特 Smart Empty State 中一键套用模板生成里程碑（可选同步建版本与迭代）"""
     proj = await _load_project_or_404(db, project_id, current_user.tenant_id)
     await assert_project_admin(db, current_user, proj)
     tpl = (
@@ -1027,10 +1036,81 @@ async def apply_template_endpoint(
     ).scalars().first()
     if not tpl:
         raise HTTPException(status_code=404, detail="模板不存在")
-    created = await apply_template_to_project(db, project=proj, template=tpl, actor_id=current_user.id)
+    eff_init = bool(body.get("init_default_containers")) if (isinstance(body, dict) and "init_default_containers" in body) else bool(init_default_containers)
+    had_ver = False
+    had_sp = False
+    if eff_init:
+        had_ver = bool(
+            (
+                await db.execute(
+                    select(Version.id)
+                    .where(
+                        Version.tenant_id == current_user.tenant_id,
+                        Version.project_id == proj.id,
+                        Version.is_deleted.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).first()
+        )
+        had_sp = bool(
+            (
+                await db.execute(
+                    select(ProjectSprint.id)
+                    .where(
+                        ProjectSprint.tenant_id == current_user.tenant_id,
+                        ProjectSprint.project_id == proj.id,
+                        ProjectSprint.is_deleted.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).first()
+        )
+    created = await apply_template_to_project(
+        db,
+        project=proj,
+        template=tpl,
+        actor_id=current_user.id,
+        init_default_containers=eff_init,
+    )
+    now_ver = False
+    now_sp = False
+    if eff_init:
+        now_ver = bool(
+            (
+                await db.execute(
+                    select(Version.id)
+                    .where(
+                        Version.tenant_id == current_user.tenant_id,
+                        Version.project_id == proj.id,
+                        Version.is_deleted.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).first()
+        )
+        now_sp = bool(
+            (
+                await db.execute(
+                    select(ProjectSprint.id)
+                    .where(
+                        ProjectSprint.tenant_id == current_user.tenant_id,
+                        ProjectSprint.project_id == proj.id,
+                        ProjectSprint.is_deleted.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).first()
+        )
     await refresh_project_metrics_cache(db, tenant_id=current_user.tenant_id, project_id=proj.id)
     await db.commit()
-    return {"created_count": len(created), "template_name": tpl.name}
+    return {
+        "created_count": len(created),
+        "template_name": tpl.name,
+        "init_default_containers": eff_init,
+        "default_version_created": bool(eff_init and not had_ver and now_ver),
+        "default_sprint_created": bool(eff_init and not had_sp and now_sp),
+    }
 
 
 # ===================== 工作台核心聚合：AI 简报 / 三轨甘特 / 我的待办 / 文档 / 质量门禁配置 =====================
@@ -1260,6 +1340,7 @@ async def get_project_quality_gate_config(
     effective.setdefault("min_ui_pass_rate", 90.0)
     effective.setdefault("require_report_go", False)
     effective.setdefault("require_checklist_done", True)
+    effective.setdefault("require_requirements_accepted", False)
     kv_res = await resolve_kv(
         db,
         QUALITY_GATE_KV_KEY,

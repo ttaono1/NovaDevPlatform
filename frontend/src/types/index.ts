@@ -419,6 +419,22 @@ export interface Version extends BaseEntity {
     release_checklist?: Array<{ id: string; title: string; required?: boolean; done?: boolean; checked_by?: string | null; checked_at?: string | null }>
     release_snapshot_json?: Record<string, any> | null
     gate_override_json?: Record<string, any> | null
+    requirement_metrics?: {
+        total: number
+        accepted: number
+        in_testing: number
+        in_progress: number
+        pending_review: number
+        items?: Array<{
+            id: string
+            req_code: string
+            title: string
+            status: string
+            priority: string
+            spec_version?: number
+            is_accepted?: boolean
+        }>
+    } | null
     pm_id?: string | null
     po_id?: string | null
     dev_lead_id?: string | null

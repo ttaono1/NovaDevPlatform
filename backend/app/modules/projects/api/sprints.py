@@ -168,6 +168,7 @@ def _serialize_sprint(
     sp: ProjectSprint,
     stats: dict[str, Any] | None = None,
     test_rounds: list[dict[str, Any]] | None = None,
+    version_number: str | None = None,
 ) -> dict[str, Any]:
     s = stats or {}
     if sp.status == "completed" and sp.summary_snapshot_json:
@@ -185,6 +186,7 @@ def _serialize_sprint(
         "id": str(sp.id),
         "project_id": str(sp.project_id),
         "version_id": str(sp.version_id) if sp.version_id else None,
+        "version_number": version_number,
         "name": sp.name,
         "goal": sp.goal,
         "status": sp.status,
@@ -247,6 +249,21 @@ async def list_project_sprints(
         except Exception:
             rounds_by_sprint = {}
 
+    ver_num_map: dict[uuid.UUID, str] = {}
+    vids = {s.version_id for s in sprints if s.version_id}
+    if vids:
+        from app.models.version import Version as VersionModel
+
+        vrows = (
+            await db.execute(
+                select(VersionModel.id, VersionModel.version_number).where(
+                    VersionModel.tenant_id == current_user.tenant_id,
+                    VersionModel.id.in_(vids),
+                )
+            )
+        ).all()
+        ver_num_map = {vid: vnum for vid, vnum in vrows}
+
     items: list[dict[str, Any]] = []
     velocity: list[dict[str, Any]] = []
     for sp in sprints:
@@ -261,7 +278,12 @@ async def list_project_sprints(
                 sprint_id=sp.id,
                 committed_scope=sp.committed_scope_json or None,
             )
-        serialized = _serialize_sprint(sp, stats, test_rounds=rounds_by_sprint.get(sp.id))
+        serialized = _serialize_sprint(
+            sp,
+            stats,
+            test_rounds=rounds_by_sprint.get(sp.id),
+            version_number=ver_num_map.get(sp.version_id) if sp.version_id else None,
+        )
         items.append(serialized)
         if sp.status == "completed":
             snap = sp.summary_snapshot_json or {}
@@ -509,6 +531,7 @@ async def complete_project_sprint(
     if sp.status == "completed":
         raise HTTPException(status_code=400, detail="迭代已完成，请勿重复结束")
 
+    target_sp: ProjectSprint | None = None
     if body.carryover_to_sprint_id:
         if body.carryover_to_sprint_id == sp.id:
             raise HTTPException(status_code=400, detail="结转目标不能为当前迭代本身")
@@ -539,6 +562,12 @@ async def complete_project_sprint(
             project_id=proj.id,
             from_sprint_id=sp.id,
             to_sprint_id=body.carryover_to_sprint_id,
+            from_sprint_start=sp.start_date,
+            from_sprint_end=sp.end_date,
+            from_version_id=sp.version_id,
+            to_sprint_start=target_sp.start_date if target_sp else None,
+            to_sprint_end=target_sp.end_date if target_sp else None,
+            to_version_id=target_sp.version_id if target_sp else None,
         )
 
     sp.status = "completed"

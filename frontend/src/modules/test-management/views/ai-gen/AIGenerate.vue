@@ -9,18 +9,21 @@ AI 用例生成页面 - 增强版
 -->
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
 import { message } from 'ant-design-vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   RobotOutlined,
   ThunderboltOutlined,
   HistoryOutlined,
 } from '@ant-design/icons-vue'
 import { aiApi, documentApi, settingsApi } from '@/api'
+import { isModuleEnabled } from '@/core/moduleRegistry'
+import { requirementApi } from '@/modules/work-items/api/reqTaskApi'
 import { useProjectStore } from '@/stores/project'
 
 const projectStore = useProjectStore()
+const route = useRoute()
 const router = useRouter()
 
 // ============ 状态 ============
@@ -92,9 +95,68 @@ async function fetchSettings() {
   }
 }
 
+function stripHtmlToMarkdown(html?: string | null): string {
+  if (!html) return ''
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '- ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+async function prefillFromRequirementQuery() {
+  const reqId = typeof route.query.requirementId === 'string' ? route.query.requirementId.trim() : ''
+  if (!reqId || !isModuleEnabled('work_items')) return
+  try {
+    const req = await requirementApi.get(reqId)
+    if (req.project_id) {
+      const hitProj = projectStore.projects.find((p) => p.id === req.project_id)
+      if (hitProj) {
+        projectStore.setCurrentProject(hitProj)
+      } else {
+        await projectStore.fetchProject(req.project_id)
+      }
+    }
+    inputMode.value = 'manual'
+    manualDocName.value = `${req.req_code}_${req.title}`.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)
+    const lines: string[] = [
+      `# ${req.req_code} ${req.title}`,
+      `- 优先级：${req.priority} | 类型：${req.req_type}${req.platform_tags?.length ? ` | 涉及端侧：${req.platform_tags.join(', ')}` : ''}`,
+      '',
+      '## 需求说明与业务规则',
+      stripHtmlToMarkdown(req.description) || '（请围绕上述需求目标与下方验收标准，覆盖正常流程、边界值与异常容错场景生成测试用例）',
+    ]
+    if (req.acceptance_criteria?.length) {
+      lines.push('', '## 验收标准（DoD）')
+      req.acceptance_criteria.forEach((ac, idx) => {
+        lines.push(`${idx + 1}. ${ac.title}`)
+      })
+    }
+    requirementText.value = lines.join('\n')
+    message.success(`已自动带入需求 ${req.req_code} 的业务说明与验收标准`)
+  } catch (e: any) {
+    message.warning(e?.response?.data?.detail || '未能自动读取关联需求内容，请手动输入')
+  }
+}
+
+watch(
+  () => route.query.requirementId,
+  (val) => {
+    if (val) prefillFromRequirementQuery()
+  }
+)
+
 onMounted(() => {
   fetchDocuments()
   fetchSettings()
+  prefillFromRequirementQuery()
 })
 
 // ============ 方法 ============

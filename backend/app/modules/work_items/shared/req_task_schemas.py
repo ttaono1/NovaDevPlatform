@@ -106,6 +106,8 @@ class RequirementBatchUpdate(BaseModel):
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
+    planned_start: date | None = None
+    planned_end: date | None = None
     status: str | None = None
     priority: str | None = None
     req_type: str | None = None
@@ -229,6 +231,8 @@ class TaskBatchUpdate(BaseModel):
     version_id: uuid.UUID | None = None
     sprint_id: uuid.UUID | None = None
     milestone_id: uuid.UUID | None = None
+    planned_start: date | None = None
+    planned_end: date | None = None
     task_type: str | None = None
     status: str | None = None
     priority: str | None = None

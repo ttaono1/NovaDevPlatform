@@ -43,6 +43,9 @@ class ProjectBase(BaseSchema):
 class ProjectCreate(ProjectBase):
     """创建项目"""
     apply_template_milestones: bool = Field(True, description="按模板自动初始化阶段里程碑")
+    init_default_containers: bool = Field(
+        False, description="套用模板时同步初始化默认首发版本 v1.0.0 与首期迭代 Sprint 1"
+    )
 
 
 class ProjectUpdate(BaseSchema):

@@ -30,7 +30,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{ (e: 'changed'): void }>()
 
-const subSection = ref<'members' | 'gate' | 'automation' | 'governance' | 'audit'>('members')
+const subSection = ref<'members' | 'gate' | 'governance'>('members')
 
 const DEFAULT_AUTOMATION: Record<string, boolean> = {
   p0_auto_blocker: true,
@@ -44,13 +44,13 @@ const DEFAULT_AUTOMATION: Record<string, boolean> = {
 const automationConfig = ref<Record<string, boolean>>({ ...DEFAULT_AUTOMATION })
 const savingAutomation = ref(false)
 const AUTOMATION_RULE_ITEMS = [
-  { key: 'p0_auto_blocker', title: 'P0 致命缺陷自动升级 RAID 阻塞项', desc: '项目内新增 P0/致命缺陷时，自动在 RAID 台账登记高优 Blocker 并触发健康灯评估。' },
-  { key: 'submit_test_notify_qa', title: '提测节点启动/完成自动通知测试负责人', desc: '里程碑中 stage_type=submit_test 状态流转时，通过站内信+飞书通知测试负责人准备首轮冒烟。' },
-  { key: 'milestone_overdue_daily_alert', title: '里程碑与高优风险到期每日聚合提醒', desc: '纳入统一通知中心每日汇总，防高频单条刷屏（归档/暂停项目自动静默）。' },
+  { key: 'p0_auto_blocker', title: 'P0 致命缺陷自动登记为阻塞问题', desc: '项目内新增 P0/致命缺陷时，自动在风险与阻塞跟进中登记高优阻塞项并触发健康灯评估。' },
+  { key: 'submit_test_notify_qa', title: '提测节点启动/完成自动通知测试负责人', desc: '阶段节点中联调提测状态流转时，通过站内信+飞书通知测试负责人准备首轮冒烟。' },
+  { key: 'milestone_overdue_daily_alert', title: '阶段节点与高优风险到期每日聚合提醒', desc: '纳入统一通知中心每日汇总，防高频单条刷屏（归档/暂停项目自动静默）。' },
   { key: 'report_go_release_ready', title: '测试报告签发 GO 且 0 高危缺陷触发可发版提醒', desc: '测试报告发布 Go 结论且无未闭环 P0/P1 时，自动提醒 PM 前往发版中心体检发布。' },
-  { key: 'milestone_auto_actual_dates', title: '节点状态流转自动回填实际起止时间', desc: '里程碑进入进行中或完成态时，自动填充 actual_start / actual_end。' },
-  { key: 'sprint_burndown_alert', title: '迭代燃尽滞后 >20% 每日告警', desc: '每日 23:55 冻结燃尽快照，若进行中 Sprint 剩余工时落后理想线超过 20% 则自动告警。' },
-  { key: 'weekly_pulse_reminder', title: '每周健康脉冲撰写提醒', desc: '每周五在待办汇总中提醒项目管理员一键 AI 起草并发布项目脉冲。' },
+  { key: 'milestone_auto_actual_dates', title: '节点状态流转自动回填实际起止时间', desc: '阶段节点进入进行中或完成态时，自动填充实际开始与完成日期。' },
+  { key: 'sprint_burndown_alert', title: '迭代燃尽滞后 >20% 每日告警', desc: '每日 23:55 冻结燃尽快照，若进行中迭代剩余工时落后理想线超过 20% 则自动告警。' },
+  { key: 'weekly_pulse_reminder', title: '每周五项目周报发送提醒', desc: '每周五在待办汇总中提醒项目管理员一键定稿并推送项目周报。' },
 ]
 const loading = ref(false)
 const members = ref<ProjectMemberItem[]>([])
@@ -80,6 +80,7 @@ const gateConfig = ref<Record<string, any>>({
   max_ai_pending_review: 0,
   require_self_test_accepted: false,
   require_report_go: false,
+  require_requirements_accepted: false,
   min_api_pass_rate: 98,
   min_ui_pass_rate: 90,
   require_checklist_done: true,
@@ -351,16 +352,19 @@ async function handleLifecycleStatus(nextStatus: ProjectStatus, label: string) {
   })
 }
 
-async function handleSaveAutomation() {
+async function handleToggleAutomationRule(key: string, checked: boolean) {
+  const prev = automationConfig.value[key]
+  automationConfig.value[key] = checked
   savingAutomation.value = true
   try {
     await projectWorkspaceApi.updateProject(props.projectId, {
       automation_config_json: automationConfig.value,
     })
-    message.success('项目自动化规则已保存')
+    message.success('协同规则已实时生效')
     emit('changed')
   } catch (e: any) {
-    message.error(e?.response?.data?.detail || '保存失败')
+    automationConfig.value[key] = prev
+    message.error(e?.response?.data?.detail || '更新规则失败')
   } finally {
     savingAutomation.value = false
   }
@@ -373,6 +377,8 @@ async function reloadActivities() {
     limit: 80,
   })
 }
+
+defineExpose({ reload: loadAll })
 </script>
 
 <template>
@@ -381,10 +387,8 @@ async function reloadActivities() {
       v-model:value="subSection"
       :options="[
         { label: '成员与可见性', value: 'members' },
-        { label: '质量门禁与自动化绑定', value: 'gate' },
-        { label: '自动化规则开关', value: 'automation' },
-        { label: '基线、模板与生命周期', value: 'governance' },
-        { label: '变更审计流', value: 'audit' },
+        { label: '质量门禁与自动化', value: 'gate' },
+        { label: '项目治理与审计', value: 'governance' },
       ]"
     />
 
@@ -496,11 +500,12 @@ async function reloadActivities() {
       <div class="sec-head">
         <div>
           <SafetyCertificateOutlined style="color: #2563eb" />
-          <strong> 项目统一质量门禁配置</strong>
+          <strong> 项目统一质量门禁与自动化</strong>
           <a-tag color="blue" style="margin-left: 8px">单一真源：tm.quality_gate.default（当前命中：{{ gateScopeMatched || '平台默认' }}）</a-tag>
+          <a-tag v-if="!canManage" color="default" style="margin-left: 6px">只读浏览（仅项目管理员可修改）</a-tag>
         </div>
         <a-button v-if="canManage" type="primary" :loading="savingGate" @click="handleSaveGateConfig">
-          <template #icon><SaveOutlined /></template>保存配置
+          <template #icon><SaveOutlined /></template>保存门禁阈值与自动化绑定
         </a-button>
       </div>
       <div class="gate-grid">
@@ -530,6 +535,7 @@ async function reloadActivities() {
         </a-form-item>
       </div>
       <a-space size="large" wrap style="margin-bottom: 16px">
+        <a-checkbox v-model:checked="gateConfig.require_requirements_accepted" :disabled="!canManage">要求版本关联需求全部验收通过（默认不硬拦）</a-checkbox>
         <a-checkbox v-model:checked="gateConfig.require_self_test_accepted" :disabled="!canManage">强制要求研发自测单全部验收</a-checkbox>
         <a-checkbox v-model:checked="gateConfig.require_report_go" :disabled="!canManage">强制要求已签发测试报告结论为 Go</a-checkbox>
         <a-checkbox v-model:checked="gateConfig.require_checklist_done" :disabled="!canManage">强制要求发布 Checklist 必选项全部勾选</a-checkbox>
@@ -553,20 +559,9 @@ async function reloadActivities() {
           </a-select>
         </a-form-item>
       </div>
-    </div>
 
-    <!-- 2.5 开关式项目自动化规则 -->
-    <div v-else-if="subSection === 'automation'" class="panel-card">
-      <div class="sec-head">
-        <div>
-          <strong>项目开关式自动化规则（{{ AUTOMATION_RULE_ITEMS.length }} 条）</strong>
-          <span class="sub-muted">归档 / 暂停 / 终止项目自动全部静默</span>
-        </div>
-        <a-button v-if="canManage" type="primary" :loading="savingAutomation" @click="handleSaveAutomation">
-          <template #icon><SaveOutlined /></template>保存自动化设置
-        </a-button>
-      </div>
-      <div style="display: flex; flex-direction: column; gap: 10px; margin-top: 10px">
+      <a-divider>项目协同自动化规则（切换开关即刻生效 · 归档/暂停项目自动静默）</a-divider>
+      <div style="display: flex; flex-direction: column; gap: 10px">
         <div
           v-for="rule in AUTOMATION_RULE_ITEMS"
           :key="rule.key"
@@ -576,13 +571,18 @@ async function reloadActivities() {
             <div class="ar-title">{{ rule.title }}</div>
             <div class="ar-desc">{{ rule.desc }}</div>
           </div>
-          <a-switch v-model:checked="automationConfig[rule.key]" :disabled="!canManage" />
+          <a-switch
+            :checked="Boolean(automationConfig[rule.key])"
+            :loading="savingAutomation"
+            :disabled="!canManage"
+            @change="(val: any) => handleToggleAutomationRule(rule.key, Boolean(val))"
+          />
         </div>
       </div>
     </div>
 
-    <!-- 3. 基线、模板与生命周期 -->
-    <div v-else-if="subSection === 'governance'" class="panel-card">
+    <!-- 3. 项目治理与审计（合并模式/基线/模板/生命周期 + Append-Only 变更审计流） -->
+    <div v-else class="panel-card">
       <div class="gov-block">
         <h4>项目管理模式（控制敏捷迭代轨与看板视图显隐）</h4>
         <p class="vb-sub">切换为「看板模式」时，综合计划默认隐藏开发迭代冲刺视图，更适合轻量持续交付团队。</p>
@@ -617,12 +617,13 @@ async function reloadActivities() {
 
       <a-divider />
       <div class="gov-block">
-        <h4>将当前项目另存为复用模板</h4>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+        <h4>将当前项目阶段结构另存为复用模板</h4>
+        <div v-if="canManage" style="display: flex; gap: 8px; flex-wrap: wrap">
           <a-input v-model:value="tplName" placeholder="模板名称，如：移动端双周大版本标准模板" style="width: 280px" />
           <a-input v-model:value="tplDesc" placeholder="模板说明（可选）" style="width: 260px" />
           <a-button type="primary" ghost @click="handleSaveTemplate">存为项目模板</a-button>
         </div>
+        <p v-else class="vb-sub">仅项目管理员可将当前项目另存为模板。</p>
       </div>
 
       <a-divider />
@@ -654,10 +655,8 @@ async function reloadActivities() {
           </a-button>
         </a-space>
       </div>
-    </div>
 
-    <!-- 4. 变更审计流 -->
-    <div v-else class="panel-card">
+      <a-divider />
       <div class="sec-head">
         <span><HistoryOutlined /> 高价值治理与排期变更审计流（Append-Only 只追加）</span>
         <a-space>

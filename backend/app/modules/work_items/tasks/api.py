@@ -25,11 +25,13 @@ from app.core.database import get_async_session
 from app.models.base import utc_now
 from app.models.user import User
 from app.modules.projects.facade import (
+    ScheduleContainerMeta,
     apply_project_scope_filter,
     assert_project_access,
     assert_project_collaborate_by_id,
     assert_project_comment_by_id,
     get_collaborate_project_ids,
+    get_schedule_container_meta,
     get_visible_project_ids,
     notify_project_metrics_dirty,
 )
@@ -611,6 +613,7 @@ async def create_task(
 
     req_code = None
     req_title = None
+    parent_req: WIRequirement | None = None
     if eff_req_id:
         req_conds = [
             WIRequirement.id == eff_req_id,
@@ -632,6 +635,26 @@ async def create_task(
         milestone_id = milestone_id or parent_req.milestone_id
         if body.status == "in_progress" and parent_req.status in ("draft", "reviewing", "ready"):
             parent_req.status = "in_progress"
+
+    eff_start = body.planned_start or (parent_task.planned_start if parent_task else (parent_req.planned_start if parent_req else None))
+    eff_end = body.planned_end or (parent_task.planned_end if parent_task else (parent_req.planned_end if parent_req else None))
+    if sprint_id or milestone_id:
+        c_meta = await get_schedule_container_meta(
+            db,
+            tenant_id=current_user.tenant_id,
+            project_id=eff_project_id,
+            sprint_id=sprint_id,
+            milestone_id=milestone_id,
+        )
+        if eff_project_id is None and c_meta.project_id is not None:
+            eff_project_id = c_meta.project_id
+            await assert_project_collaborate_by_id(db, current_user, eff_project_id)
+        if version_id is None and c_meta.version_id is not None:
+            version_id = c_meta.version_id
+        if eff_start is None and c_meta.start_date is not None:
+            eff_start = c_meta.start_date
+        if eff_end is None and c_meta.end_date is not None:
+            eff_end = c_meta.end_date
 
     seq = await next_wi_seq(db, "seq_wi_tasks_seq")
     est_h = body.estimate_hours if body.estimate_hours is not None else body.story_points
@@ -655,8 +678,8 @@ async def create_task(
         estimate_hours=est_h,
         actual_hours=body.actual_hours,
         story_points=est_h if est_h is not None else 0.0,
-        planned_start=body.planned_start or (parent_task.planned_start if parent_task else None),
-        planned_end=body.planned_end or (parent_task.planned_end if parent_task else None),
+        planned_start=eff_start,
+        planned_end=eff_end,
         completed_at=utc_now() if body.status in TASK_DONE_STATUSES else None,
         tags=list(body.tags or []),
         attachments=list(body.attachments or []),
@@ -750,6 +773,9 @@ async def batch_update_tasks(
         await assert_project_collaborate_by_id(db, current_user, body.project_id)
         checked_pids.add(body.project_id)
     for t in rows:
+        old_t_pid = t.project_id
+        old_t_sid = t.sprint_id
+        old_t_mid = t.milestone_id
         if t.project_id and t.project_id not in checked_pids:
             await assert_project_collaborate_by_id(db, current_user, t.project_id)
             checked_pids.add(t.project_id)
@@ -774,6 +800,44 @@ async def batch_update_tasks(
             t.sprint_id = body.sprint_id
         if "milestone_id" in fields_set:
             t.milestone_id = body.milestone_id
+        if "planned_start" in fields_set:
+            t.planned_start = body.planned_start
+        if "planned_end" in fields_set:
+            t.planned_end = body.planned_end
+        if ("sprint_id" in fields_set or "milestone_id" in fields_set) and (t.sprint_id or t.milestone_id):
+            new_m = await get_schedule_container_meta(
+                db,
+                tenant_id=current_user.tenant_id,
+                project_id=t.project_id,
+                sprint_id=t.sprint_id,
+                milestone_id=t.milestone_id,
+            )
+            old_m: ScheduleContainerMeta | None = None
+            if (old_t_sid and old_t_sid != t.sprint_id) or (old_t_mid and old_t_mid != t.milestone_id):
+                try:
+                    old_m = await get_schedule_container_meta(
+                        db,
+                        tenant_id=current_user.tenant_id,
+                        project_id=old_t_pid,
+                        sprint_id=old_t_sid,
+                        milestone_id=old_t_mid,
+                    )
+                except Exception:
+                    old_m = None
+            if new_m.project_id and t.project_id is None:
+                if new_m.project_id not in checked_pids:
+                    await assert_project_collaborate_by_id(db, current_user, new_m.project_id)
+                    checked_pids.add(new_m.project_id)
+                t.project_id = new_m.project_id
+            if not ("version_id" in fields_set and body.version_id is not None) and new_m.version_id is not None:
+                if t.version_id is None or (old_m and old_m.version_id and t.version_id == old_m.version_id):
+                    t.version_id = new_m.version_id
+            was_f_end = t.planned_end is None or (old_m is not None and old_m.end_date is not None and t.planned_end == old_m.end_date)
+            if not ("planned_end" in fields_set and body.planned_end is not None) and was_f_end and new_m.end_date is not None:
+                t.planned_end = new_m.end_date
+            if not ("planned_start" in fields_set and body.planned_start is not None) and new_m.start_date is not None:
+                if t.planned_start is None or (was_f_end and old_m is not None and old_m.start_date is not None and t.planned_start == old_m.start_date):
+                    t.planned_start = new_m.start_date
         if "task_type" in fields_set and body.task_type:
             t.task_type = body.task_type
         if "status" in fields_set and body.status and t.status != body.status:
@@ -1148,6 +1212,44 @@ async def update_task(
             if "requirement_id" not in data and task.requirement_id is None and new_parent_obj.requirement_id is not None:
                 data["requirement_id"] = new_parent_obj.requirement_id
     target_proj_id = data.get("project_id", task.project_id)
+    cand_t_sid = data.get("sprint_id", task.sprint_id)
+    cand_t_mid = data.get("milestone_id", task.milestone_id)
+    if ("sprint_id" in data or "milestone_id" in data) and (cand_t_sid or cand_t_mid):
+        new_tm = await get_schedule_container_meta(
+            db,
+            tenant_id=current_user.tenant_id,
+            project_id=target_proj_id,
+            sprint_id=cand_t_sid,
+            milestone_id=cand_t_mid,
+        )
+        old_tm: ScheduleContainerMeta | None = None
+        if (old_sprint_id and old_sprint_id != cand_t_sid) or (old_milestone_id and old_milestone_id != cand_t_mid):
+            try:
+                old_tm = await get_schedule_container_meta(
+                    db,
+                    tenant_id=current_user.tenant_id,
+                    project_id=old_project_id,
+                    sprint_id=old_sprint_id,
+                    milestone_id=old_milestone_id,
+                )
+            except Exception:
+                old_tm = None
+        if new_tm.project_id and target_proj_id is None:
+            await assert_project_collaborate_by_id(db, current_user, new_tm.project_id)
+            data["project_id"] = new_tm.project_id
+            target_proj_id = new_tm.project_id
+        cur_vid_t = data.get("version_id", task.version_id)
+        if not ("version_id" in data and data["version_id"] is not None) and new_tm.version_id is not None:
+            if cur_vid_t is None or (old_tm and old_tm.version_id and cur_vid_t == old_tm.version_id):
+                data["version_id"] = new_tm.version_id
+        cur_end_t = data.get("planned_end", task.planned_end)
+        cur_st_t = data.get("planned_start", task.planned_start)
+        was_f_t = cur_end_t is None or (old_tm is not None and old_tm.end_date is not None and cur_end_t == old_tm.end_date)
+        if not ("planned_end" in data and data["planned_end"] is not None) and was_f_t and new_tm.end_date is not None:
+            data["planned_end"] = new_tm.end_date
+        if not ("planned_start" in data and data["planned_start"] is not None) and new_tm.start_date is not None:
+            if cur_st_t is None or (was_f_t and old_tm is not None and old_tm.start_date is not None and cur_st_t == old_tm.start_date):
+                data["planned_start"] = new_tm.start_date
     if "requirement_id" in data and data["requirement_id"] is not None:
         r_conds = [
             WIRequirement.id == data["requirement_id"],
@@ -1224,8 +1326,6 @@ async def update_task(
     if "status" in data:
         if data["status"] in TASK_DONE_STATUSES:
             task.completed_at = task.completed_at or utc_now()
-            if task.actual_hours is None and "actual_hours" not in data and task.estimate_hours is not None:
-                task.actual_hours = task.estimate_hours
         else:
             task.completed_at = None
 

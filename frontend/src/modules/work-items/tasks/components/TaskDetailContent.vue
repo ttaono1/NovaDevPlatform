@@ -137,9 +137,18 @@
 
           <template v-if="!isReadonly && nextStatusAction">
             <span class="flow-arrow">→</span>
-            <button type="button" class="primary-flow-btn" @click="patchField({ status: nextStatusAction.value })">
+            <button type="button" class="primary-flow-btn" @click="handleFlowAdvance(nextStatusAction.value)">
               {{ nextStatusAction.label }}
             </button>
+            <a-button
+              v-if="task.status === 'in_progress'"
+              size="small"
+              type="text"
+              style="color: #c084fc; font-size: 12px; padding: 0 6px"
+              @click="patchField({ status: 'in_review' })"
+            >
+              转评审/联调
+            </a-button>
           </template>
 
           <span class="strip-sep" />
@@ -196,6 +205,21 @@
               <StopOutlined /> 标记阻塞
             </a-button>
           </div>
+        </div>
+
+        <!-- 完成任务且实际耗时为 0 时的一键记工时柔性确认条 -->
+        <div
+          v-if="!isReadonly && showQuickWorklogPrompt && task.status === 'done' && Number(task.actual_hours || 0) === 0 && Number(task.estimate_hours || 0) > 0"
+          class="quick-worklog-banner"
+        >
+          <span>⏱ 任务已完成，当前实际耗时为 0h（预估 <strong>{{ task.estimate_hours }}h</strong>）：</span>
+          <a-space :size="8">
+            <a-button type="primary" size="small" :loading="savingWl" @click="quickRecordEstimatedWorklog">
+              ⚡ 按预估 {{ task.estimate_hours }}h 记入实际耗时
+            </a-button>
+            <a-button size="small" @click="openManualWorklogFromPrompt">手动填明细</a-button>
+            <a-button type="text" size="small" @click="showQuickWorklogPrompt = false">忽略</a-button>
+          </a-space>
         </div>
       </div>
 
@@ -554,6 +578,21 @@
               </div>
             </div>
 
+            <div v-if="task.project_id" class="prop-grid-2">
+              <div class="prop-item">
+                <label>所属迭代</label>
+                <a-select :value="task.sprint_id || undefined" size="small" allow-clear placeholder="未排迭代" :disabled="isReadonly" @change="(v: any) => onContainerScheduleChange({ sprint_id: v || null })">
+                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+                </a-select>
+              </div>
+              <div class="prop-item">
+                <label>关联版本</label>
+                <a-select :value="task.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
+                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+                </a-select>
+              </div>
+            </div>
+
             <div class="prop-grid-2">
               <div class="prop-item">
                 <label>预估工时 (h)</label>
@@ -589,28 +628,14 @@
               </div>
               <div class="prop-item">
                 <label>计划开始</label>
-                <a-input :value="task.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => patchField({ planned_start: e.target.value || null })" />
+                <a-input :value="task.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_start: e.target.value || null }) }" />
               </div>
               <div class="prop-item">
                 <label>计划截止</label>
-                <a-input :value="task.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => patchField({ planned_end: e.target.value || null })" />
+                <a-input :value="task.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_end: e.target.value || null }) }" />
               </div>
             </div>
-
-            <div v-if="task.project_id" class="prop-grid-2">
-              <div class="prop-item">
-                <label>所属迭代</label>
-                <a-select :value="task.sprint_id || undefined" size="small" allow-clear placeholder="未排期" :disabled="isReadonly" @change="(v: any) => patchField({ sprint_id: v || null })">
-                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
-                </a-select>
-              </div>
-              <div class="prop-item">
-                <label>关联版本</label>
-                <a-select :value="task.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
-                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
-                </a-select>
-              </div>
-            </div>
+            <div v-if="scheduleSyncHint" class="schedule-sync-hint">{{ scheduleSyncHint }}</div>
 
             <!-- 低频层级与标签折叠组 -->
             <button type="button" class="more-props-toggle" @click="showMoreProps = !showMoreProps">
@@ -638,7 +663,7 @@
               </div>
               <div v-if="task.project_id" class="prop-item">
                 <label>关联里程碑节点</label>
-                <a-select :value="task.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => patchField({ milestone_id: v || null })">
+                <a-select :value="task.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => onContainerScheduleChange({ milestone_id: v || null })">
                   <a-select-option v-for="ms in projMilestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
                 </a-select>
               </div>
@@ -803,6 +828,8 @@ const hasGitInfo = computed(() => Boolean(task.value?.branch_name || task.value?
 const isDraggingFiles = ref(false)
 const assigneePopoverOpen = ref(false)
 const showMoreProps = ref(false)
+const showQuickWorklogPrompt = ref(false)
+const scheduleSyncHint = ref('')
 
 // 按需展开区块控制（默认隐藏空白卡片，彻底降噪）
 const showSubSection = ref(false)
@@ -896,9 +923,9 @@ const hoursPercent = computed(() => {
 })
 
 const NEXT_MAP: Record<string, { value: string; label: string }> = {
-  todo: { value: 'in_progress', label: '开始处理' },
-  in_progress: { value: 'in_review', label: '提交评审/联调' },
-  in_review: { value: 'done', label: '标为已完成' },
+  todo: { value: 'in_progress', label: '▶ 开始处理' },
+  in_progress: { value: 'done', label: '✓ 标记完成' },
+  in_review: { value: 'done', label: '✓ 标记完成' },
 }
 const nextStatusAction = computed(() => (task.value ? NEXT_MAP[task.value.status] || null : null))
 
@@ -1006,6 +1033,8 @@ watch(
     showGitSection.value = false
     showLinkSection.value = false
     showLinkInput.value = false
+    showQuickWorklogPrompt.value = false
+    scheduleSyncHint.value = ''
     dockExpanded.value = false
     dockHtml.value = ''
     dockKey.value++
@@ -1018,10 +1047,34 @@ watch(
 
 async function patchField(patch: Record<string, any>) {
   if (!task.value || isReadonly.value) return
+  const prevStart = task.value.planned_start
+  const prevEnd = task.value.planned_end
+  const prevVer = task.value.version_id
+  const prevStatus = task.value.status
   try {
     const res = await taskApi.update(task.value.id, patch)
     if (res.all_dev_tasks_done) {
       message.success('所属需求下全部研发任务已完成，可点击顶部「前往需求提测」！')
+    }
+    if (
+      patch.status === 'done' &&
+      prevStatus !== 'done' &&
+      Number(res.actual_hours || 0) === 0 &&
+      Number(res.estimate_hours || 0) > 0
+    ) {
+      showQuickWorklogPrompt.value = true
+    }
+    if (
+      ('sprint_id' in patch && patch.sprint_id) ||
+      ('milestone_id' in patch && patch.milestone_id)
+    ) {
+      if (
+        res.planned_start !== prevStart ||
+        res.planned_end !== prevEnd ||
+        res.version_id !== prevVer
+      ) {
+        scheduleSyncHint.value = '✨ 已跟随迭代/节点排期与版本，可按需微调'
+      }
     }
     await reloadAll()
     if (task.value) emit('updated', task.value)
@@ -1029,6 +1082,50 @@ async function patchField(patch: Record<string, any>) {
     if (task.value) syncDraftsFromTask(task.value)
     message.error(e?.response?.data?.detail || '更新失败')
   }
+}
+
+async function handleFlowAdvance(targetStatus: string) {
+  if (!task.value || isReadonly.value) return
+  const patch: Record<string, any> = { status: targetStatus }
+  if (targetStatus === 'in_progress' && !task.value.assignee_id && userStore.userInfo?.id) {
+    patch.assignee_id = userStore.userInfo.id
+  }
+  await patchField(patch)
+}
+
+async function onContainerScheduleChange(patch: Record<string, any>) {
+  scheduleSyncHint.value = ''
+  await patchField(patch)
+}
+
+async function quickRecordEstimatedWorklog() {
+  if (!task.value || !task.value.estimate_hours) return
+  savingWl.value = true
+  try {
+    await taskApi.createWorklog(task.value.id, {
+      work_date: dayjs().format('YYYY-MM-DD'),
+      hours: Number(task.value.estimate_hours),
+      note: '按预估工时一键登记',
+    })
+    showQuickWorklogPrompt.value = false
+    message.success(`已按预估登记 ${task.value.estimate_hours}h 实际耗时`)
+    await reloadAll()
+    if (task.value) emit('updated', task.value)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '登记工时失败')
+  } finally {
+    savingWl.value = false
+  }
+}
+
+function openManualWorklogFromPrompt() {
+  showQuickWorklogPrompt.value = false
+  showWorklogSection.value = true
+  showWorklogInput.value = true
+  if (task.value?.estimate_hours) {
+    wlHours.value = Number(task.value.estimate_hours)
+  }
+  nextTick(() => worklogSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
 }
 
 async function assignTaskToMe() {
@@ -1759,5 +1856,26 @@ function confirmDelete() {
 }
 .more-props-toggle:hover { border-color: rgba(24, 144, 255, 0.45); color: #69b1ff; }
 .more-props-box { display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
+.quick-worklog-banner {
+  margin-top: 8px;
+  padding: 7px 12px;
+  border-radius: 7px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.9);
+}
+.schedule-sync-hint {
+  font-size: 11.5px;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.1);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
 .fallback-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 </style>

@@ -58,6 +58,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'changed'): void
   (e: 'toggle-fullscreen', val: boolean): void
+  (e: 'navigate-tab', tab: string, query?: Record<string, string>): void
+  (e: 'open-work-item', type: 'requirement' | 'task' | 'defect', id: string): void
 }>()
 
 const route = useRoute()
@@ -66,10 +68,22 @@ const router = useRouter()
 const loading = ref(false)
 const plan = ref<MasterPlanResponse | null>(null)
 const templates = ref<ProjectTemplateItem[]>([])
-const viewMode = ref<'gantt' | 'dag' | 'sprints' | 'workload'>('gantt')
+const ganttInitContainers = ref(true)
+
+function resolveViewFromQuery(q?: unknown): 'gantt' | 'dag' | 'sprints' | 'workload' | null {
+  const v = q ? String(q) : ''
+  if (v === 'flow' || v === 'dag') return 'dag'
+  if (v === 'gantt' || v === 'sprints' || v === 'workload') return v
+  return null
+}
+
+const viewMode = ref<'gantt' | 'dag' | 'sprints' | 'workload'>(
+  resolveViewFromQuery(route.query.view) ||
+    (props.project?.management_mode === 'milestone' ? 'dag' : 'gantt')
+)
 const groupBy = ref<'track' | 'version'>('track')
 const zoom = ref<'day' | 'week' | 'month' | 'quarter'>('day')
-const filterChip = ref<'all' | 'risk' | 'mine'>('all')
+const riskOnly = ref(false)
 const isFullscreen = ref(false)
 const hoveredNodeId = ref<string | null>(null)
 const expandedIds = ref<Set<string>>(new Set(['track_project', 'track_dev', 'track_testing', 'ver_none']))
@@ -90,28 +104,49 @@ function onRightScroll() {
   requestAnimationFrame(() => { syncingScroll = false })
 }
 
-const viewModeOptions = computed(() => {
-  const opts = [
-    { label: '三轨树形甘特', value: 'gantt' },
-    { label: '飞书节点流', value: 'dag' },
-    { label: '开发迭代冲刺', value: 'sprints' },
-    { label: '人员负载视图', value: 'workload' },
-  ]
-  if (props.project?.management_mode === 'kanban') {
-    return opts.filter((o) => o.value !== 'sprints')
-  }
-  return opts
+const sprintSwitchLabel = computed(() => {
+  const devNodes = plan.value?.tracks?.dev || []
+  const sprintNodes = devNodes.filter((d: any) => d.node_type === 'sprint')
+  const activeSp = sprintNodes.find((d: any) => d.status === 'active')
+  if (activeSp) return `开发迭代 (${activeSp.name} 进行中)`
+  if (sprintNodes.length > 0) return `开发迭代 (${sprintNodes.length})`
+  return '开发迭代'
 })
+
+const viewModeOptions = computed(() => [
+  { label: '甘特图', value: 'gantt' },
+  { label: '阶段流程图', value: 'dag' },
+  { label: sprintSwitchLabel.value, value: 'sprints' },
+  { label: '人员负载', value: 'workload' },
+])
+
+watch(
+  () => route.query.view,
+  (qView) => {
+    const mapped = resolveViewFromQuery(qView)
+    if (mapped && mapped !== viewMode.value) {
+      viewMode.value = mapped
+    }
+  }
+)
 
 watch(
   () => props.project?.management_mode,
-  (m) => {
-    if (m === 'kanban' && viewMode.value === 'sprints') {
-      viewMode.value = 'gantt'
+  (m, oldM) => {
+    if (!oldM && !route.query.view && m === 'milestone') {
+      viewMode.value = 'dag'
     }
-  },
-  { immediate: true }
+  }
 )
+
+function onViewModeChange(val: any) {
+  const next = val as 'gantt' | 'dag' | 'sprints' | 'workload'
+  viewMode.value = next
+  const qVal = next === 'dag' ? 'flow' : next
+  if (route.query.view !== qVal) {
+    router.replace({ query: { ...route.query, view: qVal } })
+  }
+}
 
 // 节点新建/编辑/详情抽屉
 const drawerOpen = ref(false)
@@ -551,15 +586,19 @@ function getBarGeometry(row: any) {
   return { left: x1, width, baselineWidth, overdueWidth, startIso: ps, endIso: pe }
 }
 
-// 过滤匹配逻辑
+// 过滤匹配逻辑（顶部“只看我的”与工具栏“仅看延期/风险”正交可叠加）
 function matchesFilter(node: any): boolean {
-  const effectiveMine = props.onlyMine || filterChip.value === 'mine'
-  if (effectiveMine && props.currentUserId && node.owner_id && node.owner_id !== props.currentUserId) {
+  if (props.onlyMine && props.currentUserId && node.owner_id && node.owner_id !== props.currentUserId) {
     return false
   }
-  if (filterChip.value === 'risk') {
-    const isDelayed = Number(node.delay_days || 0) > 0 || node.status === 'delayed' || Number(node.blocked || 0) > 0 || Number(node.failed || 0) > 0
-    return isDelayed
+  if (riskOnly.value) {
+    const isDelayedOrBlocked =
+      Number(node.delay_days || 0) > 0 ||
+      node.status === 'delayed' ||
+      Boolean(node.is_blocked) ||
+      Number(node.blocked || 0) > 0 ||
+      Number(node.failed || 0) > 0
+    return isDelayedOrBlocked
   }
   return true
 }
@@ -1221,7 +1260,7 @@ function toggleFullscreen() {
   emit('toggle-fullscreen', isFullscreen.value)
 }
 
-// 点击行/条块：里程碑开右侧抽屉；开发轨展开或跳转；测试轨严格只读，带面包屑跳转测试管理页
+// 点击行/条块：里程碑开右侧抽屉；需求/任务原地滑出工作项抽屉；迭代组展开/折叠；测试轨带面包屑跳转测试管理页
 function handleRowClick(row: FlatGanttRow) {
   if (row.kind === 'group') {
     toggleExpand(row.id)
@@ -1234,6 +1273,11 @@ function handleRowClick(row: FlatGanttRow) {
     return
   }
   if (row.kind === 'dev_item') {
+    const nt = row.raw?.node_type
+    if (nt === 'requirement' || nt === 'task') {
+      emit('open-work-item', nt, row.raw.id)
+      return
+    }
     if (row.hasChildren) {
       toggleExpand(row.id)
     } else if (row.link_url) {
@@ -1571,8 +1615,17 @@ function handleDeleteMilestone(ms: MilestoneNode) {
 
 async function applySystemTemplate(tplId: string) {
   try {
-    const res = await projectWorkspaceApi.applyTemplate(props.projectId, tplId)
-    message.success(`已套用「${res.template_name}」，自动生成 ${res.created_count} 个阶段里程碑`)
+    const res = await projectWorkspaceApi.applyTemplate(
+      props.projectId,
+      tplId,
+      ganttInitContainers.value
+    )
+    const extra: string[] = []
+    if (res.default_version_created) extra.push('v1.0.0')
+    if (res.default_sprint_created) extra.push('Sprint 1')
+    message.success(
+      `已套用「${res.template_name}」，自动生成 ${res.created_count} 个阶段里程碑${extra.length ? `（同步初始化 ${extra.join(' + ')}）` : ''}`
+    )
     await loadData()
     emit('changed')
   } catch (e: any) {
@@ -1656,12 +1709,28 @@ function isTestStageMilestone(m?: MilestoneNode | null): boolean {
   return (
     m.stage_type === 'qa_regression' ||
     m.stage_type === 'submit_test' ||
+    m.stage_type === 'freeze' ||
+    /测试|回归|提测|验收/.test(m.name || '') ||
     Boolean(m.bound_test?.instantiated) ||
     Boolean(m.planned_hours && m.planned_hours > 0)
   )
 }
 
+function canQuickInstantiateMilestone(m?: MilestoneNode | null): boolean {
+  if (!m || props.isFrozen || props.canCollaborate === false || !isModuleEnabled('test_management')) {
+    return false
+  }
+  if (m.bound_test?.instantiated) return false
+  return (
+    m.stage_type === 'qa_regression' ||
+    m.stage_type === 'submit_test' ||
+    m.stage_type === 'freeze' ||
+    /测试|回归|提测|验收/.test(m.name || '')
+  )
+}
+
 async function openInstantiateModal(ms: MilestoneNode) {
+  activeMilestone.value = ms
   const platCandidates = (ms.platform_tags || []).filter((p) => ['web', 'android', 'ios', 'api'].includes(p))
   instantiateForm.value = {
     mode: 'auto',
@@ -1736,57 +1805,103 @@ defineExpose({ reload: loadData })
 
 <template>
   <div class="master-gantt-root" :class="{ 'is-fullscreen': isFullscreen }">
-    <!-- 顶部高密度控制栏 -->
+    <!-- 顶部精简控制栏（高频直出 + 低频收纳进“显示与更多”） -->
     <div class="gantt-toolbar">
       <div class="tb-left">
         <a-segmented
-          v-model:value="viewMode"
+          :value="viewMode"
           :options="viewModeOptions"
+          @change="onViewModeChange"
         />
-        <a-segmented
-          v-if="viewMode === 'gantt'"
-          v-model:value="groupBy"
+        <a-button
+          v-if="viewMode === 'gantt' || viewMode === 'dag'"
           size="small"
-          :options="[
-            { label: '按三轨计划', value: 'track' },
-            { label: '按版本交付', value: 'version' },
-          ]"
-        />
-        <a-radio-group v-model:value="filterChip" size="small" button-style="solid">
-          <a-radio-button value="all">全部</a-radio-button>
-          <a-radio-button value="risk">仅看延期/风险</a-radio-button>
-          <a-radio-button value="mine">我负责的</a-radio-button>
-        </a-radio-group>
+          :type="riskOnly ? 'primary' : 'default'"
+          :danger="riskOnly"
+          @click="riskOnly = !riskOnly"
+        >
+          <template #icon><WarningOutlined /></template>
+          仅看延期/风险
+        </a-button>
+        <a-tag
+          v-if="viewMode === 'gantt' && groupBy === 'version'"
+          color="cyan"
+          closable
+          style="margin: 0"
+          @close="groupBy = 'track'"
+        >
+          按版本交付
+        </a-tag>
+        <a-tag
+          v-if="viewMode === 'gantt' && zoom === 'quarter'"
+          color="blue"
+          closable
+          style="margin: 0"
+          @close="zoom = 'month'"
+        >
+          季度刻度
+        </a-tag>
       </div>
 
       <div class="tb-right">
         <template v-if="viewMode === 'gantt'">
-          <a-radio-group v-model:value="zoom" size="small">
+          <a-radio-group
+            :value="zoom === 'quarter' ? undefined : zoom"
+            size="small"
+            @change="(e: any) => (zoom = e.target.value)"
+          >
             <a-radio-button value="day">日</a-radio-button>
             <a-radio-button value="week">周</a-radio-button>
             <a-radio-button value="month">月</a-radio-button>
-            <a-radio-button value="quarter">季</a-radio-button>
           </a-radio-group>
           <a-button size="small" @click="scrollToToday">
             <template #icon><AimOutlined /></template>今天
           </a-button>
-          <a-button size="small" @click="expandAll(true)">全展</a-button>
-          <a-button size="small" @click="expandAll(false)">精简</a-button>
         </template>
-        <a-button size="small" @click="goCreateTestPlan">
-          <template #icon><RocketOutlined /></template>联动建测试计划
-        </a-button>
-        <a-button v-if="canManage" type="primary" size="small" @click="openCreateMilestoneModal(null)">
+        <a-button
+          v-if="canManage && (viewMode === 'gantt' || viewMode === 'dag')"
+          type="primary"
+          size="small"
+          @click="openCreateMilestoneModal(null)"
+        >
           <template #icon><PlusOutlined /></template>新建节点
         </a-button>
-        <a-tooltip :title="isFullscreen ? '退出会议投屏' : '会议投屏全屏'">
-          <a-button size="small" @click="toggleFullscreen">
-            <template #icon>
-              <FullscreenExitOutlined v-if="isFullscreen" />
-              <FullscreenOutlined v-else />
-            </template>
+        <a-dropdown placement="bottomRight">
+          <a-button size="small">
+            显示与更多 <CaretDownOutlined />
           </a-button>
-        </a-tooltip>
+          <template #overlay>
+            <a-menu>
+              <template v-if="viewMode === 'gantt'">
+                <a-menu-item key="grp_track" @click="groupBy = 'track'">
+                  {{ groupBy === 'track' ? '✓ ' : '' }}按三轨计划分组
+                </a-menu-item>
+                <a-menu-item key="grp_ver" @click="groupBy = 'version'">
+                  {{ groupBy === 'version' ? '✓ ' : '' }}按版本交付聚合
+                </a-menu-item>
+                <a-menu-divider />
+                <a-menu-item key="zoom_q" @click="zoom = 'quarter'">
+                  {{ zoom === 'quarter' ? '✓ ' : '' }}切换季度长周期视图
+                </a-menu-item>
+                <a-menu-item key="exp_all" @click="expandAll(true)">
+                  全部展开子项
+                </a-menu-item>
+                <a-menu-item key="col_all" @click="expandAll(false)">
+                  精简折叠子项
+                </a-menu-item>
+                <a-menu-divider />
+              </template>
+              <a-menu-item v-if="isModuleEnabled('test_management')" key="create_tp" @click="goCreateTestPlan">
+                <RocketOutlined /> 联动建测试计划
+              </a-menu-item>
+              <a-menu-item key="fullscreen" @click="toggleFullscreen">
+                <FullscreenExitOutlined v-if="isFullscreen" />
+                <FullscreenOutlined v-else />
+                {{ isFullscreen ? ' 退出会议投屏' : ' 会议投屏全屏' }}
+              </a-menu-item>
+            </a-menu>
+          </template>
+        </a-dropdown>
       </div>
     </div>
 
@@ -1806,7 +1921,10 @@ defineExpose({ reload: loadData })
       :can-manage="canManage"
       :can-collaborate="canCollaborate"
       :is-frozen="isFrozen"
+      :only-mine="onlyMine"
+      :current-user-id="currentUserId"
       @changed="() => { loadData(); emit('changed') }"
+      @open-work-item="(t, id) => emit('open-work-item', t, id)"
     />
 
     <!-- 视图 4：本项目人员负载热力图 -->
@@ -1820,6 +1938,11 @@ defineExpose({ reload: loadData })
     <div v-else-if="!loading && plan && !plan.tracks.project.length && !plan.tracks.testing.length && !plan.tracks.dev.length" class="smart-empty">
       <div class="se-title">当前项目尚未编排里程碑与计划</div>
       <div class="se-sub">选一套开箱模板 3 秒生成完整多端阶段计划，或手动添加首个节点</div>
+      <div v-if="canManage && project?.management_mode !== 'kanban'" style="margin-bottom: 14px">
+        <a-checkbox v-model:checked="ganttInitContainers">
+          同步初始化首发版本 (v1.0.0) 与首期双周迭代 (Sprint 1)
+        </a-checkbox>
+      </div>
       <div class="se-cards">
         <div v-for="t in templates" :key="t.id" class="tpl-card" @click="canManage && applySystemTemplate(t.id)">
           <div class="tpl-name">{{ t.name }}</div>
@@ -1887,11 +2010,27 @@ defineExpose({ reload: loadData })
 
                 <span class="kind-dot" :class="`kind-${row.kind}`" />
                 <span class="gl-label" :title="row.label">{{ row.label }}</span>
+                <a-tag
+                  v-if="row.kind === 'dev_item' && row.raw?.is_blocked"
+                  size="small"
+                  color="red"
+                  class="ro-tag"
+                  :title="row.raw.blocked_reason || '任务已标记阻塞'"
+                >
+                  🚧 阻塞
+                </a-tag>
                 <a-tag v-if="row.kind === 'milestone' && row.raw?.bound_test?.instantiated" size="small" color="cyan" class="ro-tag">
                   R{{ row.raw.bound_test.round_no || 1 }} · {{ row.raw.bound_test.execution_rate }}%
                 </a-tag>
-                <a-tag v-else-if="row.kind === 'milestone' && row.raw?.stage_type === 'qa_regression'" size="small" color="gold" class="ro-tag">
-                  待实例化{{ row.raw.planned_hours ? ` ${row.raw.planned_hours}h` : '' }}
+                <a-tag
+                  v-else-if="row.kind === 'milestone' && canQuickInstantiateMilestone(row.raw)"
+                  size="small"
+                  color="blue"
+                  class="ro-tag quick-inst-tag"
+                  title="点击一键生成对应测试计划或测试轮次"
+                  @click.stop="openInstantiateModal(row.raw)"
+                >
+                  ⚡ 一键建测试计划
                 </a-tag>
                 <a-tag v-if="row.kind === 'test_plan' || row.kind === 'test_round'" size="small" color="purple" class="ro-tag">
                   联动
@@ -2167,6 +2306,18 @@ defineExpose({ reload: loadData })
                 <div class="dc-foot">
                   <span class="dc-date">{{ m.planned_start || '-' }} ~ {{ m.planned_end || '-' }}</span>
                   <a-space :size="6">
+                    <a-tag v-if="m.bound_test?.instantiated" size="small" color="cyan" style="margin: 0">
+                      R{{ m.bound_test.round_no || 1 }} · {{ m.bound_test.execution_rate }}%
+                    </a-tag>
+                    <a-button
+                      v-else-if="canQuickInstantiateMilestone(m)"
+                      type="link"
+                      size="small"
+                      style="padding: 0; font-size: 12px"
+                      @click.stop="openInstantiateModal(m)"
+                    >
+                      ⚡ 建测试计划
+                    </a-button>
                     <a-button
                       v-if="canManage && !isFrozen && col.items.length > 1"
                       type="link"
@@ -2348,7 +2499,7 @@ defineExpose({ reload: loadData })
             <strong style="font-size: 13px; color: rgba(255,255,255,0.9)">
               关联工作项（需求 {{ msLinkedReqs.length }} · 研/测任务 {{ msLinkedTasks.length }}）
             </strong>
-            <a-button type="link" size="small" style="padding: 0" @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items' } })">
+            <a-button type="link" size="small" style="padding: 0" @click="drawerOpen = false; emit('navigate-tab', 'work_items')">
               前往工作项台
             </a-button>
           </div>
@@ -2359,7 +2510,7 @@ defineExpose({ reload: loadData })
             <div v-for="rq in msLinkedReqs" :key="rq.id" class="chk-row" style="font-size: 12px">
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
                 <a-tag size="small" color="cyan">{{ rq.req_code }}</a-tag>
-                <a @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items', req: rq.id } })">{{ rq.title }}</a>
+                <a @click="emit('open-work-item', 'requirement', rq.id)">{{ rq.title }}</a>
               </span>
               <a-space :size="4">
                 <a-tag size="small">{{ rq.status }}</a-tag>
@@ -2369,7 +2520,7 @@ defineExpose({ reload: loadData })
             <div v-for="tk in msLinkedTasks" :key="tk.id" class="chk-row" style="font-size: 12px">
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1">
                 <a-tag size="small" :color="tk.task_type === 'test' ? 'purple' : 'blue'">{{ tk.task_type === 'test' ? '测' : '研' }} · {{ tk.task_code }}</a-tag>
-                <a @click="router.push({ path: `/management/projects/${projectId}`, query: { tab: 'work_items', task: tk.id } })">{{ tk.title }}</a>
+                <a @click="emit('open-work-item', 'task', tk.id)">{{ tk.title }}</a>
               </span>
               <a-space :size="4">
                 <a-tag size="small">{{ tk.status }}</a-tag>
@@ -2419,13 +2570,13 @@ defineExpose({ reload: loadData })
         <div v-if="isTestStageMilestone(activeMilestone)" class="section-block" style="margin-bottom: 14px; padding: 12px; border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 8px; background: rgba(37, 99, 235, 0.08)">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px">
             <strong style="font-size: 13px; color: rgba(255,255,255,0.92)">
-              <RocketOutlined style="color: #60a5fa; margin-right: 4px" />测试计划与轮次实例化联动
+              <RocketOutlined style="color: #60a5fa; margin-right: 4px" />测试计划与执行轮次联动
             </strong>
             <a-tag v-if="activeMilestone.bound_test?.instantiated" color="cyan" style="margin: 0">
               已绑定执行轮次
             </a-tag>
             <a-tag v-else color="gold" style="margin: 0">
-              规划待实例化{{ activeMilestone.planned_hours ? ` · 预估 ${activeMilestone.planned_hours}h` : '' }}
+              待建测试计划{{ activeMilestone.planned_hours ? ` · 预估 ${activeMilestone.planned_hours}h` : '' }}
             </a-tag>
           </div>
           <template v-if="activeMilestone.bound_test?.instantiated">
@@ -2469,7 +2620,7 @@ defineExpose({ reload: loadData })
               size="small"
               @click="openInstantiateModal(activeMilestone)"
             >
-              <template #icon><RocketOutlined /></template>一键实例化测试计划 / 本轮执行
+              <template #icon><RocketOutlined /></template>⚡ 一键建测试计划 / 本轮执行
             </a-button>
           </template>
         </div>
@@ -2932,6 +3083,14 @@ defineExpose({ reload: loadData })
   line-height: 16px;
   padding: 0 4px;
   margin: 0;
+}
+.quick-inst-tag {
+  cursor: pointer;
+  transition: transform 0.12s, opacity 0.12s;
+}
+.quick-inst-tag:hover {
+  transform: scale(1.04);
+  opacity: 0.92;
 }
 .gl-meta-right {
   display: flex;

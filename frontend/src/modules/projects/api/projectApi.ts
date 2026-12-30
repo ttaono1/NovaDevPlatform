@@ -152,7 +152,15 @@ export interface ExecutiveBriefResponse {
     baseline_end_date?: string | null
     metrics: Record<string, any>
     collisions: any[]
-    top_blockers: Array<{ type: string; severity: string; title: string; owner_name: string; url: string }>
+    top_blockers: Array<{
+      type: string
+      entity_type?: 'requirement' | 'task' | 'defect' | string
+      entity_id?: string
+      severity: string
+      title: string
+      owner_name: string
+      url: string
+    }>
     latest_pulse?: { id: string; title: string; health_status: string; created_at?: string | null } | null
     generated_at: string
   }
@@ -187,8 +195,12 @@ export const projectWorkspaceApi = {
   deleteTemplate: (id: string): Promise<any> => http.delete(`/projects/templates/${id}`),
   saveAsTemplate: (projectId: string, data: { name: string; description?: string }): Promise<any> =>
     http.post(`/projects/${projectId}/save-as-template`, data),
-  applyTemplate: (projectId: string, templateId: string): Promise<any> =>
-    http.post(`/projects/${projectId}/apply-template/${templateId}`),
+  applyTemplate: (projectId: string, templateId: string, initDefaultContainers = false): Promise<any> =>
+    http.post(
+      `/projects/${projectId}/apply-template/${templateId}`,
+      { init_default_containers: initDefaultContainers },
+      { params: { init_default_containers: initDefaultContainers } }
+    ),
 
   // 基线 / 健康度 / 简报 / 甘特 / 待办 / 文档
   lockBaseline: (projectId: string, data: { reason?: string; reset_existing?: boolean; planned_end_date?: string | null }): Promise<any> =>
@@ -302,9 +314,16 @@ export const projectWorkspaceApi = {
   completeSprint: (projectId: string, sprintId: string, data: { carryover_to_sprint_id?: string | null; retrospective_note?: string }): Promise<any> =>
     http.post(`/projects/${projectId}/sprints/${sprintId}/complete`, data),
 
-  // RAID 风险 / 阻塞 / 决策台账
-  listRisks: (projectId: string, params?: { item_type?: string; status?: string; level?: string }): Promise<any[]> =>
+  // 风险与阻塞跟进 & 实时内生阻塞聚合
+  listRisks: (projectId: string, params?: { item_type?: string; status?: string; level?: string; only_mine?: boolean }): Promise<any[]> =>
     http.get(`/projects/${projectId}/risks`, { params }),
+  getIntrinsicBlockers: (projectId: string, params?: { only_mine?: boolean }): Promise<{
+    blocked_tasks: Array<{ id: string; task_code: string; title: string; priority: string; status: string; blocked_reason: string; assignee_id?: string | null; assignee_name: string }>
+    high_defects: Array<{ id: string; defect_num: string; title: string; severity: string; status: string; assignee_ids?: string[]; assignee_name: string }>
+    pending_changes: Array<{ id: string; requirement_id: string; req_code: string; title: string; reason: string; owner_id?: string | null }>
+    collisions: Array<{ source_id: string; source_name: string; target_id: string; target_name: string; squeeze_days: number; label: string }>
+    total_count: number
+  }> => http.get(`/projects/${projectId}/intrinsic-blockers`, { params }),
   createRisk: (projectId: string, data: any): Promise<any> =>
     http.post(`/projects/${projectId}/risks`, data),
   updateRisk: (projectId: string, riskId: string, data: any): Promise<any> =>

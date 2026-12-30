@@ -260,8 +260,9 @@ async def apply_template_to_project(
     project: Project,
     template: ProjectTemplate,
     actor_id: uuid.UUID | None,
+    init_default_containers: bool = False,
 ) -> list[ProjectMilestone]:
-    """根据模板为新项目生成 DAG 里程碑清单（自动映射相对起止日期与前置依赖）"""
+    """根据模板为新项目生成阶段里程碑清单（可选同步初始化默认首发版本 v1.0.0 与智能排期 Sprint 1）"""
     base_date = project.planned_start_date or date.today()
     defs = template.default_milestones_json or []
     created: list[ProjectMilestone] = []
@@ -319,6 +320,90 @@ async def apply_template_to_project(
         project.end_date = project.planned_end_date.isoformat()
     if template.default_automation_json and not project.automation_config_json:
         project.automation_config_json = dict(template.default_automation_json)
+
+    # 按需同步初始化默认首发版本 v1.0.0 与首期迭代 Sprint 1（防重、防跨测试窗口假碰撞）
+    if init_default_containers:
+        existing_vers = list(
+            (
+                await db.execute(
+                    select(Version).where(
+                        Version.tenant_id == project.tenant_id,
+                        Version.project_id == project.id,
+                        Version.is_deleted.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        target_ver: Version | None = existing_vers[0] if existing_vers else None
+        max_end = max((m.planned_end for m in created if m.planned_end), default=(project.planned_end_date or (base_date + timedelta(days=14))))
+        if target_ver is None:
+            ver_chk = [
+                {
+                    "id": c.get("id") or f"vchk_{ci}_{uuid.uuid4().hex[:6]}",
+                    "title": c.get("title") or "发布检查项",
+                    "required": bool(c.get("required", True)),
+                    "done": False,
+                }
+                for ci, c in enumerate(template.default_checklist_json or [])
+                if isinstance(c, dict)
+            ]
+            target_ver = Version(
+                id=uuid.uuid4(),
+                tenant_id=project.tenant_id,
+                project_id=project.id,
+                version_number="v1.0.0",
+                version_name="初始首发版本",
+                product_name=project.product_module,
+                status="in_progress",
+                target_release_date=max_end,
+                release_checklist=ver_chk,
+                pm_id=actor_id,
+                created_by_id=actor_id,
+            )
+            db.add(target_ver)
+            await db.flush()
+            for ms in created:
+                if ms.version_id is None:
+                    ms.version_id = target_ver.id
+
+        eff_mode = (project.management_mode or template.management_mode or "scrum").lower()
+        if eff_mode != "kanban":
+            existing_sp = (
+                await db.execute(
+                    select(ProjectSprint.id).where(
+                        ProjectSprint.tenant_id == project.tenant_id,
+                        ProjectSprint.project_id == project.id,
+                        ProjectSprint.is_deleted.is_(False),
+                    )
+                )
+            ).first()
+            if not existing_sp:
+                dev_ms = [m for m in created if m.stage_type in ("dev", "submit_test") and m.planned_start and m.planned_end]
+                if dev_ms:
+                    sp_start = min(m.planned_start for m in dev_ms if m.planned_start)
+                    sp_end = max(m.planned_end for m in dev_ms if m.planned_end)
+                else:
+                    qa_starts = [m.planned_start for m in created if m.stage_type in ("qa_regression", "freeze", "release") and m.planned_start]
+                    cap_end = min(qa_starts) if qa_starts else max_end
+                    sp_start = base_date
+                    sp_end = max(sp_start, min(base_date + timedelta(days=13), cap_end))
+                sp = ProjectSprint(
+                    tenant_id=project.tenant_id,
+                    project_id=project.id,
+                    version_id=target_ver.id if target_ver else None,
+                    name="Sprint 1",
+                    goal="首期核心研发冲刺",
+                    status="active",
+                    start_date=sp_start,
+                    end_date=sp_end,
+                    started_at=utc_now(),
+                    capacity_points=120,
+                    created_by_id=actor_id,
+                )
+                db.add(sp)
+
     await db.flush()
     return created
 
@@ -1122,6 +1207,14 @@ async def refresh_project_metrics_cache(
     if proj.health_override_mode != "manual":
         proj.health_status = res["system_health"]
     await db.flush()
+    # 主动清除概览简报 Redis 缓存，确保任意工作项/节点流转后切回概览页数据 0 延迟一致
+    try:
+        from app.core.redis import redis_client
+
+        if redis_client:
+            await redis_client.delete(f"proj:brief:{tenant_id}:{project_id}")
+    except Exception:
+        pass
     return res
 
 
@@ -1309,6 +1402,8 @@ async def build_project_master_plan(
                     "owner_name": tk.get("assignee_name"),
                     "planned_start": tk.get("planned_start"),
                     "planned_end": tk.get("planned_end"),
+                    "is_blocked": bool(tk.get("is_blocked", False)),
+                    "blocked_reason": tk.get("blocked_reason"),
                     "progress_pct": 100 if tk["status"] == "done" else (50 if tk["status"] in ("in_progress", "in_review") else 0),
                     "link_url": f"/management/projects/{project.id}?tab=work_items&sub=tasks&task={tk['id']}",
                 }
@@ -1360,6 +1455,8 @@ async def build_project_master_plan(
                     "owner_name": tk.get("assignee_name"),
                     "planned_start": tk.get("planned_start"),
                     "planned_end": tk.get("planned_end"),
+                    "is_blocked": bool(tk.get("is_blocked", False)),
+                    "blocked_reason": tk.get("blocked_reason"),
                     "progress_pct": 100 if tk["status"] == "done" else (50 if tk["status"] in ("in_progress", "in_review") else 0),
                     "link_url": f"/management/projects/{project.id}?tab=work_items&sub=tasks&task={tk['id']}",
                 }
@@ -1641,9 +1738,30 @@ async def build_project_executive_facts(
                 "severity": "high",
                 "title": f"存在 {mc['defects']['p0']} 个未关闭 P0 致命缺陷",
                 "owner_name": "研发团队",
-                "url": f"/management/projects/{project.id}?tab=work_items",
+                "url": f"/management/projects/{project.id}?tab=work_items&sub=defects",
             }
         )
+    if module_registry.is_enabled("work_items"):
+        try:
+            from app.modules.work_items.facade import list_project_intrinsic_blockers
+
+            intr = await list_project_intrinsic_blockers(
+                db, tenant_id=project.tenant_id, project_id=project.id
+            )
+            for bt in intr.get("blocked_tasks", [])[:3]:
+                top_blockers.append(
+                    {
+                        "type": "blocked_task",
+                        "entity_type": "task",
+                        "entity_id": bt["id"],
+                        "severity": "high" if bt.get("priority") in ("P0", "P1") else "medium",
+                        "title": f"任务阻塞【{bt['task_code']} {bt['title']}】：{bt['blocked_reason']}",
+                        "owner_name": bt.get("assignee_name") or "未指派",
+                        "url": f"/management/projects/{project.id}?tab=work_items&sub=tasks&task={bt['id']}",
+                    }
+                )
+        except Exception:
+            pass
     if mc["defects"]["p1"] > 0:
         top_blockers.append(
             {
@@ -1838,6 +1956,7 @@ async def evaluate_version_release_gate(
     gate_cfg.setdefault("min_ui_pass_rate", 90.0)
     gate_cfg.setdefault("require_report_go", False)
     gate_cfg.setdefault("require_checklist_done", True)
+    gate_cfg.setdefault("require_requirements_accepted", False)
     resolved_cfg = await get_quality_gate_config(
         db,
         tenant_id=tenant_id,
@@ -1847,6 +1966,71 @@ async def evaluate_version_release_gate(
     gate_cfg.update(resolved_cfg)
 
     checks: list[dict[str, Any]] = []
+
+    # 1.5 版本关联需求交付验收（兼容直绑 version_id 与经迭代归属）
+    requirement_metrics: dict[str, Any] = {
+        "total": 0,
+        "accepted": 0,
+        "in_testing": 0,
+        "in_progress": 0,
+        "pending_review": 0,
+        "items": [],
+    }
+    if module_registry.is_enabled("work_items"):
+        from app.modules.work_items.facade import get_versions_requirement_summary
+
+        sp_rows = (
+            await db.execute(
+                select(ProjectSprint.id, ProjectSprint.version_id).where(
+                    ProjectSprint.tenant_id == tenant_id,
+                    ProjectSprint.version_id == version.id,
+                    ProjectSprint.is_deleted.is_(False),
+                )
+            )
+        ).all()
+        sp_ver_map = {sid: vid for sid, vid in sp_rows if vid}
+        req_sum_map = await get_versions_requirement_summary(
+            db,
+            tenant_id=tenant_id,
+            project_id=project.id if project else version.project_id,
+            version_ids=[version.id],
+            sprint_version_map=sp_ver_map,
+        )
+        requirement_metrics = req_sum_map.get(version.id, requirement_metrics)
+        req_tot = int(requirement_metrics.get("total", 0) or 0)
+        req_acc = int(requirement_metrics.get("accepted", 0) or 0)
+        require_req_acc = bool(gate_cfg.get("require_requirements_accepted", False))
+        if req_tot == 0:
+            checks.append(
+                {
+                    "key": "requirements_accepted",
+                    "label": "版本关联需求交付验收",
+                    "category": "requirements",
+                    "threshold": "全部验收" if require_req_acc else "可选参考",
+                    "actual": "无关联需求",
+                    "status": "skipped",
+                    "detail": "该版本暂未关联需求工作项（允许自由跳步跳过）",
+                }
+            )
+        else:
+            unacc = req_tot - req_acc
+            passed_req = (unacc == 0) or (not require_req_acc)
+            checks.append(
+                {
+                    "key": "requirements_accepted",
+                    "label": "版本关联需求交付验收",
+                    "category": "requirements",
+                    "threshold": "全部验收通过" if require_req_acc else "建议验收（未设硬阻断）",
+                    "actual": f"{req_acc}/{req_tot} 已验收",
+                    "status": "pass" if passed_req else "fail",
+                    "detail": (
+                        f"关联 {req_tot} 项需求已全部验收通过"
+                        if unacc == 0
+                        else f"已验收 {req_acc}/{req_tot}，尚有 {unacc} 项未完成验收"
+                        + ("" if require_req_acc else "（当前未开启强制阻断）")
+                    ),
+                }
+            )
 
     # 2. 缺陷门禁（work_items）
     defect_metrics = {"total": 0, "open_total": 0, "closed_total": 0, "open_p0": 0, "open_p1": 0, "defects": []}
@@ -2091,6 +2275,7 @@ async def evaluate_version_release_gate(
         "checks": checks,
         "gate_config": gate_cfg,
         "bound_automation": bound_auto,
+        "requirement_metrics": requirement_metrics,
         "defect_metrics": {
             "total": defect_metrics.get("total", 0),
             "open_total": defect_metrics.get("open_total", 0),
@@ -2113,8 +2298,13 @@ async def generate_version_release_notes(
     user: User,
     use_ai: bool = True,
 ) -> dict[str, Any]:
-    """自动汇总版本修复缺陷与里程碑产出 Release Notes（支持 LLM 润色与确定性降级）"""
+    """自动汇总版本交付需求（REQ）、修复缺陷（DTS）与质量门禁产出三段式 Release Notes（支持 LLM 润色与确定性降级）"""
     gate = await evaluate_version_release_gate(db, tenant_id=user.tenant_id, version=version, project=project)
+    req_metrics = gate.get("requirement_metrics") or {}
+    req_items: list[dict[str, Any]] = list(req_metrics.get("items") or [])
+    delivered_reqs = [r for r in req_items if r.get("is_accepted")]
+    pending_reqs = [r for r in req_items if not r.get("is_accepted")]
+
     fixed_defects: list[dict[str, Any]] = []
     open_high: list[dict[str, Any]] = []
     if module_registry.is_enabled("work_items"):
@@ -2151,13 +2341,20 @@ async def generate_version_release_notes(
         f"# {project.name if project else ''} {version.version_number} ({version.version_name}) 发布说明",
         f"> 计划/实际发版日：{version.actual_release_date or version.target_release_date or date.today()} | Git Tag：`{version.git_tag or '未标注'}`",
         "",
-        "## 一、版本里程碑与核心交付",
     ]
-    if milestones:
-        for m in milestones:
-            lines.append(f"- **{m.name}**（{m.status}）")
+    if req_items:
+        lines.append(f"## 一、新特性与需求交付（已验收 {len(delivered_reqs)}/{len(req_items)} 项）")
+        target_list = delivered_reqs if delivered_reqs else req_items
+        for r in target_list[:40]:
+            st_tag = "" if r.get("is_accepted") else f"（当前状态：{r.get('status')}）"
+            lines.append(f"- `[{r['req_code']}]` ({r['priority']}) {r['title']}{st_tag}")
     else:
-        lines.append("- 本版本常规功能迭代与稳定性升级。")
+        lines.append("## 一、版本阶段节点与核心交付")
+        if milestones:
+            for m in milestones:
+                lines.append(f"- **{m.name}**（{m.status}）")
+        else:
+            lines.append("- 本版本常规功能迭代与稳定性升级。")
 
     lines.extend(["", f"## 二、问题修复（共 {len(fixed_defects)} 项）"])
     if fixed_defects:
@@ -2171,14 +2368,19 @@ async def generate_version_release_notes(
     gate_summary = "✅ 全部通过" if gate["overall_passed"] else f"⚠️ 存在 {gate['failed_count']} 项待关注"
     lines.append(
         f"- 质量门禁体检：{gate_summary}；"
-        f"手工用例通过率 {tm.get('pass_rate', 0)}%，执行率 {tm.get('execution_rate', 0)}%。"
+        + (f"关联需求验收 {len(delivered_reqs)}/{len(req_items)} 项；" if req_items else "")
+        + f"手工用例通过率 {tm.get('pass_rate', 0)}%，执行率 {tm.get('execution_rate', 0)}%。"
     )
+    if pending_reqs:
+        lines.append(f"- **待跟进未完成验收需求（{len(pending_reqs)} 项）**：")
+        for pr in pending_reqs[:10]:
+            lines.append(f"  - `[{pr['req_code']}]` {pr['title']}（{pr['status']}）")
     if open_high:
-        lines.append("- **已知未闭环高优项**：")
+        lines.append("- **已知未闭环高优缺陷**：")
         for d in open_high[:10]:
             lines.append(f"  - `[{d['defect_num']}]` ({d['severity']}) {d['title']}")
-    else:
-        lines.append("- 当前无未闭环 P0/P1 高危缺陷。")
+    elif not pending_reqs:
+        lines.append("- 当前无未闭环 P0/P1 高危缺陷或未验收遗留需求。")
 
     draft_md = "\n".join(lines)
     ai_powered = False
@@ -2193,7 +2395,7 @@ async def generate_version_release_notes(
                         {
                             "role": "user",
                             "content": (
-                                "请将以下版本发布草稿润色为面向业务与技术团队的专业中文 Release Notes（保留所有真实缺陷编号与数据，不要编造新内容）：\n\n"
+                                "请将以下版本发布草稿润色为面向业务与技术团队的专业中文 Release Notes（严格保留所有真实需求编号 REQ-xxx、缺陷编号与客观数据，不要编造新内容）：\n\n"
                                 + draft_md
                             ),
                         }

@@ -174,6 +174,22 @@
             </a-button>
           </div>
         </div>
+
+        <!-- 研发子任务全部完成后的双模式柔性提测引导条 -->
+        <div
+          v-if="!isReadonly && req.status === 'in_progress' && (req.dev_task_total || 0) > 0 && req.dev_task_done === req.dev_task_total"
+          class="dev-done-promote-banner"
+        >
+          <span>🎉 全部研发子任务已完成（{{ req.dev_task_done }}/{{ req.dev_task_total }}），可直接流转提测：</span>
+          <a-space :size="8">
+            <a-button type="primary" size="small" @click="patchField({ status: 'testing' })">
+              🚀 直接转提测并通知测试
+            </a-button>
+            <a-button v-if="canLaunchSelfTest" size="small" @click="openLaunchSelfTestModal">
+              📋 发起正式自测准入单
+            </a-button>
+          </a-space>
+        </div>
       </div>
 
       <!-- ==================== 3. 双栏主体（通透区块 + 吸底评论舱） ==================== -->
@@ -396,6 +412,14 @@
             <section ref="traceSectionRef" class="content-block">
               <a-tabs v-model:activeKey="traceTab" size="small" class="compact-trace-tabs">
                 <a-tab-pane key="cases" :tab="`测试用例 ${req.case_passed || 0}/${req.case_total || 0}`">
+                  <div v-if="testMgmtEnabled && !isReadonly" class="trace-case-actions">
+                    <a-button size="small" type="primary" ghost @click="goWriteTestCase">
+                      + 编写用例
+                    </a-button>
+                    <a-button size="small" @click="goAiGenerateCases">
+                      ✨ AI 生成用例
+                    </a-button>
+                  </div>
                   <div v-if="(req.linked_cases || []).length" class="trace-list">
                     <div v-for="c in req.linked_cases" :key="c.id" class="sub-line">
                       <a-tag color="cyan" style="margin: 0">{{ c.case_number }}</a-tag>
@@ -405,7 +429,7 @@
                       </a-tag>
                     </div>
                   </div>
-                  <div v-else class="empty-inline-tip">暂无关联测试用例</div>
+                  <div v-else class="empty-inline-tip">暂无关联测试用例，可点击上方按钮快速编写或由 AI 自动拆解生成</div>
                 </a-tab-pane>
                 <a-tab-pane key="self_tests" :tab="`研发自测 ${(req.linked_self_tests || []).length}`">
                   <div v-if="(req.linked_self_tests || []).length" class="trace-list">
@@ -582,6 +606,21 @@
               </div>
             </div>
 
+            <div v-if="req.project_id" class="prop-grid-2">
+              <div class="prop-item">
+                <label>所属迭代</label>
+                <a-select :value="req.sprint_id || undefined" size="small" allow-clear placeholder="需求池" :disabled="isReadonly" @change="(v: any) => onContainerScheduleChange({ sprint_id: v || null })">
+                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+                </a-select>
+              </div>
+              <div class="prop-item">
+                <label>关联版本</label>
+                <a-select :value="req.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
+                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+                </a-select>
+              </div>
+            </div>
+
             <div class="prop-grid-2">
               <div class="prop-item">
                 <label>预估工时 (h)</label>
@@ -602,28 +641,14 @@
               </div>
               <div class="prop-item">
                 <label>计划开始</label>
-                <a-input :value="req.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => patchField({ planned_start: e.target.value || null })" />
+                <a-input :value="req.planned_start || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_start: e.target.value || null }) }" />
               </div>
               <div class="prop-item">
                 <label>计划截止</label>
-                <a-input :value="req.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => patchField({ planned_end: e.target.value || null })" />
+                <a-input :value="req.planned_end || ''" type="date" size="small" :disabled="isReadonly" @change="(e: any) => { scheduleSyncHint = ''; patchField({ planned_end: e.target.value || null }) }" />
               </div>
             </div>
-
-            <div v-if="req.project_id" class="prop-grid-2">
-              <div class="prop-item">
-                <label>所属迭代</label>
-                <a-select :value="req.sprint_id || undefined" size="small" allow-clear placeholder="需求池" :disabled="isReadonly" @change="(v: any) => patchField({ sprint_id: v || null })">
-                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
-                </a-select>
-              </div>
-              <div class="prop-item">
-                <label>关联版本</label>
-                <a-select :value="req.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
-                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
-                </a-select>
-              </div>
-            </div>
+            <div v-if="scheduleSyncHint" class="schedule-sync-hint">{{ scheduleSyncHint }}</div>
 
             <!-- 次级低频属性折叠组（减少首屏压迫感） -->
             <button type="button" class="more-props-toggle" @click="showMoreProps = !showMoreProps">
@@ -634,7 +659,7 @@
             <div v-if="showMoreProps" class="more-props-box">
               <div v-if="req.project_id" class="prop-item">
                 <label>关联里程碑节点</label>
-                <a-select :value="req.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => patchField({ milestone_id: v || null })">
+                <a-select :value="req.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => onContainerScheduleChange({ milestone_id: v || null })">
                   <a-select-option v-for="ms in projMilestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
                 </a-select>
               </div>
@@ -872,10 +897,15 @@
     </a-modal>
 
     <!-- 智能拆分任务弹窗 -->
-    <a-modal v-model:open="splitModalOpen" :title="`智能拆分子任务 · ${req?.req_code}`" width="740px" :confirm-loading="splitting" @ok="confirmSplit">
-      <div style="margin-bottom: 10px">
-        <span style="color: rgba(255,255,255,0.65); margin-right: 8px">勾选涉及端侧一键生成草稿：</span>
-        <a-checkbox-group v-model:value="splitPlatforms" :options="PLATFORM_TAG_OPTIONS" @change="rebuildSplitDrafts" />
+    <a-modal v-model:open="splitModalOpen" :title="`智能拆分子任务 · ${req?.req_code}`" width="760px" :confirm-loading="splitting" @ok="confirmSplit">
+      <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px">
+        <div>
+          <span style="color: rgba(255,255,255,0.65); margin-right: 8px">勾选研发端侧：</span>
+          <a-checkbox-group v-model:value="splitPlatforms" :options="PLATFORM_TAG_OPTIONS.filter((o) => o.value !== 'qa')" @change="rebuildSplitDrafts" />
+        </div>
+        <a-checkbox v-model:checked="splitIncludeQa" @change="rebuildSplitDrafts">
+          同步生成 1 条测试验证任务
+        </a-checkbox>
       </div>
       <div class="split-draft-list">
         <div v-for="(row, idx) in splitDraftRows" :key="idx" class="split-draft-row">
@@ -984,6 +1014,7 @@ const router = useRouter()
 const projectStore = useProjectStore()
 const userStore = useUserStore()
 const aiEnabled = computed(() => isModuleEnabled('ai_platform'))
+const testMgmtEnabled = computed(() => isModuleEnabled('test_management'))
 
 const loading = ref(false)
 const req = ref<WIRequirementItem | null>(null)
@@ -1006,6 +1037,7 @@ const isReadonly = computed(() => Boolean(props.readonly || req.value?.can_edit 
 const isDraggingFiles = ref(false)
 const ownerPopoverOpen = ref(false)
 const showMoreProps = ref(false)
+const scheduleSyncHint = ref('')
 
 // 按需展开控制（空区块默认不显示空白输入框噪音）
 const showAcSection = ref(false)
@@ -1088,6 +1120,7 @@ const selfTestForm = ref({
 const splitModalOpen = ref(false)
 const splitting = ref(false)
 const splitPlatforms = ref<string[]>(['backend', 'web'])
+const splitIncludeQa = ref(true)
 const splitDraftRows = ref<Array<{ title: string; task_type: string; platform_tag?: string; assignee_id?: string; estimate_hours: number }>>([])
 
 const projects = computed(() => projectStore.projects)
@@ -1129,10 +1162,10 @@ const parentReqCandidates = computed(() => {
 
 const NEXT_STATUS_MAP: Record<string, { value: string; label: string }> = {
   draft: { value: 'reviewing', label: '提交评审' },
-  reviewing: { value: 'ready', label: '评审通过 → 待研发' },
-  ready: { value: 'in_progress', label: '开始研发' },
-  in_progress: { value: 'testing', label: '流转测试中' },
-  testing: { value: 'accepted', label: '标记已验收' },
+  reviewing: { value: 'ready', label: '✓ 评审通过' },
+  ready: { value: 'in_progress', label: '▶ 开始研发' },
+  in_progress: { value: 'testing', label: '🚀 转提测' },
+  testing: { value: 'accepted', label: '✓ 验收通过' },
   accepted: { value: 'released', label: '标记已上线' },
 }
 const nextStatusAction = computed(() => (req.value ? NEXT_STATUS_MAP[req.value.status] || null : null))
@@ -1214,6 +1247,7 @@ watch(
     showQuickSubInput.value = false
     showLinkInput.value = false
     ownerPopoverOpen.value = false
+    scheduleSyncHint.value = ''
     dockExpanded.value = false
     dockHtml.value = ''
     dockKey.value++
@@ -1226,14 +1260,57 @@ watch(
 
 async function patchField(patch: Record<string, any>) {
   if (!req.value || isReadonly.value) return
+  const prevStart = req.value.planned_start
+  const prevEnd = req.value.planned_end
+  const prevVer = req.value.version_id
   try {
-    await requirementApi.update(req.value.id, patch)
+    const updated = await requirementApi.update(req.value.id, patch)
+    if (
+      ('sprint_id' in patch && patch.sprint_id) ||
+      ('milestone_id' in patch && patch.milestone_id)
+    ) {
+      if (
+        updated.planned_start !== prevStart ||
+        updated.planned_end !== prevEnd ||
+        updated.version_id !== prevVer
+      ) {
+        scheduleSyncHint.value = '✨ 已跟随迭代/节点排期与版本，可按需微调'
+      }
+    }
     await reloadAll()
     if (req.value) emit('updated', req.value)
   } catch (e: any) {
     if (req.value) syncDraftsFromReq(req.value)
     message.error(e?.response?.data?.detail || '更新失败')
   }
+}
+
+async function onContainerScheduleChange(patch: Record<string, any>) {
+  scheduleSyncHint.value = ''
+  await patchField(patch)
+}
+
+function goWriteTestCase() {
+  if (!req.value) return
+  router.push({
+    path: '/cases/list',
+    query: {
+      ...(req.value.project_id ? { projectId: req.value.project_id } : {}),
+      requirementId: req.value.id,
+      quickCreate: '1',
+    },
+  })
+}
+
+function goAiGenerateCases() {
+  if (!req.value) return
+  router.push({
+    path: '/testing/ai-studio',
+    query: {
+      tab: 'generate',
+      requirementId: req.value.id,
+    },
+  })
 }
 
 async function assignOwnerToMe() {
@@ -1543,17 +1620,34 @@ async function confirmLaunchSelfTest() {
 function rebuildSplitDrafts() {
   if (!req.value) return
   const pMap = Object.fromEntries(PLATFORM_TAG_OPTIONS.map((o) => [o.value, o.label]))
-  splitDraftRows.value = splitPlatforms.value.map((p) => ({
+  const devPlats = splitPlatforms.value.filter((p) => p !== 'qa')
+  const totalCount = devPlats.length + (splitIncludeQa.value ? 1 : 0)
+  const totalEst = Number(req.value.estimate_hours || 0)
+  const perHours = totalEst > 0 && totalCount > 0 ? Math.max(1, Math.round((totalEst / totalCount) * 2) / 2) : 0
+
+  const rows = devPlats.map((p) => ({
     title: `[${pMap[p] || p}] ${req.value!.title}`,
-    task_type: p === 'qa' ? 'test' : 'dev',
+    task_type: 'dev',
     platform_tag: p,
-    assignee_id: (p === 'qa' ? req.value!.qa_owner_id : req.value!.dev_owner_id) || undefined,
-    estimate_hours: 8,
+    assignee_id: req.value!.dev_owner_id || undefined,
+    estimate_hours: perHours || 8,
   }))
+  if (splitIncludeQa.value) {
+    rows.push({
+      title: `[测试验证] ${req.value.title}`,
+      task_type: 'test',
+      platform_tag: 'qa',
+      assignee_id: req.value.qa_owner_id || undefined,
+      estimate_hours: perHours || 4,
+    })
+  }
+  splitDraftRows.value = rows
 }
 function openSplitModal() {
   if (!req.value) return
-  splitPlatforms.value = req.value.platform_tags?.length ? [...req.value.platform_tags] : ['backend', 'web']
+  const rawPlats = (req.value.platform_tags || []).filter((p) => p !== 'qa')
+  splitPlatforms.value = rawPlats.length ? [...rawPlats] : ['backend', 'web']
+  splitIncludeQa.value = true
   rebuildSplitDrafts()
   splitModalOpen.value = true
 }
@@ -2222,6 +2316,33 @@ function confirmDelete() {
 }
 .more-props-toggle:hover { border-color: rgba(24, 144, 255, 0.45); color: #69b1ff; }
 .more-props-box { display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
+.dev-done-promote-banner {
+  margin-top: 8px;
+  padding: 7px 12px;
+  border-radius: 7px;
+  background: rgba(37, 99, 235, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.92);
+}
+.trace-case-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.schedule-sync-hint {
+  font-size: 11.5px;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.1);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
 
 .fallback-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .split-draft-list { display: flex; flex-direction: column; gap: 8px; }

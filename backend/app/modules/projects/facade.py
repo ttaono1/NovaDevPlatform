@@ -51,6 +51,84 @@ class ProjectDefaultRoles:
     product_manager_ids: tuple[uuid.UUID, ...] = ()
 
 
+@dataclass(frozen=True)
+class ScheduleContainerMeta:
+    project_id: uuid.UUID | None = None
+    version_id: uuid.UUID | None = None
+    start_date: Any = None
+    end_date: Any = None
+
+
+async def get_schedule_container_meta(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    sprint_id: uuid.UUID | None = None,
+    milestone_id: uuid.UUID | None = None,
+) -> ScheduleContainerMeta:
+    """
+    安全读取排期容器（迭代 Sprint / 阶段节点 Milestone）关联版本与起止日元数据：
+    - 强制校验容器归属同一租户与目标 project_id（防跨项目错绑脏数据）；
+    - 若同时存在 sprint_id 与 milestone_id，优先取迭代的起止日与关联版本，缺失项再回退取里程碑。
+    """
+    from fastapi import HTTPException
+    from app.modules.projects.models import ProjectMilestone, ProjectSprint
+
+    eff_pid = project_id
+    ver_id: uuid.UUID | None = None
+    s_date = None
+    e_date = None
+
+    if sprint_id is not None:
+        sp = (
+            await db.execute(
+                select(ProjectSprint).where(
+                    ProjectSprint.id == sprint_id,
+                    ProjectSprint.tenant_id == tenant_id,
+                    ProjectSprint.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if not sp:
+            raise HTTPException(status_code=404, detail="指定的目标迭代不存在")
+        if eff_pid is not None and sp.project_id != eff_pid:
+            raise HTTPException(status_code=400, detail="目标迭代不属于所选项目")
+        eff_pid = eff_pid or sp.project_id
+        ver_id = sp.version_id
+        s_date = sp.start_date
+        e_date = sp.end_date
+
+    if milestone_id is not None:
+        ms = (
+            await db.execute(
+                select(ProjectMilestone).where(
+                    ProjectMilestone.id == milestone_id,
+                    ProjectMilestone.tenant_id == tenant_id,
+                    ProjectMilestone.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if not ms:
+            raise HTTPException(status_code=404, detail="指定的目标阶段节点不存在")
+        if eff_pid is not None and ms.project_id != eff_pid:
+            raise HTTPException(status_code=400, detail="目标阶段节点不属于所选项目")
+        eff_pid = eff_pid or ms.project_id
+        if ver_id is None and ms.version_id is not None:
+            ver_id = ms.version_id
+        if s_date is None and ms.planned_start is not None:
+            s_date = ms.planned_start
+        if e_date is None and ms.planned_end is not None:
+            e_date = ms.planned_end
+
+    return ScheduleContainerMeta(
+        project_id=eff_pid,
+        version_id=ver_id,
+        start_date=s_date,
+        end_date=e_date,
+    )
+
+
 ProjectScopeResolverFn = Callable[
     [AsyncSession, User, str, str],
     Awaitable[set[uuid.UUID] | None],
@@ -513,10 +591,12 @@ __all__ = [
     "ProjectBrief",
     "VersionBrief",
     "ProjectDefaultRoles",
+    "ScheduleContainerMeta",
     "register_project_scope_resolver",
     "get_projects_map",
     "get_versions_map",
     "get_project_default_roles",
+    "get_schedule_container_meta",
     "get_project_member_ids",
     "check_release_gate",
     "is_project_baseline_locked",

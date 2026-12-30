@@ -36,12 +36,14 @@ from app.models.base import utc_now
 from app.models.requirement_document import RequirementDocument
 from app.models.user import User
 from app.modules.projects.facade import (
+    ScheduleContainerMeta,
     apply_project_scope_filter,
     assert_project_access,
     assert_project_collaborate_by_id,
     assert_project_comment_by_id,
     get_collaborate_project_ids,
     get_projects_map,
+    get_schedule_container_meta,
     get_versions_map,
     get_visible_project_ids,
     is_project_baseline_locked,
@@ -235,6 +237,69 @@ async def _validate_req_parent_and_doc(
             raise HTTPException(status_code=404, detail="关联的 PRD 需求文档不存在")
 
 
+async def _apply_req_container_inheritance(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    version_id: uuid.UUID | None,
+    sprint_id: uuid.UUID | None,
+    milestone_id: uuid.UUID | None,
+    planned_start: date | None,
+    planned_end: date | None,
+    old_project_id: uuid.UUID | None = None,
+    old_sprint_id: uuid.UUID | None = None,
+    old_milestone_id: uuid.UUID | None = None,
+    explicit_version: bool = False,
+    explicit_start: bool = False,
+    explicit_end: bool = False,
+) -> tuple[uuid.UUID | None, uuid.UUID | None, date | None, date | None]:
+    """
+    排期容器空值自动继承与换绑同界智能顺延：
+    - 首次绑迭代/节点：仅当 version_id 或 planned_start/end 为空时自动回填；
+    - 换绑迭代/节点：若原 planned_end 恰好等于旧容器 end_date（跟随态），自动顺延至新容器起止日，绝不覆盖人工精调子区间。
+    """
+    if sprint_id is None and milestone_id is None:
+        return project_id, version_id, planned_start, planned_end
+
+    new_meta = await get_schedule_container_meta(
+        db,
+        tenant_id=tenant_id,
+        project_id=project_id,
+        sprint_id=sprint_id,
+        milestone_id=milestone_id,
+    )
+    eff_pid = project_id or new_meta.project_id
+    old_meta: ScheduleContainerMeta | None = None
+    if (old_sprint_id and old_sprint_id != sprint_id) or (old_milestone_id and old_milestone_id != milestone_id):
+        try:
+            old_meta = await get_schedule_container_meta(
+                db,
+                tenant_id=tenant_id,
+                project_id=old_project_id,
+                sprint_id=old_sprint_id,
+                milestone_id=old_milestone_id,
+            )
+        except Exception:
+            old_meta = None
+
+    eff_vid = version_id
+    if not explicit_version and new_meta.version_id is not None:
+        if eff_vid is None or (old_meta and old_meta.version_id and eff_vid == old_meta.version_id):
+            eff_vid = new_meta.version_id
+
+    eff_start = planned_start
+    eff_end = planned_end
+    was_following_end = eff_end is None or (old_meta is not None and old_meta.end_date is not None and eff_end == old_meta.end_date)
+    if not explicit_end and was_following_end and new_meta.end_date is not None:
+        eff_end = new_meta.end_date
+    if not explicit_start and new_meta.start_date is not None:
+        if eff_start is None or (was_following_end and old_meta is not None and old_meta.start_date is not None and eff_start == old_meta.start_date):
+            eff_start = new_meta.start_date
+
+    return eff_pid, eff_vid, eff_start, eff_end
+
+
 async def _cascade_sync_req_tasks(
     db: AsyncSession,
     *,
@@ -244,17 +309,20 @@ async def _cascade_sync_req_tasks(
     old_version_id: uuid.UUID | None = None,
     old_sprint_id: uuid.UUID | None = None,
     old_milestone_id: uuid.UUID | None = None,
+    old_planned_start: date | None = None,
+    old_planned_end: date | None = None,
 ) -> None:
     """
     当需求立项 / 迁移项目或调整版本/迭代/里程碑排期时：
     1. 若迁入新项目且新项目已锁基线，自动标记 req.is_scope_change = True；
-    2. 级联同步该需求名下子任务的 project_id 及排期归属，消除跨项目脏引用或统计漏算。
+    2. 级联同步该需求名下子任务的 project_id 及排期归属（对空日期或同界跟随态子任务同步顺延，保护精调子区间）。
     """
     project_changed = req.project_id != old_project_id
     schedule_changed = (
         req.version_id != old_version_id
         or req.sprint_id != old_sprint_id
         or req.milestone_id != old_milestone_id
+        or req.planned_end != old_planned_end
     )
     if project_changed and req.project_id is not None:
         if await is_project_baseline_locked(db, tenant_id=tenant_id, project_id=req.project_id):
@@ -289,6 +357,10 @@ async def _cascade_sync_req_tasks(
                 ct.sprint_id = req.sprint_id
             if req.milestone_id != old_milestone_id and ct.milestone_id in (None, old_milestone_id):
                 ct.milestone_id = req.milestone_id
+        if req.planned_end is not None and (ct.planned_end is None or (old_planned_end is not None and ct.planned_end == old_planned_end)):
+            ct.planned_end = req.planned_end
+            if req.planned_start is not None and (ct.planned_start is None or (old_planned_start is not None and ct.planned_start == old_planned_start)):
+                ct.planned_start = req.planned_start
 
 
 def _build_req_base_stmt(
@@ -910,17 +982,33 @@ async def create_requirement(
         requirement_doc_id=body.requirement_doc_id,
     )
 
+    eff_pid, eff_vid, eff_start, eff_end = await _apply_req_container_inheritance(
+        db,
+        tenant_id=current_user.tenant_id,
+        project_id=body.project_id,
+        version_id=body.version_id,
+        sprint_id=body.sprint_id,
+        milestone_id=body.milestone_id,
+        planned_start=body.planned_start,
+        planned_end=body.planned_end,
+        explicit_version=body.version_id is not None,
+        explicit_start=body.planned_start is not None,
+        explicit_end=body.planned_end is not None,
+    )
+    if eff_pid and eff_pid != body.project_id:
+        await assert_project_collaborate_by_id(db, current_user, eff_pid)
+
     seq = await next_wi_seq(db, "seq_wi_requirements_seq")
     baseline_locked = (
-        await is_project_baseline_locked(db, tenant_id=current_user.tenant_id, project_id=body.project_id)
-        if body.project_id
+        await is_project_baseline_locked(db, tenant_id=current_user.tenant_id, project_id=eff_pid)
+        if eff_pid
         else False
     )
     req = WIRequirement(
         tenant_id=current_user.tenant_id,
         seq=seq,
-        project_id=body.project_id,
-        version_id=body.version_id,
+        project_id=eff_pid,
+        version_id=eff_vid,
         sprint_id=body.sprint_id,
         milestone_id=body.milestone_id,
         parent_id=body.parent_id,
@@ -941,8 +1029,8 @@ async def create_requirement(
         dev_owner_id=body.dev_owner_id,
         qa_owner_id=body.qa_owner_id,
         story_points=body.estimate_hours if body.estimate_hours is not None else body.story_points,
-        planned_start=body.planned_start,
-        planned_end=body.planned_end,
+        planned_start=eff_start,
+        planned_end=eff_end,
         platform_tags=list(body.platform_tags or []),
         tags=list(body.tags or []),
         attachments=list(body.attachments or []),
@@ -1009,6 +1097,8 @@ async def batch_update_requirements(
         old_vid = r.version_id
         old_sid = r.sprint_id
         old_mid = r.milestone_id
+        old_pstart = r.planned_start
+        old_pend = r.planned_end
         if old_pid and old_pid not in checked_pids:
             await assert_project_collaborate_by_id(db, current_user, old_pid)
             checked_pids.add(old_pid)
@@ -1033,6 +1123,35 @@ async def batch_update_requirements(
             r.sprint_id = body.sprint_id
         if "milestone_id" in fields_set:
             r.milestone_id = body.milestone_id
+        if "planned_start" in fields_set:
+            r.planned_start = body.planned_start
+        if "planned_end" in fields_set:
+            r.planned_end = body.planned_end
+        if ("sprint_id" in fields_set or "milestone_id" in fields_set) and (r.sprint_id or r.milestone_id):
+            eff_pid_b, eff_vid_b, eff_st_b, eff_ed_b = await _apply_req_container_inheritance(
+                db,
+                tenant_id=current_user.tenant_id,
+                project_id=r.project_id,
+                version_id=r.version_id,
+                sprint_id=r.sprint_id,
+                milestone_id=r.milestone_id,
+                planned_start=r.planned_start,
+                planned_end=r.planned_end,
+                old_project_id=old_pid,
+                old_sprint_id=old_sid,
+                old_milestone_id=old_mid,
+                explicit_version=("version_id" in fields_set and body.version_id is not None),
+                explicit_start=("planned_start" in fields_set and body.planned_start is not None),
+                explicit_end=("planned_end" in fields_set and body.planned_end is not None),
+            )
+            if eff_pid_b and eff_pid_b != r.project_id:
+                if eff_pid_b not in checked_pids:
+                    await assert_project_collaborate_by_id(db, current_user, eff_pid_b)
+                    checked_pids.add(eff_pid_b)
+                r.project_id = eff_pid_b
+            r.version_id = eff_vid_b
+            r.planned_start = eff_st_b
+            r.planned_end = eff_ed_b
         await _cascade_sync_req_tasks(
             db,
             tenant_id=current_user.tenant_id,
@@ -1041,6 +1160,8 @@ async def batch_update_requirements(
             old_version_id=old_vid,
             old_sprint_id=old_sid,
             old_milestone_id=old_mid,
+            old_planned_start=old_pstart,
+            old_planned_end=old_pend,
         )
         if "status" in fields_set and body.status and r.status != body.status:
             old_st = r.status
@@ -1427,6 +1548,8 @@ async def update_requirement(
     old_version_id = req.version_id
     old_sprint_id = req.sprint_id
     old_milestone_id = req.milestone_id
+    old_planned_start = req.planned_start
+    old_planned_end = req.planned_end
     await assert_project_collaborate_by_id(db, current_user, old_project_id)
 
     data = body.model_dump(exclude_unset=True)
@@ -1444,6 +1567,36 @@ async def update_requirement(
             data.setdefault("version_id", None)
             data.setdefault("sprint_id", None)
             data.setdefault("milestone_id", None)
+
+    cand_pid = data.get("project_id", req.project_id)
+    cand_sid = data.get("sprint_id", req.sprint_id)
+    cand_mid = data.get("milestone_id", req.milestone_id)
+    if ("sprint_id" in data or "milestone_id" in data) and (cand_sid or cand_mid):
+        eff_pid_u, eff_vid_u, eff_st_u, eff_ed_u = await _apply_req_container_inheritance(
+            db,
+            tenant_id=current_user.tenant_id,
+            project_id=cand_pid,
+            version_id=data.get("version_id", req.version_id),
+            sprint_id=cand_sid,
+            milestone_id=cand_mid,
+            planned_start=data.get("planned_start", req.planned_start),
+            planned_end=data.get("planned_end", req.planned_end),
+            old_project_id=old_project_id,
+            old_sprint_id=old_sprint_id,
+            old_milestone_id=old_milestone_id,
+            explicit_version=("version_id" in data and data["version_id"] is not None),
+            explicit_start=("planned_start" in data and data["planned_start"] is not None),
+            explicit_end=("planned_end" in data and data["planned_end"] is not None),
+        )
+        if eff_pid_u and eff_pid_u != cand_pid:
+            await assert_project_collaborate_by_id(db, current_user, eff_pid_u)
+            data["project_id"] = eff_pid_u
+        if eff_vid_u != req.version_id and "version_id" not in data:
+            data["version_id"] = eff_vid_u
+        if eff_st_u != req.planned_start and "planned_start" not in data:
+            data["planned_start"] = eff_st_u
+        if eff_ed_u != req.planned_end and "planned_end" not in data:
+            data["planned_end"] = eff_ed_u
     if "status" in data and data["status"] not in REQ_STATUSES:
         raise HTTPException(status_code=400, detail=f"非法需求状态: {data['status']}")
     if "parent_id" in data or "requirement_doc_id" in data:
@@ -1541,6 +1694,8 @@ async def update_requirement(
         old_version_id=old_version_id,
         old_sprint_id=old_sprint_id,
         old_milestone_id=old_milestone_id,
+        old_planned_start=old_planned_start,
+        old_planned_end=old_planned_end,
     )
     req.updated_by_id = current_user.id
 
