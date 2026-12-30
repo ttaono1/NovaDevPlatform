@@ -36,7 +36,6 @@ import RequirementDetailContent from '@/modules/work-items/requirements/componen
 import TaskDetailContent from '@/modules/work-items/tasks/components/TaskDetailContent.vue'
 import {
   PLATFORM_TAG_OPTIONS,
-  REQ_REVIEW_OPTIONS,
   REQ_STATUS_OPTIONS,
   TASK_STATUS_OPTIONS,
   TASK_TYPE_OPTIONS,
@@ -174,7 +173,6 @@ const projSubHours = ref<number>(4)
 const projSubAssigneeId = ref<string | undefined>(undefined)
 const creatingProjSub = ref(false)
 
-const reviewMap = Object.fromEntries(REQ_REVIEW_OPTIONS.map((o) => [o.value, o]))
 const wiNavBackLabel = computed(() => {
   const top = wiDrawerStack.value[wiDrawerStack.value.length - 1]
   return top ? `返回 ${top.label}` : ''
@@ -1052,7 +1050,6 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
                 <a-tag v-if="record.req_type === 'epic'" color="purple" style="margin: 0">Epic</a-tag>
                 <a class="row-title" @click="openReqDrawer(record)">{{ record.title }}</a>
                 <a-tag v-if="(record.change_count || 0) > 0" color="orange" style="margin: 0">v{{ record.spec_version }}</a-tag>
-                <a-tag v-if="(record.pending_change_count || 0) > 0" color="red" style="margin: 0">待批CR</a-tag>
                 <a-tag v-if="record.is_scope_change" color="volcano" style="margin: 0">基线变更</a-tag>
                 <a-tag v-if="record.is_overdue" color="error" style="margin: 0">逾期</a-tag>
               </a-space>
@@ -1061,13 +1058,6 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           <a-table-column title="优先级" width="66">
             <template #default="{ record }">
               <a-tag :color="record.priority === 'P0' ? 'red' : record.priority === 'P1' ? 'orange' : 'blue'">{{ record.priority }}</a-tag>
-            </template>
-          </a-table-column>
-          <a-table-column title="评审" width="84">
-            <template #default="{ record }">
-              <a-tag :color="reviewMap[record.review_status || 'pending']?.color || 'default'" style="margin: 0">
-                {{ reviewMap[record.review_status || 'pending']?.label || '待评审' }}
-              </a-tag>
             </template>
           </a-table-column>
           <a-table-column title="状态" width="115">

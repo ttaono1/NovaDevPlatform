@@ -502,11 +502,11 @@ async def list_tasks(
         )
         items.append(item)
 
-    # 全量筛选集汇总条（基于完整 stmt 聚合，不受分页 limit 截断，且防父子任务工时重复累加）
+    # 全量筛选集汇总条（基于完整 stmt.with_only_columns 聚合，杜绝分页截断与 subquery 笛卡尔积）
     today_e8 = east8_today()
     sum_rows = (
         await db.execute(
-            select(
+            stmt.with_only_columns(
                 WITask.id,
                 WITask.parent_id,
                 WITask.status,
@@ -514,7 +514,7 @@ async def list_tasks(
                 WITask.planned_end,
                 WITask.estimate_hours,
                 WITask.actual_hours,
-            ).select_from(stmt.subquery())
+            )
         )
     ).all()
     active_parent_ids = {spid for _, spid, sst, *_ in sum_rows if spid and sst != "cancelled"}
@@ -532,14 +532,18 @@ async def list_tasks(
         if sst in TASK_DONE_STATUSES:
             done_cnt += 1
 
-    # 快捷视角 facets
+    # 快捷视角 facets（使用 with_only_columns 杜绝笛卡尔积）
     f_stmt = _base_scope_stmt()
     if project_id:
         f_stmt = f_stmt.where(WITask.project_id == project_id)
     f_rows = (
         await db.execute(
-            select(WITask.assignee_id, WITask.status, WITask.is_blocked, WITask.planned_end, WITask.task_type).select_from(
-                f_stmt.subquery()
+            f_stmt.with_only_columns(
+                WITask.assignee_id,
+                WITask.status,
+                WITask.is_blocked,
+                WITask.planned_end,
+                WITask.task_type,
             )
         )
     ).all()

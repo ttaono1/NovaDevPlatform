@@ -21,15 +21,15 @@
               </a-tooltip>
             </div>
           </template>
-          <a-divider type="vertical" style="border-color: #333" />
+          <a-divider type="vertical" style="border-color: rgba(255,255,255,0.14)" />
           <a-tooltip title="点击复制任务编号">
             <span class="code-badge" @click="copyCode">{{ task.task_code }} <CopyOutlined class="mini-ic" /></span>
           </a-tooltip>
           <a-tag color="purple" style="margin: 0">L{{ task.depth || 1 }}</a-tag>
           <a-tag v-if="task.is_blocked" color="red" style="margin: 0">🚧 阻塞中</a-tag>
-          <a-tag v-if="isReadonly" color="default" style="margin: 0">只读视角</a-tag>
+          <a-tag v-if="isReadonly" color="default" style="margin: 0">只读</a-tag>
           <a-button type="text" size="small" class="ghost-btn" @click="copySummary">
-            <ShareAltOutlined /> 复制链接
+            <ShareAltOutlined /> 复制摘要
           </a-button>
         </div>
         <div class="nav-right">
@@ -49,7 +49,7 @@
             :entity-title="`${task.task_code} ${task.title}`"
             size="small"
           />
-          <a-tooltip v-if="mode === 'drawer'" title="全屏页面打开">
+          <a-tooltip v-if="mode === 'drawer'" title="在新页面全屏打开">
             <a-button type="text" size="small" class="icon-btn" @click="emit('open-fullscreen', task.id)">
               <ExpandOutlined />
             </a-button>
@@ -59,7 +59,7 @@
             <template #overlay>
               <a-menu>
                 <a-menu-item key="block" @click="openBlockModal">
-                  <StopOutlined /> {{ task.is_blocked ? '修改阻塞原因 / 解除' : '标记为阻塞' }}
+                  <StopOutlined /> {{ task.is_blocked ? '编辑阻塞原因' : '标记为阻塞' }}
                 </a-menu-item>
                 <a-menu-divider />
                 <a-menu-item key="delete" danger @click="confirmDelete"><DeleteOutlined /> 删除任务</a-menu-item>
@@ -72,327 +72,440 @@
         </div>
       </div>
 
-      <!-- ==================== 2. 双栏主体 ==================== -->
-      <div class="split-body">
-        <div class="main-col">
-          <!-- 父任务面包屑（L1 > L2 > L3）& 所属需求卡片 -->
-          <div v-if="(task.ancestors || []).length || task.parent_requirement" class="crumb-row">
-            <template v-if="task.parent_requirement">
-              <span class="crumb-pill req-pill" @click="openParentReq(task.parent_requirement.id)">
-                需求 {{ task.parent_requirement.req_code }} · {{ task.parent_requirement.title }}
-                <a-tag v-if="task.parent_requirement.spec_version > 1" color="orange" style="margin-left: 4px; font-size: 10px">
-                  v{{ task.parent_requirement.spec_version }}
-                </a-tag>
-              </span>
-              <a-button
-                v-if="task.status === 'done' && task.task_type !== 'test'"
-                type="link"
-                size="small"
-                style="padding: 0 4px"
-                @click="openParentReq(task.parent_requirement.id)"
-              >
-                <RocketOutlined /> 前往需求发起提测
-              </a-button>
-            </template>
-            <template v-for="anc in task.ancestors || []" :key="anc.id">
-              <span class="crumb-sep">/</span>
-              <a class="crumb-link" @click="openSubTask(anc.id)">{{ anc.task_code }} {{ anc.title }}</a>
-            </template>
-          </div>
-
-          <!-- 阻塞置顶红框预警 -->
-          <div v-if="task.is_blocked" class="blocker-banner">
-            <div class="bb-left">
-              <strong>🚧 当前任务处于阻塞状态</strong>
-              <div class="bb-reason">{{ task.blocked_reason || '未填写阻塞原因，请点击右侧补充或协同解阻' }}</div>
-            </div>
-            <a-space v-if="!isReadonly" :size="6">
-              <a-button size="small" @click="openBlockModal">编辑原因</a-button>
-              <a-button size="small" type="primary" @click="clearBlocker">解除阻塞</a-button>
-            </a-space>
-          </div>
-
-          <!-- 标题就地编辑 -->
-          <div class="title-area">
-            <a-input
-              v-if="editingTitle"
-              v-model:value="titleDraft"
-              size="large"
-              @press-enter="saveTitle"
-              @blur="saveTitle"
-              @keydown.esc.stop="editingTitle = false"
-            />
-            <div v-else class="title-display" @click="!isReadonly && startEditTitle()">
-              <span>{{ task.title }}</span>
-              <EditOutlined v-if="!isReadonly" class="title-edit-ic" />
-            </div>
-          </div>
-
-          <!-- 状态流转与快捷操作条 -->
-          <div class="status-action-bar">
-            <a-select
-              :value="task.status"
+      <!-- ==================== 2. 吸顶面包屑 + 标题 + 状态动作 + 醒目责任人胶囊 ==================== -->
+      <div class="sticky-title-bar">
+        <div v-if="(task.ancestors || []).length || task.parent_requirement" class="crumb-row">
+          <template v-if="task.parent_requirement">
+            <span class="crumb-pill" @click="openParentReq(task.parent_requirement.id)">
+              需求 {{ task.parent_requirement.req_code }} · {{ task.parent_requirement.title }}
+              <a-tag v-if="task.parent_requirement.spec_version > 1" color="orange" style="margin-left: 4px; font-size: 10px">
+                v{{ task.parent_requirement.spec_version }}
+              </a-tag>
+            </span>
+            <a-button
+              v-if="task.status === 'done' && task.task_type !== 'test'"
+              type="link"
               size="small"
-              style="width: 112px"
-              :disabled="isReadonly"
-              @change="(v: any) => patchField({ status: String(v) })"
+              style="padding: 0 4px"
+              @click="openParentReq(task.parent_requirement.id)"
             >
-              <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-            </a-select>
-            <a-button v-if="!isReadonly && nextStatusAction" type="primary" size="small" @click="patchField({ status: nextStatusAction.value })">
-              → {{ nextStatusAction.label }}
+              <RocketOutlined /> 前往需求提测
             </a-button>
+          </template>
+          <template v-for="anc in task.ancestors || []" :key="anc.id">
+            <span class="crumb-sep">/</span>
+            <a class="crumb-link" @click="openSubTask(anc.id)">{{ anc.task_code }} {{ anc.title }}</a>
+          </template>
+        </div>
+
+        <div v-if="task.is_blocked" class="blocker-banner">
+          <div>
+            <strong>🚧 当前任务受阻：</strong>
+            <span>{{ task.blocked_reason || '未填写阻塞原因' }}</span>
+          </div>
+          <a-space v-if="!isReadonly" :size="6">
+            <a-button size="small" @click="openBlockModal">改原因</a-button>
+            <a-button size="small" type="primary" @click="clearBlocker">解除阻塞</a-button>
+          </a-space>
+        </div>
+
+        <div class="title-area">
+          <a-input
+            v-if="editingTitle"
+            v-model:value="titleDraft"
+            size="middle"
+            @press-enter="saveTitle"
+            @blur="saveTitle"
+            @keydown.esc.stop="editingTitle = false"
+          />
+          <div v-else class="title-display" :class="{ 'is-readonly': isReadonly }" @click="!isReadonly && startEditTitle()">
+            <span>{{ task.title }}</span>
+            <EditOutlined v-if="!isReadonly" class="title-edit-ic" />
+          </div>
+        </div>
+
+        <div class="status-action-strip">
+          <a-select
+            :value="task.status"
+            size="small"
+            style="width: 108px"
+            :disabled="isReadonly"
+            @change="(v: any) => patchField({ status: String(v) })"
+          >
+            <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+          </a-select>
+
+          <template v-if="!isReadonly && nextStatusAction">
+            <span class="flow-arrow">→</span>
+            <button type="button" class="primary-flow-btn" @click="patchField({ status: nextStatusAction.value })">
+              {{ nextStatusAction.label }}
+            </button>
+          </template>
+
+          <span class="strip-sep" />
+
+          <a-tag :color="task.task_type === 'test' ? 'purple' : task.task_type === 'design' ? 'cyan' : 'blue'" style="margin: 0">
+            {{ taskTypeLabel }}
+          </a-tag>
+          <a-tag v-if="task.platform_tag" style="margin: 0">{{ task.platform_tag }}</a-tag>
+          <a-tag :color="task.priority === 'P0' ? 'red' : task.priority === 'P1' ? 'orange' : 'blue'" style="margin: 0; font-weight: 600">
+            {{ task.priority }}
+          </a-tag>
+          <span v-if="task.is_overdue" class="overdue-pill">已逾期</span>
+
+          <span class="strip-sep" />
+
+          <!-- 顶部一键查看/转派责任人 -->
+          <a-popover v-if="!isReadonly" v-model:open="assigneePopoverOpen" trigger="click" placement="bottomLeft">
+            <template #content>
+              <div style="width: 230px; display: flex; flex-direction: column; gap: 8px">
+                <div style="display: flex; justify-content: space-between; align-items: center">
+                  <span style="font-size: 12px; color: rgba(255,255,255,0.6)">快速转派任务责任人</span>
+                  <a-button v-if="canAssignToMe" type="link" size="small" style="padding: 0" @click="assignTaskToMe">分配给我</a-button>
+                </div>
+                <a-select
+                  :value="task.assignee_id || undefined"
+                  size="small"
+                  allow-clear
+                  show-search
+                  option-filter-prop="label"
+                  placeholder="选择责任人"
+                  style="width: 100%"
+                  @change="(v: any) => { assigneePopoverOpen = false; patchField({ assignee_id: v || null }) }"
+                >
+                  <a-select-option v-for="u in users" :key="u.id" :value="u.id" :label="u.full_name || u.username">
+                    {{ u.full_name || u.username }}
+                  </a-select-option>
+                </a-select>
+              </div>
+            </template>
+            <button type="button" class="owner-chip" title="点击快速修改责任人">
+              <UserOutlined class="owner-ic" />
+              <span class="owner-lbl">责任人：</span>
+              <span class="owner-val">{{ task.assignee?.full_name || task.assignee?.username || '未指派' }}</span>
+            </button>
+          </a-popover>
+          <span v-else class="owner-chip is-readonly">
+            <UserOutlined class="owner-ic" />
+            <span class="owner-lbl">责任人：</span>
+            <span class="owner-val">{{ task.assignee?.full_name || task.assignee?.username || '未指派' }}</span>
+          </span>
+
+          <div class="strip-right-actions">
             <a-button v-if="!isReadonly && !task.is_blocked" size="small" danger ghost @click="openBlockModal">
               <StopOutlined /> 标记阻塞
             </a-button>
-            <a-tag :color="task.task_type === 'test' ? 'purple' : task.task_type === 'design' ? 'cyan' : 'blue'" style="margin: 0">
-              {{ taskTypeLabel }}
-            </a-tag>
-            <a-tag v-if="task.platform_tag" style="margin: 0">{{ task.platform_tag }}</a-tag>
-            <a-tag :color="task.priority === 'P0' ? 'red' : task.priority === 'P1' ? 'orange' : 'blue'" style="margin: 0">{{ task.priority }}</a-tag>
-            <a-tag v-if="task.is_overdue" color="error" style="margin: 0">已逾期</a-tag>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== 3. 双栏主体（按需展开低频区块 + 吸底评论舱） ==================== -->
+      <div class="split-body">
+        <div
+          class="left-col-shell"
+          @dragenter.prevent="isDraggingFiles = true"
+          @dragover.prevent
+          @dragleave.prevent="isDraggingFiles = false"
+          @drop.prevent="onDropFiles"
+        >
+          <div v-if="isDraggingFiles && !isReadonly" class="drag-overlay">
+            <PaperClipOutlined style="font-size: 24px; color: #60a5fa" />
+            <span>松开鼠标上传为任务附件</span>
           </div>
 
-          <!-- 富文本描述 -->
-          <section class="card-block">
-            <div class="block-head">
-              <span class="block-title">任务描述与技术要点</span>
-              <a-space v-if="!isReadonly" :size="6">
-                <a-button v-if="!editingDesc" type="link" size="small" @click="startEditDesc"><EditOutlined /> 编辑说明</a-button>
-                <template v-else>
-                  <a-button size="small" @click="editingDesc = false">取消</a-button>
-                  <a-button type="primary" size="small" :loading="savingDesc" @click="saveDesc">保存</a-button>
-                </template>
-              </a-space>
-            </div>
-            <div v-if="editingDesc">
-              <MentionEditor v-model:content="descDraft" :users="mentionUsers" placeholder="填写实现思路、接口约定、联调要点，支持粘贴截图..." />
-            </div>
-            <div v-else class="rich-view" @click="handleRichClick">
-              <div v-if="task.description" v-html="safeDescHtml" />
-              <div v-else class="empty-hint" @click="!isReadonly && startEditDesc()">暂无详细描述，点击补充任务说明...</div>
-            </div>
-          </section>
-
-          <!-- 3 级父子任务面板（最多 3 级 L1 -> L2 -> L3） -->
-          <section class="card-block">
-            <div class="block-head">
-              <span class="block-title">
-                下级子任务（{{ task.subtask_done || 0 }}/{{ task.subtask_total || 0 }}）
-                <a-tag color="purple" style="margin-left: 6px">当前 L{{ task.depth || 1 }} / 最多 3 级</a-tag>
-                <a-tag v-if="(task.subtask_hours_total || 0) > 0" color="geekblue" style="margin: 0">子任务合计 {{ task.subtask_hours_total }}h</a-tag>
-              </span>
-            </div>
-            <div class="subtask-tree">
-              <template v-for="sub in task.subtasks || []" :key="sub.id">
-                <!-- L2 子任务 -->
-                <div class="sub-line">
-                  <a-tag color="blue" style="margin: 0; cursor: pointer" @click="openSubTask(sub.id)">{{ sub.task_code }}</a-tag>
-                  <span class="depth-tag">L{{ sub.depth || 2 }}</span>
-                  <a class="sub-title" @click="openSubTask(sub.id)">{{ sub.title }}</a>
-                  <a-tag v-if="sub.is_blocked" color="red" style="margin: 0">阻塞</a-tag>
-                  <span class="sub-meta">{{ sub.assignee?.full_name || sub.assignee?.username || '未指派' }} · {{ sub.estimate_hours ?? 0 }}h</span>
-                  <a-select :value="sub.status" size="small" style="width: 96px" :disabled="isReadonly" @change="(v: any) => quickUpdateChildStatus(sub, String(v))">
-                    <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-                  </a-select>
-                  <a-button
-                    v-if="!isReadonly && (sub.depth || 2) < 3"
-                    type="link"
-                    size="small"
-                    style="padding: 0 4px"
-                    @click="openInlineL3(sub.id)"
-                  >
-                    + L3
+          <div class="main-col">
+            <!-- 区块 1：任务描述 + 28px 轻量按需扩展胶囊条（无数据区块零占地，不再给测试/文档任务硬塞 Git 表单） -->
+            <section class="content-block">
+              <div class="block-head">
+                <span class="block-title">任务描述与执行要点</span>
+                <a-space v-if="!isReadonly" :size="6">
+                  <a-button v-if="!editingDesc" type="text" size="small" class="head-op" @click="startEditDesc">
+                    <EditOutlined /> 编辑
                   </a-button>
+                  <template v-else>
+                    <a-button size="small" @click="editingDesc = false">取消</a-button>
+                    <a-button type="primary" size="small" :loading="savingDesc" @click="saveDesc">保存</a-button>
+                  </template>
+                </a-space>
+              </div>
+              <div v-if="editingDesc">
+                <MentionEditor v-model:content="descDraft" :users="mentionUsers" placeholder="填写实现方案、测试要点或接口约定，支持粘贴截图..." />
+              </div>
+              <div v-else class="rich-view" @click="handleRichClick">
+                <div v-if="task.description" v-html="safeDescHtml" />
+                <div v-else class="empty-cta" @click="!isReadonly && startEditDesc()">
+                  暂无详细描述，点击补充执行要点或联调说明（支持粘贴截图）...
                 </div>
-                <!-- L3 孙任务 -->
-                <div v-for="g in sub.children || []" :key="g.id" class="sub-line l3-indent">
-                  <span class="l3-branch">└</span>
-                  <a-tag color="cyan" style="margin: 0; cursor: pointer" @click="openSubTask(g.id)">{{ g.task_code }}</a-tag>
-                  <span class="depth-tag">L3</span>
-                  <a class="sub-title" @click="openSubTask(g.id)">{{ g.title }}</a>
-                  <span class="sub-meta">{{ g.assignee?.full_name || g.assignee?.username || '未指派' }} · {{ g.estimate_hours ?? 0 }}h</span>
-                  <a-select :value="g.status" size="small" style="width: 96px" :disabled="isReadonly" @change="(v: any) => quickUpdateChildStatus(g, String(v))">
-                    <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-                  </a-select>
+              </div>
+
+              <!-- 28px 轻量按需激活胶囊条 -->
+              <div v-if="!isReadonly" class="micro-pill-bar">
+                <label class="micro-pill">
+                  <PaperClipOutlined /> {{ uploadingAtt ? '上传中...' : '上传附件' }}
+                  <input type="file" multiple style="display: none" @change="handleFileInput" />
+                </label>
+                <button v-if="(task.depth || 1) < 3 && !(task.subtasks || []).length && !showSubSection" type="button" class="micro-pill" @click="showSubSection = true">
+                  + 拆分子任务 (L{{ (task.depth || 1) + 1 }})
+                </button>
+                <button v-if="!checklist.length && !showCheckSection" type="button" class="micro-pill" @click="showCheckSection = true">
+                  + 检查清单
+                </button>
+                <button v-if="!(task.worklogs || []).length && !showWorklogSection" type="button" class="micro-pill" @click="showWorklogSection = true">
+                  + 登记工时
+                </button>
+                <button v-if="!hasGitInfo && !showGitSection" type="button" class="micro-pill" @click="showGitSection = true">
+                  + Git 分支 / PR
+                </button>
+                <button v-if="!(task.links || []).length && !showLinkSection" type="button" class="micro-pill" @click="openLinkAdder">
+                  <LinkOutlined /> + 关联项
+                </button>
+              </div>
+            </section>
+
+            <!-- 区块 2：附件（仅在有附件时显示） -->
+            <section v-if="(task.attachments || []).length > 0" class="content-block">
+              <div class="block-head">
+                <span class="block-title">附件 <span class="cnt-pill">{{ task.attachments?.length }}</span></span>
+              </div>
+              <div class="att-grid">
+                <div v-for="(att, idx) in task.attachments" :key="att.url + idx" class="att-chip">
+                  <img v-if="isImageAtt(att)" :src="att.url" class="att-thumb" @click="openImagePreview(att.url)" />
+                  <div v-else class="att-icon" @click="openAttachment(att)">
+                    <PlayCircleOutlined v-if="isVideoAtt(att)" />
+                    <FileOutlined v-else />
+                  </div>
+                  <div class="att-info" @click="openAttachment(att)">
+                    <div class="att-name" :title="att.filename">{{ att.filename }}</div>
+                  </div>
+                  <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeAttachment(idx)">×</a-button>
                 </div>
-                <!-- 行内新建 L3 孙任务 -->
-                <div v-if="addingL3ParentId === sub.id && !isReadonly" class="inline-mini-add l3-indent">
-                  <a-input v-model:value="l3Title" size="small" placeholder="输入 L3 孙任务标题按 Enter..." @press-enter="createSubTask(sub.id, l3Title, l3Hours)" />
-                  <a-input-number v-model:value="l3Hours" size="small" :min="0.5" :step="1" style="width: 68px" />
-                  <a-button size="small" type="primary" @click="createSubTask(sub.id, l3Title, l3Hours)">添加</a-button>
-                  <a-button size="small" @click="addingL3ParentId = null">取消</a-button>
+              </div>
+            </section>
+
+            <!-- 区块 3：3 级父子任务面板（有子任务或主动点开拆分子任务时显示） -->
+            <section v-if="(task.subtasks || []).length > 0 || showSubSection" class="content-block">
+              <div class="block-head">
+                <span class="block-title">
+                  下级子任务
+                  <span class="cnt-pill">{{ task.subtask_done || 0 }}/{{ task.subtask_total || 0 }}</span>
+                  <span v-if="(task.subtask_hours_total || 0) > 0" class="hrs-pill">合计 {{ task.subtask_hours_total }}h</span>
+                </span>
+                <a-space v-if="!isReadonly" :size="4">
+                  <a-button v-if="(task.depth || 1) < 3 && (task.subtasks || []).length > 0" type="text" size="small" class="head-op" @click="showSubAdderInput = !showSubAdderInput">
+                    + 新增 L{{ (task.depth || 1) + 1 }}
+                  </a-button>
+                  <a-button v-if="!(task.subtasks || []).length" type="text" size="small" class="head-op" @click="showSubSection = false">收起</a-button>
+                </a-space>
+              </div>
+              <div class="subtask-tree">
+                <template v-for="sub in task.subtasks || []" :key="sub.id">
+                  <div class="sub-line">
+                    <a-tag color="blue" style="margin: 0; cursor: pointer" @click="openSubTask(sub.id)">{{ sub.task_code }}</a-tag>
+                    <span class="depth-tag">L{{ sub.depth || 2 }}</span>
+                    <a class="sub-title" @click="openSubTask(sub.id)">{{ sub.title }}</a>
+                    <a-tag v-if="sub.is_blocked" color="red" style="margin: 0">🚧 阻塞</a-tag>
+                    <span class="sub-meta">{{ sub.assignee?.full_name || sub.assignee?.username || '未指派' }} · {{ sub.estimate_hours ?? 0 }}h</span>
+                    <a-select :value="sub.status" size="small" style="width: 94px" :disabled="isReadonly" @change="(v: any) => quickUpdateChildStatus(sub, String(v))">
+                      <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+                    </a-select>
+                    <a-button v-if="!isReadonly && (sub.depth || 2) < 3" type="link" size="small" style="padding: 0 4px" @click="openInlineL3(sub.id)">
+                      +L3
+                    </a-button>
+                  </div>
+                  <div v-for="g in sub.children || []" :key="g.id" class="sub-line l3-indent">
+                    <span class="l3-branch">└</span>
+                    <a-tag color="cyan" style="margin: 0; cursor: pointer" @click="openSubTask(g.id)">{{ g.task_code }}</a-tag>
+                    <span class="depth-tag">L3</span>
+                    <a class="sub-title" @click="openSubTask(g.id)">{{ g.title }}</a>
+                    <span class="sub-meta">{{ g.assignee?.full_name || g.assignee?.username || '未指派' }} · {{ g.estimate_hours ?? 0 }}h</span>
+                    <a-select :value="g.status" size="small" style="width: 94px" :disabled="isReadonly" @change="(v: any) => quickUpdateChildStatus(g, String(v))">
+                      <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+                    </a-select>
+                  </div>
+                  <div v-if="addingL3ParentId === sub.id && !isReadonly" class="inline-mini-add l3-indent">
+                    <a-input v-model:value="l3Title" size="small" placeholder="输入 L3 孙任务标题按 Enter..." @press-enter="createSubTask(sub.id, l3Title, l3Hours)" />
+                    <a-input-number v-model:value="l3Hours" size="small" :min="0.5" :step="1" style="width: 66px" />
+                    <a-button size="small" type="primary" @click="createSubTask(sub.id, l3Title, l3Hours)">添加</a-button>
+                    <a-button size="small" @click="addingL3ParentId = null">取消</a-button>
+                  </div>
+                </template>
+
+                <div v-if="!isReadonly && (task.depth || 1) < 3 && (!(task.subtasks || []).length || showSubAdderInput)" class="inline-mini-add">
+                  <a-input v-model:value="newSubTitle" size="small" :placeholder="`输入 L${(task.depth || 1) + 1} 子任务标题按 Enter...`" @press-enter="createSubTask(task.id, newSubTitle, newSubHours)" />
+                  <a-input-number v-model:value="newSubHours" size="small" :min="0.5" :step="2" style="width: 70px" placeholder="工时h" />
+                  <a-button size="small" type="primary" :loading="creatingSub" @click="createSubTask(task.id, newSubTitle, newSubHours)">添加</a-button>
                 </div>
-              </template>
-
-              <div v-if="!isReadonly && (task.depth || 1) < 3" class="inline-mini-add">
-                <a-input v-model:value="newSubTitle" size="small" :placeholder="`+ 添加 L${(task.depth || 1) + 1} 子任务按 Enter（自动继承项目/需求/迭代）`" @press-enter="createSubTask(task.id, newSubTitle, newSubHours)" />
-                <a-input-number v-model:value="newSubHours" size="small" :min="0.5" :step="2" style="width: 72px" placeholder="工时h" />
-                <a-button size="small" type="primary" ghost :loading="creatingSub" @click="createSubTask(task.id, newSubTitle, newSubHours)">新增子任务</a-button>
               </div>
-              <div v-else-if="(task.depth || 1) >= 3" class="empty-hint">已达最大 3 级任务深度（L3），如需细化步骤可使用下方「执行检查清单」。</div>
-            </div>
-          </section>
+            </section>
 
-          <!-- 执行检查清单（Checklist） -->
-          <section class="card-block">
-            <div class="block-head">
-              <span class="block-title">
-                执行检查清单（Checklist）
-                <span class="mini-stat">{{ task.checklist_done || 0 }}/{{ task.checklist_total || 0 }}</span>
-              </span>
-            </div>
-            <div class="dod-list">
-              <div v-for="(ck, idx) in checklist" :key="ck.id || idx" class="dod-row">
-                <a-checkbox :checked="Boolean(ck.done)" :disabled="isReadonly" @change="toggleCheck(idx)">
-                  <span :class="{ 'line-done': ck.done }">{{ ck.title }}</span>
-                </a-checkbox>
-                <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeCheck(idx)">×</a-button>
+            <!-- 区块 4：执行检查清单 Checklist（按需显示） -->
+            <section v-if="checklist.length > 0 || showCheckSection" class="content-block">
+              <div class="block-head">
+                <span class="block-title">
+                  检查清单
+                  <span class="cnt-pill">{{ task.checklist_done || 0 }}/{{ task.checklist_total || 0 }}</span>
+                </span>
+                <a-button v-if="!isReadonly && !checklist.length" type="text" size="small" class="head-op" @click="showCheckSection = false">收起</a-button>
               </div>
-              <div v-if="!isReadonly" class="inline-mini-add">
-                <a-input v-model:value="newCheckTitle" size="small" placeholder="+ 添加执行检查项按 Enter..." @press-enter="addCheck" />
-                <a-button size="small" @click="addCheck">添加</a-button>
+              <div class="dod-list">
+                <div v-for="(ck, idx) in checklist" :key="ck.id || idx" class="dod-row">
+                  <a-checkbox :checked="Boolean(ck.done)" :disabled="isReadonly" @change="toggleCheck(idx)">
+                    <span :class="{ 'line-done': ck.done }">{{ ck.title }}</span>
+                  </a-checkbox>
+                  <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeCheck(idx)">×</a-button>
+                </div>
+                <div v-if="!isReadonly" class="inline-mini-add">
+                  <a-input v-model:value="newCheckTitle" size="small" placeholder="+ 添加检查步骤按 Enter..." @press-enter="addCheck" />
+                  <a-button size="small" @click="addCheck">添加</a-button>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
 
-          <!-- 工时填报明细（Worklog） -->
-          <section ref="worklogSectionRef" class="card-block">
-            <div class="block-head">
-              <span class="block-title">
-                工时登记明细（实际 {{ task.actual_hours ?? 0 }}h / 预估 {{ task.estimate_hours ?? 0 }}h）
-              </span>
-              <a-progress
-                :percent="hoursPercent"
-                :status="hoursPercent > 100 ? 'exception' : 'active'"
-                size="small"
-                style="width: 140px; margin: 0"
-              />
-            </div>
-            <div v-if="!isReadonly" class="inline-mini-add">
-              <a-input v-model:value="wlDate" type="date" size="small" style="width: 132px" />
-              <a-input-number v-model:value="wlHours" size="small" :min="0.5" :max="24" :step="0.5" style="width: 82px" placeholder="小时" />
-              <a-input v-model:value="wlNote" size="small" style="flex: 1" placeholder="今日工作说明（可选）" @press-enter="submitWorklog" />
-              <a-button size="small" type="primary" :loading="savingWl" @click="submitWorklog">+ 登记工时</a-button>
-            </div>
-            <div v-if="(task.worklogs || []).length" class="wl-list">
-              <div v-for="w in task.worklogs" :key="w.id" class="sub-line">
-                <a-tag color="cyan" style="margin: 0">{{ w.work_date }}</a-tag>
-                <strong style="color: #34d399; min-width: 42px">{{ w.hours }}h</strong>
-                <span class="sub-meta">{{ w.user?.full_name || w.user?.username }}</span>
-                <span class="sub-title">{{ w.note || '常规推进' }}</span>
-                <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeWorklog(w.id)">×</a-button>
+            <!-- 区块 5：工时登记明细 Worklog（按需显示） -->
+            <section v-if="(task.worklogs || []).length > 0 || showWorklogSection" ref="worklogSectionRef" class="content-block">
+              <div class="block-head">
+                <span class="block-title">
+                  工时明细
+                  <span class="hrs-pill">实际 {{ task.actual_hours ?? 0 }}h / 预估 {{ task.estimate_hours ?? 0 }}h</span>
+                </span>
+                <a-space :size="6">
+                  <a-progress :percent="hoursPercent" :status="hoursPercent > 100 ? 'exception' : 'active'" size="small" style="width: 110px; margin: 0" />
+                  <a-button v-if="!isReadonly && (task.worklogs || []).length > 0" type="text" size="small" class="head-op" @click="showWorklogInput = !showWorklogInput">
+                    + 记工时
+                  </a-button>
+                  <a-button v-else-if="!isReadonly" type="text" size="small" class="head-op" @click="showWorklogSection = false">收起</a-button>
+                </a-space>
               </div>
-            </div>
-            <div v-else class="empty-hint">暂无每日工时填报记录（首次登记明细时若已有手填实际工时，将自动结转保留）</div>
-          </section>
+              <div v-if="!isReadonly && (!(task.worklogs || []).length || showWorklogInput)" class="inline-mini-add">
+                <a-input v-model:value="wlDate" type="date" size="small" style="width: 130px" />
+                <a-input-number v-model:value="wlHours" size="small" :min="0.5" :max="24" :step="0.5" style="width: 76px" placeholder="小时" />
+                <a-input v-model:value="wlNote" size="small" style="flex: 1" placeholder="工作内容说明（可选）" @press-enter="submitWorklog" />
+                <a-button size="small" type="primary" :loading="savingWl" @click="submitWorklog">保存</a-button>
+              </div>
+              <div v-if="(task.worklogs || []).length" class="wl-list">
+                <div v-for="w in task.worklogs" :key="w.id" class="sub-line">
+                  <a-tag color="cyan" style="margin: 0">{{ w.work_date }}</a-tag>
+                  <strong style="color: #34d399; min-width: 40px">{{ w.hours }}h</strong>
+                  <span class="sub-meta">{{ w.user?.full_name || w.user?.username }}</span>
+                  <span class="sub-title">{{ w.note || '常规推进' }}</span>
+                  <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeWorklog(w.id)">×</a-button>
+                </div>
+              </div>
+            </section>
 
-          <!-- 代码交付区（Git 分支 / PR / Commit） -->
-          <section class="card-block">
-            <div class="block-head">
-              <span class="block-title">代码与交付留痕（Git）</span>
-            </div>
-            <div class="git-grid">
-              <div class="prop-item">
-                <label>开发分支</label>
-                <div style="display: flex; gap: 4px">
+            <!-- 区块 6：Git 分支与代码留痕（仅在已填写或主动展开时显示，彻底消除测试/文档任务表单干扰） -->
+            <section v-if="hasGitInfo || showGitSection" class="content-block">
+              <div class="block-head">
+                <span class="block-title">代码与交付留痕（Git）</span>
+                <a-button v-if="!isReadonly && !hasGitInfo" type="text" size="small" class="head-op" @click="showGitSection = false">收起</a-button>
+              </div>
+              <div class="git-kv-box">
+                <div class="git-kv-row">
+                  <span class="git-lbl">开发分支</span>
                   <a-input v-model:value="gitDraft.branch_name" size="small" :disabled="isReadonly" placeholder="如 feat/req-001-pay" @blur="saveGitFields" />
                   <a-tooltip v-if="gitDraft.branch_name" title="复制 git checkout 命令">
                     <a-button size="small" @click="copyBranch"><CopyOutlined /></a-button>
                   </a-tooltip>
                 </div>
-              </div>
-              <div class="prop-item">
-                <label>PR / MR 链接</label>
-                <div style="display: flex; gap: 4px">
+                <div class="git-kv-row">
+                  <span class="git-lbl">PR / MR</span>
                   <a-input v-model:value="gitDraft.pr_url" size="small" :disabled="isReadonly" placeholder="https://github.com/.../pull/123" @blur="saveGitFields" />
                   <a-button v-if="gitDraft.pr_url" size="small" :href="gitDraft.pr_url" target="_blank"><LinkOutlined /></a-button>
                 </div>
+                <div class="git-kv-row">
+                  <span class="git-lbl">Commit</span>
+                  <a-input v-model:value="gitDraft.commit_records" size="small" :disabled="isReadonly" placeholder="Commit SHA 或提交说明" @blur="saveGitFields" />
+                </div>
+              </div>
+            </section>
+
+            <!-- 区块 7：关联项 Links（仅在有关联或主动添加时显示） -->
+            <section v-if="(task.links || []).length > 0 || showLinkSection" class="content-block">
+              <div class="block-head">
+                <span class="block-title">关联工作项与文档 <span class="cnt-pill">{{ (task.links || []).length }}</span></span>
+                <a-button v-if="!isReadonly && (task.links || []).length > 0" type="text" size="small" class="head-op" @click="showLinkInput = !showLinkInput">+ 添加关联</a-button>
+                <a-button v-else-if="!isReadonly" type="text" size="small" class="head-op" @click="showLinkSection = false">收起</a-button>
+              </div>
+              <div v-for="lk in task.links || []" :key="lk.id" class="sub-line">
+                <a-tag style="margin: 0">{{ linkRelationLabel(lk.relation_type) }}</a-tag>
+                <a-tag color="geekblue" style="margin: 0">{{ linkTypeLabel(lk.target_type) }}</a-tag>
+                <a v-if="lk.target_meta?.url" :href="lk.target_meta.url" target="_blank" rel="noopener" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
+                <a v-else-if="['requirement', 'task', 'defect'].includes(lk.target_type)" class="sub-title" style="cursor: pointer; color: #60a5fa" @click="navigateLinkTarget(lk)">
+                  {{ lk.target_meta?.title || lk.target_id }}
+                </a>
+                <span v-else class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</span>
+                <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeLink(lk.id)">×</a-button>
+              </div>
+              <div v-if="!isReadonly && (!(task.links || []).length || showLinkInput)" class="inline-mini-add" style="flex-wrap: wrap">
+                <a-select v-model:value="newLinkRelation" size="small" style="width: 102px" :options="LINK_RELATION_OPTIONS" />
+                <a-select v-model:value="newLinkType" size="small" style="width: 98px" @change="onLinkTypeChange">
+                  <a-select-option value="defect">关联缺陷</a-select-option>
+                  <a-select-option value="task">关联任务</a-select-option>
+                  <a-select-option value="requirement">关联需求</a-select-option>
+                  <a-select-option value="document">文档/URL</a-select-option>
+                  <a-select-option value="commit">Git提交</a-select-option>
+                </a-select>
+                <template v-if="['requirement', 'task', 'defect'].includes(newLinkType)">
+                  <a-select
+                    v-model:value="selectedLinkEntityId"
+                    size="small"
+                    show-search
+                    allow-clear
+                    :filter-option="false"
+                    :options="linkEntityOptions"
+                    placeholder="输入编号或标题搜索..."
+                    style="flex: 1; min-width: 190px"
+                    @search="searchLinkEntities"
+                    @focus="() => !linkEntityOptions.length && searchLinkEntities('')"
+                  />
+                </template>
+                <template v-else>
+                  <a-input v-model:value="newLinkTitle" size="small" placeholder="标题说明" style="width: 130px" />
+                  <a-input v-model:value="newLinkTarget" size="small" placeholder="URL / Commit SHA" style="flex: 1; min-width: 150px" @press-enter="addLink" />
+                </template>
+                <a-button size="small" type="primary" @click="addLink">关联</a-button>
+              </div>
+            </section>
+
+            <!-- 区块 8：动态与 3 级评论 -->
+            <WorkItemActivityStream
+              entity-type="task"
+              :entity-id="task.id"
+              :comments="comments"
+              :histories="task.histories || []"
+              :users="users"
+              :readonly="isReadonly"
+              hide-composer
+              @refresh="reloadAll"
+              @preview-image="openImagePreview"
+            />
+          </div>
+
+          <!-- 底部常驻折叠式 Sticky 评论舱 -->
+          <div v-if="!isReadonly" class="sticky-composer-dock">
+            <div v-if="!dockExpanded && isEmptyComment(dockHtml)" class="dock-collapsed" @click="dockExpanded = true">
+              <MessageOutlined style="color: #60a5fa" />
+              <span>发表评论、同步联调进展或 @提及成员（按 C 快速唤起）...</span>
+            </div>
+            <div v-else @keydown.ctrl.enter.prevent="submitDockComment" @keydown.meta.enter.prevent="submitDockComment">
+              <MentionEditor
+                v-model:content="dockHtml"
+                :users="mentionUsers"
+                :editor-key="dockKey"
+                placeholder="输入评论内容，@提及同事同步站内信与飞书，支持粘贴截图..."
+              />
+              <div class="dock-foot">
+                <span class="dock-hint">Ctrl/⌘ + Enter 快速发送</span>
+                <a-space :size="6">
+                  <a-button size="small" @click="dockExpanded = false">收起</a-button>
+                  <a-button type="primary" size="small" :loading="sendingDock" @click="submitDockComment">发送评论</a-button>
+                </a-space>
               </div>
             </div>
-            <div class="prop-item">
-              <label>Commit 提交记录</label>
-              <a-input v-model:value="gitDraft.commit_records" size="small" :disabled="isReadonly" placeholder="关联 Commit SHA 或提交说明" @blur="saveGitFields" />
-            </div>
-          </section>
-
-          <!-- 附件与通用关联 -->
-          <section class="card-block" @dragover.prevent @drop.prevent="handleFileDrop">
-            <div class="block-head">
-              <span class="block-title">附件（{{ (task.attachments || []).length }}）与关联（{{ (task.links || []).length }}）</span>
-              <label v-if="!isReadonly" class="upload-trigger">
-                <PaperClipOutlined /> {{ uploadingAtt ? '上传中...' : '上传附件' }}
-                <input type="file" multiple style="display: none" @change="handleFileInput" />
-              </label>
-            </div>
-            <div v-if="(task.attachments || []).length" class="att-grid">
-              <div v-for="(att, idx) in task.attachments" :key="att.url + idx" class="att-chip">
-                <img v-if="isImageAtt(att)" :src="att.url" class="att-thumb" @click="openImagePreview(att.url)" />
-                <div v-else class="att-icon" @click="openAttachment(att)">
-                  <PlayCircleOutlined v-if="isVideoAtt(att)" />
-                  <FileOutlined v-else />
-                </div>
-                <div class="att-info" @click="openAttachment(att)">
-                  <div class="att-name" :title="att.filename">{{ att.filename }}</div>
-                </div>
-                <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeAttachment(idx)">×</a-button>
-              </div>
-            </div>
-            <div v-for="lk in task.links || []" :key="lk.id" class="sub-line">
-              <a-tag style="margin: 0">{{ linkRelationLabel(lk.relation_type) }}</a-tag>
-              <a-tag color="geekblue" style="margin: 0">{{ linkTypeLabel(lk.target_type) }}</a-tag>
-              <a v-if="lk.target_meta?.url" :href="lk.target_meta.url" target="_blank" rel="noopener" class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</a>
-              <a v-else-if="['requirement', 'task', 'defect'].includes(lk.target_type)" class="sub-title" style="cursor: pointer; color: #60a5fa" @click="navigateLinkTarget(lk)">
-                {{ lk.target_meta?.title || lk.target_id }}
-              </a>
-              <span v-else class="sub-title">{{ lk.target_meta?.title || lk.target_id }}</span>
-              <a-button v-if="!isReadonly" type="text" size="small" danger @click="removeLink(lk.id)">×</a-button>
-            </div>
-            <div v-if="!isReadonly" class="inline-mini-add" style="flex-wrap: wrap">
-              <a-select v-model:value="newLinkRelation" size="small" style="width: 108px" :options="LINK_RELATION_OPTIONS" />
-              <a-select v-model:value="newLinkType" size="small" style="width: 102px" @change="onLinkTypeChange">
-                <a-select-option value="defect">关联缺陷</a-select-option>
-                <a-select-option value="task">关联任务</a-select-option>
-                <a-select-option value="requirement">关联需求</a-select-option>
-                <a-select-option value="document">文档/URL</a-select-option>
-                <a-select-option value="commit">Git提交</a-select-option>
-              </a-select>
-              <template v-if="['requirement', 'task', 'defect'].includes(newLinkType)">
-                <a-select
-                  v-model:value="selectedLinkEntityId"
-                  size="small"
-                  show-search
-                  allow-clear
-                  :filter-option="false"
-                  :options="linkEntityOptions"
-                  placeholder="输入编号或关键字搜索选择..."
-                  style="flex: 1; min-width: 210px"
-                  @search="searchLinkEntities"
-                  @focus="() => !linkEntityOptions.length && searchLinkEntities('')"
-                />
-              </template>
-              <template v-else>
-                <a-input v-model:value="newLinkTitle" size="small" placeholder="说明" style="width: 140px" />
-                <a-input v-model:value="newLinkTarget" size="small" placeholder="URL / Commit SHA" style="flex: 1; min-width: 160px" @press-enter="addLink" />
-              </template>
-              <a-button size="small" type="primary" ghost @click="addLink">关联</a-button>
-            </div>
-          </section>
-
-          <!-- 动态与 3 级评论 -->
-          <WorkItemActivityStream
-            entity-type="task"
-            :entity-id="task.id"
-            :comments="comments"
-            :histories="task.histories || []"
-            :users="users"
-            :readonly="isReadonly"
-            @refresh="reloadAll"
-            @preview-image="openImagePreview"
-          />
+          </div>
         </div>
 
-        <!-- 右侧双 Tab 面板 -->
+        <!-- 右侧属性与 AI 双 Tab 栏（主次分组） -->
         <aside class="side-col">
           <div class="side-tabs">
             <button type="button" class="side-tab-btn" :class="{ active: rightTab === 'props' }" @click="rightTab = 'props'">属性与归属</button>
@@ -403,52 +516,15 @@
 
           <div v-if="rightTab === 'props'" class="props-pane">
             <div class="prop-item">
-              <label>归属项目（可选）</label>
-              <a-select :value="task.project_id || undefined" size="small" allow-clear show-search option-filter-prop="label" placeholder="独立任务（无归属项目）" :disabled="isReadonly" @change="(v: any) => onProjectChange(v || null)">
+              <label>归属项目</label>
+              <a-select :value="task.project_id || undefined" size="small" allow-clear show-search option-filter-prop="label" placeholder="📥 独立任务（无归属项目）" :disabled="isReadonly" @change="(v: any) => onProjectChange(v || null)">
                 <a-select-option v-for="p in projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
               </a-select>
             </div>
             <div class="prop-item">
-              <label>关联需求（支持项目内需求与未立项公共池需求）</label>
-              <a-select :value="task.requirement_id || undefined" size="small" allow-clear show-search option-filter-prop="label" placeholder="独立任务（不挂需求）" :disabled="isReadonly" @change="(v: any) => patchField({ requirement_id: v || null })">
+              <label>关联需求</label>
+              <a-select :value="task.requirement_id || undefined" size="small" allow-clear show-search option-filter-prop="label" placeholder="不关联需求" :disabled="isReadonly" @change="(v: any) => patchField({ requirement_id: v || null })">
                 <a-select-option v-for="r in projReqs" :key="r.id" :value="r.id" :label="`${r.req_code} ${r.title}`">{{ r.req_code }} · {{ r.title }}</a-select-option>
-              </a-select>
-            </div>
-            <div class="prop-item">
-              <label>上级父任务（最多 3 级，清空可升为 L1 顶级任务）</label>
-              <a-select
-                :value="task.parent_id || undefined"
-                size="small"
-                allow-clear
-                show-search
-                option-filter-prop="label"
-                placeholder="无（当前为 L1 顶级任务）"
-                :disabled="isReadonly"
-                @change="(v: any) => patchField({ parent_id: v || null })"
-              >
-                <a-select-option v-for="pt in parentTaskCandidates" :key="pt.id" :value="pt.id" :label="`${pt.task_code} ${pt.title}`">
-                  [L{{ pt.depth || 1 }}] {{ pt.task_code }} · {{ pt.title }}
-                </a-select-option>
-              </a-select>
-            </div>
-            <div v-if="task.project_id" class="prop-grid-2">
-              <div class="prop-item">
-                <label>关联版本</label>
-                <a-select :value="task.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
-                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
-                </a-select>
-              </div>
-              <div class="prop-item">
-                <label>所属迭代</label>
-                <a-select :value="task.sprint_id || undefined" size="small" allow-clear placeholder="未排期" :disabled="isReadonly" @change="(v: any) => patchField({ sprint_id: v || null })">
-                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
-                </a-select>
-              </div>
-            </div>
-            <div v-if="task.project_id" class="prop-item">
-              <label>关联里程碑</label>
-              <a-select :value="task.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => patchField({ milestone_id: v || null })">
-                <a-select-option v-for="ms in projMilestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
               </a-select>
             </div>
 
@@ -478,8 +554,6 @@
               </div>
             </div>
 
-            <a-divider style="margin: 8px 0; border-color: #2b2b2b" />
-
             <div class="prop-grid-2">
               <div class="prop-item">
                 <label>预估工时 (h)</label>
@@ -496,9 +570,9 @@
               </div>
               <div class="prop-item">
                 <label>实际耗时 (h)</label>
-                <a-tooltip v-if="hasWorklogs" title="当前任务已登记工时明细，实际耗时由明细自动汇总，点击前往明细区增删">
+                <a-tooltip v-if="hasWorklogs" title="已登记工时明细，点击前往明细列表增删">
                   <div class="static-val" style="cursor: pointer; color: #34d399" @click="scrollToWorklogs">
-                    {{ task.actual_hours ?? 0 }}h（明细汇总）
+                    {{ task.actual_hours ?? 0 }}h（明细）
                   </div>
                 </a-tooltip>
                 <a-input-number
@@ -523,22 +597,68 @@
               </div>
             </div>
 
-            <div class="prop-item">
-              <label>自定义标签</label>
-              <a-select
-                v-model:value="tagsDraft"
-                mode="tags"
-                size="small"
-                placeholder="输入标签按回车"
-                :disabled="isReadonly"
-                @dropdown-visible-change="(open: boolean) => { tagsOpen = open; if (!open) commitTags() }"
-                @change="() => { if (!tagsOpen) commitTags() }"
-              />
+            <div v-if="task.project_id" class="prop-grid-2">
+              <div class="prop-item">
+                <label>所属迭代</label>
+                <a-select :value="task.sprint_id || undefined" size="small" allow-clear placeholder="未排期" :disabled="isReadonly" @change="(v: any) => patchField({ sprint_id: v || null })">
+                  <a-select-option v-for="sp in projSprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
+                </a-select>
+              </div>
+              <div class="prop-item">
+                <label>关联版本</label>
+                <a-select :value="task.version_id || undefined" size="small" allow-clear placeholder="不关联" :disabled="isReadonly" @change="(v: any) => patchField({ version_id: v || null })">
+                  <a-select-option v-for="v in projVersions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
+                </a-select>
+              </div>
             </div>
-            <div class="prop-item">
-              <label>报告人 / 创建时间</label>
-              <div class="static-val">
-                {{ task.reporter?.full_name || task.reporter?.username || '-' }} · {{ task.created_at ? dayjs(task.created_at).format('YYYY-MM-DD HH:mm') : '' }}
+
+            <!-- 低频层级与标签折叠组 -->
+            <button type="button" class="more-props-toggle" @click="showMoreProps = !showMoreProps">
+              <span>更多层级与标签{{ extraPropsCount > 0 ? ` (${extraPropsCount})` : '' }}</span>
+              <span>{{ showMoreProps ? '▴ 收起' : '▾ 展开' }}</span>
+            </button>
+
+            <div v-if="showMoreProps" class="more-props-box">
+              <div class="prop-item">
+                <label>上级父任务（最多 3 级，清空升回 L1）</label>
+                <a-select
+                  :value="task.parent_id || undefined"
+                  size="small"
+                  allow-clear
+                  show-search
+                  option-filter-prop="label"
+                  placeholder="无（L1 顶级任务）"
+                  :disabled="isReadonly"
+                  @change="(v: any) => patchField({ parent_id: v || null })"
+                >
+                  <a-select-option v-for="pt in parentTaskCandidates" :key="pt.id" :value="pt.id" :label="`${pt.task_code} ${pt.title}`">
+                    [L{{ pt.depth || 1 }}] {{ pt.task_code }} · {{ pt.title }}
+                  </a-select-option>
+                </a-select>
+              </div>
+              <div v-if="task.project_id" class="prop-item">
+                <label>关联里程碑节点</label>
+                <a-select :value="task.milestone_id || undefined" size="small" allow-clear placeholder="不挂节点" :disabled="isReadonly" @change="(v: any) => patchField({ milestone_id: v || null })">
+                  <a-select-option v-for="ms in projMilestones" :key="ms.id" :value="ms.id">{{ ms.name }}</a-select-option>
+                </a-select>
+              </div>
+              <div class="prop-item">
+                <label>自定义标签</label>
+                <a-select
+                  v-model:value="tagsDraft"
+                  mode="tags"
+                  size="small"
+                  placeholder="输入标签回车"
+                  :disabled="isReadonly"
+                  @dropdown-visible-change="(open: boolean) => { tagsOpen = open; if (!open) commitTags() }"
+                  @change="() => { if (!tagsOpen) commitTags() }"
+                />
+              </div>
+              <div class="prop-item">
+                <label>报告人 / 创建时间</label>
+                <div class="static-val">
+                  {{ task.reporter?.full_name || task.reporter?.username || '-' }} · {{ task.created_at ? dayjs(task.created_at).format('YYYY-MM-DD HH:mm') : '' }}
+                </div>
               </div>
             </div>
           </div>
@@ -557,7 +677,6 @@
       </div>
     </template>
 
-    <!-- 兜底态 -->
     <div v-else class="fallback-state">
       <a-spin v-if="loading" tip="加载任务详情中..." />
       <template v-else>
@@ -570,7 +689,7 @@
 
     <WorkItemMediaPreview ref="mediaPreviewRef" />
 
-    <!-- 阻塞弹窗 -->
+    <!-- 阻塞上报弹窗 -->
     <a-modal v-model:open="blockModalOpen" title="任务阻塞上报" @ok="submitBlock">
       <a-form layout="vertical" size="small">
         <a-form-item label="阻塞原因（提交后自动推送预警给报告人与需求负责人）" required>
@@ -596,6 +715,7 @@ import {
   FileOutlined,
   LeftOutlined,
   LinkOutlined,
+  MessageOutlined,
   PaperClipOutlined,
   PlayCircleOutlined,
   RightOutlined,
@@ -603,10 +723,12 @@ import {
   RocketOutlined,
   ShareAltOutlined,
   StopOutlined,
+  UserOutlined,
 } from '@ant-design/icons-vue'
 import dayjs from 'dayjs'
 import { isModuleEnabled } from '@/core/moduleRegistry'
 import { useProjectStore } from '@/stores/project'
+import { useUserStore } from '@/stores/user'
 import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
 import { defectApi } from '@/modules/work-items/defects/api/defectApi'
 import MentionEditor, { type MentionUser } from '@/components/MentionEditor.vue'
@@ -657,6 +779,7 @@ const emit = defineEmits<{
 
 const router = useRouter()
 const projectStore = useProjectStore()
+const userStore = useUserStore()
 const aiEnabled = computed(() => isModuleEnabled('ai_platform'))
 
 const loading = ref(false)
@@ -664,6 +787,7 @@ const task = ref<WITaskItem | null>(null)
 const comments = ref<WICommentItem[]>([])
 const rightTab = ref<'props' | 'ai'>('props')
 const mediaPreviewRef = ref<InstanceType<typeof WorkItemMediaPreview> | null>(null)
+const worklogSectionRef = ref<HTMLElement | null>(null)
 let loadSeq = 0
 
 const projVersions = ref<any[]>([])
@@ -671,12 +795,32 @@ const projSprints = ref<any[]>([])
 const projMilestones = ref<any[]>([])
 const projReqs = ref<any[]>([])
 const siblingTasks = ref<WITaskItem[]>([])
-const worklogSectionRef = ref<HTMLElement | null>(null)
 
 const isReadonly = computed(() => Boolean(props.readonly || task.value?.can_edit === false))
 const hasWorklogs = computed(() => Boolean((task.value?.worklog_count || 0) > 0 || (task.value?.worklogs || []).length > 0))
+const hasGitInfo = computed(() => Boolean(task.value?.branch_name || task.value?.pr_url || task.value?.commit_records))
 
-// 右侧防风暴草稿状态
+const isDraggingFiles = ref(false)
+const assigneePopoverOpen = ref(false)
+const showMoreProps = ref(false)
+
+// 按需展开区块控制（默认隐藏空白卡片，彻底降噪）
+const showSubSection = ref(false)
+const showSubAdderInput = ref(false)
+const showCheckSection = ref(false)
+const showWorklogSection = ref(false)
+const showWorklogInput = ref(false)
+const showGitSection = ref(false)
+const showLinkSection = ref(false)
+const showLinkInput = ref(false)
+
+// 吸底评论舱
+const dockExpanded = ref(false)
+const dockHtml = ref('')
+const dockKey = ref(0)
+const sendingDock = ref(false)
+
+// 右侧防风暴草稿
 const estHoursDraft = ref<number | undefined>(undefined)
 const actualHoursDraft = ref<number | undefined>(undefined)
 const tagsDraft = ref<string[]>([])
@@ -721,6 +865,43 @@ const newLinkTarget = ref('')
 const selectedLinkEntityId = ref<string | undefined>(undefined)
 const linkEntityOptions = ref<Array<{ value: string; label: string; title: string; code: string }>>([])
 
+const projects = computed(() => projectStore.projects)
+const users = computed(() => projectStore.users)
+const mentionUsers = computed<MentionUser[]>(() =>
+  users.value.map((u) => ({ id: u.id, value: u.full_name || u.username, username: u.username }))
+)
+const checklist = computed(() => task.value?.checklist_json || [])
+const safeDescHtml = computed(() => sanitizeHtml(task.value?.description || '', { highlightMentions: true }))
+const taskTypeLabel = computed(() => TASK_TYPE_OPTIONS.find((o) => o.value === task.value?.task_type)?.label || '研发任务')
+
+const canAssignToMe = computed(() => {
+  const myId = userStore.userInfo?.id
+  return Boolean(myId && task.value?.assignee_id !== myId)
+})
+
+const extraPropsCount = computed(() => {
+  if (!task.value) return 0
+  let n = 0
+  if (task.value.parent_id) n++
+  if (task.value.milestone_id) n++
+  if ((task.value.tags || []).length) n++
+  return n
+})
+
+const hoursPercent = computed(() => {
+  const est = Number(task.value?.estimate_hours || 0)
+  const act = Number(task.value?.actual_hours || 0)
+  if (!est) return act > 0 ? 100 : 0
+  return Math.round((act / est) * 100)
+})
+
+const NEXT_MAP: Record<string, { value: string; label: string }> = {
+  todo: { value: 'in_progress', label: '开始处理' },
+  in_progress: { value: 'in_review', label: '提交评审/联调' },
+  in_review: { value: 'done', label: '标为已完成' },
+}
+const nextStatusAction = computed(() => (task.value ? NEXT_MAP[task.value.status] || null : null))
+
 const parentTaskCandidates = computed(() => {
   if (!task.value) return []
   const selfId = task.value.id
@@ -740,29 +921,6 @@ const parentTaskCandidates = computed(() => {
     (cand) => cand.id !== selfId && !descIds.has(cand.id) && (cand.depth || 1) <= maxAllowedParentDepth
   )
 })
-
-const projects = computed(() => projectStore.projects)
-const users = computed(() => projectStore.users)
-const mentionUsers = computed<MentionUser[]>(() =>
-  users.value.map((u) => ({ id: u.id, value: u.full_name || u.username, username: u.username }))
-)
-const checklist = computed(() => task.value?.checklist_json || [])
-const safeDescHtml = computed(() => sanitizeHtml(task.value?.description || '', { highlightMentions: true }))
-const taskTypeLabel = computed(() => TASK_TYPE_OPTIONS.find((o) => o.value === task.value?.task_type)?.label || '研发任务')
-
-const hoursPercent = computed(() => {
-  const est = Number(task.value?.estimate_hours || 0)
-  const act = Number(task.value?.actual_hours || 0)
-  if (!est) return act > 0 ? 100 : 0
-  return Math.round((act / est) * 100)
-})
-
-const NEXT_MAP: Record<string, { value: string; label: string }> = {
-  todo: { value: 'in_progress', label: '开始处理' },
-  in_progress: { value: 'in_review', label: '提交评审/联调' },
-  in_review: { value: 'done', label: '标为已完成' },
-}
-const nextStatusAction = computed(() => (task.value ? NEXT_MAP[task.value.status] || null : null))
 
 function syncDraftsFromTask(d: WITaskItem) {
   estHoursDraft.value = d.estimate_hours ?? undefined
@@ -839,6 +997,18 @@ watch(
     editingTitle.value = false
     editingDesc.value = false
     addingL3ParentId.value = null
+    assigneePopoverOpen.value = false
+    showSubSection.value = false
+    showSubAdderInput.value = false
+    showCheckSection.value = false
+    showWorklogSection.value = false
+    showWorklogInput.value = false
+    showGitSection.value = false
+    showLinkSection.value = false
+    showLinkInput.value = false
+    dockExpanded.value = false
+    dockHtml.value = ''
+    dockKey.value++
     selectedLinkEntityId.value = undefined
     linkEntityOptions.value = []
     reloadAll()
@@ -851,7 +1021,7 @@ async function patchField(patch: Record<string, any>) {
   try {
     const res = await taskApi.update(task.value.id, patch)
     if (res.all_dev_tasks_done) {
-      message.success('所属需求下全部研发子任务已完成，可点击顶部「前往需求发起提测」！')
+      message.success('所属需求下全部研发任务已完成，可点击顶部「前往需求提测」！')
     }
     await reloadAll()
     if (task.value) emit('updated', task.value)
@@ -859,6 +1029,13 @@ async function patchField(patch: Record<string, any>) {
     if (task.value) syncDraftsFromTask(task.value)
     message.error(e?.response?.data?.detail || '更新失败')
   }
+}
+
+async function assignTaskToMe() {
+  const myId = userStore.userInfo?.id
+  if (!myId) return
+  assigneePopoverOpen.value = false
+  await patchField({ assignee_id: myId })
 }
 
 function sameStringSet(a: string[], b: string[]): boolean {
@@ -891,6 +1068,7 @@ async function commitTags() {
 }
 
 function scrollToWorklogs() {
+  showWorklogSection.value = true
   nextTick(() => worklogSectionRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
 }
 
@@ -926,7 +1104,36 @@ async function saveDesc() {
   }
 }
 
-// 3 级子任务创建与操作
+// 吸底评论发送
+function isEmptyComment(html: string): boolean {
+  const plain = (html || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim()
+  return !plain && !/<img\b/i.test(html || '')
+}
+async function submitDockComment() {
+  if (!task.value || isEmptyComment(dockHtml.value)) {
+    message.warning('请输入评论内容')
+    return
+  }
+  sendingDock.value = true
+  try {
+    await taskApi.createComment(task.value.id, { content: dockHtml.value })
+    dockHtml.value = ''
+    dockKey.value++
+    dockExpanded.value = false
+    message.success('评论已发送')
+    await reloadAll()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '发送失败')
+  } finally {
+    sendingDock.value = false
+  }
+}
+function focusComment() {
+  if (!isReadonly.value) dockExpanded.value = true
+}
+defineExpose({ focusComment })
+
+// 3 级子任务
 function openInlineL3(parentSubId: string) {
   addingL3ParentId.value = parentSubId
   l3Title.value = ''
@@ -946,6 +1153,7 @@ async function createSubTask(parentId: string, rawTitle: string, estH: number) {
     newSubTitle.value = ''
     l3Title.value = ''
     addingL3ParentId.value = null
+    showSubAdderInput.value = false
     message.success('已创建子任务')
     await reloadAll()
     if (task.value) emit('updated', task.value)
@@ -1003,6 +1211,7 @@ async function submitWorklog() {
       note: wlNote.value.trim() || undefined,
     })
     wlNote.value = ''
+    showWorklogInput.value = false
     message.success('工时已登记并同步累计实际耗时')
     await reloadAll()
     if (task.value) emit('updated', task.value)
@@ -1104,7 +1313,8 @@ function handleFileInput(e: Event) {
   input.value = ''
   uploadFiles(list)
 }
-function handleFileDrop(e: DragEvent) {
+function onDropFiles(e: DragEvent) {
+  isDraggingFiles.value = false
   const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : []
   if (list.length) uploadFiles(list)
 }
@@ -1122,7 +1332,14 @@ async function removeAttachment(idx: number) {
   await patchField({ attachments: next })
 }
 
-// Links（支持关系语义 + 搜索选择工作项 + 点击直跳）
+// Links
+function openLinkAdder() {
+  showLinkSection.value = true
+  showLinkInput.value = true
+  if (!linkEntityOptions.value.length && ['requirement', 'task', 'defect'].includes(newLinkType.value)) {
+    searchLinkEntities('')
+  }
+}
 function linkRelationLabel(rel: string) {
   return LINK_RELATION_OPTIONS.find((o) => o.value === rel)?.label || rel
 }
@@ -1133,9 +1350,7 @@ function linkTypeLabel(t: string) {
 function onLinkTypeChange() {
   selectedLinkEntityId.value = undefined
   linkEntityOptions.value = []
-  if (['requirement', 'task', 'defect'].includes(newLinkType.value)) {
-    searchLinkEntities('')
-  }
+  if (['requirement', 'task', 'defect'].includes(newLinkType.value)) searchLinkEntities('')
 }
 async function searchLinkEntities(kw: string) {
   const pid = task.value?.project_id || undefined
@@ -1183,6 +1398,7 @@ async function addLink() {
         target_meta: { title: picked?.title || selectedLinkEntityId.value, code: picked?.code },
       })
       selectedLinkEntityId.value = undefined
+      showLinkInput.value = false
       await reloadAll()
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '关联失败')
@@ -1203,6 +1419,7 @@ async function addLink() {
   })
   newLinkTitle.value = ''
   newLinkTarget.value = ''
+  showLinkInput.value = false
   await reloadAll()
 }
 async function removeLink(linkId: string) {
@@ -1243,7 +1460,7 @@ function confirmDelete() {
   display: flex;
   flex-direction: column;
   height: 100%;
-  background: #141414;
+  background: #17171a;
   color: rgba(255, 255, 255, 0.9);
   overflow: hidden;
 }
@@ -1254,36 +1471,28 @@ function confirmDelete() {
   justify-content: space-between;
   align-items: center;
   padding: 0 14px;
-  background: #1b1b1e;
-  border-bottom: 1px solid #2b2b2f;
+  background: #1b1b1f;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 .nav-left,
 .nav-right,
-.drawer-pager {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.back-stack-btn {
-  padding: 0 6px;
-  color: #93c5fd;
-  font-weight: 600;
-}
+.drawer-pager { display: flex; align-items: center; gap: 6px; }
+.back-stack-btn { padding: 0 6px; color: #93c5fd; font-weight: 600; }
 .pager-idx { font-size: 12px; color: rgba(255, 255, 255, 0.55); min-width: 34px; text-align: center; }
 .code-badge {
-  font-family: ui-monospace, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 700;
   font-size: 12px;
-  color: #60a5fa;
-  background: rgba(59, 130, 246, 0.14);
-  border: 1px solid rgba(59, 130, 246, 0.35);
+  color: #69b1ff;
+  background: rgba(24, 144, 255, 0.14);
+  border: 1px solid rgba(24, 144, 255, 0.35);
   padding: 2px 8px;
   border-radius: 5px;
   cursor: pointer;
 }
 .mini-ic { font-size: 11px; margin-left: 3px; opacity: 0.7; }
 .ghost-btn,
-.icon-btn { color: rgba(255, 255, 255, 0.7); }
+.icon-btn { color: rgba(255, 255, 255, 0.68); }
 .ai-nav-btn {
   display: inline-flex;
   align-items: center;
@@ -1299,44 +1508,21 @@ function confirmDelete() {
 }
 .ai-nav-btn.active,
 .ai-nav-btn:hover { background: rgba(6, 182, 212, 0.28); color: #cffafe; }
-.split-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
-.main-col {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 16px 20px 28px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.side-col {
-  width: 320px;
+
+/* 吸顶标题与操作栏 */
+.sticky-title-bar {
   flex-shrink: 0;
-  border-left: 1px solid #2b2b2f;
-  background: #18181b;
+  padding: 10px 20px;
+  background: #1a1a1e;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
+  gap: 8px;
 }
-.side-tabs { display: flex; border-bottom: 1px solid #2b2b2f; padding: 0 10px; gap: 6px; flex-shrink: 0; }
-.side-tab-btn {
-  background: transparent;
-  border: none;
-  border-bottom: 2px solid transparent;
-  color: rgba(255, 255, 255, 0.55);
-  padding: 10px 8px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.side-tab-btn.active { color: #60a5fa; border-bottom-color: #3b82f6; }
-.props-pane { flex: 1; overflow-y: auto; padding: 12px 14px 24px; display: flex; flex-direction: column; gap: 10px; }
-.ai-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .crumb-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
 .crumb-pill {
-  padding: 3px 9px;
-  border-radius: 6px;
+  padding: 2px 8px;
+  border-radius: 5px;
   background: rgba(6, 182, 212, 0.14);
   border: 1px solid rgba(6, 182, 212, 0.35);
   color: #67e8f9;
@@ -1348,46 +1534,138 @@ function confirmDelete() {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: 8px;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 6px;
   background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.45);
+  border: 1px solid rgba(239, 68, 68, 0.42);
   color: #fca5a5;
+  font-size: 12.5px;
 }
-.bb-reason { font-size: 12px; color: rgba(255, 255, 255, 0.85); margin-top: 2px; }
-.title-display { font-size: 19px; font-weight: 700; line-height: 1.4; cursor: pointer; display: flex; align-items: center; gap: 8px; }
-.title-edit-ic { font-size: 14px; opacity: 0.4; }
-.title-display:hover .title-edit-ic { opacity: 1; color: #60a5fa; }
-.status-action-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.card-block {
-  background: #1c1c20;
-  border: 1px solid #2c2c30;
-  border-radius: 8px;
-  padding: 12px 14px;
+.title-display {
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.38;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.title-display.is-readonly { cursor: default; }
+.title-edit-ic { font-size: 13px; opacity: 0.35; }
+.title-display:hover .title-edit-ic { opacity: 1; color: #69b1ff; }
+
+.status-action-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.flow-arrow { color: rgba(255, 255, 255, 0.35); font-size: 12px; }
+.primary-flow-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid #1677ff;
+  background: #1677ff;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.primary-flow-btn:hover { background: #4096ff; border-color: #4096ff; }
+.strip-sep { width: 1px; height: 14px; background: rgba(255, 255, 255, 0.12); margin: 0 2px; }
+.overdue-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ff7875;
+  background: rgba(255, 77, 79, 0.15);
+  border: 1px solid rgba(255, 77, 79, 0.35);
+  padding: 0 7px;
+  border-radius: 4px;
+  line-height: 20px;
+}
+.owner-chip {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.045);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.owner-chip:hover:not(.is-readonly) { border-color: rgba(64, 169, 255, 0.55); background: rgba(24, 144, 255, 0.14); }
+.owner-chip.is-readonly { cursor: default; }
+.owner-ic { font-size: 11px; color: #69b1ff; }
+.owner-lbl { color: rgba(255, 255, 255, 0.48); }
+.owner-val { font-weight: 500; }
+.strip-right-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+
+/* 双栏与通透区块 */
+.split-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.left-col-shell { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.drag-overlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 30;
+  border-radius: 10px;
+  border: 2px dashed #60a5fa;
+  background: rgba(16, 24, 36, 0.88);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.main-col { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 22px; display: flex; flex-direction: column; gap: 16px; }
+.content-block {
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .block-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.block-title { font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.88); }
-.mini-stat { font-size: 11px; margin-left: 6px; color: #34d399; }
-.rich-view { font-size: 13px; line-height: 1.65; color: rgba(255, 255, 255, 0.85); }
-.rich-view :deep(img) { max-width: 320px; max-height: 220px; border-radius: 6px; cursor: zoom-in; border: 1px solid #303030; }
-.empty-hint { font-size: 12px; color: rgba(255, 255, 255, 0.38); padding: 4px 0; }
+.block-title { font-size: 13px; font-weight: 600; color: rgba(255, 255, 255, 0.88); display: inline-flex; align-items: center; gap: 6px; }
+.cnt-pill { font-size: 11px; padding: 0 6px; border-radius: 10px; background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.65); }
+.hrs-pill { font-size: 11px; padding: 0 6px; border-radius: 4px; background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+.head-op { font-size: 12px; color: rgba(255, 255, 255, 0.56); padding: 0 6px; }
+.head-op:hover { color: #69b1ff; }
+.rich-view { font-size: 13px; line-height: 1.65; color: rgba(255, 255, 255, 0.86); }
+.rich-view :deep(img) { max-width: 340px; max-height: 220px; border-radius: 6px; cursor: zoom-in; border: 1px solid #303030; }
+.empty-cta {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px dashed rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.empty-cta:hover { border-color: rgba(24, 144, 255, 0.48); color: rgba(255, 255, 255, 0.78); background: rgba(24, 144, 255, 0.05); }
+
+.micro-pill-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 2px; }
+.micro-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.micro-pill:hover { border-color: rgba(24, 144, 255, 0.5); color: #69b1ff; background: rgba(24, 144, 255, 0.1); }
+
 .subtask-tree,
 .dod-list,
-.wl-list { display: flex; flex-direction: column; gap: 6px; }
-.sub-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.03);
-  font-size: 13px;
-}
-.l3-indent { margin-left: 22px; background: rgba(6, 182, 212, 0.04); }
+.wl-list { display: flex; flex-direction: column; gap: 5px; }
+.sub-line { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.028); font-size: 12.5px; }
+.sub-line:hover { background: rgba(255, 255, 255, 0.05); }
+.l3-indent { margin-left: 20px; background: rgba(6, 182, 212, 0.04); }
 .l3-branch { color: rgba(255, 255, 255, 0.35); }
 .depth-tag { font-size: 10px; padding: 0 4px; border-radius: 3px; background: rgba(168, 85, 247, 0.2); color: #c084fc; }
 .sub-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgba(255, 255, 255, 0.88); }
@@ -1395,17 +1673,91 @@ function confirmDelete() {
 .dod-row { display: flex; justify-content: space-between; align-items: center; padding: 3px 6px; border-radius: 5px; background: rgba(255, 255, 255, 0.025); }
 .line-done { text-decoration: line-through; color: rgba(255, 255, 255, 0.45); }
 .inline-mini-add { display: flex; gap: 6px; margin-top: 4px; }
-.git-grid,
-.prop-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.prop-item { display: flex; flex-direction: column; gap: 4px; }
-.prop-item label { font-size: 11px; color: rgba(255, 255, 255, 0.5); }
-.static-val { font-size: 12px; color: rgba(255, 255, 255, 0.78); padding: 4px 8px; background: rgba(255, 255, 255, 0.04); border-radius: 4px; }
-.upload-trigger { font-size: 12px; color: #60a5fa; cursor: pointer; }
+
+.git-kv-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.git-kv-row { display: flex; align-items: center; gap: 8px; }
+.git-lbl { width: 64px; flex-shrink: 0; font-size: 12px; color: rgba(255, 255, 255, 0.5); }
+
 .att-grid { display: flex; flex-wrap: wrap; gap: 8px; }
-.att-chip { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: #252529; border: 1px solid #323238; border-radius: 6px; max-width: 240px; }
-.att-thumb { width: 38px; height: 38px; object-fit: cover; border-radius: 4px; cursor: zoom-in; }
-.att-icon { width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; background: rgba(59, 130, 246, 0.14); color: #60a5fa; border-radius: 4px; cursor: pointer; }
+.att-chip { display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 6px; max-width: 230px; }
+.att-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; cursor: zoom-in; }
+.att-icon { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; background: rgba(59, 130, 246, 0.14); color: #60a5fa; border-radius: 4px; cursor: pointer; }
 .att-info { min-width: 0; flex: 1; cursor: pointer; }
 .att-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 吸底评论舱 */
+.sticky-composer-dock {
+  flex-shrink: 0;
+  padding: 9px 18px 11px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: #1a1a1e;
+}
+.dock-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.48);
+  font-size: 12.5px;
+  cursor: text;
+}
+.dock-collapsed:hover { border-color: rgba(24, 144, 255, 0.5); color: rgba(255, 255, 255, 0.82); }
+.dock-foot { margin-top: 6px; display: flex; justify-content: space-between; align-items: center; }
+.dock-hint { font-size: 11px; color: rgba(255, 255, 255, 0.4); }
+
+/* 右侧属性栏 */
+.side-col {
+  width: 296px;
+  flex-shrink: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background: #161619;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.side-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-shrink: 0; }
+.side-tab-btn {
+  height: 36px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.side-tab-btn.active { color: #69b1ff; border-bottom-color: #1890ff; background: rgba(24, 144, 255, 0.06); }
+.props-pane { flex: 1; overflow-y: auto; padding: 12px 14px 20px; display: flex; flex-direction: column; gap: 9px; }
+.ai-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.prop-item { display: flex; flex-direction: column; gap: 3px; }
+.prop-item label { font-size: 11px; color: rgba(255, 255, 255, 0.48); }
+.prop-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.static-val { font-size: 12px; color: rgba(255, 255, 255, 0.78); padding: 4px 8px; background: rgba(255, 255, 255, 0.04); border-radius: 4px; }
+.more-props-toggle {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.02);
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+}
+.more-props-toggle:hover { border-color: rgba(24, 144, 255, 0.45); color: #69b1ff; }
+.more-props-box { display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
 .fallback-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 </style>

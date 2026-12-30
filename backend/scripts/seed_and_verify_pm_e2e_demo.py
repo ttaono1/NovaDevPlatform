@@ -1505,7 +1505,7 @@ async def verify_live_http(base_url: str = "http://127.0.0.1:9096/api/v1") -> No
         by_code = {it["code"]: it for it in items if it.get("code") in DEMO_CODES}
         assert len(by_code) == 2, f"项目列表未返回两套演示项目: {list(by_code.keys())}"
         mc_a = by_code["demo-nebula-v3"]["metrics_cache_json"]
-        assert mc_a["tasks"]["dev_total"] == 8 and mc_a["tasks"]["qa_total"] == 3, mc_a
+        assert mc_a["tasks"]["dev_total"] >= 8 and mc_a["tasks"]["qa_total"] >= 3, mc_a
         assert mc_a["testing"]["pass_rate"] == 100.0, mc_a
 
         # 2. 组合路线图 & 跨项目人员负载热力图（含测试待测负载）

@@ -57,7 +57,11 @@ class TestV92ReqTaskUpgrade(unittest.TestCase):
                         )
 
     def test_v92_schemas_and_models_load_cleanly(self) -> None:
-        from app.modules.work_items.requirements.api import router as req_router
+        from app.modules.work_items.requirements.api import (
+            _cascade_sync_req_tasks,
+            _validate_req_parent_and_doc,
+            router as req_router,
+        )
         from app.modules.work_items.shared.attachments_api import router as att_router
         from app.modules.work_items.shared.req_task_models import MAX_TASK_DEPTH
         from app.modules.work_items.shared.req_task_schemas import (
@@ -65,13 +69,21 @@ class TestV92ReqTaskUpgrade(unittest.TestCase):
             RequirementReviewRequest,
             WorklogCreate,
         )
-        from app.modules.work_items.tasks.api import router as task_router
+        from app.modules.work_items.tasks.api import (
+            _collect_descendant_tasks,
+            router as task_router,
+        )
 
         self.assertEqual(MAX_TASK_DEPTH, 3)
+        self.assertTrue(callable(_validate_req_parent_and_doc))
+        self.assertTrue(callable(_cascade_sync_req_tasks))
+        self.assertTrue(callable(_collect_descendant_tasks))
         req_paths = [r.path for r in req_router.routes]
         self.assertIn("/export", req_paths)
-        # /export 必须在 /{req_id} 之前注册，防止 FastAPI 将 export 误解析为 req_id
+        self.assertIn("/prd-docs", req_paths)
+        # /export 与 /prd-docs 必须在 /{req_id} 之前注册，防止 FastAPI 误解析为 req_id
         self.assertLess(req_paths.index("/export"), req_paths.index("/{req_id}"))
+        self.assertLess(req_paths.index("/prd-docs"), req_paths.index("/{req_id}"))
         self.assertIn("/{req_id}/review", req_paths)
         self.assertIn("/{req_id}/changes", req_paths)
         self.assertIn("/{req_id}/changes/{change_id}/decide", req_paths)

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /**
- * 全局需求池（/requirements）
+ * 全局需求池（/requirements · v3.2 极简高密度工作台）
  *
- * 完整能力：
- * - 快捷视角胶囊（全部 / 未立项公共池 / 我负责的 / 待评审 / 基线插单 / 已发生变更 / 已逾期）
- * - 列表视图（含行内展开子任务 + 多选批量立项/排期/改态/评审）+ 柔性状态看板双视图
- * - 按当前筛选条件一键导出美化 Excel (.xlsx)
- * - 右侧 68% 双栏分屏抽屉（RequirementDetailContent / TaskDetailContent），支持 J/K/Esc 连刷与 ?reqId= 直达
+ * 核心设计：
+ * - 两行清爽头部（标题+视角胶囊+视图切换+新建弹窗 / 高频筛选+更多筛选浮层+一键重置），告别 4 层工具栏挤压与嵌套黑框
+ * - 统一柔性 8 态流转（去除与状态互相冲突的独立评审态列/筛选）
+ * - 支持标准「+ 新建需求」完整弹窗 + 按需展开的一行极速回车新建
+ * - P0/P1 左缘色条视觉分层 + 底部悬浮毛玻璃批量操作条（勾选不抖动表格）
+ * - 高边界感无遮罩分屏抽屉（支持 J / K 连刷、C 键直达评论、Esc 关闭、跨实体返回栈）
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -14,17 +15,19 @@ import { message, Modal } from 'ant-design-vue'
 import {
   DeleteOutlined,
   DownloadOutlined,
+  FilterOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons-vue'
 import draggable from 'vuedraggable'
 import { useProjectStore } from '@/stores/project'
+import { useUserStore } from '@/stores/user'
 import RequirementDetailContent from '@/modules/work-items/requirements/components/RequirementDetailContent.vue'
 import TaskDetailContent from '@/modules/work-items/tasks/components/TaskDetailContent.vue'
 import {
   PLATFORM_TAG_OPTIONS,
-  REQ_REVIEW_OPTIONS,
   REQ_STATUS_OPTIONS,
   REQ_TYPE_OPTIONS,
   TASK_STATUS_OPTIONS,
@@ -35,6 +38,7 @@ import {
 const route = useRoute()
 const router = useRouter()
 const projectStore = useProjectStore()
+const userStore = useUserStore()
 
 const loading = ref(false)
 const exporting = ref(false)
@@ -45,40 +49,59 @@ const facets = ref<Record<string, number>>({})
 const viewMode = ref<'table' | 'kanban'>('table')
 const activeScope = ref<'all' | 'unassigned' | 'mine' | 'pending_review' | 'scope_change' | 'changed' | 'overdue'>('all')
 const projectId = ref<string | undefined>(undefined)
-const reqTypeFilter = ref<string | undefined>(undefined)
 const statusFilter = ref<string | undefined>(undefined)
-const reviewFilter = ref<string | undefined>(undefined)
 const priorityFilter = ref<string | undefined>(undefined)
-const platformFilter = ref<string | undefined>(undefined)
 const ownerFilter = ref<string | undefined>(undefined)
+const reqTypeFilter = ref<string | undefined>(undefined)
+const platformFilter = ref<string | undefined>(undefined)
 const sortBy = ref('created_desc')
 const keyword = ref('')
 
-// 快速新建
+// 按需展开的一行极速新建 + 标准完整新建弹窗
+const showQuickBar = ref(false)
 const quickProjectId = ref<string | undefined>(undefined)
 const quickReqType = ref('feature')
 const quickPriority = ref('P1')
 const quickTitle = ref('')
 const creating = ref(false)
 
-// 批量操作
+const createModalOpen = ref(false)
+const creatingModal = ref(false)
+const createForm = ref({
+  project_id: undefined as string | undefined,
+  title: '',
+  req_type: 'feature',
+  priority: 'P1',
+  status: 'ready',
+  owner_id: undefined as string | undefined,
+  dev_owner_id: undefined as string | undefined,
+  qa_owner_id: undefined as string | undefined,
+  estimate_hours: 8 as number | undefined,
+  planned_start: '',
+  planned_end: '',
+  platform_tags: [] as string[],
+  description: '',
+})
+
+// 底部悬浮批量操作
 const selectedIds = ref<string[]>([])
 const batchProjectId = ref<string | undefined>(undefined)
 const batchStatus = ref<string | undefined>(undefined)
 const batchPriority = ref<string | undefined>(undefined)
 const batchOwnerId = ref<string | undefined>(undefined)
-const batchReview = ref<string | undefined>(undefined)
 const batchApplying = ref(false)
 
-// 分屏抽屉（支持需求详情 & 顺滑切入关联子任务/父需求详情 + 返回导航栈）
+// 分屏抽屉与跨实体返回导航栈
 const drawerOpen = ref(false)
 const drawerEntity = ref<'requirement' | 'task'>('requirement')
 const activeReqId = ref<string>('')
 const activeTaskId = ref<string>('')
 const drawerStack = ref<Array<{ type: 'requirement' | 'task'; id: string; label: string }>>([])
+const reqDetailRef = ref<InstanceType<typeof RequirementDetailContent> | null>(null)
+const taskDetailRef = ref<InstanceType<typeof TaskDetailContent> | null>(null)
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1440)
 
-const drawerWidth = computed(() => Math.min(1140, Math.max(780, Math.round(windowWidth.value * 0.7))))
+const drawerWidth = computed(() => Math.min(1120, Math.max(760, Math.round(windowWidth.value * 0.68))))
 const navBackLabel = computed(() => {
   const top = drawerStack.value[drawerStack.value.length - 1]
   return top ? `返回 ${top.label}` : ''
@@ -104,11 +127,30 @@ const projMap = computed(() => {
   for (const p of projectStore.projects) m[p.id] = p.name
   return m
 })
-const reviewMap = Object.fromEntries(REQ_REVIEW_OPTIONS.map((o) => [o.value, o]))
 const typeMap = Object.fromEntries(REQ_TYPE_OPTIONS.map((o) => [o.value, o]))
 const taskStatusMap = Object.fromEntries(TASK_STATUS_OPTIONS.map((o) => [o.value, o.label]))
 
 const activeIdx = computed(() => items.value.findIndex((x) => x.id === activeReqId.value))
+const moreFilterCount = computed(() => {
+  let n = 0
+  if (reqTypeFilter.value) n++
+  if (platformFilter.value) n++
+  if (sortBy.value !== 'created_desc') n++
+  return n
+})
+const hasActiveFilters = computed(() =>
+  Boolean(
+    activeScope.value !== 'all' ||
+      projectId.value ||
+      statusFilter.value ||
+      priorityFilter.value ||
+      ownerFilter.value ||
+      reqTypeFilter.value ||
+      platformFilter.value ||
+      keyword.value.trim() ||
+      sortBy.value !== 'created_desc'
+  )
+)
 
 function syncKanban() {
   const next: Record<string, WIRequirementItem[]> = {}
@@ -121,16 +163,16 @@ function syncKanban() {
 
 function buildQueryParams() {
   const isUnassigned = activeScope.value === 'unassigned' || projectId.value === '__unassigned__'
+  const effStatus = activeScope.value === 'pending_review' ? 'reviewing' : statusFilter.value || undefined
   return {
     project_id: !isUnassigned && projectId.value ? projectId.value : undefined,
     unassigned_project: isUnassigned || undefined,
     mine_only: activeScope.value === 'mine' || undefined,
-    review_status: activeScope.value === 'pending_review' ? 'pending' : reviewFilter.value || undefined,
     scope_change_only: activeScope.value === 'scope_change' || undefined,
     changed_only: activeScope.value === 'changed' || undefined,
     overdue_only: activeScope.value === 'overdue' || undefined,
     req_type: reqTypeFilter.value || undefined,
-    status: statusFilter.value || undefined,
+    status: effStatus,
     priority: priorityFilter.value || undefined,
     platform_tag: platformFilter.value || undefined,
     owner_id: ownerFilter.value || undefined,
@@ -158,6 +200,28 @@ async function fetchList() {
 function switchScope(sc: typeof activeScope.value) {
   activeScope.value = sc
   if (sc === 'unassigned') projectId.value = undefined
+  else if (projectId.value === '__unassigned__') projectId.value = undefined
+  if (sc === 'pending_review') statusFilter.value = undefined
+  fetchList()
+}
+
+function onProjectFilterChange() {
+  if (projectId.value && activeScope.value === 'unassigned') {
+    activeScope.value = 'all'
+  }
+  fetchList()
+}
+
+function resetFilters() {
+  activeScope.value = 'all'
+  projectId.value = undefined
+  statusFilter.value = undefined
+  priorityFilter.value = undefined
+  ownerFilter.value = undefined
+  reqTypeFilter.value = undefined
+  platformFilter.value = undefined
+  sortBy.value = 'created_desc'
+  keyword.value = ''
   fetchList()
 }
 
@@ -170,6 +234,68 @@ async function handleExport() {
     message.error(e?.response?.data?.detail || '导出失败')
   } finally {
     exporting.value = false
+  }
+}
+
+function openCreateModal() {
+  const defaultPid =
+    activeScope.value === 'unassigned' || projectId.value === '__unassigned__'
+      ? undefined
+      : projectId.value || activeProjects.value[0]?.id
+  createForm.value = {
+    project_id: defaultPid,
+    title: '',
+    req_type: 'feature',
+    priority: 'P1',
+    status: 'ready',
+    owner_id: userStore.userInfo?.id || undefined,
+    dev_owner_id: undefined,
+    qa_owner_id: undefined,
+    estimate_hours: 8,
+    planned_start: '',
+    planned_end: '',
+    platform_tags: [],
+    description: '',
+  }
+  createModalOpen.value = true
+}
+
+async function submitCreateModal() {
+  if (!createForm.value.title.trim()) {
+    message.warning('请输入需求标题')
+    return
+  }
+  creatingModal.value = true
+  try {
+    const created = await requirementApi.create({
+      project_id: createForm.value.project_id || null,
+      title: createForm.value.title.trim(),
+      req_type: createForm.value.req_type,
+      priority: createForm.value.priority,
+      status: createForm.value.status,
+      owner_id: createForm.value.owner_id || null,
+      dev_owner_id: createForm.value.dev_owner_id || null,
+      qa_owner_id: createForm.value.qa_owner_id || null,
+      estimate_hours: createForm.value.estimate_hours ?? 0,
+      planned_start: createForm.value.planned_start || null,
+      planned_end: createForm.value.planned_end || null,
+      platform_tags: createForm.value.platform_tags || [],
+      description: createForm.value.description.trim() || null,
+    })
+    createModalOpen.value = false
+    message.success(
+      created.is_scope_change
+        ? `已创建 ${created.req_code}（锁基线后自动标记基线插单）`
+        : created.project_id
+          ? `已创建 ${created.req_code}`
+          : `已创建 ${created.req_code}（存入未立项公共需求池）`
+    )
+    await fetchList()
+    openReqDrawer(created.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '创建需求失败')
+  } finally {
+    creatingModal.value = false
   }
 }
 
@@ -192,13 +318,7 @@ async function handleQuickCreate() {
       status: 'ready',
     })
     quickTitle.value = ''
-    message.success(
-      created.is_scope_change
-        ? `已创建 ${created.req_code}（项目已锁基线，已自动标记范围变更）`
-        : pid
-          ? `已创建 ${created.req_code}`
-          : `已创建 ${created.req_code}（存入未立项需求池）`
-    )
+    message.success(created.project_id ? `已创建 ${created.req_code}` : `已创建 ${created.req_code}（存入未立项池）`)
     await fetchList()
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '创建需求失败')
@@ -236,8 +356,7 @@ async function applyBatch() {
     batchProjectId.value === undefined &&
     batchStatus.value === undefined &&
     batchPriority.value === undefined &&
-    batchOwnerId.value === undefined &&
-    batchReview.value === undefined
+    batchOwnerId.value === undefined
   ) {
     message.warning('请至少选择一项要批量修改的属性')
     return
@@ -249,7 +368,6 @@ async function applyBatch() {
     if (batchStatus.value !== undefined) payload.status = batchStatus.value
     if (batchPriority.value !== undefined) payload.priority = batchPriority.value
     if (batchOwnerId.value !== undefined) payload.owner_id = batchOwnerId.value || null
-    if (batchReview.value !== undefined) payload.review_status = batchReview.value
     const res = await requirementApi.batchUpdate(payload)
     message.success(`已批量更新 ${res.updated} 条需求`)
     selectedIds.value = []
@@ -257,7 +375,6 @@ async function applyBatch() {
     batchStatus.value = undefined
     batchPriority.value = undefined
     batchOwnerId.value = undefined
-    batchReview.value = undefined
     await fetchList()
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '批量更新失败')
@@ -335,7 +452,13 @@ function closeDrawer() {
 }
 
 function getRowClassName(record: WIRequirementItem) {
-  return drawerOpen.value && drawerEntity.value === 'requirement' && record.id === activeReqId.value ? 'wi-active-row' : ''
+  const cls: string[] = []
+  if (record.priority === 'P0') cls.push('wi-row-p0')
+  else if (record.priority === 'P1') cls.push('wi-row-p1')
+  if (drawerOpen.value && drawerEntity.value === 'requirement' && record.id === activeReqId.value) {
+    cls.push('wi-active-row')
+  }
+  return cls.join(' ')
 }
 
 function getCustomRow(record: WIRequirementItem) {
@@ -381,6 +504,10 @@ function handleKeydown(e: KeyboardEvent) {
   if (!drawerOpen.value || hasVisibleModal() || isEditableTarget(e.target)) return
   if (e.key === 'Escape') {
     closeDrawer()
+  } else if (e.key === 'c' || e.key === 'C') {
+    e.preventDefault()
+    if (drawerEntity.value === 'requirement') reqDetailRef.value?.focusComment()
+    else taskDetailRef.value?.focusComment()
   } else if (drawerEntity.value === 'requirement' && (e.key === 'j' || e.key === 'J')) {
     if (activeIdx.value >= 0 && activeIdx.value < items.value.length - 1) {
       openReqDrawer(items.value[activeIdx.value + 1].id)
@@ -431,65 +558,75 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="req-page">
-    <!-- 头部：标题 + 视图切换 + 导出 Excel -->
-    <div class="page-head">
-      <div class="ph-left">
-        <h2>需求池（REQ）</h2>
-        <a-tag color="blue">共 {{ total }} 条</a-tag>
+    <!-- 第 1 行：标题 + 高频视角胶囊 + 视图切换 + 新建需求 -->
+    <div class="top-bar">
+      <div class="tb-left">
+        <h2 class="page-title">需求池</h2>
+        <div class="scope-pills">
+          <button type="button" class="pill-btn" :class="{ active: activeScope === 'all' }" @click="switchScope('all')">
+            全部 <span>{{ facets.all ?? total }}</span>
+          </button>
+          <button type="button" class="pill-btn" :class="{ active: activeScope === 'unassigned' }" @click="switchScope('unassigned')">
+            未立项池 <span>{{ facets.unassigned ?? 0 }}</span>
+          </button>
+          <button type="button" class="pill-btn" :class="{ active: activeScope === 'mine' }" @click="switchScope('mine')">
+            我负责的 <span>{{ facets.mine ?? 0 }}</span>
+          </button>
+          <button type="button" class="pill-btn" :class="{ active: activeScope === 'pending_review' }" @click="switchScope('pending_review')">
+            评审中 <span>{{ facets.pending_review ?? 0 }}</span>
+          </button>
+          <button v-if="(facets.changed || 0) > 0 || activeScope === 'changed'" type="button" class="pill-btn warn" :class="{ active: activeScope === 'changed' }" @click="switchScope('changed')">
+            已变更 <span>{{ facets.changed ?? 0 }}</span>
+          </button>
+          <button v-if="(facets.scope_change || 0) > 0 || activeScope === 'scope_change'" type="button" class="pill-btn warn" :class="{ active: activeScope === 'scope_change' }" @click="switchScope('scope_change')">
+            基线插单 <span>{{ facets.scope_change ?? 0 }}</span>
+          </button>
+          <button v-if="(facets.overdue || 0) > 0 || activeScope === 'overdue'" type="button" class="pill-btn danger" :class="{ active: activeScope === 'overdue' }" @click="switchScope('overdue')">
+            已逾期 <span>{{ facets.overdue ?? 0 }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="tb-right">
         <a-segmented
           v-model:value="viewMode"
           size="small"
           :options="[
-            { label: '清单视图', value: 'table' },
-            { label: '状态看板', value: 'kanban' },
+            { label: '清单', value: 'table' },
+            { label: '看板', value: 'kanban' },
           ]"
         />
-      </div>
-      <div class="ph-right">
+        <a-tooltip title="切换行内回车连续快建栏">
+          <a-button size="small" :type="showQuickBar ? 'primary' : 'default'" :ghost="showQuickBar" @click="showQuickBar = !showQuickBar">
+            <ThunderboltOutlined /> 快建
+          </a-button>
+        </a-tooltip>
         <a-button size="small" :loading="exporting" @click="handleExport">
-          <template #icon><DownloadOutlined /></template>导出 Excel
+          <template #icon><DownloadOutlined /></template>导出
         </a-button>
-        <a-button size="small" @click="fetchList"><ReloadOutlined /></a-button>
+        <a-button type="primary" size="small" @click="openCreateModal">
+          <template #icon><PlusOutlined /></template>新建需求
+        </a-button>
       </div>
     </div>
 
-    <!-- 快捷视角胶囊条 -->
-    <div class="scope-pills">
-      <button type="button" class="pill-btn" :class="{ active: activeScope === 'all' }" @click="switchScope('all')">
-        全部 <span>{{ facets.all ?? total }}</span>
-      </button>
-      <button type="button" class="pill-btn" :class="{ active: activeScope === 'unassigned' }" @click="switchScope('unassigned')">
-        📥 未立项公共池 <span>{{ facets.unassigned ?? 0 }}</span>
-      </button>
-      <button type="button" class="pill-btn" :class="{ active: activeScope === 'mine' }" @click="switchScope('mine')">
-        👤 我负责的 <span>{{ facets.mine ?? 0 }}</span>
-      </button>
-      <button type="button" class="pill-btn" :class="{ active: activeScope === 'pending_review' }" @click="switchScope('pending_review')">
-        📝 待评审 <span>{{ facets.pending_review ?? 0 }}</span>
-      </button>
-      <button type="button" class="pill-btn warn" :class="{ active: activeScope === 'scope_change' }" @click="switchScope('scope_change')">
-        ⚡ 基线插单 <span>{{ facets.scope_change ?? 0 }}</span>
-      </button>
-      <button type="button" class="pill-btn warn" :class="{ active: activeScope === 'changed' }" @click="switchScope('changed')">
-        🔄 已发生变更 <span>{{ facets.changed ?? 0 }}</span>
-      </button>
-      <button type="button" class="pill-btn danger" :class="{ active: activeScope === 'overdue' }" @click="switchScope('overdue')">
-        ⚠️ 已逾期 <span>{{ facets.overdue ?? 0 }}</span>
-      </button>
-    </div>
-
-    <!-- 多维筛选条 -->
+    <!-- 第 2 行：紧凑高频筛选 + 低频收进「更多筛选」+ 一键重置 -->
     <div class="filter-bar">
-      <a-select v-model:value="projectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="所属项目" style="width: 180px" @change="fetchList">
+      <a-select
+        v-model:value="projectId"
+        size="small"
+        allow-clear
+        show-search
+        option-filter-prop="label"
+        placeholder="所属项目"
+        style="width: 175px"
+        @change="onProjectFilterChange"
+      >
         <a-select-option value="__unassigned__" label="未立项公共需求池">📥 未立项公共池</a-select-option>
         <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
       </a-select>
-      <a-select v-model:value="reqTypeFilter" size="small" allow-clear placeholder="类型" style="width: 105px" :options="REQ_TYPE_OPTIONS" @change="fetchList" />
       <a-select v-model:value="statusFilter" size="small" allow-clear placeholder="状态" style="width: 105px" @change="fetchList">
         <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-      </a-select>
-      <a-select v-model:value="reviewFilter" size="small" allow-clear placeholder="评审态" style="width: 110px" @change="fetchList">
-        <a-select-option v-for="r in REQ_REVIEW_OPTIONS" :key="r.value" :value="r.value">{{ r.label }}</a-select-option>
       </a-select>
       <a-select v-model:value="priorityFilter" size="small" allow-clear placeholder="优先级" style="width: 86px" @change="fetchList">
         <a-select-option value="P0">P0</a-select-option>
@@ -497,72 +634,72 @@ onBeforeUnmount(() => {
         <a-select-option value="P2">P2</a-select-option>
         <a-select-option value="P3">P3</a-select-option>
       </a-select>
-      <a-select v-model:value="platformFilter" size="small" allow-clear placeholder="端侧" style="width: 100px" :options="PLATFORM_TAG_OPTIONS" @change="fetchList" />
       <a-select v-model:value="ownerFilter" size="small" allow-clear show-search option-filter-prop="label" placeholder="负责人" style="width: 120px" @change="fetchList">
         <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
       </a-select>
-      <a-select v-model:value="sortBy" size="small" style="width: 125px" @change="fetchList">
-        <a-select-option value="created_desc">最新创建</a-select-option>
-        <a-select-option value="updated_desc">最近更新</a-select-option>
-        <a-select-option value="priority_asc">优先级最高</a-select-option>
-        <a-select-option value="planned_end_asc">截止最早</a-select-option>
-      </a-select>
-      <a-input v-model:value="keyword" size="small" allow-clear placeholder="搜索编号/标题" style="width: 170px" @press-enter="fetchList" @change="() => !keyword && fetchList()">
+      <a-input v-model:value="keyword" size="small" allow-clear placeholder="搜索编号或需求标题..." style="width: 200px" @press-enter="fetchList" @change="() => !keyword && fetchList()">
         <template #prefix><SearchOutlined /></template>
       </a-input>
+
+      <a-popover trigger="click" placement="bottomLeft">
+        <template #content>
+          <div style="width: 240px; display: flex; flex-direction: column; gap: 10px; padding: 4px 0">
+            <div>
+              <div style="font-size: 12px; color: rgba(255,255,255,0.55); margin-bottom: 4px">需求类型</div>
+              <a-select v-model:value="reqTypeFilter" size="small" allow-clear placeholder="全部类型" style="width: 100%" :options="REQ_TYPE_OPTIONS" @change="fetchList" />
+            </div>
+            <div>
+              <div style="font-size: 12px; color: rgba(255,255,255,0.55); margin-bottom: 4px">涉及端侧</div>
+              <a-select v-model:value="platformFilter" size="small" allow-clear placeholder="全部端侧" style="width: 100%" :options="PLATFORM_TAG_OPTIONS" @change="fetchList" />
+            </div>
+            <div>
+              <div style="font-size: 12px; color: rgba(255,255,255,0.55); margin-bottom: 4px">排序方式</div>
+              <a-select v-model:value="sortBy" size="small" style="width: 100%" @change="fetchList">
+                <a-select-option value="created_desc">最新创建</a-select-option>
+                <a-select-option value="updated_desc">最近更新</a-select-option>
+                <a-select-option value="priority_asc">优先级最高</a-select-option>
+                <a-select-option value="planned_end_asc">截止最早</a-select-option>
+              </a-select>
+            </div>
+          </div>
+        </template>
+        <a-button size="small" :type="moreFilterCount > 0 ? 'primary' : 'default'" :ghost="moreFilterCount > 0">
+          <FilterOutlined /> 更多{{ moreFilterCount > 0 ? ` (${moreFilterCount})` : '' }}
+        </a-button>
+      </a-popover>
+
+      <a-button v-if="hasActiveFilters" type="link" size="small" style="padding: 0 4px" @click="resetFilters">重置</a-button>
+
+      <div class="fb-right">
+        <span class="total-txt">共 {{ total }} 条</span>
+        <a-button type="text" size="small" @click="fetchList"><ReloadOutlined /></a-button>
+      </div>
     </div>
 
-    <!-- 极速新建条 -->
-    <div class="quick-create-bar">
-      <a-select v-model:value="quickProjectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="归属项目（留空进未立项池）" style="width: 190px">
+    <!-- 按需展开的连续回车快建栏（默认收起不占首屏高度） -->
+    <div v-if="showQuickBar" class="quick-create-bar">
+      <a-select v-model:value="quickProjectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="归属项目（留空进未立项池）" style="width: 185px">
         <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
       </a-select>
-      <a-select v-model:value="quickReqType" size="small" style="width: 105px" :options="REQ_TYPE_OPTIONS" />
+      <a-select v-model:value="quickReqType" size="small" style="width: 102px" :options="REQ_TYPE_OPTIONS" />
       <a-select v-model:value="quickPriority" size="small" style="width: 72px">
         <a-select-option value="P0">P0</a-select-option>
         <a-select-option value="P1">P1</a-select-option>
         <a-select-option value="P2">P2</a-select-option>
         <a-select-option value="P3">P3</a-select-option>
       </a-select>
-      <a-input v-model:value="quickTitle" size="small" placeholder="输入需求标题按 Enter 快速新建（锁基线后自动标记范围变更）" style="flex: 1" @press-enter="handleQuickCreate" />
-      <a-button type="primary" size="small" :loading="creating" @click="handleQuickCreate">
-        <template #icon><PlusOutlined /></template>快速新建
-      </a-button>
+      <a-input v-model:value="quickTitle" size="small" placeholder="输入需求标题按 Enter 连续快速录入..." style="flex: 1" @press-enter="handleQuickCreate" />
+      <a-button type="primary" size="small" :loading="creating" @click="handleQuickCreate">录入</a-button>
     </div>
 
-    <!-- 多选批量编排条 -->
-    <div v-if="selectedIds.length > 0" class="batch-bar">
-      <span>已选 <strong>{{ selectedIds.length }}</strong> 条需求：</span>
-      <a-select v-model:value="batchProjectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="批量立项/归入项目" style="width: 170px">
-        <a-select-option value="__unassigned__" label="退回未立项池">退回未立项池</a-select-option>
-        <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
-      </a-select>
-      <a-select v-model:value="batchStatus" size="small" allow-clear placeholder="批量改状态" style="width: 105px">
-        <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
-      </a-select>
-      <a-select v-model:value="batchPriority" size="small" allow-clear placeholder="优先级" style="width: 82px">
-        <a-select-option value="P0">P0</a-select-option>
-        <a-select-option value="P1">P1</a-select-option>
-        <a-select-option value="P2">P2</a-select-option>
-        <a-select-option value="P3">P3</a-select-option>
-      </a-select>
-      <a-select v-model:value="batchReview" size="small" allow-clear placeholder="批量评审" style="width: 105px">
-        <a-select-option v-for="r in REQ_REVIEW_OPTIONS" :key="r.value" :value="r.value">{{ r.label }}</a-select-option>
-      </a-select>
-      <a-select v-model:value="batchOwnerId" size="small" allow-clear show-search option-filter-prop="label" placeholder="转派负责人" style="width: 115px">
-        <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
-      </a-select>
-      <a-button type="primary" size="small" :loading="batchApplying" @click="applyBatch">应用批量修改</a-button>
-      <a-button size="small" @click="selectedIds = []">取消选择</a-button>
-    </div>
-
-    <!-- 列表视图 -->
-    <div v-if="viewMode === 'table'" class="table-card">
+    <!-- 清单视图 -->
+    <div v-if="viewMode === 'table'" class="table-wrap">
       <a-table
         :data-source="items"
         :loading="loading"
         row-key="id"
         size="small"
+        :scroll="{ x: 1040 }"
         :custom-row="getCustomRow"
         :row-class-name="getRowClassName"
         :row-selection="{
@@ -570,7 +707,7 @@ onBeforeUnmount(() => {
           onChange: (keys: any[]) => { selectedIds = keys.map(String) },
           getCheckboxProps: (record: WIRequirementItem) => ({ disabled: record.can_edit === false }),
         }"
-        :pagination="{ pageSize: 30, showTotal: (t: number) => `共 ${t} 条` }"
+        :pagination="{ pageSize: 30, showSizeChanger: true, showTotal: (t: number) => `共 ${t} 条` }"
       >
         <template #expandedRowRender="{ record }">
           <div class="exp-box">
@@ -584,44 +721,49 @@ onBeforeUnmount(() => {
                 <a-tag style="margin: 0">{{ taskStatusMap[t.status] || t.status }}</a-tag>
               </div>
             </div>
-            <div v-else class="muted">暂无拆分任务，点击该需求打开右侧工作台即可一键智能拆分</div>
+            <div v-else class="muted">暂无拆分子任务，点击此行打开工作台可一键多端智能拆分</div>
           </div>
         </template>
-        <a-table-column title="编号" data-index="req_code" width="98">
+
+        <a-table-column title="编号" data-index="req_code" width="96">
           <template #default="{ record }">
             <a class="code-link" @click.stop="openReqDrawer(record.id)">{{ record.req_code }}</a>
           </template>
         </a-table-column>
-        <a-table-column title="需求标题" key="title">
+
+        <a-table-column title="需求标题" key="title" :ellipsis="true">
           <template #default="{ record }">
-            <a-space :size="4" wrap>
-              <a-tag v-if="record.req_type === 'epic'" color="purple" style="margin: 0">Epic</a-tag>
-              <a class="title-link" @click.stop="openReqDrawer(record.id)">{{ record.title }}</a>
-              <a-tag v-if="(record.change_count || 0) > 0" color="orange" style="margin: 0">v{{ record.spec_version }}</a-tag>
-              <a-tag v-if="(record.pending_change_count || 0) > 0" color="red" style="margin: 0">待批CR</a-tag>
-              <a-tag v-if="record.is_scope_change" color="volcano" style="margin: 0">基线插单</a-tag>
-              <a-tag v-if="record.is_overdue" color="error" style="margin: 0">逾期</a-tag>
-            </a-space>
+            <div class="title-cell">
+              <a-tag v-if="record.req_type === 'epic'" color="purple" style="margin: 0; flex-shrink: 0">Epic</a-tag>
+              <a class="title-link" :title="record.title" @click.stop="openReqDrawer(record.id)">{{ record.title }}</a>
+              <a-tag v-if="(record.change_count || 0) > 0" color="orange" style="margin: 0; flex-shrink: 0">v{{ record.spec_version }}</a-tag>
+              <a-tag v-if="record.is_scope_change" color="volcano" style="margin: 0; flex-shrink: 0">插单</a-tag>
+              <span v-if="record.is_overdue" class="overdue-badge">逾期</span>
+            </div>
           </template>
         </a-table-column>
-        <a-table-column title="所属项目" key="proj" width="145">
+
+        <a-table-column title="所属项目" key="proj" width="145" :ellipsis="true">
           <template #default="{ record }">
-            <a v-if="record.project_id" @click.stop="router.push(`/management/projects/${record.project_id}?tab=work_items`)">
+            <a v-if="record.project_id" class="proj-link" @click.stop="router.push(`/management/projects/${record.project_id}?tab=work_items`)">
               {{ projMap[record.project_id] || '-' }}
             </a>
-            <a-tag v-else style="margin: 0">未立项池</a-tag>
+            <span v-else class="pool-badge">未立项池</span>
           </template>
         </a-table-column>
+
         <a-table-column title="类型" key="req_type" width="84">
           <template #default="{ record }">
             <a-tag :color="typeMap[record.req_type]?.color || 'default'" style="margin: 0">{{ typeMap[record.req_type]?.label || record.req_type }}</a-tag>
           </template>
         </a-table-column>
-        <a-table-column title="优先级" data-index="priority" width="66">
+
+        <a-table-column title="优先级" data-index="priority" width="68">
           <template #default="{ record }">
             <a-tag :color="record.priority === 'P0' ? 'red' : record.priority === 'P1' ? 'orange' : 'blue'" style="margin: 0">{{ record.priority }}</a-tag>
           </template>
         </a-table-column>
+
         <a-table-column title="状态" key="status" width="114">
           <template #default="{ record }">
             <a-select :value="record.status" size="small" style="width: 100px" :disabled="record.can_edit === false" @change="(v: any) => handleStatusChange(record, String(v))">
@@ -629,38 +771,46 @@ onBeforeUnmount(() => {
             </a-select>
           </template>
         </a-table-column>
-        <a-table-column title="评审" key="review" width="86">
+
+        <a-table-column title="执行与质量进度" key="progress" width="175">
           <template #default="{ record }">
-            <a-tag :color="reviewMap[record.review_status || 'pending']?.color || 'default'" style="margin: 0">
-              {{ reviewMap[record.review_status || 'pending']?.label || '待评审' }}
-            </a-tag>
-          </template>
-        </a-table-column>
-        <a-table-column title="研 / 测 / 用例" key="progress" width="175">
-          <template #default="{ record }">
-            <a-space :size="4" wrap>
-              <a-tag color="blue" style="margin: 0">研 {{ record.dev_task_done ?? record.task_done }}/{{ record.dev_task_total ?? record.task_total }}</a-tag>
-              <a-tag v-if="(record.qa_task_total || 0) > 0" color="purple" style="margin: 0">测 {{ record.qa_task_done || 0 }}/{{ record.qa_task_total }}</a-tag>
-              <a-tag v-if="(record.case_total || 0) > 0" color="cyan" style="margin: 0">例 {{ record.case_passed || 0 }}/{{ record.case_total }}</a-tag>
+            <a-space v-if="(record.task_total || 0) > 0 || (record.case_total || 0) > 0 || record.open_defect_count > 0" :size="4" wrap>
+              <a-tag v-if="(record.dev_task_total ?? record.task_total) > 0" color="blue" style="margin: 0">
+                研 {{ record.dev_task_done ?? record.task_done }}/{{ record.dev_task_total ?? record.task_total }}
+              </a-tag>
+              <a-tag v-if="(record.qa_task_total || 0) > 0" color="purple" style="margin: 0">
+                测 {{ record.qa_task_done || 0 }}/{{ record.qa_task_total }}
+              </a-tag>
+              <a-tag v-if="(record.case_total || 0) > 0" color="cyan" style="margin: 0">
+                例 {{ record.case_passed || 0 }}/{{ record.case_total }}
+              </a-tag>
               <a-tag v-if="record.open_defect_count > 0" color="red" style="margin: 0">{{ record.open_defect_count }} Bug</a-tag>
             </a-space>
+            <span v-else class="muted">未拆任务</span>
           </template>
         </a-table-column>
-        <a-table-column title="工时" width="70">
-          <template #default="{ record }">{{ record.tasks_hours_total > 0 ? record.tasks_hours_total : (record.estimate_hours ?? record.story_points ?? 0) }}h</template>
+
+        <a-table-column title="工时" width="72">
+          <template #default="{ record }">
+            <span :class="{ muted: !(record.tasks_hours_total || record.estimate_hours || record.story_points) }">
+              {{ record.tasks_hours_total > 0 ? record.tasks_hours_total : (record.estimate_hours ?? record.story_points ?? 0) }}h
+            </span>
+          </template>
         </a-table-column>
-        <a-table-column title="负责人" key="owner" width="95">
+
+        <a-table-column title="负责人" key="owner" width="95" :ellipsis="true">
           <template #default="{ record }">{{ record.owner?.full_name || record.owner?.username || '-' }}</template>
         </a-table-column>
-        <a-table-column title="操作" key="action" width="60">
+
+        <a-table-column title="操作" key="action" width="54" align="center">
           <template #default="{ record }">
-            <a-button v-if="record.can_edit !== false" type="link" size="small" danger @click.stop="handleDelete(record)"><DeleteOutlined /></a-button>
+            <a-button v-if="record.can_edit !== false" type="text" size="small" danger @click.stop="handleDelete(record)"><DeleteOutlined /></a-button>
           </template>
         </a-table-column>
       </a-table>
     </div>
 
-    <!-- 柔性状态看板视图 -->
+    <!-- 柔性 8 态看板视图 -->
     <div v-else class="kanban-board">
       <div v-for="col in KANBAN_COLS" :key="col.key" class="kb-col">
         <div class="kb-head" :style="{ borderTopColor: col.color }">
@@ -688,18 +838,121 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 统一 68% 双栏分屏抽屉（需求工作台 / 切入子任务工作台） -->
+    <!-- 底部悬浮毛玻璃批量操作条（对齐 DefectList v3.1，勾选不挤压表格） -->
+    <transition name="batch-float">
+      <div v-if="selectedIds.length > 0 && viewMode === 'table'" class="floating-batch-bar">
+        <span class="batch-cnt">已选 <strong>{{ selectedIds.length }}</strong> 项</span>
+        <a-select v-model:value="batchProjectId" size="small" allow-clear show-search option-filter-prop="label" placeholder="归入项目 / 立项" style="width: 155px">
+          <a-select-option value="__unassigned__" label="退回未立项池">退回未立项池</a-select-option>
+          <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
+        </a-select>
+        <a-select v-model:value="batchStatus" size="small" allow-clear placeholder="修改状态" style="width: 102px">
+          <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+        </a-select>
+        <a-select v-model:value="batchPriority" size="small" allow-clear placeholder="优先级" style="width: 82px">
+          <a-select-option value="P0">P0</a-select-option>
+          <a-select-option value="P1">P1</a-select-option>
+          <a-select-option value="P2">P2</a-select-option>
+          <a-select-option value="P3">P3</a-select-option>
+        </a-select>
+        <a-select v-model:value="batchOwnerId" size="small" allow-clear show-search option-filter-prop="label" placeholder="转派负责人" style="width: 118px">
+          <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+        </a-select>
+        <a-button type="primary" size="small" :loading="batchApplying" @click="applyBatch">应用修改</a-button>
+        <a-button type="text" size="small" style="color: rgba(255,255,255,0.55)" @click="selectedIds = []">取消</a-button>
+      </div>
+    </transition>
+
+    <!-- 标准「新建需求」弹窗 -->
+    <a-modal
+      v-model:open="createModalOpen"
+      title="新建需求"
+      width="640px"
+      ok-text="创建并打开"
+      :confirm-loading="creatingModal"
+      @ok="submitCreateModal"
+    >
+      <a-form layout="vertical" size="small">
+        <a-form-item label="需求标题" required>
+          <a-input v-model:value="createForm.title" placeholder="简明清晰描述业务需求目标..." @press-enter="submitCreateModal" />
+        </a-form-item>
+        <div style="display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 10px">
+          <a-form-item label="归属项目（可留空存入未立项公共池）">
+            <a-select v-model:value="createForm.project_id" allow-clear show-search option-filter-prop="label" placeholder="📥 未立项公共需求池">
+              <a-select-option v-for="p in projectStore.projects" :key="p.id" :value="p.id" :label="p.name">{{ p.name }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="需求类型">
+            <a-select v-model:value="createForm.req_type" :options="REQ_TYPE_OPTIONS" />
+          </a-form-item>
+          <a-form-item label="优先级">
+            <a-select v-model:value="createForm.priority">
+              <a-select-option value="P0">P0</a-select-option>
+              <a-select-option value="P1">P1</a-select-option>
+              <a-select-option value="P2">P2</a-select-option>
+              <a-select-option value="P3">P3</a-select-option>
+            </a-select>
+          </a-form-item>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px">
+          <a-form-item label="产品/总负责人">
+            <a-select v-model:value="createForm.owner_id" allow-clear show-search option-filter-prop="label" placeholder="默认本人">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="研发负责人">
+            <a-select v-model:value="createForm.dev_owner_id" allow-clear show-search option-filter-prop="label" placeholder="可选">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="测试负责人">
+            <a-select v-model:value="createForm.qa_owner_id" allow-clear show-search option-filter-prop="label" placeholder="可选">
+              <a-select-option v-for="u in projectStore.users" :key="u.id" :value="u.id" :label="u.full_name || u.username">{{ u.full_name || u.username }}</a-select-option>
+            </a-select>
+          </a-form-item>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 8px">
+          <a-form-item label="初始状态">
+            <a-select v-model:value="createForm.status">
+              <a-select-option v-for="s in REQ_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="预估工时 (h)">
+            <a-input-number v-model:value="createForm.estimate_hours" :min="0" :step="4" style="width: 100%" />
+          </a-form-item>
+          <a-form-item label="计划开始">
+            <a-input v-model:value="createForm.planned_start" type="date" />
+          </a-form-item>
+          <a-form-item label="计划截止">
+            <a-input v-model:value="createForm.planned_end" type="date" />
+          </a-form-item>
+        </div>
+        <a-form-item label="涉及端侧">
+          <a-select v-model:value="createForm.platform_tags" mode="multiple" placeholder="可选：如 Web 前端、后端服务、Android..." :options="PLATFORM_TAG_OPTIONS" />
+        </a-form-item>
+        <a-form-item label="需求背景与说明（创建后可在详情粘贴截图与添加验收标准）">
+          <a-textarea v-model:value="createForm.description" :rows="3" placeholder="填写核心业务规则、目标用户与范围..." />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 高边界感双栏分屏抽屉 -->
     <a-drawer
       v-model:open="drawerOpen"
       :width="drawerWidth"
       :closable="false"
       :mask="false"
       :header-style="{ display: 'none' }"
+      :content-wrapper-style="{
+        boxShadow: '-14px 0 38px rgba(0, 0, 0, 0.65)',
+        borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
+      }"
       :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
       @close="closeDrawer"
     >
       <RequirementDetailContent
         v-if="drawerOpen && drawerEntity === 'requirement' && activeReqId"
+        ref="reqDetailRef"
         :requirement-id="activeReqId"
         mode="drawer"
         :nav-back-label="navBackLabel"
@@ -718,6 +971,7 @@ onBeforeUnmount(() => {
       />
       <TaskDetailContent
         v-else-if="drawerOpen && drawerEntity === 'task' && activeTaskId"
+        ref="taskDetailRef"
         :task-id="activeTaskId"
         mode="drawer"
         :nav-back-label="navBackLabel"
@@ -741,78 +995,127 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px 16px;
   overflow: hidden;
-  background: #141414;
   color: rgba(255, 255, 255, 0.9);
 }
-.page-head {
+.top-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
-.ph-left,
-.ph-right { display: flex; align-items: center; gap: 8px; }
-.ph-left h2 { margin: 0; font-size: 18px; color: rgba(255, 255, 255, 0.92); }
-.scope-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.tb-left,
+.tb-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.page-title {
+  margin: 0 4px 0 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+}
+.scope-pills { display: flex; flex-wrap: wrap; gap: 5px; }
 .pill-btn {
+  height: 27px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 16px;
-  border: 1px solid #303030;
-  background: #1f1f22;
-  color: rgba(255, 255, 255, 0.78);
+  gap: 5px;
+  padding: 0 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.035);
+  color: rgba(255, 255, 255, 0.74);
   font-size: 12px;
   cursor: pointer;
+  transition: all 0.15s;
 }
+.pill-btn:hover { border-color: rgba(24, 144, 255, 0.5); color: #fff; }
 .pill-btn span {
   font-size: 11px;
   padding: 0 5px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.08);
 }
-.pill-btn.active {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: #3b82f6;
-  color: #93c5fd;
-}
+.pill-btn.active { background: rgba(24, 144, 255, 0.22); border-color: #1890ff; color: #69b1ff; font-weight: 600; }
 .pill-btn.warn.active { background: rgba(245, 158, 11, 0.2); border-color: #f59e0b; color: #fcd34d; }
 .pill-btn.danger.active { background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5; }
-.filter-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.fb-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.total-txt { font-size: 12px; color: rgba(255, 255, 255, 0.5); }
+
 .quick-create-bar {
   display: flex;
   gap: 6px;
-  background: #1f1f1f;
-  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  padding: 7px 10px;
   border-radius: 8px;
-  border: 1px solid #303030;
+  border: 1px dashed rgba(24, 144, 255, 0.4);
 }
-.batch-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 7px 12px;
-  background: rgba(59, 130, 246, 0.14);
-  border: 1px solid rgba(59, 130, 246, 0.4);
-  border-radius: 8px;
-  font-size: 12px;
-}
-.table-card {
+
+.table-wrap {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: #1f1f1f;
-  border-radius: 10px;
-  border: 1px solid #303030;
-  padding: 10px;
 }
-.table-card :deep(.wi-active-row > td) {
-  background: rgba(59, 130, 246, 0.16) !important;
+.table-wrap :deep(.ant-table-tbody > tr.wi-row-p0 > td:first-child) {
+  box-shadow: inset 3px 0 0 #ff4d4f;
+}
+.table-wrap :deep(.ant-table-tbody > tr.wi-row-p1 > td:first-child) {
+  box-shadow: inset 3px 0 0 #fa8c16;
+}
+.table-wrap :deep(.ant-table-tbody > tr.wi-active-row > td) {
+  background: rgba(24, 144, 255, 0.16) !important;
+}
+
+.title-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.code-link { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; color: #69b1ff; }
+.title-link {
+  color: rgba(255, 255, 255, 0.9);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.title-link:hover { color: #69b1ff; }
+.proj-link { color: rgba(255, 255, 255, 0.72); }
+.proj-link:hover { color: #69b1ff; }
+.pool-badge {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.52);
+  background: rgba(255, 255, 255, 0.05);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.overdue-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ff7875;
+  background: rgba(255, 77, 79, 0.15);
+  border: 1px solid rgba(255, 77, 79, 0.35);
+  padding: 0 5px;
+  line-height: 18px;
+  border-radius: 4px;
 }
 .depth-tag {
   font-size: 10px;
@@ -824,22 +1127,20 @@ onBeforeUnmount(() => {
 .exp-box { padding: 4px 10px; background: rgba(255, 255, 255, 0.02); border-radius: 6px; }
 .exp-list { display: flex; flex-direction: column; gap: 4px; }
 .exp-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.muted { font-size: 12px; color: rgba(255, 255, 255, 0.45); }
-.code-link { font-family: ui-monospace, monospace; font-weight: 600; color: #60a5fa; }
-.title-link { color: rgba(255, 255, 255, 0.9); font-weight: 500; }
-.title-link:hover { color: #60a5fa; }
+.muted { font-size: 12px; color: rgba(255, 255, 255, 0.42); }
+
 .kanban-board {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: repeat(8, minmax(210px, 1fr));
+  grid-template-columns: repeat(8, minmax(206px, 1fr));
   gap: 10px;
   overflow-x: auto;
   overflow-y: hidden;
 }
 .kb-col {
-  background: #1f1f1f;
-  border: 1px solid #303030;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   display: flex;
   flex-direction: column;
@@ -850,18 +1151,42 @@ onBeforeUnmount(() => {
   padding: 8px 10px;
   font-weight: 600;
   font-size: 13px;
-  background: #262626;
+  background: rgba(255, 255, 255, 0.04);
   border-top: 3px solid #3b82f6;
-  border-bottom: 1px solid #303030;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
 .kb-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
-.kb-card { background: #262626; border: 1px solid #333; border-radius: 7px; padding: 8px 10px; cursor: pointer; }
+.kb-card { background: #262629; border: 1px solid #333338; border-radius: 7px; padding: 8px 10px; cursor: pointer; }
 .kb-card:hover,
-.kb-card-active { border-color: #3b82f6; background: rgba(59, 130, 246, 0.12); }
+.kb-card-active { border-color: #1890ff; background: rgba(24, 144, 255, 0.12); }
 .kbc-top,
 .kbc-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: rgba(255, 255, 255, 0.55); }
 .kbc-title { font-size: 13px; font-weight: 500; margin: 6px 0; color: rgba(255, 255, 255, 0.9); }
+
+/* 底部悬浮毛玻璃批量操作条 */
+.floating-batch-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 28px;
+  background: rgba(24, 26, 32, 0.96);
+  border: 1px solid rgba(24, 144, 255, 0.45);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(8px);
+}
+.batch-cnt { font-size: 13px; color: rgba(255, 255, 255, 0.86); }
+.batch-cnt strong { color: #69b1ff; }
+.batch-float-enter-active,
+.batch-float-leave-active { transition: all 0.2s ease; }
+.batch-float-enter-from,
+.batch-float-leave-to { opacity: 0; transform: translate(-50%, 16px); }
 </style>

@@ -189,18 +189,29 @@
       <div v-else class="empty-act">暂无动态记录</div>
     </div>
 
-    <!-- 底部富文本评论输入区 -->
-    <div v-if="!readonly" class="composer-card">
-      <MentionEditor
-        v-model:content="newCommentHtml"
-        :users="mentionUsers"
-        :editor-key="composerKey"
-        placeholder="发表讨论、同步进展或评审结论... 输入 @ 可提及同事（同步站内信与飞书）"
-      />
-      <div class="composer-foot">
-        <span class="composer-hint">支持粘贴截图与 @提及成员 · 评论支持 3 级嵌套回复与修改留痕</span>
-        <a-button type="primary" size="small" :loading="submittingNew" @click="submitNewComment">发送评论</a-button>
+    <!-- 底部评论输入区（支持外置 Sticky Dock 模式，避免滑到最底部才能评论） -->
+    <div v-if="!readonly && !hideComposer" class="composer-card">
+      <div v-if="!composerExpanded && isEmptyHtml(newCommentHtml)" class="composer-collapsed" @click="expandComposer">
+        <MessageOutlined class="collapsed-ic" />
+        <span>发表评论、同步进展或 @提及成员（点击展开富文本 / 支持 Ctrl+V 粘贴截图）...</span>
       </div>
+      <template v-else>
+        <div @keydown.ctrl.enter.prevent="submitNewComment" @keydown.meta.enter.prevent="submitNewComment">
+          <MentionEditor
+            v-model:content="newCommentHtml"
+            :users="mentionUsers"
+            :editor-key="composerKey"
+            placeholder="发表讨论、同步进展... 输入 @ 可提及同事（同步站内信与飞书）"
+          />
+        </div>
+        <div class="composer-foot">
+          <span class="composer-hint">支持粘贴截图与 @提及 · Ctrl/⌘ + Enter 快速发送</span>
+          <a-space :size="6">
+            <a-button size="small" @click="collapseComposer">收起</a-button>
+            <a-button type="primary" size="small" :loading="submittingNew" @click="submitNewComment">发送评论</a-button>
+          </a-space>
+        </div>
+      </template>
     </div>
   </section>
 </template>
@@ -229,8 +240,9 @@ const props = withDefaults(
     histories: WIHistoryItem[]
     users: UserBriefItem[]
     readonly?: boolean
+    hideComposer?: boolean
   }>(),
-  { readonly: false }
+  { readonly: false, hideComposer: false }
 )
 
 const emit = defineEmits<{
@@ -275,6 +287,22 @@ function toggleSortOrder() {
 const newCommentHtml = ref('')
 const composerKey = ref(0)
 const submittingNew = ref(false)
+const composerExpanded = ref(false)
+
+function expandComposer() {
+  composerExpanded.value = true
+}
+
+function collapseComposer() {
+  if (isEmptyHtml(newCommentHtml.value)) {
+    newCommentHtml.value = ''
+    composerExpanded.value = false
+  } else {
+    composerExpanded.value = false
+  }
+}
+
+defineExpose({ expandComposer })
 
 const replyingId = ref<string | null>(null)
 const replyTargetName = ref('')
@@ -290,6 +318,7 @@ watch(
   () => {
     newCommentHtml.value = ''
     composerKey.value++
+    composerExpanded.value = false
     replyingId.value = null
     editingId.value = null
   }
@@ -458,6 +487,7 @@ async function submitNewComment() {
     await apiBridge.value.createComment(props.entityId, { content: newCommentHtml.value })
     newCommentHtml.value = ''
     composerKey.value++
+    composerExpanded.value = false
     message.success('评论已发送')
     emit('refresh')
   } catch (e: any) {
@@ -585,10 +615,29 @@ async function confirmDelete(commentId: string) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-height: 220px;
-  max-height: 460px;
-  overflow-y: auto;
-  padding-right: 4px;
+  min-height: 180px;
+}
+.composer-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.48);
+  font-size: 12.5px;
+  cursor: text;
+  transition: all 0.15s;
+}
+.composer-collapsed:hover {
+  border-color: rgba(59, 130, 246, 0.55);
+  color: rgba(255, 255, 255, 0.8);
+  background: rgba(255, 255, 255, 0.055);
+}
+.collapsed-ic {
+  color: #60a5fa;
+  font-size: 13px;
 }
 .thread-card {
   background: rgba(255, 255, 255, 0.025);

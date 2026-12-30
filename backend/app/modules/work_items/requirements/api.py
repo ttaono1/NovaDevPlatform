@@ -684,12 +684,12 @@ async def list_requirements(
         db, tenant_id=current_user.tenant_id, rows=rows, include_tasks=include_tasks, current_user=current_user
     )
 
-    # 快捷视角统计 facets（基于当前可见范围，不受快捷筛选自身折叠）
+    # 快捷视角统计 facets（直接复用 scope_stmt.with_only_columns，杜绝 subquery 笛卡尔积）
     scope_stmt = _build_req_base_stmt(current_user, visible_pids, project_id=project_id if project_id else None)
     today_e8 = east8_today()
     facet_rows = (
         await db.execute(
-            select(
+            scope_stmt.with_only_columns(
                 WIRequirement.project_id,
                 WIRequirement.owner_id,
                 WIRequirement.dev_owner_id,
@@ -699,7 +699,7 @@ async def list_requirements(
                 WIRequirement.is_scope_change,
                 WIRequirement.change_count,
                 WIRequirement.planned_end,
-            ).select_from(scope_stmt.subquery())
+            )
         )
     ).all()
     facets = {
@@ -716,7 +716,7 @@ async def list_requirements(
             facets["unassigned"] += 1
         if current_user.id in (f_own, f_dev, f_qa):
             facets["mine"] += 1
-        if f_st == "reviewing" or (f_rev == "pending" and f_st in ("draft", "reviewing")):
+        if f_st == "reviewing":
             facets["pending_review"] += 1
         if f_sc:
             facets["scope_change"] += 1
@@ -932,6 +932,11 @@ async def create_requirement(
         business_value=body.business_value if body.business_value in REQ_BUSINESS_VALUES else "medium",
         priority=body.priority,
         status=body.status,
+        review_status=(
+            "rejected"
+            if body.status == "rejected"
+            else ("approved" if body.status in ("ready", "in_progress", "testing", "accepted", "released") else "pending")
+        ),
         owner_id=body.owner_id or current_user.id,
         dev_owner_id=body.dev_owner_id,
         qa_owner_id=body.qa_owner_id,
@@ -1040,6 +1045,10 @@ async def batch_update_requirements(
         if "status" in fields_set and body.status and r.status != body.status:
             old_st = r.status
             r.status = body.status
+            if body.status == "rejected":
+                r.review_status = "rejected"
+            elif body.status in ("ready", "in_progress", "testing", "accepted", "released") and (r.review_status or "pending") == "pending":
+                r.review_status = "approved"
             if body.status in REQ_DONE_STATUSES and not r.actual_end:
                 r.actual_end = date.today()
             changes.append({
@@ -1514,6 +1523,12 @@ async def update_requirement(
         else:
             setattr(req, k, v)
     if "status" in data:
+        if data["status"] == "rejected":
+            req.review_status = "rejected"
+        elif data["status"] in ("ready", "in_progress", "testing", "accepted", "released") and (req.review_status or "pending") == "pending":
+            req.review_status = "approved"
+        elif data["status"] in ("draft", "reviewing") and "review_status" not in data and req.review_status == "approved":
+            req.review_status = "pending"
         if data["status"] in REQ_DONE_STATUSES:
             req.actual_end = req.actual_end or date.today()
         else:
