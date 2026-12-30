@@ -188,6 +188,20 @@ async function activateCell(row: WITaskItem, key: string) {
   activeCell.value = key
 }
 
+const vAutoDatePicker = {
+  mounted(el: HTMLElement) {
+    const input = (el.tagName === 'INPUT' ? el : el.querySelector('input')) as HTMLInputElement | null
+    if (input) {
+      input.focus()
+      try {
+        ;(input as any).showPicker?.()
+      } catch {
+        /* fallback */
+      }
+    }
+  },
+}
+
 const moreFilterCount = computed(() => {
   let n = 0
   if (taskTypeFilter.value) n++
@@ -592,10 +606,14 @@ async function confirmAddSubTask() {
 async function updateTaskInline(row: WITaskItem, patch: Record<string, any>) {
   activeCell.value = null
   const prevStatus = row.status
+  const prevEnd = row.planned_end
   try {
     const res = await taskApi.update(row.id, patch)
     Object.assign(row, res)
     syncBuckets()
+    if ('sprint_id' in patch && patch.sprint_id && !prevEnd && res.planned_end) {
+      message.success(`已排入迭代并自动同步截止日 ${res.planned_end}`)
+    }
     if (
       patch.status === 'done' &&
       prevStatus !== 'done' &&
@@ -1222,12 +1240,13 @@ onBeforeUnmount(() => {
             <div class="inline-edit-wrap" @click.stop>
               <a-input
                 v-if="activeCell === `task:${record.id}:end`"
+                v-auto-date-picker
                 :value="record.planned_end || ''"
                 type="date"
                 size="small"
-                autofocus
                 style="width: 108px"
                 @change="(e: any) => updateTaskInline(record, { planned_end: e.target.value || null })"
+                @keydown.esc.stop="activeCell = null"
                 @blur="activeCell = null"
               />
               <span

@@ -81,6 +81,11 @@ const viewMode = ref<'gantt' | 'dag' | 'sprints' | 'workload'>(
   resolveViewFromQuery(route.query.view) ||
     (props.project?.management_mode === 'milestone' ? 'dag' : 'gantt')
 )
+const focusSprintId = ref<string | null>(null)
+function openSprintBoard(sprintId: string) {
+  focusSprintId.value = sprintId
+  viewMode.value = 'sprints'
+}
 const groupBy = ref<'track' | 'version'>('track')
 const zoom = ref<'day' | 'week' | 'month' | 'quarter'>('day')
 const riskOnly = ref(false)
@@ -1923,6 +1928,7 @@ defineExpose({ reload: loadData })
       :is-frozen="isFrozen"
       :only-mine="onlyMine"
       :current-user-id="currentUserId"
+      :initial-sprint-id="focusSprintId"
       @changed="() => { loadData(); emit('changed') }"
       @open-work-item="(t, id) => emit('open-work-item', t, id)"
     />
@@ -2018,6 +2024,16 @@ defineExpose({ reload: loadData })
                   :title="row.raw.blocked_reason || '任务已标记阻塞'"
                 >
                   🚧 阻塞
+                </a-tag>
+                <a-tag
+                  v-if="row.kind === 'dev_item' && row.raw?.node_type === 'sprint'"
+                  size="small"
+                  color="blue"
+                  class="ro-tag quick-inst-tag"
+                  title="切换至该迭代冲刺面板查看燃尽图或排入需求"
+                  @click.stop="openSprintBoard(row.raw.id)"
+                >
+                  冲刺面板 ➔
                 </a-tag>
                 <a-tag v-if="row.kind === 'milestone' && row.raw?.bound_test?.instantiated" size="small" color="cyan" class="ro-tag">
                   R{{ row.raw.bound_test.round_no || 1 }} · {{ row.raw.bound_test.execution_rate }}%
@@ -2218,6 +2234,16 @@ defineExpose({ reload: loadData })
                     }"
                   />
                 </template>
+
+                <!-- 未设起止日期的工作项/节点轻量虚线引导（单击原地开抽屉或进迭代面板补齐排期） -->
+                <div
+                  v-else-if="row.kind !== 'group'"
+                  class="unscheduled-bar-hint"
+                  :style="{ left: `${todayOffsetPx > 24 ? todayOffsetPx + 8 : 24}px` }"
+                  @click="row.kind === 'dev_item' && row.raw?.node_type === 'sprint' ? openSprintBoard(row.raw.id) : handleRowClick(row)"
+                >
+                  + 未设排期（点击设置）
+                </div>
               </div>
             </div>
           </div>
@@ -3634,5 +3660,25 @@ defineExpose({ reload: loadData })
   display: flex;
   gap: 6px;
   margin-top: 4px;
+}
+.unscheduled-bar-hint {
+  position: absolute;
+  top: 7px;
+  height: 22px;
+  line-height: 20px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(255, 255, 255, 0.48);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.unscheduled-bar-hint:hover {
+  border-color: #60a5fa;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
 }
 </style>

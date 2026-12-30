@@ -81,6 +81,7 @@ watch(aiDrawerOpen, (open) => {
 })
 onBeforeUnmount(() => {
   unregisterEntityPanelCloser(closeWorkspaceAi)
+  window.removeEventListener('keydown', onWorkspaceKeydown)
 })
 
 const currentUserId = computed(() => userStore.userInfo?.id || '')
@@ -111,6 +112,8 @@ const wsDrawerOpen = ref(false)
 const wsDrawerType = ref<WorkItemKind>('requirement')
 const wsActiveId = ref('')
 const wsDrawerStack = ref<Array<{ type: WorkItemKind; id: string; label: string }>>([])
+const wsReqDetailRef = ref<any>(null)
+const wsTaskDetailRef = ref<any>(null)
 
 const wsNavBackLabel = computed(() => {
   const top = wsDrawerStack.value[wsDrawerStack.value.length - 1]
@@ -324,7 +327,29 @@ watch(
   }
 )
 
+function onWorkspaceKeydown(e: KeyboardEvent) {
+  if (!wsDrawerOpen.value) return
+  if (document.querySelector('.ant-modal-wrap:not([style*="display: none"])')) return
+  const target = e.target as HTMLElement | null
+  if (
+    target &&
+    (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
+      target.isContentEditable ||
+      target.closest('.ql-editor'))
+  ) {
+    return
+  }
+  if (e.key === 'Escape') {
+    closeWsDrawer()
+  } else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault()
+    if (wsDrawerType.value === 'requirement') wsReqDetailRef.value?.focusComment?.()
+    else if (wsDrawerType.value === 'task') wsTaskDetailRef.value?.focusComment?.()
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onWorkspaceKeydown)
   syncGuideDismissState()
   await Promise.all([
     loadProject(),
@@ -567,18 +592,23 @@ onMounted(async () => {
         </template>
       </div>
 
-      <!-- 外壳层统一原地工作项抽屉（在概览/甘特/迭代/风险带点击单据原地滑出，关抽屉不跳 Tab 不丢位置） -->
+      <!-- 外壳层统一原地无遮罩分屏工作项抽屉（可边看背后甘特/概览/阻塞边点另一行丝滑切单，支持 Esc 关闭与 C 键评论） -->
       <a-drawer
         v-model:open="wsDrawerOpen"
         width="68%"
         :closable="false"
+        :mask="false"
         :header-style="{ display: 'none' }"
+        :content-wrapper-style="{
+          boxShadow: '-14px 0 38px rgba(0, 0, 0, 0.65)',
+          borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
+        }"
         :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
-        destroy-on-close
         @close="wsDrawerStack = []"
       >
         <RequirementDetailContent
           v-if="wsDrawerOpen && wsDrawerType === 'requirement' && wsActiveId"
+          ref="wsReqDetailRef"
           :requirement-id="wsActiveId"
           mode="drawer"
           :readonly="!canCollaborate || isFrozen"
@@ -593,6 +623,7 @@ onMounted(async () => {
         />
         <TaskDetailContent
           v-else-if="wsDrawerOpen && wsDrawerType === 'task' && wsActiveId"
+          ref="wsTaskDetailRef"
           :task-id="wsActiveId"
           mode="drawer"
           :readonly="!canCollaborate || isFrozen"

@@ -277,6 +277,19 @@ function openWorkspace(p: Project, tab = 'overview', extraQuery?: Record<string,
   router.push({ path: `/management/projects/${p.id}`, query: { tab, ...(extraQuery || {}) } })
 }
 
+function getProjectTableCustomRow(record: Project) {
+  return {
+    style: { cursor: 'pointer' },
+    onClick: (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('button, a, input, .ant-select, .ant-dropdown-trigger')) {
+        return
+      }
+      openWorkspace(record)
+    },
+  }
+}
+
 async function handleToggleFavorite(p: Project) {
   try {
     const res = await projectWorkspaceApi.toggleFavorite(p.id)
@@ -584,6 +597,7 @@ const healthSummaryCounts = computed(() => ({
         :loading="loading"
         row-key="id"
         size="middle"
+        :custom-row="getProjectTableCustomRow"
         :scroll="{ x: 1320 }"
         :pagination="{ pageSize: 15, showSizeChanger: true, showTotal: (t: number) => `共 ${t} 个项目` }"
       >
@@ -780,7 +794,7 @@ const healthSummaryCounts = computed(() => ({
             v-model:value="formModel.name"
             size="large"
             placeholder="输入项目名称，如：星云客户端 v3.2 研发..."
-            @change="onNameInputForAutoCode"
+            @update:value="onNameInputForAutoCode"
             @press-enter="handleSave"
           />
         </a-form-item>

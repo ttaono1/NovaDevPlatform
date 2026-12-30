@@ -832,8 +832,16 @@ async def accept_generation_results(
             except (ValueError, IndexError):
                 current_num = 1
         
-        # 3. 迁移用例
+        # 3. 迁移用例（若从关联需求发起 AI 生成，采纳时自动回绑 TestCase.requirement_id）
         from app.modules.test_management.service import CaseStepsCodec
+
+        linked_req_uuid: uuid.UUID | None = None
+        raw_req_id = (record.extra_config or {}).get("requirement_id") if isinstance(record.extra_config, dict) else None
+        if raw_req_id:
+            try:
+                linked_req_uuid = uuid.UUID(str(raw_req_id))
+            except (ValueError, TypeError):
+                linked_req_uuid = None
 
         for ac in cases:
             case_number = f"{prefix}{current_num:03d}"
@@ -843,6 +851,7 @@ async def accept_generation_results(
             test_case = TestCase(
                 tenant_id=current_user.tenant_id,
                 project_id=record.project_id,
+                requirement_id=linked_req_uuid,
                 document_id=new_doc.id,
                 case_number=case_number,
                 title=ac.title,
@@ -951,6 +960,14 @@ async def accept_all_generation_results(
         
         from app.modules.test_management.service import CaseStepsCodec
 
+        linked_req_uuid_all: uuid.UUID | None = None
+        raw_req_id_all = (record.extra_config or {}).get("requirement_id") if isinstance(record.extra_config, dict) else None
+        if raw_req_id_all:
+            try:
+                linked_req_uuid_all = uuid.UUID(str(raw_req_id_all))
+            except (ValueError, TypeError):
+                linked_req_uuid_all = None
+
         for ac in cases:
             case_number = f"{prefix}{current_num:03d}"
             steps_json, sync_steps, sync_exp = CaseStepsCodec.sync_fields(
@@ -959,6 +976,7 @@ async def accept_all_generation_results(
             test_case = TestCase(
                 tenant_id=current_user.tenant_id,
                 project_id=record.project_id,
+                requirement_id=linked_req_uuid_all,
                 document_id=new_doc.id,
                 case_number=case_number,
                 title=ac.title,

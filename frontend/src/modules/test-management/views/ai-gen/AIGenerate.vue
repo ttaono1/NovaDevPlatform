@@ -47,6 +47,12 @@ const selectedPrompt = ref('sys-gen')
 const manualDocName = ref('')
 const outputMode = ref('streaming') // 'streaming' or 'complete'
 const outputXmind = ref(true)
+const linkedRequirement = ref<{
+  id: string
+  req_code: string
+  title: string
+  project_id?: string | null
+} | null>(null)
 
 // 文档列表
 const documents = ref<any[]>([])
@@ -113,9 +119,18 @@ function stripHtmlToMarkdown(html?: string | null): string {
 
 async function prefillFromRequirementQuery() {
   const reqId = typeof route.query.requirementId === 'string' ? route.query.requirementId.trim() : ''
-  if (!reqId || !isModuleEnabled('work_items')) return
+  if (!reqId || !isModuleEnabled('work_items')) {
+    linkedRequirement.value = null
+    return
+  }
   try {
     const req = await requirementApi.get(reqId)
+    linkedRequirement.value = {
+      id: req.id,
+      req_code: req.req_code,
+      title: req.title,
+      project_id: req.project_id || null,
+    }
     if (req.project_id) {
       const hitProj = projectStore.projects.find((p) => p.id === req.project_id)
       if (hitProj) {
@@ -140,7 +155,7 @@ async function prefillFromRequirementQuery() {
       })
     }
     requirementText.value = lines.join('\n')
-    message.success(`已自动带入需求 ${req.req_code} 的业务说明与验收标准`)
+    message.success(`已自动带入需求 ${req.req_code}，生成采纳后将自动关联至该需求`)
   } catch (e: any) {
     message.warning(e?.response?.data?.detail || '未能自动读取关联需求内容，请手动输入')
   }
@@ -175,7 +190,9 @@ async function handleStartGeneration() {
     return
   }
   
-  const projectId = projectStore.currentProjectId
+  const projectId = linkedRequirement.value
+    ? (linkedRequirement.value.project_id || '')
+    : (projectStore.currentProjectId || '')
 
   loading.value = true
   streamingContent.value = ''
@@ -187,7 +204,7 @@ async function handleStartGeneration() {
       // 手动输入模式：统一先创建文档
       try {
         const file = new File([requirementText.value], manualDocName.value + '.md', { type: 'text/markdown' })
-        const doc = await documentApi.upload(file, projectId as string, true, 'ai') as any
+        const doc = await documentApi.upload(file, projectId, true, 'ai') as any
         message.success('需求文档已自动创建: ' + doc.name)
         docIds = [doc.id]
       } catch (e: any) {
@@ -224,6 +241,8 @@ async function handleStartGeneration() {
             output_xmind: outputXmind.value,
             is_scheduled: isScheduled.value,
             schedule_time: scheduleTime.value ? scheduleTime.value.format('YYYY-MM-DD HH:mm:ss') : null,
+            requirement_id: linkedRequirement.value?.id || null,
+            requirement_code: linkedRequirement.value?.req_code || null,
             mode: 'document' // 统一改为 document 模式，因为已经创建了文档
           }
         })
@@ -260,6 +279,8 @@ async function streamDocumentGeneration(docIds: string[], projectId: string) {
           output_xmind: outputXmind.value,
           is_scheduled: isScheduled.value,
           schedule_time: scheduleTime.value ? scheduleTime.value.format('YYYY-MM-DD HH:mm:ss') : null,
+          requirement_id: linkedRequirement.value?.id || null,
+          requirement_code: linkedRequirement.value?.req_code || null,
           mode: inputMode.value
         }
       })
@@ -351,6 +372,16 @@ function goHistory() {
         生成记录
       </a-button>
     </div>
+
+    <a-alert
+      v-if="linkedRequirement"
+      type="info"
+      show-icon
+      closable
+      style="margin-bottom: 14px"
+      :message="`🔗 已关联需求 ${linkedRequirement.req_code} · ${linkedRequirement.title}（生成并在记录中采纳后，用例将自动关联回此需求）`"
+      @close="linkedRequirement = null"
+    />
 
     <div class="content-container">
       <a-row :gutter="24">

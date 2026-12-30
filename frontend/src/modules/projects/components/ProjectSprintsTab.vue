@@ -42,6 +42,7 @@ const props = defineProps<{
   isFrozen?: boolean
   onlyMine?: boolean
   currentUserId?: string
+  initialSprintId?: string | null
 }>()
 
 const canEditItems = computed(() => (props.canManage || props.canCollaborate !== false) && !props.isFrozen)
@@ -117,7 +118,9 @@ async function loadAll() {
     backlogReqs.value = blReqs.items || []
     backlogTasks.value = blTasks.items || []
 
-    if (!selectedSprintId.value || !sprints.value.some((s) => s.id === selectedSprintId.value)) {
+    if (props.initialSprintId && sprints.value.some((s) => s.id === props.initialSprintId)) {
+      selectedSprintId.value = props.initialSprintId
+    } else if (!selectedSprintId.value || !sprints.value.some((s) => s.id === selectedSprintId.value)) {
       const active = sprints.value.find((s) => s.status === 'active') || sprints.value[0]
       selectedSprintId.value = active ? active.id : null
     }
@@ -145,6 +148,14 @@ watch(selectedSprintId, (sid) => {
   completeCarryoverId.value = undefined
   if (sid) loadBurndown(sid)
 })
+watch(
+  () => props.initialSprintId,
+  (sid) => {
+    if (sid && sprints.value.some((s) => s.id === sid)) {
+      selectedSprintId.value = sid
+    }
+  }
+)
 watch(() => props.projectId, loadAll)
 onMounted(loadAll)
 

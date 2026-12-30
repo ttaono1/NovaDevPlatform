@@ -178,6 +178,20 @@ async function activateCell(row: WIRequirementItem, key: string) {
   activeCell.value = key
 }
 
+const vAutoDatePicker = {
+  mounted(el: HTMLElement) {
+    const input = (el.tagName === 'INPUT' ? el : el.querySelector('input')) as HTMLInputElement | null
+    if (input) {
+      input.focus()
+      try {
+        ;(input as any).showPicker?.()
+      } catch {
+        /* fallback */
+      }
+    }
+  },
+}
+
 const activeIdx = computed(() => items.value.findIndex((x) => x.id === activeReqId.value))
 const moreFilterCount = computed(() => {
   let n = 0
@@ -512,9 +526,13 @@ async function handleQuickCreate() {
 
 async function updateReqInline(row: WIRequirementItem, patch: Record<string, any>) {
   activeCell.value = null
+  const prevEnd = row.planned_end
   try {
     const updated = await requirementApi.update(row.id, patch)
     Object.assign(row, updated)
+    if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
+      message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
+    }
     syncKanban()
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '更新失败')
@@ -1087,12 +1105,13 @@ onBeforeUnmount(() => {
             <div class="inline-edit-wrap" @click.stop>
               <a-input
                 v-if="activeCell === `req:${record.id}:end`"
+                v-auto-date-picker
                 :value="record.planned_end || ''"
                 type="date"
                 size="small"
-                autofocus
                 style="width: 108px"
                 @change="(e: any) => updateReqInline(record, { planned_end: e.target.value || null })"
+                @keydown.esc.stop="activeCell = null"
                 @blur="activeCell = null"
               />
               <span

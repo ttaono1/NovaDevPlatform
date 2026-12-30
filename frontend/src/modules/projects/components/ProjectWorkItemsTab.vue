@@ -7,12 +7,13 @@
  * 2. 研发任务 TASK：表格 / 拖拽敏捷看板双切 + 内联快建 + 多选批量排期/分配 + 详情抽屉(wi_comments)
  * 3. 缺陷 DTS：原地嵌入分屏连刷抽屉 + 极速提单弹窗
  */
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   BranchesOutlined,
   DeleteOutlined,
+  DownOutlined,
   DownloadOutlined,
   ImportOutlined,
   PlusOutlined,
@@ -88,6 +89,21 @@ function activateCell(key: string) {
   activeCell.value = key
 }
 
+// 单击「设截止日」挂载原生 date 输入框时直接弹出日历面板（免二次点击小图标）
+const vAutoDatePicker = {
+  mounted(el: HTMLElement) {
+    const input = (el.tagName === 'INPUT' ? el : el.querySelector('input')) as HTMLInputElement | null
+    if (input) {
+      input.focus()
+      try {
+        ;(input as any).showPicker?.()
+      } catch {
+        /* fallback for older browsers */
+      }
+    }
+  },
+}
+
 // 任务在表格/看板标为已完成且 actual_hours=0 时的非阻塞一键记工时提示条
 const pendingWorklogTask = ref<WITaskItem | null>(null)
 const savingQuickWl = ref(false)
@@ -117,11 +133,19 @@ const quickSubTaskAssignees = reactive<Record<string, string | undefined>>({})
 const poolModalOpen = ref(false)
 const poolLoading = ref(false)
 const importingPool = ref(false)
+const poolKeyword = ref('')
 const poolReqs = ref<WIRequirementItem[]>([])
 const selectedPoolReqIds = ref<string[]>([])
 const poolTargetVersionId = ref<string | undefined>(undefined)
 const poolTargetSprintId = ref<string | undefined>(undefined)
 const poolTargetMilestoneId = ref<string | undefined>(undefined)
+const filteredPoolReqs = computed(() => {
+  const kw = poolKeyword.value.trim().toLowerCase()
+  if (!kw) return poolReqs.value
+  return poolReqs.value.filter(
+    (r) => (r.req_code || '').toLowerCase().includes(kw) || (r.title || '').toLowerCase().includes(kw)
+  )
+})
 const kanbanQuickTitles = reactive<Record<string, string>>({
   todo: '',
   in_progress: '',
@@ -191,6 +215,8 @@ const wiDrawerType = ref<'requirement' | 'task'>('requirement')
 const activeReqId = ref('')
 const activeTaskId = ref('')
 const wiDrawerStack = ref<Array<{ type: 'requirement' | 'task'; id: string; label: string }>>([])
+const wiReqDetailRef = ref<any>(null)
+const wiTaskDetailRef = ref<any>(null)
 const exportingReqs = ref(false)
 const expandedTaskKeys = ref<string[]>([])
 const taskTreeCollapsed = ref(false)
@@ -294,6 +320,125 @@ const inheritedScheduleHint = computed(() => {
   }
   return parts.length ? `自动归入 ${parts.join(' · ')}` : ''
 })
+
+const hasActiveReqFilters = computed(() =>
+  Boolean(versionFilter.value || sprintFilter.value || reqStatus.value || reqKeyword.value.trim() || reqScopeOnly.value)
+)
+const hasActiveTaskFilters = computed(() =>
+  Boolean(
+    versionFilter.value ||
+      sprintFilter.value ||
+      taskTypeFilter.value ||
+      taskPlatform.value ||
+      taskStatus.value ||
+      taskKeyword.value.trim()
+  )
+)
+const hasActiveDefectFilters = computed(() =>
+  Boolean(keyword.value.trim() || severityFilter.value || statusFilter.value || !excludeClosed.value)
+)
+
+async function resetCurrentFilters() {
+  if (subTab.value === 'requirements') {
+    versionFilter.value = undefined
+    sprintFilter.value = undefined
+    reqStatus.value = undefined
+    reqKeyword.value = ''
+    reqScopeOnly.value = false
+    await Promise.all([loadReqs(), loadTasks()])
+  } else if (subTab.value === 'tasks') {
+    versionFilter.value = undefined
+    sprintFilter.value = undefined
+    taskTypeFilter.value = undefined
+    taskPlatform.value = undefined
+    taskStatus.value = undefined
+    taskKeyword.value = ''
+    await Promise.all([loadReqs(), loadTasks()])
+  } else {
+    keyword.value = ''
+    severityFilter.value = undefined
+    statusFilter.value = undefined
+    excludeClosed.value = true
+    await loadDefects()
+  }
+}
+
+function onSprintAutoVersion(spId: string | undefined, target: 'batchReq' | 'batchTask' | 'pool') {
+  if (!spId) return
+  const sp = sprints.value.find((s: any) => s.id === spId)
+  if (!sp?.version_id) return
+  if (target === 'batchReq' && !batchReqVersionId.value) batchReqVersionId.value = sp.version_id
+  else if (target === 'batchTask' && !batchTaskVersionId.value) batchTaskVersionId.value = sp.version_id
+  else if (target === 'pool' && !poolTargetVersionId.value) poolTargetVersionId.value = sp.version_id
+}
+
+const activeReqIdx = computed(() => reqs.value.findIndex((r) => r.id === activeReqId.value))
+const flatVisibleTasks = computed<WITaskItem[]>(() => {
+  const out: WITaskItem[] = []
+  const walk = (nodes: WITaskItem[]) => {
+    for (const n of nodes) {
+      out.push(n)
+      if (n.children?.length && expandedTaskKeys.value.includes(n.id)) {
+        walk(n.children)
+      }
+    }
+  }
+  walk(taskTree.value)
+  return out
+})
+const activeTaskIdx = computed(() => flatVisibleTasks.value.findIndex((t) => t.id === activeTaskId.value))
+
+function isInteractiveClickTarget(target: HTMLElement | null): boolean {
+  return Boolean(
+    target?.closest(
+      '.inline-cell-pill, .ant-table-selection-column, .ant-checkbox-wrapper, .ant-table-row-expand-icon, input, button, a, .ant-select, .ant-dropdown-trigger'
+    )
+  )
+}
+
+function getReqCustomRow(record: WIRequirementItem) {
+  return {
+    style: { cursor: 'pointer' },
+    onClick: (e: MouseEvent) => {
+      if (isInteractiveClickTarget(e.target as HTMLElement | null)) return
+      openReqDrawer(record)
+    },
+  }
+}
+
+function getReqRowClass(record: WIRequirementItem) {
+  const cls: string[] = []
+  if (wiDrawerOpen.value && wiDrawerType.value === 'requirement' && activeReqId.value === record.id) cls.push('wi-active-row')
+  if (record.priority === 'P0') cls.push('wi-row-p0')
+  else if (record.priority === 'P1') cls.push('wi-row-p1')
+  return cls.join(' ')
+}
+
+function getTaskCustomRow(record: WITaskItem) {
+  return {
+    style: { cursor: 'pointer' },
+    onClick: (e: MouseEvent) => {
+      if (isInteractiveClickTarget(e.target as HTMLElement | null)) return
+      openTaskDrawer(record)
+    },
+  }
+}
+
+function getTaskRowClass(record: WITaskItem) {
+  const cls: string[] = []
+  if (wiDrawerOpen.value && wiDrawerType.value === 'task' && activeTaskId.value === record.id) cls.push('wi-active-row')
+  if (record.priority === 'P0') cls.push('wi-row-p0')
+  else if (record.priority === 'P1') cls.push('wi-row-p1')
+  return cls.join(' ')
+}
+
+function getDefectRowClass(record: Defect) {
+  const cls: string[] = []
+  if (detailOpen.value && activeDefect.value?.id === record.id) cls.push('wi-active-row')
+  if (record.severity === 'P0') cls.push('wi-row-p0')
+  else if (record.severity === 'P1') cls.push('wi-row-p1')
+  return cls.join(' ')
+}
 
 function reqStatusMeta(st: string) {
   return REQ_STATUS_OPTIONS.find((o) => o.value === st) || { value: st, label: st, color: 'default' }
@@ -455,9 +600,15 @@ async function handleQuickCreateReq() {
 
 async function updateReqField(row: WIRequirementItem, patch: Record<string, any>) {
   activeCell.value = null
+  const prevEnd = row.planned_end
   try {
     const updated = await requirementApi.update(row.id, patch)
     Object.assign(row, updated)
+    if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
+      message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
+    } else if (patch.status === 'testing') {
+      message.success(`已将 ${row.req_code} 流转至测试中并通知测试负责人`)
+    }
     emit('changed')
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '更新失败')
@@ -504,7 +655,13 @@ async function applyReqBatch() {
 async function openPoolImportModal() {
   poolModalOpen.value = true
   poolLoading.value = true
+  poolKeyword.value = ''
   selectedPoolReqIds.value = []
+  poolTargetVersionId.value = versionFilter.value || undefined
+  poolTargetSprintId.value = sprintFilter.value && sprintFilter.value !== '__backlog__' ? sprintFilter.value : undefined
+  if (poolTargetSprintId.value) {
+    onSprintAutoVersion(poolTargetSprintId.value, 'pool')
+  }
   try {
     const res = await requirementApi.list({ unassigned_project: true, limit: 150 })
     poolReqs.value = res.items || []
@@ -743,9 +900,13 @@ async function handleQuickCreateTask() {
 async function updateTaskField(row: WITaskItem, patch: Record<string, any>, parentReq?: WIRequirementItem) {
   activeCell.value = null
   const prevStatus = row.status
+  const prevEnd = row.planned_end
   try {
     const updated = await taskApi.update(row.id, patch)
     Object.assign(row, updated)
+    if ('sprint_id' in patch && patch.sprint_id && !prevEnd && updated.planned_end) {
+      message.success(`已排入迭代并自动同步截止日 ${updated.planned_end}`)
+    }
     if (
       patch.status === 'done' &&
       prevStatus !== 'done' &&
@@ -1077,10 +1238,70 @@ watch(
     handleDeepLinkQuery()
   }
 )
+function onTabKeydown(e: KeyboardEvent) {
+  if (document.querySelector('.ant-modal-wrap:not([style*="display: none"])')) return
+  const target = e.target as HTMLElement | null
+  if (
+    target &&
+    (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
+      target.isContentEditable ||
+      target.closest('.ql-editor'))
+  ) {
+    return
+  }
+  if (e.key === 'Escape') {
+    if (activeCell.value) {
+      activeCell.value = null
+      return
+    }
+    if (wiDrawerOpen.value) {
+      wiDrawerOpen.value = false
+      wiDrawerStack.value = []
+    } else if (detailOpen.value) {
+      detailOpen.value = false
+    }
+    return
+  }
+  if (wiDrawerOpen.value) {
+    if ((e.key === 'j' || e.key === 'J') && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault()
+      if (wiDrawerType.value === 'requirement' && activeReqIdx.value >= 0 && activeReqIdx.value < reqs.value.length - 1) {
+        openReqDrawer(reqs.value[activeReqIdx.value + 1])
+      } else if (wiDrawerType.value === 'task' && activeTaskIdx.value >= 0 && activeTaskIdx.value < flatVisibleTasks.value.length - 1) {
+        openTaskDrawer(flatVisibleTasks.value[activeTaskIdx.value + 1])
+      }
+    } else if ((e.key === 'k' || e.key === 'K') && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault()
+      if (wiDrawerType.value === 'requirement' && activeReqIdx.value > 0) {
+        openReqDrawer(reqs.value[activeReqIdx.value - 1])
+      } else if (wiDrawerType.value === 'task' && activeTaskIdx.value > 0) {
+        openTaskDrawer(flatVisibleTasks.value[activeTaskIdx.value - 1])
+      }
+    } else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault()
+      if (wiDrawerType.value === 'requirement') wiReqDetailRef.value?.focusComment?.()
+      else wiTaskDetailRef.value?.focusComment?.()
+    }
+  } else if (detailOpen.value) {
+    if ((e.key === 'j' || e.key === 'J') && !e.metaKey && !e.ctrlKey && activeIdx.value < defects.value.length - 1) {
+      e.preventDefault()
+      activeIdx.value++
+    } else if ((e.key === 'k' || e.key === 'K') && !e.metaKey && !e.ctrlKey && activeIdx.value > 0) {
+      e.preventDefault()
+      activeIdx.value--
+    }
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onTabKeydown)
   await loadConfig()
   await loadAll()
   await handleDeepLinkQuery()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onTabKeydown)
 })
 
 defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value = true } })
@@ -1120,6 +1341,9 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <template #prefix><SearchOutlined /></template>
           </a-input>
           <a-checkbox v-model:checked="reqScopeOnly" @change="loadReqs">仅基线变更</a-checkbox>
+          <a-button v-if="hasActiveReqFilters" type="link" size="small" style="padding: 0 4px" @click="resetCurrentFilters">
+            重置
+          </a-button>
           <a-button size="small" :loading="exportingReqs" @click="handleExportProjectReqs">
             <template #icon><DownloadOutlined /></template>导出
           </a-button>
@@ -1150,6 +1374,9 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option v-for="s in TASK_STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</a-select-option>
           </a-select>
           <a-input v-model:value="taskKeyword" size="small" allow-clear placeholder="搜索任务" style="width: 135px" @press-enter="loadTasks" @change="() => !taskKeyword && loadTasks()" />
+          <a-button v-if="hasActiveTaskFilters" type="link" size="small" style="padding: 0 4px" @click="resetCurrentFilters">
+            重置
+          </a-button>
           <a-button size="small" @click="loadTasks"><ReloadOutlined /></a-button>
         </div>
 
@@ -1165,6 +1392,9 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option v-for="st in states" :key="st.id" :value="st.name">{{ st.name }}</a-select-option>
           </a-select>
           <a-checkbox v-model:checked="excludeClosed" @change="loadDefects">仅未关</a-checkbox>
+          <a-button v-if="hasActiveDefectFilters" type="link" size="small" style="padding: 0 4px" @click="resetCurrentFilters">
+            重置
+          </a-button>
           <a-button size="small" @click="loadDefects"><ReloadOutlined /></a-button>
           <a-button v-if="canEdit" type="primary" size="small" @click="quickCreateOpen = true">
             <template #icon><PlusOutlined /></template>极速提缺陷
@@ -1216,6 +1446,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           :loading="reqLoading"
           row-key="id"
           size="small"
+          :custom-row="getReqCustomRow"
+          :row-class-name="getReqRowClass"
           :row-selection="canEdit ? { selectedRowKeys: selectedReqIds, onChange: (keys: any[]) => { selectedReqIds = keys.map(String) } } : undefined"
           :pagination="{ pageSize: 20 }"
         >
@@ -1416,12 +1648,13 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <div @click.stop>
                 <a-input
                   v-if="activeCell === `req:${record.id}:end`"
+                  v-auto-date-picker
                   :value="record.planned_end || ''"
                   type="date"
                   size="small"
-                  autofocus
                   style="width: 112px"
                   @change="(e: any) => updateReqField(record, { planned_end: e.target.value || null })"
+                  @keydown.esc.stop="activeCell = null"
                   @blur="activeCell = null"
                 />
                 <span
@@ -1458,14 +1691,15 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <a-space size="small">
                 <a-dropdown
                   v-if="(record.dev_task_total || 0) > 0 && record.dev_task_done === record.dev_task_total && ['ready', 'in_progress'].includes(record.status)"
+                  :trigger="['click']"
                   placement="bottomRight"
                 >
-                  <a-button type="primary" ghost size="small" @click="updateReqField(record, { status: 'testing' })">
-                    <RocketOutlined /> 转提测
+                  <a-button type="primary" ghost size="small" @click.stop>
+                    <RocketOutlined /> 转提测 <DownOutlined style="font-size: 10px" />
                   </a-button>
                   <template #overlay>
                     <a-menu>
-                      <a-menu-item key="direct" @click="updateReqField(record, { status: 'testing' })">🚀 直接流转提测</a-menu-item>
+                      <a-menu-item key="direct" @click="updateReqField(record, { status: 'testing' })">🚀 直接流转提测并通知测试</a-menu-item>
                       <a-menu-item key="selftest" @click="openLaunchSelfTest(record)">📋 发起正式自测准入单</a-menu-item>
                     </a-menu>
                   </template>
@@ -1496,7 +1730,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option value="">清除版本</a-select-option>
             <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
           </a-select>
-          <a-select v-model:value="batchReqSprintId" size="small" allow-clear placeholder="排入迭代" style="width: 138px">
+          <a-select v-model:value="batchReqSprintId" size="small" allow-clear placeholder="排入迭代" style="width: 138px" @change="(v: any) => onSprintAutoVersion(v, 'batchReq')">
             <a-select-option value="">移回需求池</a-select-option>
             <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
           </a-select>
@@ -1537,6 +1771,8 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           :loading="taskLoading"
           row-key="id"
           size="small"
+          :custom-row="getTaskCustomRow"
+          :row-class-name="getTaskRowClass"
           :row-selection="canEdit ? { selectedRowKeys: selectedTaskIds, onChange: (keys: any[]) => { selectedTaskIds = keys.map(String) } } : undefined"
           :pagination="{ pageSize: 20 }"
         >
@@ -1668,12 +1904,13 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
               <div @click.stop>
                 <a-input
                   v-if="activeCell === `task:${record.id}:end`"
+                  v-auto-date-picker
                   :value="record.planned_end || ''"
                   type="date"
                   size="small"
-                  autofocus
                   style="width: 112px"
                   @change="(e: any) => updateTaskField(record, { planned_end: e.target.value || null })"
+                  @keydown.esc.stop="activeCell = null"
                   @blur="activeCell = null"
                 />
                 <span
@@ -1719,7 +1956,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
             <a-select-option value="">清除版本</a-select-option>
             <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
           </a-select>
-          <a-select v-model:value="batchTaskSprintId" size="small" allow-clear placeholder="排入迭代" style="width: 135px">
+          <a-select v-model:value="batchTaskSprintId" size="small" allow-clear placeholder="排入迭代" style="width: 135px" @change="(v: any) => onSprintAutoVersion(v, 'batchTask')">
             <a-select-option value="">移出迭代</a-select-option>
             <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
           </a-select>
@@ -1789,6 +2026,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           :loading="loading"
           row-key="id"
           size="small"
+          :row-class-name="getDefectRowClass"
           :pagination="{ pageSize: 20, showTotal: (t: number) => `共 ${t} 条` }"
           :custom-row="(_record: any) => ({ onClick: () => openDefectDrawer(defects.findIndex((d) => d.id === _record.id)), style: { cursor: 'pointer' } })"
         >
@@ -1901,24 +2139,34 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
         </a-form>
       </a-modal>
 
-      <!-- 需求 / 任务统一双栏工作台分屏抽屉（与全局需求池/任务中心 100% 一致，含返回导航栈） -->
+      <!-- 需求 / 任务统一双栏无遮罩分屏抽屉（与全局需求池/任务中心 100% 一致，含 J/K 连刷与返回导航栈） -->
       <a-drawer
         v-model:open="wiDrawerOpen"
         width="68%"
         :closable="false"
+        :mask="false"
         :header-style="{ display: 'none' }"
+        :content-wrapper-style="{
+          boxShadow: '-14px 0 38px rgba(0, 0, 0, 0.65)',
+          borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
+        }"
         :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
-        destroy-on-close
         @close="wiDrawerStack = []"
       >
         <RequirementDetailContent
           v-if="wiDrawerOpen && wiDrawerType === 'requirement' && activeReqId"
+          ref="wiReqDetailRef"
           :requirement-id="activeReqId"
           mode="drawer"
           :readonly="!canEdit"
           :nav-back-label="wiNavBackLabel"
+          :can-prev="activeReqIdx > 0"
+          :can-next="activeReqIdx >= 0 && activeReqIdx < reqs.length - 1"
+          :index-label="activeReqIdx >= 0 ? `${activeReqIdx + 1}/${reqs.length}` : ''"
           @close="() => { wiDrawerOpen = false; wiDrawerStack = [] }"
           @nav-back="popWiDrawerStack"
+          @prev="activeReqIdx > 0 && openReqDrawer(reqs[activeReqIdx - 1])"
+          @next="activeReqIdx < reqs.length - 1 && openReqDrawer(reqs[activeReqIdx + 1])"
           @open-fullscreen="(id: string) => router.push(`/requirements/${id}`)"
           @open-requirement="(id: string) => openReqDrawer({ id }, true)"
           @open-task="(id: string) => openTaskDrawer({ id }, true)"
@@ -1927,12 +2175,18 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
         />
         <TaskDetailContent
           v-else-if="wiDrawerOpen && wiDrawerType === 'task' && activeTaskId"
+          ref="wiTaskDetailRef"
           :task-id="activeTaskId"
           mode="drawer"
           :readonly="!canEdit"
           :nav-back-label="wiNavBackLabel"
+          :can-prev="activeTaskIdx > 0"
+          :can-next="activeTaskIdx >= 0 && activeTaskIdx < flatVisibleTasks.length - 1"
+          :index-label="activeTaskIdx >= 0 ? `${activeTaskIdx + 1}/${flatVisibleTasks.length}` : ''"
           @close="() => { wiDrawerOpen = false; wiDrawerStack = [] }"
           @nav-back="popWiDrawerStack"
+          @prev="activeTaskIdx > 0 && openTaskDrawer(flatVisibleTasks[activeTaskIdx - 1])"
+          @next="activeTaskIdx < flatVisibleTasks.length - 1 && openTaskDrawer(flatVisibleTasks[activeTaskIdx + 1])"
           @open-fullscreen="(id: string) => router.push(`/tasks/${id}`)"
           @open-task="(id: string) => openTaskDrawer({ id }, true)"
           @open-requirement="(id: string) => openReqDrawer({ id }, true)"
@@ -1965,22 +2219,28 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
         </a-form>
       </a-modal>
 
-      <!-- 缺陷原地分屏抽屉连刷 -->
+      <!-- 缺陷原地无遮罩分屏抽屉连刷（消除双顶栏，打通内部右上角 × 关闭与 J/K 快捷键） -->
       <a-drawer
         v-model:open="detailOpen"
-        width="64%"
+        width="66%"
+        :closable="false"
+        :mask="false"
+        :header-style="{ display: 'none' }"
+        :content-wrapper-style="{
+          boxShadow: '-14px 0 38px rgba(0, 0, 0, 0.65)',
+          borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
+        }"
         :body-style="{ padding: 0, height: '100%', overflow: 'hidden' }"
-        destroy-on-close
-        :title="activeDefect ? `${activeDefect.defect_num} · ${activeDefect.title}` : '缺陷详情'"
       >
         <DefectDetailContent
-          v-if="activeDefect"
+          v-if="detailOpen && activeDefect"
           :defect-id="activeDefect.id"
           mode="drawer"
           :initial-row="activeDefect"
           :can-prev="activeIdx > 0"
           :can-next="activeIdx < defects.length - 1"
           :index-label="`${activeIdx + 1} / ${defects.length}`"
+          @close="detailOpen = false"
           @prev="activeIdx > 0 && activeIdx--"
           @next="activeIdx < defects.length - 1 && activeIdx++"
           @open-fullscreen="(id: string) => router.push(`/defects/${id}`)"
@@ -1993,15 +2253,31 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
       <a-modal
         v-model:open="poolModalOpen"
         title="从全局未立项公共需求池认领引入本项目"
-        width="640px"
+        width="660px"
         :confirm-loading="importingPool"
         @ok="confirmImportPoolReqs"
       >
+        <div style="margin-bottom: 8px">
+          <a-input
+            v-model:value="poolKeyword"
+            size="small"
+            allow-clear
+            placeholder="搜索未立项需求编号或标题..."
+          >
+            <template #prefix><SearchOutlined /></template>
+          </a-input>
+        </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px">
           <a-select v-model:value="poolTargetVersionId" size="small" allow-clear placeholder="可选：直接归入版本">
             <a-select-option v-for="v in versions" :key="v.id" :value="v.id">{{ v.version_number }}</a-select-option>
           </a-select>
-          <a-select v-model:value="poolTargetSprintId" size="small" allow-clear placeholder="可选：直接排入迭代">
+          <a-select
+            v-model:value="poolTargetSprintId"
+            size="small"
+            allow-clear
+            placeholder="可选：直接排入迭代"
+            @change="(v: any) => onSprintAutoVersion(v, 'pool')"
+          >
             <a-select-option v-for="sp in sprints" :key="sp.id" :value="sp.id">{{ sp.name }}</a-select-option>
           </a-select>
           <a-select v-model:value="poolTargetMilestoneId" size="small" allow-clear placeholder="可选：挂接里程碑节点">
@@ -2009,7 +2285,7 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
           </a-select>
         </div>
         <a-table
-          :data-source="poolReqs"
+          :data-source="filteredPoolReqs"
           :loading="poolLoading"
           row-key="id"
           size="small"
@@ -2049,6 +2325,15 @@ defineExpose({ reload: loadAll, openQuickCreate: () => { quickCreateOpen.value =
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.wi-tab-wrap :deep(.ant-table-tbody > tr.wi-row-p0 > td:first-child) {
+  box-shadow: inset 3px 0 0 #ff4d4f;
+}
+.wi-tab-wrap :deep(.ant-table-tbody > tr.wi-row-p1 > td:first-child) {
+  box-shadow: inset 3px 0 0 #fa8c16;
+}
+.wi-tab-wrap :deep(.ant-table-tbody > tr.wi-active-row > td) {
+  background: rgba(24, 144, 255, 0.16) !important;
 }
 .proj-depth-tag {
   font-size: 10px;

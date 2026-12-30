@@ -61,6 +61,83 @@ const intrinsic = ref<{
   collisions: [],
   total_count: 0,
 })
+const intrinsicCollapsed = ref(false)
+const intrinsicShowAll = ref(false)
+
+const flatIntrinsicCards = computed(() => {
+  const list: Array<{
+    key: string
+    kind: 'task' | 'defect' | 'change' | 'collision'
+    danger: boolean
+    tagColor: string
+    tagText: string
+    owner?: string
+    title: string
+    sub: string
+    entityId?: string
+  }> = []
+  for (const bt of intrinsic.value.blocked_tasks || []) {
+    list.push({
+      key: `bt_${bt.id}`,
+      kind: 'task',
+      danger: true,
+      tagColor: 'red',
+      tagText: `🚧 阻塞任务 · ${bt.task_code}`,
+      owner: bt.assignee_name,
+      title: bt.title,
+      sub: `原因：${bt.blocked_reason || '未填写'}`,
+      entityId: bt.id,
+    })
+  }
+  for (const df of intrinsic.value.high_defects || []) {
+    list.push({
+      key: `df_${df.id}`,
+      kind: 'defect',
+      danger: df.severity === 'P0',
+      tagColor: df.severity === 'P0' ? 'red' : 'orange',
+      tagText: `${df.severity} 缺陷 · ${df.defect_num}`,
+      owner: df.assignee_name,
+      title: df.title,
+      sub: `状态：${df.status}`,
+      entityId: df.id,
+    })
+  }
+  for (const cr of intrinsic.value.pending_changes || []) {
+    list.push({
+      key: `cr_${cr.id}`,
+      kind: 'change',
+      danger: false,
+      tagColor: 'gold',
+      tagText: `待确认变更 · ${cr.req_code}`,
+      title: cr.title,
+      sub: cr.reason || '待评估确认',
+      entityId: cr.requirement_id,
+    })
+  }
+  ;(intrinsic.value.collisions || []).forEach((col: any, idx: number) => {
+    list.push({
+      key: `col_${idx}`,
+      kind: 'collision',
+      danger: true,
+      tagColor: 'volcano',
+      tagText: `排期冲突 · 挤压 ${col.squeeze_days} 天`,
+      title: `${col.source_name} ➔ ${col.target_name}`,
+      sub: '点击前往计划视图调整窗口',
+    })
+  })
+  return list
+})
+
+const visibleIntrinsicCards = computed(() =>
+  intrinsicShowAll.value ? flatIntrinsicCards.value : flatIntrinsicCards.value.slice(0, 6)
+)
+
+function handleIntrinsicCardClick(c: (typeof flatIntrinsicCards.value)[number]) {
+  if (c.kind === 'task' && c.entityId) emit('open-work-item', 'task', c.entityId)
+  else if (c.kind === 'defect' && c.entityId) emit('open-work-item', 'defect', c.entityId)
+  else if (c.kind === 'change' && c.entityId) emit('open-work-item', 'requirement', c.entityId)
+  else if (c.kind === 'collision') emit('navigate-tab', 'plan')
+}
 
 const RISK_TYPE_META: Record<string, { label: string; color: string }> = {
   risk: { label: '风险', color: 'orange' },
@@ -225,68 +302,42 @@ defineExpose({ reload: loadAll })
 
 <template>
   <div class="docs-tab-wrap">
-    <!-- 0. 实时内生阻塞自动感知带（无需手填自动聚合，点击原地滑出抽屉处理） -->
-    <div v-if="intrinsic.total_count > 0" class="intrinsic-strip">
-      <div class="is-head">
-        <span><WarningOutlined style="color: #f87171" /> 实时感知阻塞与高优关注（{{ intrinsic.total_count }} 项 · 点击原地处理）</span>
-        <span class="is-tip">由任务阻塞、未关 P0/P1 缺陷及排期冲突实时自动汇总</span>
+    <!-- 0. 实时内生阻塞自动感知带（默认前 6 条防霸屏，支持一键展开全部或折叠，点击原地滑出抽屉处理） -->
+    <div v-if="flatIntrinsicCards.length > 0" class="intrinsic-strip">
+      <div class="is-head" :style="{ marginBottom: intrinsicCollapsed ? '0' : '10px' }">
+        <span>
+          <WarningOutlined style="color: #f87171" /> 实时感知阻塞与高优关注（{{ flatIntrinsicCards.length }} 项 · 点击原地处理）
+        </span>
+        <a-space :size="8">
+          <span class="is-tip">由任务阻塞、未关 P0/P1 缺陷及排期冲突实时汇总</span>
+          <a-button
+            v-if="!intrinsicCollapsed && flatIntrinsicCards.length > 6"
+            type="link"
+            size="small"
+            style="padding: 0"
+            @click="intrinsicShowAll = !intrinsicShowAll"
+          >
+            {{ intrinsicShowAll ? '收起至前 6 项 ▴' : `展开全部 ${flatIntrinsicCards.length} 项 ▾` }}
+          </a-button>
+          <a-button type="text" size="small" style="color: rgba(255,255,255,0.65)" @click="intrinsicCollapsed = !intrinsicCollapsed">
+            {{ intrinsicCollapsed ? '展开 ▾' : '折叠 ▴' }}
+          </a-button>
+        </a-space>
       </div>
-      <div class="is-grid">
+      <div v-if="!intrinsicCollapsed" class="is-grid">
         <div
-          v-for="bt in intrinsic.blocked_tasks"
-          :key="'bt_' + bt.id"
-          class="is-card is-danger"
-          @click="emit('open-work-item', 'task', bt.id)"
-        >
-          <div class="isc-top">
-            <a-tag color="red" size="small" style="margin: 0">🚧 阻塞任务 · {{ bt.task_code }}</a-tag>
-            <span class="isc-owner">{{ bt.assignee_name }}</span>
-          </div>
-          <div class="isc-title">{{ bt.title }}</div>
-          <div class="isc-sub">原因：{{ bt.blocked_reason }}</div>
-        </div>
-
-        <div
-          v-for="df in intrinsic.high_defects"
-          :key="'df_' + df.id"
+          v-for="card in visibleIntrinsicCards"
+          :key="card.key"
           class="is-card"
-          :class="df.severity === 'P0' ? 'is-danger' : 'is-warn'"
-          @click="emit('open-work-item', 'defect', df.id)"
+          :class="card.danger ? 'is-danger' : 'is-warn'"
+          @click="handleIntrinsicCardClick(card)"
         >
           <div class="isc-top">
-            <a-tag :color="df.severity === 'P0' ? 'red' : 'orange'" size="small" style="margin: 0">
-              {{ df.severity }} 缺陷 · {{ df.defect_num }}
-            </a-tag>
-            <span class="isc-owner">{{ df.assignee_name }}</span>
+            <a-tag :color="card.tagColor" size="small" style="margin: 0">{{ card.tagText }}</a-tag>
+            <span v-if="card.owner" class="isc-owner">{{ card.owner }}</span>
           </div>
-          <div class="isc-title">{{ df.title }}</div>
-          <div class="isc-sub">状态：{{ df.status }}</div>
-        </div>
-
-        <div
-          v-for="cr in intrinsic.pending_changes"
-          :key="'cr_' + cr.id"
-          class="is-card is-warn"
-          @click="emit('open-work-item', 'requirement', cr.requirement_id)"
-        >
-          <div class="isc-top">
-            <a-tag color="gold" size="small" style="margin: 0">待确认变更 · {{ cr.req_code }}</a-tag>
-          </div>
-          <div class="isc-title">{{ cr.title }}</div>
-          <div class="isc-sub">{{ cr.reason }}</div>
-        </div>
-
-        <div
-          v-for="(col, cIdx) in intrinsic.collisions"
-          :key="'col_' + cIdx"
-          class="is-card is-danger"
-          @click="emit('navigate-tab', 'plan')"
-        >
-          <div class="isc-top">
-            <a-tag color="volcano" size="small" style="margin: 0">排期冲突 · 挤压 {{ col.squeeze_days }} 天</a-tag>
-          </div>
-          <div class="isc-title">{{ col.source_name }} ➔ {{ col.target_name }}</div>
-          <div class="isc-sub">点击前往计划视图调整窗口</div>
+          <div class="isc-title">{{ card.title }}</div>
+          <div class="isc-sub">{{ card.sub }}</div>
         </div>
       </div>
     </div>

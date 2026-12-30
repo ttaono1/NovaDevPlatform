@@ -162,6 +162,12 @@ class TestV93PmWiSynergyV23(unittest.TestCase):
         self.assertEqual(custom_range_item.planned_start, date(2026, 12, 3))
         self.assertEqual(custom_range_item.planned_end, date(2026, 12, 10))
 
+    def test_ai_generate_accept_binds_requirement_id(self) -> None:
+        ai_gen_file = BACKEND_ROOT / "app" / "modules" / "test_management" / "api" / "ai_generate.py"
+        src = ai_gen_file.read_text(encoding="utf-8")
+        self.assertIn("requirement_id=linked_req_uuid,", src)
+        self.assertIn("requirement_id=linked_req_uuid_all,", src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,9 +175,9 @@
           </div>
         </div>
 
-        <!-- 研发子任务全部完成后的双模式柔性提测引导条 -->
+        <!-- 研发子任务全部完成后的双模式柔性提测引导条（兼顾待研发/研发中直接完成子任务的高频实操场景） -->
         <div
-          v-if="!isReadonly && req.status === 'in_progress' && (req.dev_task_total || 0) > 0 && req.dev_task_done === req.dev_task_total"
+          v-if="!isReadonly && ['ready', 'in_progress'].includes(req.status) && (req.dev_task_total || 0) > 0 && req.dev_task_done === req.dev_task_total"
           class="dev-done-promote-banner"
         >
           <span>🎉 全部研发子任务已完成（{{ req.dev_task_done }}/{{ req.dev_task_total }}），可直接流转提测：</span>
