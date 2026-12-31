@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
+from html.parser import HTMLParser
 import io
 import json
 import re
@@ -37,19 +38,51 @@ from app.modules.knowledge.models import KbDocument, KbSpace
 MAX_ZIP_ENTRIES = 500
 MAX_ZIP_UNCOMPRESSED = 200 * 1024 * 1024  # 200 MB
 
-_HTML_DANGEROUS_BLOCK = re.compile(r"<\s*(script|style|iframe|object|embed)\b[^>]*>.*?<\s*/\s*\1\s*>", re.I | re.S)
-_HTML_ON_ATTR = re.compile(r"\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-_HTML_JS_URI = re.compile(r"javascript\s*:", re.I)
+_HTML_DANGEROUS_BLOCK = re.compile(r"<\s*(script|style|iframe|object|embed|form|template)\b[^>]*>.*?<\s*/\s*\1\s*>", re.I | re.S)
+_HTML_SELF_CLOSING_BAD = re.compile(r"<\s*(script|iframe|object|embed|base|meta)\b[^>]*/?\s*>", re.I)
+_HTML_ON_ATTR = re.compile(r"\s+on[a-z0-9_\-]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+_HTML_DANGEROUS_URI = re.compile(r"(javascript|vbscript|data\s*:\s*text/html)\s*:", re.I)
 _OBSIDIAN_IMG_RE = re.compile(r"!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]")
 _OBSIDIAN_LINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 _MD_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_YAML_FM_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?", re.S)
 
 
 def sanitize_html_fragment(raw: str) -> str:
     s = _HTML_DANGEROUS_BLOCK.sub("", raw or "")
+    s = _HTML_SELF_CLOSING_BAD.sub("", s)
     s = _HTML_ON_ATTR.sub("", s)
-    s = _HTML_JS_URI.sub("blocked:", s)
+    # 防止 HTML 实体编码绕过 javascript:（如 &#106;avascript:）
+    s = re.sub(
+        r"""(href|src|xlink:href)\s*=\s*(["'])(.*?)\2""",
+        lambda m: f'{m.group(1)}="blocked:"'
+        if _HTML_DANGEROUS_URI.search(re.sub(r"[\x00-\x20]+", "", html_lib.unescape(m.group(3))))
+        else m.group(0),
+        s,
+        flags=re.I | re.S,
+    )
+    s = _HTML_DANGEROUS_URI.sub("blocked:", s)
     return s
+
+
+def _extract_frontmatter(text: str) -> tuple[str, dict[str, Any]]:
+    """提取 YAML Frontmatter 中的 title / tags，并剥离头部块"""
+    m = _YAML_FM_RE.match(text or "")
+    if not m:
+        return text or "", {}
+    fm_raw = m.group(1)
+    meta: dict[str, Any] = {}
+    for ln in fm_raw.splitlines():
+        kv = re.match(r"^\s*([a-zA-Z0-9_\-]+)\s*:\s*(.*)$", ln)
+        if not kv:
+            continue
+        k, v = kv.group(1).lower(), kv.group(2).strip().strip("'\"")
+        if k == "title" and v:
+            meta["title"] = v[:200]
+        elif k == "tags" and v:
+            raw_tags = v.strip("[]")
+            meta["tags"] = [t.strip().strip("'\"") for t in raw_tags.split(",") if t.strip()][:10]
+    return (text or "")[m.end() :], meta
 
 
 def markdown_to_tiptap_json(md: str) -> dict[str, Any]:
@@ -212,21 +245,169 @@ def markdown_to_tiptap_json(md: str) -> dict[str, Any]:
     return {"type": "doc", "content": content or [{"type": "paragraph"}]}
 
 
+class _HtmlToMdParser(HTMLParser):
+    """结构化 HTML → Markdown 转换器：保留 H1~H6、表格、代码块、引用、有序/无序列表、粗体/斜体、链接与图片"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.in_pre = False
+        self.in_code = False
+        self.in_blockquote = False
+        self.list_stack: list[tuple[str, int]] = []  # ("ul"|"ol", counter)
+        self.link_href: str | None = None
+        self.link_buf: list[str] = []
+        # 表格状态
+        self.in_table = False
+        self.table_rows: list[list[str]] = []
+        self.cur_row: list[str] | None = None
+        self.cur_cell: list[str] | None = None
+
+    def _emit(self, text: str) -> None:
+        if self.cur_cell is not None:
+            self.cur_cell.append(text)
+        elif self.link_href is not None:
+            self.link_buf.append(text)
+        else:
+            self.out.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            lvl = min(4, int(t[1]))
+            self._emit(f"\n\n{'#' * lvl} ")
+        elif t == "p":
+            if self.cur_cell is None:
+                self._emit("\n\n")
+        elif t == "br":
+            self._emit(" " if self.cur_cell is not None else "\n")
+        elif t == "hr":
+            self._emit("\n\n---\n\n")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t == "del" or t == "s":
+            self._emit("~~")
+        elif t == "pre":
+            self.in_pre = True
+            self._emit("\n\n```\n")
+        elif t == "code":
+            self.in_code = True
+            if not self.in_pre:
+                self._emit("`")
+        elif t == "blockquote":
+            self.in_blockquote = True
+            self._emit("\n\n> ")
+        elif t == "ul":
+            self.list_stack.append(("ul", 0))
+            self._emit("\n")
+        elif t == "ol":
+            self.list_stack.append(("ol", 0))
+            self._emit("\n")
+        elif t == "li":
+            if self.list_stack:
+                kind, cnt = self.list_stack[-1]
+                cnt += 1
+                self.list_stack[-1] = (kind, cnt)
+                indent = "  " * (len(self.list_stack) - 1)
+                prefix = f"{cnt}. " if kind == "ol" else "- "
+                self._emit(f"\n{indent}{prefix}")
+            else:
+                self._emit("\n- ")
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not _HTML_DANGEROUS_URI.search(href):
+                self.link_href = href
+                self.link_buf = []
+        elif t == "img":
+            src = attr_map.get("src", "").strip()
+            alt = attr_map.get("alt", "image").strip() or "image"
+            if src and not _HTML_DANGEROUS_URI.search(src):
+                self._emit(f"\n![{alt}]({src})\n" if self.cur_cell is None else f"![{alt}]({src})")
+        elif t == "table":
+            self.in_table = True
+            self.table_rows = []
+        elif t == "tr" and self.in_table:
+            self.cur_row = []
+        elif t in ("th", "td") and self.cur_row is not None:
+            self.cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6", "p"):
+            if self.cur_cell is None:
+                self._emit("\n\n")
+        elif t in ("strong", "b"):
+            self._emit("**")
+        elif t in ("em", "i"):
+            self._emit("*")
+        elif t in ("del", "s"):
+            self._emit("~~")
+        elif t == "pre":
+            self.in_pre = False
+            self._emit("\n```\n\n")
+        elif t == "code":
+            if not self.in_pre:
+                self._emit("`")
+            self.in_code = False
+        elif t == "blockquote":
+            self.in_blockquote = False
+            self._emit("\n\n")
+        elif t in ("ul", "ol"):
+            if self.list_stack:
+                self.list_stack.pop()
+            self._emit("\n\n")
+        elif t == "a":
+            if self.link_href is not None:
+                label = "".join(self.link_buf).strip() or self.link_href
+                href = self.link_href
+                self.link_href = None
+                self.link_buf = []
+                self._emit(f"[{label}]({href})")
+        elif t in ("th", "td") and self.cur_cell is not None and self.cur_row is not None:
+            cell_txt = re.sub(r"\s+", " ", "".join(self.cur_cell)).strip().replace("|", "\\|")
+            self.cur_row.append(cell_txt)
+            self.cur_cell = None
+        elif t == "tr" and self.cur_row is not None:
+            if any(c for c in self.cur_row):
+                self.table_rows.append(self.cur_row)
+            self.cur_row = None
+        elif t == "table" and self.in_table:
+            self.in_table = False
+            if self.table_rows:
+                width = max(len(r) for r in self.table_rows)
+                norm = [r + [""] * (width - len(r)) for r in self.table_rows]
+                lines = [
+                    "| " + " | ".join(norm[0]) + " |",
+                    "| " + " | ".join("---" for _ in range(width)) + " |",
+                    *["| " + " | ".join(r) + " |" for r in norm[1:]],
+                ]
+                self.out.append("\n\n" + "\n".join(lines) + "\n\n")
+            self.table_rows = []
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self.in_pre:
+            self._emit(data)
+        else:
+            txt = data
+            if self.in_blockquote and "\n" in txt:
+                txt = txt.replace("\n", "\n> ")
+            self._emit(txt)
+
+
 def html_to_markdown_simple(raw_html: str) -> str:
-    """将清洗后的 HTML 转为结构化 Markdown（用于 .html 与 mammoth .docx 导入）"""
+    """将清洗后的 HTML 转为结构化 Markdown（完整保留标题、表格、代码块、引用、列表、粗斜体与图片）"""
     s = sanitize_html_fragment(raw_html)
-    s = re.sub(r"<\s*br\s*/?>", "\n", s, flags=re.I)
-    for lvl in range(1, 5):
-        s = re.sub(rf"<\s*h{lvl}[^>]*>(.*?)<\s*/\s*h{lvl}\s*>", lambda m, l=lvl: f"\n\n{'#' * l} {_strip_tags(m.group(1))}\n\n", s, flags=re.I | re.S)
-    s = re.sub(r"<\s*img[^>]*src=[\"']([^\"']+)[\"'][^>]*>", lambda m: f"\n![image]({m.group(1)})\n", s, flags=re.I)
-    s = re.sub(r"<\s*a[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)<\s*/\s*a\s*>", lambda m: f"[{_strip_tags(m.group(2))}]({m.group(1)})", s, flags=re.I | re.S)
-    s = re.sub(r"<\s*(strong|b)[^>]*>(.*?)<\s*/\s*\1\s*>", lambda m: f"**{_strip_tags(m.group(2))}**", s, flags=re.I | re.S)
-    s = re.sub(r"<\s*code[^>]*>(.*?)<\s*/\s*code\s*>", lambda m: f"`{_strip_tags(m.group(1))}`", s, flags=re.I | re.S)
-    s = re.sub(r"<\s*li[^>]*>(.*?)<\s*/\s*li\s*>", lambda m: f"\n- {_strip_tags(m.group(1))}", s, flags=re.I | re.S)
-    s = re.sub(r"<\s*p[^>]*>(.*?)<\s*/\s*p\s*>", lambda m: f"\n\n{_strip_tags(m.group(1))}\n\n", s, flags=re.I | re.S)
-    s = re.sub(r"<[^>]+>", "", s)
-    s = html_lib.unescape(s)
-    return re.sub(r"\n{3,}", "\n\n", s).strip()
+    parser = _HtmlToMdParser()
+    parser.feed(s)
+    parser.close()
+    res = "".join(parser.out)
+    res = re.sub(r"\n{3,}", "\n\n", res)
+    return res.strip()
 
 
 def _strip_tags(fragment: str) -> str:
@@ -404,11 +585,15 @@ async def import_file_into_space(
 
     if ext in (".md", ".markdown", ".txt"):
         text = data.decode("utf-8", errors="replace")
-        # 剥离 YAML frontmatter
-        text = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.S)
+        text, fm = _extract_frontmatter(text)
+        text = _OBSIDIAN_IMG_RE.sub(lambda m: f"![{m.group(1)}]({m.group(1).strip()})", text)
+        text = _OBSIDIAN_LINK_RE.sub(lambda m: f"**{m.group(2) or m.group(1)}**", text)
+        doc_title = fm.get("title") or stem
         doc_json = markdown_to_tiptap_json(text)
-        doc = await svc.create_doc(db, user, space, parent_id, stem, "doc", source_type="import", source_ref=file_name)
-        await svc.save_draft(db, user, doc.id, title=stem, content_json=doc_json, finalize=True)
+        doc = await svc.create_doc(db, user, space, parent_id, doc_title, "doc", source_type="import", source_ref=file_name)
+        if fm.get("tags"):
+            doc.tags = fm["tags"]
+        await svc.save_draft(db, user, doc.id, title=doc_title, content_json=doc_json, finalize=True)
         report["created"].append({"id": str(doc.id), "title": doc.title})
         return report
 
@@ -464,7 +649,7 @@ async def import_file_into_space(
         except Exception as exc:
             report["warnings"].append(f"PDF 文本提取受限（仍可原样查阅）：{exc}")
         pdf_url = asvc.sign_asset_url(asset.id, user.tenant_id)
-        md = f"> 📄 PDF 原件内嵌：[{file_name}]({pdf_url})\n\n" + ("\n\n".join(extracted_pages[:30]) if extracted_pages else "（该 PDF 为扫描件或无可选中文本层，可直接预览原件）")
+        md = f"> 📄 PDF 原件内嵌：[{file_name}]({pdf_url})\n\n" + ("\n\n".join(extracted_pages[:120]) if extracted_pages else "（该 PDF 为扫描件或无可选中文本层，可直接预览原件）")
         await svc.save_draft(db, user, doc.id, title=stem, content_json=markdown_to_tiptap_json(md), finalize=True)
         report["created"].append({"id": str(doc.id), "title": doc.title})
         return report
@@ -474,6 +659,26 @@ async def import_file_into_space(
         title = (tree.get("title") or stem)[:200]
         md = xmind_tree_to_markdown(tree, mode=xmind_mode)
         doc = await svc.create_doc(db, user, space, parent_id, title, "doc", source_type="import", source_ref=file_name)
+        # 提取 .xmind 内嵌 resources/ 图片入 kb_assets
+        if ext == ".xmind":
+            try:
+                img_lines: list[str] = []
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or not info.filename.startswith("resources/"):
+                            continue
+                        r_ext = Path(info.filename).suffix.lower()
+                        if r_ext in asvc.ALLOWED_IMAGE_EXTS:
+                            raw_img = zf.read(info)
+                            asset = await asvc.save_asset_bytes(
+                                db, user, space=space, document_id=doc.id, file_name=Path(info.filename).name, data=raw_img
+                            )
+                            img_lines.append(f"![{asset.file_name}]({asvc.sign_asset_url(asset.id, user.tenant_id)})")
+                            report["assets_saved"] += 1
+                if img_lines:
+                    md = md + "\n\n## 脑图内嵌图片\n\n" + "\n\n".join(img_lines)
+            except Exception as exc:
+                report["warnings"].append(f"XMind 附图提取跳过：{exc}")
         await svc.save_draft(db, user, doc.id, title=title, content_json=markdown_to_tiptap_json(md), finalize=True)
         report["created"].append({"id": str(doc.id), "title": doc.title})
         return report
@@ -503,9 +708,10 @@ async def _import_zip_bundle(
         if total_uncompressed > MAX_ZIP_UNCOMPRESSED:
             raise HTTPException(status_code=400, detail="压缩包解压总大小超过 200MB 限制（已拦截防 Zip Bomb）")
 
-        # 1. 先预扫路径穿越并上传全部图片资源（按文件名/相对路径索引）
+        # 1. 先预扫路径穿越并按真实解压字节流限额读取（杜绝伪造 ZIP 头绕过 Zip Bomb 防护）
         asset_url_map: dict[str, str] = {}
         md_entries: list[tuple[str, bytes]] = []
+        actual_total_bytes = 0
         for info in infos:
             if info.is_dir():
                 continue
@@ -518,7 +724,17 @@ async def _import_zip_bundle(
             if any(seg.startswith(".") for seg in parts):
                 continue
             ext = Path(decoded).suffix.lower()
-            raw_bytes = zf.read(info)
+            chunks: list[bytes] = []
+            with zf.open(info, "r") as zfp:
+                while True:
+                    blk = zfp.read(65536)
+                    if not blk:
+                        break
+                    actual_total_bytes += len(blk)
+                    if actual_total_bytes > MAX_ZIP_UNCOMPRESSED:
+                        raise HTTPException(status_code=400, detail="压缩包真实解压大小超过 200MB 限制（已拦截防 Zip Bomb）")
+                    chunks.append(blk)
+            raw_bytes = b"".join(chunks)
             if ext in asvc.ALLOWED_IMAGE_EXTS:
                 asset = await asvc.save_asset_bytes(db, user, space=space, document_id=None, file_name=Path(decoded).name, data=raw_bytes)
                 url = asvc.sign_asset_url(asset.id, user.tenant_id)
@@ -548,10 +764,11 @@ async def _import_zip_bundle(
             p = Path(rel_path)
             pid = await _ensure_folder("" if str(p.parent) == "." else str(p.parent))
             text = raw_bytes.decode("utf-8", errors="replace")
+            fm: dict[str, Any] = {}
             if p.suffix.lower() == ".html":
                 text = html_to_markdown_simple(text)
             else:
-                text = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.S)
+                text, fm = _extract_frontmatter(text)
                 # Obsidian ![[image.png]] 重写
                 text = _OBSIDIAN_IMG_RE.sub(
                     lambda m: f"![{m.group(1)}]({asset_url_map.get(m.group(1).strip(), m.group(1).strip())})", text
@@ -567,8 +784,11 @@ async def _import_zip_bundle(
                 # Obsidian [[Page|Alias]] 转为可读文本链接占位
                 text = _OBSIDIAN_LINK_RE.sub(lambda m: f"**{m.group(2) or m.group(1)}**", text)
 
-            doc = await svc.create_doc(db, user, space, pid, p.stem[:200], "doc", source_type="import", source_ref=rel_path)
-            await svc.save_draft(db, user, doc.id, title=p.stem[:200], content_json=markdown_to_tiptap_json(text), finalize=True)
+            doc_title = fm.get("title") or p.stem[:200]
+            doc = await svc.create_doc(db, user, space, pid, doc_title, "doc", source_type="import", source_ref=rel_path)
+            if fm.get("tags"):
+                doc.tags = fm["tags"]
+            await svc.save_draft(db, user, doc.id, title=doc_title, content_json=markdown_to_tiptap_json(text), finalize=True)
             report["created"].append({"id": str(doc.id), "title": doc.title})
 
     return report
@@ -577,35 +797,99 @@ async def _import_zip_bundle(
 # --------------------------------------------------------------- Exporters ---
 
 
+def _render_inline_html(text: str) -> str:
+    """将行内 Markdown（图片/链接/行内代码/粗体/斜体/删除线）安全转为 HTML"""
+    out: list[str] = []
+    pat = re.compile(r"(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|~~[^~]+~~)")
+    pos = 0
+    for m in pat.finditer(text):
+        if m.start() > pos:
+            out.append(html_lib.escape(text[pos : m.start()]))
+        tok = m.group(0)
+        if tok.startswith("!["):
+            im = re.match(r"!\[([^\]]*)\]\(([^)\s]+)", tok)
+            if im and not _HTML_DANGEROUS_URI.search(im.group(2)):
+                out.append(f'<img src="{html_lib.escape(im.group(2))}" alt="{html_lib.escape(im.group(1))}" style="max-width:100%;border-radius:6px"/>')
+            else:
+                out.append(html_lib.escape(tok))
+        elif tok.startswith("["):
+            lm = re.match(r"\[([^\]]+)\]\(([^)]+)\)", tok)
+            if lm and not _HTML_DANGEROUS_URI.search(lm.group(2)):
+                out.append(f'<a href="{html_lib.escape(lm.group(2))}" target="_blank" rel="noopener">{html_lib.escape(lm.group(1))}</a>')
+            else:
+                out.append(html_lib.escape(tok))
+        elif tok.startswith("`"):
+            out.append(f"<code>{html_lib.escape(tok[1:-1])}</code>")
+        elif tok.startswith("**"):
+            out.append(f"<strong>{html_lib.escape(tok[2:-2])}</strong>")
+        elif tok.startswith("*"):
+            out.append(f"<em>{html_lib.escape(tok[1:-1])}</em>")
+        elif tok.startswith("~~"):
+            out.append(f"<del>{html_lib.escape(tok[2:-2])}</del>")
+        pos = m.end()
+    if pos < len(text):
+        out.append(html_lib.escape(text[pos:]))
+    return "".join(out)
+
+
 def export_html_standalone(title: str, content_md: str | None, watermark_text: str | None = None) -> str:
-    """导出离线单文件美化 HTML（支持打印 PDF 与水印）"""
+    """导出离线单文件美化 HTML（完整渲染标题/图片/链接/表格/代码块/列表与平铺水印）"""
     safe_title = html_lib.escape(title or "知识文档")
     lines = (content_md or "").splitlines()
     body_parts: list[str] = []
-    in_code = False
-    code_buf: list[str] = []
-    for ln in lines:
-        if ln.strip().startswith("```"):
-            if in_code:
-                body_parts.append(f"<pre><code>{html_lib.escape(chr(10).join(code_buf))}</code></pre>")
-                code_buf = []
-                in_code = False
-            else:
-                in_code = True
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        s = ln.strip()
+        if not s:
+            i += 1
             continue
-        if in_code:
-            code_buf.append(ln)
+        if s.startswith("```"):
+            buf: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                buf.append(lines[i])
+                i += 1
+            i += 1
+            body_parts.append(f"<pre><code>{html_lib.escape(chr(10).join(buf))}</code></pre>")
             continue
-        hm = re.match(r"^(#{1,4})\s+(.*)$", ln.strip())
+        if "|" in s and i + 1 < len(lines) and "-" in lines[i + 1] and "|" in lines[i + 1]:
+            hdr = [c.strip() for c in s.strip("|").split("|")]
+            i += 2
+            rows_html = ["<tr>" + "".join(f"<th>{_render_inline_html(c)}</th>" for c in hdr) + "</tr>"]
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                rows_html.append("<tr>" + "".join(f"<td>{_render_inline_html(c)}</td>" for c in cells) + "</tr>")
+                i += 1
+            body_parts.append("<table>" + "".join(rows_html) + "</table>")
+            continue
+        hm = re.match(r"^(#{1,4})\s+(.*)$", s)
         if hm:
             lvl = len(hm.group(1))
-            body_parts.append(f"<h{lvl}>{html_lib.escape(hm.group(2))}</h{lvl}>")
-        elif ln.strip().startswith(">"):
-            body_parts.append(f"<blockquote>{html_lib.escape(ln.strip().lstrip('>').strip())}</blockquote>")
-        elif ln.strip().startswith(("- ", "* ")):
-            body_parts.append(f"<p>• {html_lib.escape(ln.strip()[2:])}</p>")
-        elif ln.strip():
-            body_parts.append(f"<p>{html_lib.escape(ln)}</p>")
+            body_parts.append(f"<h{lvl}>{_render_inline_html(hm.group(2))}</h{lvl}>")
+            i += 1
+            continue
+        if s.startswith(">"):
+            body_parts.append(f"<blockquote>{_render_inline_html(s.lstrip('>').strip())}</blockquote>")
+            i += 1
+            continue
+        if re.match(r"^[-*+]\s+", s):
+            items: list[str] = []
+            while i < len(lines) and re.match(r"^[-*+]\s+", lines[i].strip()):
+                items.append(f"<li>{_render_inline_html(re.sub(r'^[-*+]\\s+', '', lines[i].strip()))}</li>")
+                i += 1
+            body_parts.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        if re.match(r"^\d+\.\s+", s):
+            items = []
+            while i < len(lines) and re.match(r"^\d+\.\s+", lines[i].strip()):
+                items.append(f"<li>{_render_inline_html(re.sub(r'^\\d+\\.\\s+', '', lines[i].strip()))}</li>")
+                i += 1
+            body_parts.append("<ol>" + "".join(items) + "</ol>")
+            continue
+        body_parts.append(f"<p>{_render_inline_html(s)}</p>")
+        i += 1
+
     wm_css = ""
     wm_div = ""
     if watermark_text:
@@ -614,6 +898,8 @@ def export_html_standalone(title: str, content_md: str | None, watermark_text: s
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>{safe_title}</title>
 <style>body{{max-width:860px;margin:32px auto;padding:0 24px;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.75;color:#1f2329}}
 h1,h2,h3{{color:#0f172a}}pre{{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto}}
+code{{background:#f1f5f9;padding:2px 5px;border-radius:4px}}pre code{{background:transparent;padding:0}}
+table{{border-collapse:collapse;width:100%;margin:12px 0}}th,td{{border:1px solid #cbd5e1;padding:8px 10px;text-align:left}}th{{background:#f8fafc}}
 blockquote{{border-left:4px solid #3b82f6;background:#f8fafc;padding:10px 14px;margin:12px 0}}{wm_css}</style>
 </head><body>{wm_div}<h1>{safe_title}</h1>{''.join(body_parts)}</body></html>"""
 
@@ -623,8 +909,9 @@ def export_docx_bytes(
     content_md: str | None,
     *,
     diagram_pngs: list[str] | None = None,
+    asset_bytes_by_id: dict[str, bytes] | None = None,
 ) -> bytes:
-    """高保真 Word (.docx) 导出（支持前端直传 Mermaid/脑图 2x PNG 预渲染快路径）"""
+    """高保真 Word (.docx) 导出（支持前端直传 Mermaid/脑图 2x PNG、站内图片嵌入与 Callout/表格绘制）"""
     doc = DocxDocument()
     h = doc.add_heading(title or "知识文档", level=0)
     h.runs[0].font.color.rgb = RGBColor(15, 23, 42)
@@ -633,6 +920,7 @@ def export_docx_bytes(
     i = 0
     diag_idx = 0
     png_list = diagram_pngs or []
+    assets_map = asset_bytes_by_id or {}
 
     while i < len(lines):
         ln = lines[i]
@@ -661,6 +949,17 @@ def export_docx_bytes(
             run.font.name = "Consolas"
             run.font.size = Pt(9.5)
             continue
+        # 站内受控图片行内嵌入
+        img_m = _MD_IMG_RE.match(s)
+        if img_m and assets_map:
+            aid_m = asvc._ASSET_URL_RE.search(img_m.group(2))
+            if aid_m and aid_m.group(1) in assets_map:
+                try:
+                    doc.add_picture(io.BytesIO(assets_map[aid_m.group(1)]), width=Inches(5.5))
+                    i += 1
+                    continue
+                except Exception:
+                    pass
         hm = re.match(r"^(#{1,4})\s+(.*)$", s)
         if hm:
             doc.add_heading(hm.group(2).strip(), level=min(4, len(hm.group(1))))
@@ -679,6 +978,16 @@ def export_docx_bytes(
                 for c_i in range(cols):
                     tbl.cell(r_i, c_i).text = row[c_i] if c_i < len(row) else ""
             continue
+        if s.startswith(">"):
+            # Callout / 引用转单格浅框表格突出显示
+            q_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q_lines.append(lines[i].strip().lstrip(">").strip())
+                i += 1
+            ctbl = doc.add_table(rows=1, cols=1)
+            ctbl.style = "Table Grid"
+            ctbl.cell(0, 0).text = "\n".join(q_lines)
+            continue
         if re.match(r"^[-*+]\s+", s):
             doc.add_paragraph(re.sub(r"^[-*+]\s+", "", s), style="List Bullet")
             i += 1
@@ -687,7 +996,7 @@ def export_docx_bytes(
             doc.add_paragraph(re.sub(r"^\d+\.\s+", "", s), style="List Number")
             i += 1
             continue
-        doc.add_paragraph(s.lstrip("> "))
+        doc.add_paragraph(s)
         i += 1
 
     out = io.BytesIO()
@@ -696,9 +1005,10 @@ def export_docx_bytes(
 
 
 async def export_space_zip_bytes(db: AsyncSession, user: User, space: KbSpace) -> bytes:
-    """整空间目录树 + Markdown + assets/ 打包导出（严格按当前用户读权限过滤）"""
+    """整空间目录树 + Markdown + assets/ 图片打包导出（严格按当前用户读权限过滤，重写相对路径）"""
     from sqlalchemy.orm import undefer
 
+    from app.modules.knowledge.models import KbAsset
     from app.modules.knowledge.permissions import filter_readable_doc_ids
 
     docs = list(
@@ -720,6 +1030,31 @@ async def export_space_zip_bytes(db: AsyncSession, user: User, space: KbSpace) -
     readable = await filter_readable_doc_ids(db, user, [d.id for d in docs])
     by_id = {d.id: d for d in docs if d.id in readable}
 
+    # 收集所有可读文档引用的站内附件
+    all_asset_ids: set[uuid.UUID] = set()
+    for d in by_id.values():
+        if d.doc_type == "doc" and d.content_md:
+            all_asset_ids |= asvc.extract_referenced_asset_ids(d.content_md)
+    asset_map: dict[str, tuple[str, bytes]] = {}
+    if all_asset_ids:
+        a_rows = list(
+            (
+                await db.execute(
+                    select(KbAsset).where(KbAsset.id.in_(all_asset_ids), KbAsset.tenant_id == user.tenant_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for a in a_rows:
+            try:
+                fpath = asvc.resolve_asset_file_path(a)
+                safe_fname = re.sub(r'[\\/:*?"<>|]+', "_", a.file_name or "asset.bin")
+                arc_name = f"assets/{str(a.id)[:8]}_{safe_fname}"
+                asset_map[str(a.id)] = (arc_name, fpath.read_bytes())
+            except Exception:
+                continue
+
     def _safe_seg(s: str) -> str:
         return re.sub(r'[\\/:*?"<>|]+', "_", (s or "doc").strip())[:80] or "doc"
 
@@ -737,9 +1072,23 @@ async def export_space_zip_bytes(db: AsyncSession, user: User, space: KbSpace) -
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for arc_name, raw_bytes in asset_map.values():
+            zf.writestr(arc_name, raw_bytes)
         for d in by_id.values():
             if d.doc_type != "doc":
                 continue
-            md = f"# {d.title}\n\n" + (d.content_md or "")
-            zf.writestr(_rel_path(d), md.encode("utf-8"))
+            rel = _rel_path(d)
+            depth = rel.count("/")
+            prefix = "../" * depth
+            raw_md = d.content_md or ""
+
+            def _rewrite_for_zip(m: re.Match[str]) -> str:
+                aid = m.group(1)
+                if aid in asset_map:
+                    return f"{prefix}{asset_map[aid][0]}"
+                return m.group(0)
+
+            rewritten_md = asvc._ASSET_URL_RE.sub(_rewrite_for_zip, raw_md)
+            md = f"# {d.title}\n\n" + rewritten_md
+            zf.writestr(rel, md.encode("utf-8"))
     return buf.getvalue()

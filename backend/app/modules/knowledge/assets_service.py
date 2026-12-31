@@ -13,18 +13,21 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html as html_lib
 import io
+import logging
 import mimetypes
 import os
 import re
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -32,8 +35,11 @@ from app.models.user import User
 from app.modules.knowledge.models import KbAsset, KbDocument, KbDocumentAsset, KbSpace
 from app.modules.knowledge.permissions import can_admin, can_edit, resolve_space_role
 
+logger = logging.getLogger(__name__)
+
 STORAGE_ROOT = Path(os.environ.get("KB_STORAGE_DIR", "storage/knowledge")).resolve()
 MAX_ASSET_BYTES = 50 * 1024 * 1024  # 50 MB
+SPACE_STORAGE_QUOTA_BYTES = int(os.environ.get("KB_SPACE_QUOTA_BYTES", str(2 * 1024 * 1024 * 1024)))  # 2 GB
 BUCKET_SECONDS = 7200  # 2 小时时间桶，总有效窗 4 小时
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
@@ -59,19 +65,96 @@ ALLOWED_ATTACHMENT_EXTS = {
 }
 ALLOWED_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_ATTACHMENT_EXTS
 
-_SVG_SCRIPT_RE = re.compile(r"<\s*(script|foreignObject)\b[^>]*>.*?<\s*/\s*\1\s*>", re.I | re.S)
-_SVG_ON_ATTR_RE = re.compile(r"\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-_SVG_JS_URI_RE = re.compile(r"javascript\s*:", re.I)
-_ASSET_URL_RE = re.compile(r"/api/v1/knowledge/assets/([0-9a-fA-F\-]{36})")
+_SVG_SCRIPT_RE = re.compile(r"<\s*(script|foreignObject|iframe|object|embed)\b[^>]*>.*?<\s*/\s*\1\s*>", re.I | re.S)
+_SVG_SELF_CLOSING_BAD_RE = re.compile(r"<\s*(script|foreignObject|iframe|object|embed)\b[^>]*/\s*>", re.I)
+_SVG_ON_ATTR_RE = re.compile(r"\s+on[a-z0-9_\-]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+_SVG_DANGEROUS_URI_RE = re.compile(r"(javascript|vbscript|data\s*:\s*text/html)\s*:", re.I)
+_ASSET_URL_RE = re.compile(r"/api/v1/knowledge/assets/([0-9a-fA-F\-]{36})(?:\?[^\s\"'<>)]*)?")
+_SVG_BAD_TAGS = {"script", "foreignobject", "iframe", "object", "embed", "handler", "listener"}
+
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def _is_dangerous_uri(val: str) -> bool:
+    decoded = html_lib.unescape(val or "").strip().lower()
+    compact = re.sub(r"[\x00-\x20]+", "", decoded)
+    return compact.startswith(("javascript:", "vbscript:", "data:text/html", "data:application/xhtml"))
 
 
 def sanitize_svg(data: bytes) -> bytes:
-    """清除 SVG 内联脚本与事件处理器，防止存储型 XSS"""
+    """严格 XML 级 + 实体解编码 SVG 净化：剔除脚本/foreignObject/事件属性与危险 URI"""
     text = data.decode("utf-8", errors="ignore")
-    text = _SVG_SCRIPT_RE.sub("", text)
-    text = _SVG_ON_ATTR_RE.sub("", text)
-    text = _SVG_JS_URI_RE.sub("blocked:", text)
-    return text.encode("utf-8")
+    try:
+        root = ET.fromstring(text)
+
+        def _clean(el: ET.Element) -> None:
+            for child in list(el):
+                if _local_tag(child.tag) in _SVG_BAD_TAGS:
+                    el.remove(child)
+                else:
+                    _clean(child)
+            for k in list(el.attrib.keys()):
+                lk = _local_tag(k)
+                v = el.attrib.get(k, "")
+                if lk.startswith("on") or _is_dangerous_uri(v):
+                    del el.attrib[k]
+
+        _clean(root)
+        cleaned = ET.tostring(root, encoding="unicode")
+        # 再做一次正则兜底，防止 CDATA/注释绕过
+        cleaned = _SVG_SCRIPT_RE.sub("", cleaned)
+        cleaned = _SVG_SELF_CLOSING_BAD_RE.sub("", cleaned)
+        cleaned = _SVG_ON_ATTR_RE.sub("", cleaned)
+        cleaned = _SVG_DANGEROUS_URI_RE.sub("blocked:", cleaned)
+        return cleaned.encode("utf-8")
+    except Exception:
+        # 非规范 XML 时回退严格清洗
+        unescaped = html_lib.unescape(text)
+        unescaped = _SVG_SCRIPT_RE.sub("", unescaped)
+        unescaped = _SVG_SELF_CLOSING_BAD_RE.sub("", unescaped)
+        unescaped = _SVG_ON_ATTR_RE.sub("", unescaped)
+        unescaped = _SVG_DANGEROUS_URI_RE.sub("blocked:", unescaped)
+        return unescaped.encode("utf-8")
+
+
+def resign_asset_urls_in_text(text: str | None, tenant_id: uuid.UUID | str) -> str:
+    """将正文中的 /api/v1/knowledge/assets/{id} 统一刷新为当前时间桶签名 URL（供外链分享防 4h 过期裂图）"""
+    if not text:
+        return ""
+
+    def _repl(m: re.Match[str]) -> str:
+        try:
+            aid = uuid.UUID(m.group(1))
+            return sign_asset_url(aid, tenant_id)
+        except Exception:
+            return m.group(0)
+
+    return _ASSET_URL_RE.sub(_repl, text)
+
+
+def build_thumbnail_bytes(fpath: Path, mime_type: str, max_width: int) -> tuple[bytes, str] | None:
+    """对超过目标宽度的位图生成轻量缩略预览流（跳过 SVG/GIF/非位图）"""
+    mt = (mime_type or "").lower()
+    if not mt.startswith("image/") or "svg" in mt or "gif" in mt:
+        return None
+    try:
+        with Image.open(fpath) as im:
+            if im.width <= max_width:
+                return None
+            ratio = max_width / float(im.width)
+            new_h = max(1, int(im.height * ratio))
+            resized = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            fmt = "PNG" if "png" in mt else ("WEBP" if "webp" in mt else "JPEG")
+            if fmt == "JPEG" and resized.mode in ("RGBA", "P"):
+                resized = resized.convert("RGB")
+            resized.save(buf, format=fmt, quality=85, optimize=True)
+            out_mt = "image/png" if fmt == "PNG" else ("image/webp" if fmt == "WEBP" else "image/jpeg")
+            return buf.getvalue(), out_mt
+    except Exception:
+        return None
 
 
 def _hmac_sig(asset_id: str, exp: int, tenant_id: str) -> str:
@@ -129,6 +212,15 @@ async def save_asset_bytes(
 ) -> KbAsset:
     if len(data) > MAX_ASSET_BYTES:
         raise HTTPException(status_code=413, detail=f"文件超过单文件上限（{MAX_ASSET_BYTES // 1024 // 1024} MB）")
+    used_bytes = (
+        await db.execute(
+            select(func.coalesce(func.sum(KbAsset.file_size), 0)).where(
+                KbAsset.space_id == space.id, KbAsset.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar() or 0
+    if int(used_bytes) + len(data) > SPACE_STORAGE_QUOTA_BYTES:
+        raise HTTPException(status_code=413, detail="当前知识空间附件存储配额已满，请先清理孤儿附件")
     clean_name = Path(file_name or "file.bin").name[:250] or "file.bin"
     ext = Path(clean_name).suffix.lower()
     if ext not in ALLOWED_EXTS:
@@ -223,40 +315,98 @@ async def sync_document_asset_refs(
     doc: KbDocument,
     raw_content: str,
 ) -> list[uuid.UUID]:
-    """同步文档引用的资产；若引用了跨空间 asset_id，强制校验源资产读权限与源空间防外泄锁"""
+    """同步文档引用的资产（增删对账）：若引用了跨空间 asset_id，强制校验源资产读权限与源空间防外泄锁"""
     wanted = extract_referenced_asset_ids(raw_content)
-    if not wanted:
-        return []
-    assets = list(
+    # 先移除文档中已不再引用的旧资产关联，确保 ref_count 与孤儿状态能准确归零
+    existing_links = list(
         (
             await db.execute(
-                select(KbAsset).where(KbAsset.id.in_(wanted), KbAsset.tenant_id == user.tenant_id)
+                select(KbDocumentAsset).where(
+                    KbDocumentAsset.document_id == doc.id,
+                    KbDocumentAsset.tenant_id == user.tenant_id,
+                )
             )
         )
         .scalars()
         .all()
     )
-    space_cache: dict[uuid.UUID, KbSpace | None] = {}
+    removed_asset_ids: set[uuid.UUID] = set()
+    for lnk in existing_links:
+        if lnk.asset_id not in wanted:
+            removed_asset_ids.add(lnk.asset_id)
+            await db.delete(lnk)
+    if removed_asset_ids:
+        await db.flush()
+
     verified: list[uuid.UUID] = []
-    for a in assets:
-        if a.space_id != doc.space_id:
-            if a.space_id not in space_cache:
-                space_cache[a.space_id] = (
-                    await db.execute(select(KbSpace).where(KbSpace.id == a.space_id))
-                ).scalars().first()
-            src_sp = space_cache[a.space_id]
-            if not src_sp:
-                raise HTTPException(status_code=403, detail="引用的跨空间附件不可访问")
-            src_role = await resolve_space_role(db, user, src_sp)
-            if not src_role:
-                raise HTTPException(status_code=403, detail="您无权引用该受控空间的图片/附件")
-            if (src_sp.watermark_enabled or not src_sp.allow_export) and not can_admin(src_role):
-                raise HTTPException(status_code=403, detail="源空间已开启防外泄保护，禁止跨空间引用其附件")
-        await link_doc_asset(db, user.tenant_id, doc.id, a.id)
-        a.is_orphan = False
-        verified.append(a.id)
+    if wanted:
+        assets = list(
+            (
+                await db.execute(
+                    select(KbAsset).where(KbAsset.id.in_(wanted), KbAsset.tenant_id == user.tenant_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        found_ids = {a.id for a in assets}
+        missing = wanted - found_ids
+        if missing:
+            logger.warning("Doc %s references unknown/cross-tenant asset ids: %s", doc.id, [str(x) for x in missing])
+        space_cache: dict[uuid.UUID, KbSpace | None] = {}
+        for a in assets:
+            if a.space_id != doc.space_id:
+                if a.space_id not in space_cache:
+                    space_cache[a.space_id] = (
+                        await db.execute(select(KbSpace).where(KbSpace.id == a.space_id))
+                    ).scalars().first()
+                src_sp = space_cache[a.space_id]
+                if not src_sp:
+                    raise HTTPException(status_code=403, detail="引用的跨空间附件不可访问")
+                src_role = await resolve_space_role(db, user, src_sp)
+                if not src_role:
+                    raise HTTPException(status_code=403, detail="您无权引用该受控空间的图片/附件")
+                if (src_sp.watermark_enabled or not src_sp.allow_export) and not can_admin(src_role):
+                    raise HTTPException(status_code=403, detail="源空间已开启防外泄保护，禁止跨空间引用其附件")
+            await link_doc_asset(db, user.tenant_id, doc.id, a.id)
+            a.is_orphan = False
+            verified.append(a.id)
     await refresh_orphan_flags(db, doc.space_id)
     return verified
+
+
+async def purge_orphan_assets_for_space(db: AsyncSession, space_id: uuid.UUID) -> tuple[int, int]:
+    """清理空间内孤儿附件记录并安全删除无其他资产引用的磁盘物理文件"""
+    await refresh_orphan_flags(db, space_id)
+    orphans = list(
+        (await db.execute(select(KbAsset).where(KbAsset.space_id == space_id, KbAsset.is_orphan.is_(True))))
+        .scalars()
+        .all()
+    )
+    if not orphans:
+        return 0, 0
+    freed = sum(a.file_size for a in orphans)
+    cnt = len(orphans)
+    keys = {a.storage_key for a in orphans if a.storage_key}
+    orphan_ids = {a.id for a in orphans}
+    for a in orphans:
+        await db.delete(a)
+    await db.flush()
+    # 仅在没有任何存活 KbAsset 共享该 storage_key 时删除磁盘文件
+    for key in keys:
+        still_used = (
+            await db.execute(
+                select(KbAsset.id).where(KbAsset.storage_key == key, KbAsset.id.notin_(orphan_ids)).limit(1)
+            )
+        ).first()
+        if not still_used:
+            fpath = (STORAGE_ROOT / key).resolve()
+            try:
+                if str(fpath).startswith(str(STORAGE_ROOT)) and fpath.is_file():
+                    fpath.unlink()
+            except Exception as exc:
+                logger.debug("Failed to unlink orphan asset file %s: %s", fpath, exc)
+    return cnt, int(freed)
 
 
 async def refresh_orphan_flags(db: AsyncSession, space_id: uuid.UUID) -> None:

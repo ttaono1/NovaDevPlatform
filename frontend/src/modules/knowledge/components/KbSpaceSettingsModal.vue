@@ -20,10 +20,11 @@ const emit = defineEmits<{
 }>()
 
 const saving = ref(false)
-const preset = ref<'open' | 'members' | 'archived'>('open')
+const preset = ref<'open' | 'members' | 'private' | 'archived'>('open')
 const name = ref('')
 const description = ref('')
 const defaultPublishMode = ref<'auto' | 'manual'>('auto')
+const watermarkEnabled = ref(false)
 const allowExport = ref(true)
 const allowShare = ref(true)
 const showAdvanced = ref(false)
@@ -67,9 +68,11 @@ async function initData() {
   name.value = sp.name
   description.value = sp.description || ''
   defaultPublishMode.value = sp.default_publish_mode || 'auto'
+  watermarkEnabled.value = Boolean(sp.watermark_enabled)
   allowExport.value = sp.allow_export !== false
   allowShare.value = sp.allow_share !== false
   if (sp.is_archived) preset.value = 'archived'
+  else if (sp.visibility === 'private') preset.value = 'private'
   else if (sp.visibility === 'tenant_open' || sp.visibility === 'tenant_readonly') preset.value = 'open'
   else preset.value = 'members'
 
@@ -95,6 +98,7 @@ async function handleSave() {
       name: name.value.trim() || props.space.name,
       description: description.value,
       default_publish_mode: defaultPublishMode.value,
+      watermark_enabled: watermarkEnabled.value,
       allow_export: allowExport.value,
       allow_share: allowShare.value,
       is_archived: preset.value === 'archived',
@@ -105,6 +109,9 @@ async function handleSave() {
         patch.default_tenant_role = 'commenter'
       } else if (preset.value === 'members') {
         patch.visibility = props.space.space_type === 'department' ? 'dept_members' : 'space_members'
+        patch.default_tenant_role = 'none'
+      } else if (preset.value === 'private') {
+        patch.visibility = 'space_members'
         patch.default_tenant_role = 'none'
       }
     }
@@ -141,9 +148,13 @@ async function handleAddMember() {
 
 async function handleRemoveMember(id: string) {
   if (!props.space) return
-  await knowledgeApi.removeMember(props.space.id, id)
-  members.value = members.value.filter((m) => m.id !== id)
-  message.success('已移除授权')
+  try {
+    await knowledgeApi.removeMember(props.space.id, id)
+    members.value = members.value.filter((m) => m.id !== id)
+    message.success('已移除授权')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移除授权失败')
+  }
 }
 
 watch(
@@ -179,9 +190,10 @@ watch(
           项目空间默认实时联动项目成员与项目可见性；您也可以在下方「高级」中追加跨组协作者，或将空间归档只读。
         </div>
         <a-radio-group v-model:value="preset" button-style="solid">
-          <a-radio-button v-if="space.space_type !== 'project'" value="open">🌐 全员可读（可评论）</a-radio-button>
-          <a-radio-button value="members">👥 仅授权/项目成员</a-radio-button>
-          <a-radio-button value="archived">🔒 归档只读</a-radio-button>
+          <a-radio-button v-if="space.space_type !== 'project'" value="open">🌐 全员可读</a-radio-button>
+          <a-radio-button value="members">👥 仅成员</a-radio-button>
+          <a-radio-button v-if="space.space_type !== 'project'" value="private">🔒 私密</a-radio-button>
+          <a-radio-button value="archived">📦 归档只读</a-radio-button>
         </a-radio-group>
       </a-form-item>
 
@@ -199,8 +211,9 @@ watch(
 
       <div v-if="showAdvanced" class="adv-box">
         <div class="adv-switches">
+          <a-checkbox v-model:checked="watermarkEnabled">开启防泄密网页动态水印</a-checkbox>
           <a-checkbox v-model:checked="allowExport">允许成员导出文档</a-checkbox>
-          <a-checkbox v-model:checked="allowShare">允许创建租户内分享链接</a-checkbox>
+          <a-checkbox v-model:checked="allowShare">允许创建分享链接</a-checkbox>
         </div>
 
         <template v-if="space.space_type !== 'personal'">
@@ -254,11 +267,11 @@ watch(
 <style scoped>
 .preset-tip {
   font-size: 12.5px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.55);
   margin-bottom: 8px;
 }
 .adv-toggle {
-  color: #2563eb;
+  color: #69b1ff;
   font-size: 13px;
   cursor: pointer;
   user-select: none;
@@ -266,19 +279,20 @@ watch(
 }
 .adv-box {
   padding: 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 8px;
 }
 .adv-switches {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 14px;
   margin-bottom: 12px;
 }
 .adv-sub-title {
   font-size: 12.5px;
   font-weight: 600;
-  color: #334155;
+  color: rgba(255, 255, 255, 0.85);
   margin-bottom: 8px;
 }
 .grant-row {
@@ -296,7 +310,7 @@ watch(
 }
 .member-empty {
   font-size: 12px;
-  color: #94a3b8;
+  color: rgba(255, 255, 255, 0.45);
   text-align: center;
   padding: 10px;
 }
@@ -305,12 +319,12 @@ watch(
   align-items: center;
   justify-content: space-between;
   padding: 6px 10px;
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: #262626;
+  border: 1px solid #383838;
   border-radius: 6px;
 }
 .sub-hint {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.48);
 }
 </style>

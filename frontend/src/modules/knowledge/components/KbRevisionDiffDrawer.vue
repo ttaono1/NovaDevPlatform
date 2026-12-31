@@ -27,12 +27,70 @@ const revisions = ref<KbRevisionItem[]>([])
 const fromVersion = ref<number | undefined>(undefined)
 const toTarget = ref<string>('draft') // 'draft' 或版本号字符串
 const onlyChanges = ref(false)
+const viewMode = ref<'unified' | 'split'>('unified')
+const authorFilter = ref<string | undefined>(undefined)
+const diffBoxRef = ref<HTMLElement | null>(null)
+const changeCursor = ref(-1)
 const diff = ref<KbDiffResult | null>(null)
+
+const authorOptions = computed(() => {
+  const seen = new Set<string>()
+  const out: Array<{ value: string; label: string }> = []
+  for (const r of revisions.value) {
+    const name = r.editor_name || '成员'
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push({ value: name, label: name })
+    }
+  }
+  return out
+})
+
+const filteredRevisions = computed(() => {
+  if (!authorFilter.value) return revisions.value
+  return revisions.value.filter((r) => (r.editor_name || '成员') === authorFilter.value)
+})
 
 const visibleOps = computed(() => {
   if (!diff.value) return []
   return onlyChanges.value ? diff.value.ops.filter((o) => o.op !== 'equal') : diff.value.ops
 })
+
+const splitRows = computed(() => {
+  const ops = visibleOps.value
+  const rows: Array<{ left?: { op: string; text: string }; right?: { op: string; text: string } }> = []
+  let i = 0
+  while (i < ops.length) {
+    const cur = ops[i]
+    if (cur.op === 'equal') {
+      rows.push({ left: cur, right: cur })
+      i += 1
+    } else if (cur.op === 'del') {
+      const dels: typeof ops = []
+      const adds: typeof ops = []
+      while (i < ops.length && ops[i].op === 'del') dels.push(ops[i++])
+      while (i < ops.length && ops[i].op === 'add') adds.push(ops[i++])
+      const maxLen = Math.max(dels.length, adds.length)
+      for (let k = 0; k < maxLen; k++) {
+        rows.push({ left: dels[k], right: adds[k] })
+      }
+    } else {
+      rows.push({ right: cur })
+      i += 1
+    }
+  }
+  return rows
+})
+
+function jumpChange(dir: 1 | -1) {
+  const box = diffBoxRef.value
+  if (!box) return
+  const nodes = Array.from(box.querySelectorAll('.diff-changed')) as HTMLElement[]
+  if (!nodes.length) return
+  changeCursor.value = (changeCursor.value + dir + nodes.length) % nodes.length
+  const target = nodes[changeCursor.value]
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
 
 async function loadRevisions() {
   if (!props.docId) return
@@ -80,10 +138,14 @@ function handleRevert(ver: number) {
     okText: '确认恢复',
     cancelText: '取消',
     async onOk() {
-      const res = await knowledgeApi.revert(props.docId, ver)
-      message.success(`已恢复为新版本 v${res.version_no}`)
-      emit('reverted')
-      await loadRevisions()
+      try {
+        const res = await knowledgeApi.revert(props.docId, ver)
+        message.success(`已恢复为新版本 v${res.version_no}`)
+        emit('reverted')
+        await loadRevisions()
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || '恢复失败')
+      }
     },
   })
 }
@@ -123,6 +185,12 @@ watch(
               </a-select-option>
             </a-select>
             <a-checkbox v-model:checked="onlyChanges">仅看变更行</a-checkbox>
+            <a-radio-group v-model:value="viewMode" size="small" button-style="solid">
+              <a-radio-button value="unified">单栏</a-radio-button>
+              <a-radio-button value="split">双栏</a-radio-button>
+            </a-radio-group>
+            <a-button size="small" @click="jumpChange(-1)">↑ 上一处</a-button>
+            <a-button size="small" @click="jumpChange(1)">↓ 下一处</a-button>
           </a-space>
           <div v-if="diff" class="diff-stats">
             <span class="stat-add">+{{ diff.added }} 行</span>
@@ -130,26 +198,55 @@ watch(
           </div>
         </div>
 
-        <!-- 彩色 Diff 视图 -->
+        <!-- 彩色 Diff 视图（支持单栏内联 / 双栏并排） -->
         <a-spin :spinning="diffLoading">
-          <div class="diff-box">
+          <div ref="diffBoxRef" class="diff-box">
             <div v-if="!visibleOps.length" class="diff-empty">两个版本正文完全一致，无差异。</div>
-            <div
-              v-for="(line, i) in visibleOps"
-              :key="i"
-              class="diff-line"
-              :class="`op-${line.op}`"
-            >
-              <span class="diff-sign">{{ line.op === 'add' ? '+' : line.op === 'del' ? '-' : ' ' }}</span>
-              <span class="diff-text">{{ line.text || ' ' }}</span>
-            </div>
+            <template v-else-if="viewMode === 'unified'">
+              <div
+                v-for="(line, i) in visibleOps"
+                :key="i"
+                class="diff-line"
+                :class="[`op-${line.op}`, { 'diff-changed': line.op !== 'equal' }]"
+              >
+                <span class="diff-sign">{{ line.op === 'add' ? '+' : line.op === 'del' ? '-' : ' ' }}</span>
+                <span class="diff-text">{{ line.text || ' ' }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <div
+                v-for="(row, i) in splitRows"
+                :key="i"
+                class="diff-split-row"
+                :class="{ 'diff-changed': (row.left && row.left.op !== 'equal') || (row.right && row.right.op !== 'equal') }"
+              >
+                <div class="diff-split-cell" :class="row.left ? `op-${row.left.op}` : 'op-empty'">
+                  <span class="diff-sign">{{ row.left?.op === 'del' ? '-' : ' ' }}</span>
+                  <span class="diff-text">{{ row.left?.text || ' ' }}</span>
+                </div>
+                <div class="diff-split-cell" :class="row.right ? `op-${row.right.op}` : 'op-empty'">
+                  <span class="diff-sign">{{ row.right?.op === 'add' ? '+' : ' ' }}</span>
+                  <span class="diff-text">{{ row.right?.text || ' ' }}</span>
+                </div>
+              </div>
+            </template>
           </div>
         </a-spin>
 
-        <!-- 历史版本列表 -->
-        <div class="rev-section-title"><HistoryOutlined /> 全部版本记录（{{ revisions.length }}）</div>
+        <!-- 历史版本列表（支持按作者筛选） -->
+        <div class="rev-section-head">
+          <span class="rev-section-title"><HistoryOutlined /> 全部版本记录（{{ filteredRevisions.length }}）</span>
+          <a-select
+            v-model:value="authorFilter"
+            size="small"
+            allow-clear
+            placeholder="按作者筛选"
+            style="width: 150px"
+            :options="authorOptions"
+          />
+        </div>
         <div class="rev-list">
-          <div v-for="r in revisions" :key="r.id" class="rev-row">
+          <div v-for="r in filteredRevisions" :key="r.id" class="rev-row">
             <div class="rev-info">
               <a-tag color="blue">v{{ r.version_no }}</a-tag>
               <strong>{{ r.title }}</strong>
@@ -180,8 +277,8 @@ watch(
   flex-wrap: wrap;
   gap: 8px;
   padding: 10px 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 8px;
   margin-bottom: 12px;
 }
@@ -191,10 +288,11 @@ watch(
   font-size: 12.5px;
   font-weight: 600;
 }
-.stat-add { color: #16a34a; }
-.stat-del { color: #dc2626; }
+.stat-add { color: #95de64; }
+.stat-del { color: #ff7875; }
 .diff-box {
-  border: 1px solid #e2e8f0;
+  border: 1px solid #303030;
+  background: #141414;
   border-radius: 8px;
   max-height: 360px;
   overflow-y: auto;
@@ -206,34 +304,54 @@ watch(
 .diff-empty {
   padding: 24px;
   text-align: center;
-  color: #94a3b8;
+  color: rgba(255, 255, 255, 0.45);
 }
 .diff-line {
   display: flex;
   padding: 1px 10px;
   white-space: pre-wrap;
   word-break: break-word;
+  color: rgba(255, 255, 255, 0.8);
 }
-.diff-line.op-add {
-  background: #dcfce7;
-  color: #166534;
+.diff-split-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid #222;
 }
-.diff-line.op-del {
-  background: #fee2e2;
-  color: #991b1b;
+.diff-split-cell {
+  display: flex;
+  padding: 1px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-right: 1px solid #262626;
+  color: rgba(255, 255, 255, 0.8);
+}
+.diff-line.op-add, .diff-split-cell.op-add {
+  background: rgba(82, 196, 26, 0.18);
+  color: #b7eb8f;
+}
+.diff-line.op-del, .diff-split-cell.op-del {
+  background: rgba(255, 77, 79, 0.18);
+  color: #ffa39e;
   text-decoration: line-through;
 }
+.diff-split-cell.op-empty { background: #191919; }
 .diff-sign {
   width: 16px;
   flex-shrink: 0;
   user-select: none;
   font-weight: 700;
 }
+.rev-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
 .rev-section-title {
   font-size: 14px;
   font-weight: 600;
-  color: #0f172a;
-  margin-bottom: 10px;
+  color: rgba(255, 255, 255, 0.9);
 }
 .rev-list {
   display: flex;
@@ -246,17 +364,18 @@ watch(
   justify-content: space-between;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid #eef0f4;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 8px;
 }
 .rev-meta {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.48);
   margin-left: 8px;
 }
 .rev-summary {
   font-size: 12px;
-  color: #475569;
+  color: rgba(255, 255, 255, 0.65);
   margin-top: 4px;
 }
 </style>

@@ -8,6 +8,8 @@
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
+import dayjs from 'dayjs'
+import { useUserStore } from '@/stores/user'
 import {
   BookOutlined,
   EditOutlined,
@@ -31,6 +33,7 @@ const props = defineProps<{
 }>()
 
 const router = useRouter()
+const userStore = useUserStore()
 const loading = ref(false)
 const space = ref<KbSpaceItem | null>(null)
 const nodes = ref<KbTreeNode[]>([])
@@ -38,9 +41,23 @@ const activeDoc = ref<KbDocDetail | null>(null)
 const isEditing = ref(false)
 const focusTitle = ref(false)
 
+const promptOpen = ref(false)
+const promptTitle = ref('')
+const promptValue = ref('')
+let promptCallback: ((val: string) => Promise<void>) | null = null
+
 const canEdit = computed(() => {
   const r = space.value?.my_role
   return (r === 'editor' || r === 'space_admin') && !space.value?.is_archived
+})
+const canComment = computed(() => {
+  const r = activeDoc.value?.my_role
+  return r === 'commenter' || r === 'editor' || r === 'space_admin'
+})
+const watermarkText = computed(() => {
+  if (!activeDoc.value?.watermark_enabled) return null
+  const u = userStore.userInfo
+  return `${u?.full_name || u?.username || 'NovaDev'} · ${dayjs().format('YYYY-MM-DD HH:mm')}`
 })
 
 async function initProjectSpace() {
@@ -80,41 +97,93 @@ async function openDoc(docId: string, edit = false, focus = false) {
   }
 }
 
+function openPrompt(title: string, initialVal: string, cb: (val: string) => Promise<void>) {
+  promptTitle.value = title
+  promptValue.value = initialVal
+  promptCallback = cb
+  promptOpen.value = true
+}
+
+async function submitPrompt() {
+  const v = promptValue.value.trim()
+  if (!v) return
+  promptOpen.value = false
+  if (promptCallback) {
+    try {
+      await promptCallback(v)
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败')
+    }
+  }
+}
+
 async function handleCreate(parentId: string | null, docType: 'doc' | 'folder') {
   if (!space.value) return
   if (docType === 'folder') {
-    const title = window.prompt('请输入目录名称', '新建目录')
-    if (!title || !title.trim()) return
-    await knowledgeApi.createDoc({ space_id: space.value.id, parent_id: parentId, title: title.trim(), doc_type: 'folder' })
-    await reloadTree()
+    const sid = space.value.id
+    openPrompt('新建目录', '新建目录', async (title) => {
+      await knowledgeApi.createDoc({ space_id: sid, parent_id: parentId, title, doc_type: 'folder' })
+      await reloadTree()
+    })
     return
   }
-  const created = await knowledgeApi.createDoc({ space_id: space.value.id, parent_id: parentId, title: '无标题文档', doc_type: 'doc' })
-  await reloadTree()
-  await openDoc(created.id, true, true)
+  try {
+    const created = await knowledgeApi.createDoc({ space_id: space.value.id, parent_id: parentId, title: '无标题文档', doc_type: 'doc' })
+    await reloadTree()
+    await openDoc(created.id, true, true)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '新建文档失败')
+  }
 }
 
 async function handleRename(node: KbTreeNode) {
-  const next = window.prompt('重命名', node.title)
-  if (!next || !next.trim() || next.trim() === node.title) return
-  await knowledgeApi.updateDocMeta(node.id, { title: next.trim() })
-  await reloadTree()
-  if (activeDoc.value?.id === node.id) activeDoc.value.title = next.trim()
+  openPrompt('重命名', node.title, async (next) => {
+    if (next === node.title) return
+    await knowledgeApi.updateDocMeta(node.id, { title: next })
+    await reloadTree()
+    if (activeDoc.value?.id === node.id) activeDoc.value.title = next
+  })
 }
 
 async function handleDelete(node: KbTreeNode) {
-  await knowledgeApi.deleteDoc(node.id)
-  message.success('已移入回收站')
-  await reloadTree()
-  if (activeDoc.value?.id === node.id) {
-    activeDoc.value = null
-    isEditing.value = false
+  try {
+    await knowledgeApi.deleteDoc(node.id)
+    message.success('已移入回收站')
+    await reloadTree()
+    if (activeDoc.value?.id === node.id) {
+      activeDoc.value = null
+      isEditing.value = false
+    }
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '删除失败')
   }
 }
 
 async function handleMove(docId: string, newParentId: string | null, beforeId: string | null) {
-  await knowledgeApi.moveDoc(docId, newParentId, beforeId)
-  await reloadTree()
+  try {
+    await knowledgeApi.moveDoc(docId, newParentId, beforeId)
+    await reloadTree()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移动失败')
+  }
+}
+
+async function handleDuplicate(node: KbTreeNode) {
+  try {
+    const c = await knowledgeApi.duplicateDoc(node.id)
+    await openCreatedDoc(c.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '复制失败')
+  }
+}
+
+async function handleTogglePin(node: KbTreeNode) {
+  try {
+    await knowledgeApi.updateDocMeta(node.id, { is_pinned: !node.is_pinned })
+    await reloadTree()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '置顶操作失败')
+  }
 }
 
 async function openCreatedDoc(docId: string) {
@@ -175,8 +244,8 @@ onMounted(initProjectSpace)
             @select="(n) => openDoc(n.id, false)"
             @create="handleCreate"
             @rename="handleRename"
-            @duplicate="async (n) => { const c = await knowledgeApi.duplicateDoc(n.id); await openCreatedDoc(c.id) }"
-            @toggle-pin="async (n) => { await knowledgeApi.updateDocMeta(n.id, { is_pinned: !n.is_pinned }); await reloadTree() }"
+            @duplicate="handleDuplicate"
+            @toggle-pin="handleTogglePin"
             @delete="handleDelete"
             @move="handleMove"
           />
@@ -188,6 +257,7 @@ onMounted(initProjectSpace)
               v-if="isEditing"
               :doc-id="activeDoc.id"
               :space-id="activeDoc.space_id"
+              :project-id="projectId"
               :initial-title="activeDoc.draft?.title || activeDoc.title"
               :initial-content-json="activeDoc.draft?.content_json || activeDoc.content_json"
               :initial-epoch="activeDoc.draft?.collab_epoch || 1"
@@ -207,9 +277,13 @@ onMounted(initProjectSpace)
                 </a-button>
               </div>
               <KbDocViewer
+                :doc-id="activeDoc.id"
+                :title="activeDoc.title"
                 :markdown="activeDoc.content_md"
                 :compact="true"
                 :show-outline="false"
+                :can-comment="canComment"
+                :watermark-text="watermarkText"
                 @request-edit="activeDoc.can_edit && (isEditing = true)"
               />
             </template>
@@ -223,6 +297,10 @@ onMounted(initProjectSpace)
         </div>
       </div>
     </a-spin>
+
+    <a-modal v-model:open="promptOpen" :title="promptTitle" ok-text="确定" cancel-text="取消" @ok="submitPrompt">
+      <a-input v-model:value="promptValue" placeholder="请输入名称" @press-enter="submitPrompt" />
+    </a-modal>
   </div>
 </template>
 

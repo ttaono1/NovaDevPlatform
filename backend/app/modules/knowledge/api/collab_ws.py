@@ -72,16 +72,19 @@ async def collab_websocket(ws: WebSocket, doc_id: uuid.UUID, ticket: str = Query
         ws=ws,
         conn_id=conn_id,
         doc_id=str(doc_id),
+        tenant_id=str(payload.get("tenant_id") or ""),
         user_id=payload["user_id"],
         user_name=payload["user_name"],
         role=payload["role"],
         can_write=bool(payload.get("can_write")),
         color=_user_color(payload["user_id"]),
+        epoch=int(payload.get("epoch") or 1),
     )
 
     try:
         async with async_session_factory() as db:
             epoch, merged_state = await get_initial_merged_state(db, doc_id)
+        client.epoch = epoch
         await collab_hub.join(client)
         await ws.send_text(
             json.dumps(
@@ -124,6 +127,15 @@ async def collab_websocket(ws: WebSocket, doc_id: uuid.UUID, ticket: str = Query
                 if not client.can_write:
                     await ws.send_text(json.dumps({"type": "write_rejected", "reason": "当前连接为只读权限"}, ensure_ascii=False))
                     continue
+                # collab_epoch 代次强校验：拦截旧代次标签页推送的过期 CRDT 增量
+                cur_epoch = collab_hub.get_room_epoch(client.doc_id, default=client.epoch)
+                msg_epoch = msg.get("epoch")
+                effective_client_epoch = int(msg_epoch) if msg_epoch is not None else client.epoch
+                if effective_client_epoch < cur_epoch:
+                    await ws.send_text(json.dumps({"type": "epoch_reset", "epoch": cur_epoch}, ensure_ascii=False))
+                    continue
+                if effective_client_epoch > client.epoch:
+                    client.epoch = effective_client_epoch
                 upd_b64 = msg.get("update_b64") or ""
                 if not upd_b64:
                     continue
@@ -135,7 +147,7 @@ async def collab_websocket(ws: WebSocket, doc_id: uuid.UUID, ticket: str = Query
                 collab_hub.schedule_flush(client.doc_id, uuid.UUID(client.user_id), async_session_factory)
                 await collab_hub.publish_event(
                     client.doc_id,
-                    {"type": "yjs_update", "conn_id": conn_id, "user_id": client.user_id, "update_b64": upd_b64},
+                    {"type": "yjs_update", "conn_id": conn_id, "user_id": client.user_id, "epoch": cur_epoch, "update_b64": upd_b64},
                     exclude_conn=conn_id,
                 )
     except WebSocketDisconnect:

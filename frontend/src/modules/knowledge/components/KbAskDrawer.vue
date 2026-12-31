@@ -25,7 +25,7 @@ const router = useRouter()
 const question = ref('')
 const scope = ref<'all' | 'space'>('all')
 const loading = ref(false)
-const result = ref<KbAskResponse | null>(null)
+const history = ref<Array<{ question: string; response: KbAskResponse }>>([])
 const lastQuestion = ref('')
 
 async function handleAsk() {
@@ -34,10 +34,12 @@ async function handleAsk() {
   loading.value = true
   lastQuestion.value = q
   try {
-    result.value = await knowledgeApi.askKnowledge({
+    const res = await knowledgeApi.askKnowledge({
       question: q,
       space_id: scope.value === 'space' && props.spaceId ? props.spaceId : null,
     })
+    history.value.unshift({ question: q, response: res })
+    question.value = ''
   } catch (e: any) {
     message.error(e?.response?.data?.detail || '知识问答失败')
   } finally {
@@ -99,34 +101,37 @@ function openCitation(urlPath: string) {
     </div>
 
     <a-spin :spinning="loading" tip="正在基于权限隔离切片检索与回答…">
-      <div v-if="result" class="ask-result">
-        <div class="ask-answer">{{ result.answer }}</div>
+      <div v-if="history.length" class="ask-history">
+        <div v-for="(turn, tIdx) in history" :key="tIdx" class="ask-result">
+          <div class="ask-q-pill">Q：{{ turn.question }}</div>
+          <div class="ask-answer">{{ turn.response.answer }}</div>
 
-        <div v-if="result.missing_knowledge" class="ask-gap-box">
-          <div style="font-size: 13px; color: #92400e; margin-bottom: 8px">
-            未命中知识库文档，已记录至「知识缺口」看板。
-          </div>
-          <a-button type="primary" size="small" @click="createGapDraft">
-            <PlusOutlined /> 一键新建《{{ lastQuestion.slice(0, 24) }}》草稿补齐知识
-          </a-button>
-        </div>
-
-        <div v-if="result.citations.length" class="ask-cites">
-          <div class="ask-cite-title">引用来源（点击直达高亮段落）：</div>
-          <div
-            v-for="c in result.citations"
-            :key="c.index"
-            class="ask-cite-card"
-            @click="openCitation(c.url_path)"
-          >
-            <div class="ask-cc-head">
-              <a-tag color="blue">[{{ c.index }}]</a-tag>
-              <FileTextOutlined />
-              <strong>{{ c.title }}</strong>
-              <span class="ask-cc-space">{{ c.space_name }}</span>
+          <div v-if="turn.response.missing_knowledge" class="ask-gap-box">
+            <div style="font-size: 13px; color: #ffc53d; margin-bottom: 8px">
+              未命中知识库文档，已记录至「知识缺口」看板。
             </div>
-            <div v-if="c.heading_path" class="ask-cc-path">章节：{{ c.heading_path }}</div>
-            <div class="ask-cc-snip">{{ c.snippet }}</div>
+            <a-button type="primary" size="small" @click="lastQuestion = turn.question; createGapDraft()">
+              <PlusOutlined /> 一键新建《{{ turn.question.slice(0, 24) }}》草稿补齐知识
+            </a-button>
+          </div>
+
+          <div v-if="turn.response.citations.length" class="ask-cites">
+            <div class="ask-cite-title">引用来源（点击直达高亮段落）：</div>
+            <div
+              v-for="c in turn.response.citations"
+              :key="c.index"
+              class="ask-cite-card"
+              @click="openCitation(c.url_path)"
+            >
+              <div class="ask-cc-head">
+                <a-tag color="blue">[{{ c.index }}]</a-tag>
+                <FileTextOutlined />
+                <strong>{{ c.title }}</strong>
+                <span class="ask-cc-space">{{ c.space_name }}</span>
+              </div>
+              <div v-if="c.heading_path" class="ask-cc-path">章节：{{ c.heading_path }}</div>
+              <div class="ask-cc-snip">{{ c.snippet }}</div>
+            </div>
           </div>
         </div>
       </div>
@@ -146,28 +151,39 @@ function openCitation(urlPath: string) {
   display: flex;
   gap: 8px;
 }
+.ask-history {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ask-q-pill {
+  font-size: 13px;
+  font-weight: 600;
+  color: #69b1ff;
+  margin-bottom: 6px;
+}
 .ask-answer {
   padding: 14px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 10px;
   font-size: 14px;
   line-height: 1.7;
-  color: #0f172a;
+  color: rgba(255, 255, 255, 0.88);
   white-space: pre-wrap;
   margin-bottom: 14px;
 }
 .ask-gap-box {
   padding: 12px;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
+  background: rgba(250, 173, 20, 0.12);
+  border: 1px solid rgba(250, 173, 20, 0.35);
   border-radius: 8px;
   margin-bottom: 14px;
 }
 .ask-cite-title {
   font-size: 13px;
   font-weight: 600;
-  color: #475569;
+  color: rgba(255, 255, 255, 0.65);
   margin-bottom: 8px;
 }
 .ask-cites {
@@ -177,35 +193,36 @@ function openCitation(urlPath: string) {
 }
 .ask-cite-card {
   padding: 10px 12px;
-  border: 1px solid #e2e8f0;
+  background: #1f1f1f;
+  border: 1px solid #303030;
   border-radius: 8px;
   cursor: pointer;
   transition: border-color 0.15s;
 }
 .ask-cite-card:hover {
-  border-color: #2563eb;
-  background: #eff6ff;
+  border-color: #1890ff;
+  background: #262626;
 }
 .ask-cc-head {
   display: flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  color: #0f172a;
+  color: rgba(255, 255, 255, 0.9);
 }
 .ask-cc-space {
   margin-left: auto;
   font-size: 11.5px;
-  color: #94a3b8;
+  color: rgba(255, 255, 255, 0.45);
 }
 .ask-cc-path {
   font-size: 11.5px;
-  color: #2563eb;
+  color: #69b1ff;
   margin-top: 3px;
 }
 .ask-cc-snip {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.55);
   margin-top: 4px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -215,7 +232,7 @@ function openCitation(urlPath: string) {
 .ask-empty {
   padding: 36px 16px;
   text-align: center;
-  color: #94a3b8;
+  color: rgba(255, 255, 255, 0.45);
   font-size: 13px;
   line-height: 1.6;
 }

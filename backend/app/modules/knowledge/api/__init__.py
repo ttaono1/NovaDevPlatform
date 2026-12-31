@@ -15,7 +15,7 @@ from app.core.database import get_async_session
 from app.models.user import User
 from app.modules.knowledge import content as kc
 from app.modules.knowledge import service as svc
-from app.modules.knowledge.permissions import can_admin, can_edit
+from app.modules.knowledge.permissions import can_admin, can_edit, has_export_permission
 from app.modules.knowledge.schemas import (
     DocCreate,
     DocMetaUpdate,
@@ -177,10 +177,8 @@ async def create_doc(body: DocCreate, db: AsyncSession = Depends(get_async_sessi
 
 @router.get("/docs/{doc_id}")
 async def get_doc(doc_id: uuid.UUID, touch: bool = False, db: AsyncSession = Depends(get_async_session), user: User = Depends(get_current_active_user)):
-    data = await svc.read_document(db, user, doc_id)
-    if touch and data["doc_type"] == "doc":
-        doc, _sp, _r = await svc.get_doc(db, user, doc_id)
-        await svc.touch_read(db, user, doc)
+    data = await svc.read_document(db, user, doc_id, touch=touch)
+    if touch:
         await db.commit()
     return data
 
@@ -259,14 +257,9 @@ async def move(doc_id: uuid.UUID, body: MoveReq, db: AsyncSession = Depends(get_
 
 @router.post("/docs/{doc_id}/duplicate")
 async def duplicate(doc_id: uuid.UUID, db: AsyncSession = Depends(get_async_session), user: User = Depends(get_current_active_user)):
-    doc, sp, role = await svc.get_doc(db, user, doc_id)
-    if doc.doc_type != "doc":
-        raise HTTPException(status_code=400, detail="仅文档支持克隆")
-    st = await svc._get_state(db, doc)
-    src = st.draft_content_json if st and st.draft_content_json else doc.content_json
-    copy = await svc.create_doc(db, user, sp, doc.parent_id, f"{doc.title}（副本）", "doc", role=role, template_json=src or None)
+    copy = await svc.duplicate_doc_tree(db, user, doc_id)
     await db.commit()
-    return {"id": str(copy.id), "title": copy.title}
+    return {"id": str(copy.id), "title": copy.title, "doc_type": copy.doc_type}
 
 
 @router.delete("/docs/{doc_id}")
@@ -300,6 +293,8 @@ async def export_doc(
     from app.modules.knowledge import importer_exporter as ie
 
     doc, sp, role = await svc.get_doc(db, user, doc_id)
+    if not has_export_permission(user) and not can_admin(role):
+        raise HTTPException(status_code=403, detail="RBAC_ERROR: Permission 'kb:doc:export' missing")
     if not sp.allow_export and not can_admin(role):
         raise HTTPException(status_code=403, detail="该空间已禁止导出")
     if fmt == "html":

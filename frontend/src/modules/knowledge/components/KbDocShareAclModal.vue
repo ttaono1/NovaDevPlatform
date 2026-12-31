@@ -15,6 +15,7 @@ import {
 import dayjs from 'dayjs'
 import { userApi, sysAdminApi } from '@/api/index'
 import { iamApi } from '@/modules/iam/api/iamApi'
+import { useUserStore } from '@/stores/user'
 import { knowledgeApi, type KbAclDetail, type KbShareLinkItem } from '../api/knowledgeApi'
 
 const props = defineProps<{
@@ -24,6 +25,7 @@ const props = defineProps<{
   docTitle: string
   canManageAcl?: boolean
   canSimulate?: boolean
+  allowShare?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -31,6 +33,10 @@ const emit = defineEmits<{
   (e: 'acl-updated'): void
 }>()
 
+const userStore = useUserStore()
+const canShareExternal = computed(
+  () => Boolean(userStore.userInfo?.is_superuser || userStore.hasPermission('kb:doc:share_external')),
+)
 const activeTab = ref<'share' | 'acl' | 'sim'>('share')
 
 // --- Share ---
@@ -38,6 +44,7 @@ const shares = ref<KbShareLinkItem[]>([])
 const shareScope = ref<'tenant' | 'public'>('tenant')
 const sharePasscode = ref('')
 const shareExpireDays = ref<number>(7)
+const shareAllowComment = ref(false)
 const creatingShare = ref(false)
 
 // --- ACL ---
@@ -47,6 +54,7 @@ const savingAcl = ref(false)
 const newSubjType = ref<'user' | 'department' | 'group'>('user')
 const newSubjId = ref<string | undefined>(undefined)
 const newPermLevel = ref<'view' | 'comment' | 'edit'>('view')
+const newIncludeSubDepts = ref(true)
 
 // --- Simulator ---
 const simUserId = ref<string | undefined>(undefined)
@@ -102,6 +110,7 @@ async function handleCreateShare() {
       share_scope: shareScope.value,
       passcode: sharePasscode.value.trim() || undefined,
       expires_days: shareExpireDays.value || null,
+      allow_comment: shareScope.value === 'tenant' ? shareAllowComment.value : false,
     })
     shares.value.unshift(created)
     sharePasscode.value = ''
@@ -115,9 +124,13 @@ async function handleCreateShare() {
 }
 
 async function handleRevokeShare(id: string) {
-  await knowledgeApi.revokeShare(id)
-  shares.value = shares.value.filter((s) => s.id !== id)
-  message.success('已撤销该分享链接')
+  try {
+    await knowledgeApi.revokeShare(id)
+    shares.value = shares.value.filter((s) => s.id !== id)
+    message.success('已撤销该分享链接')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '撤销失败')
+  }
 }
 
 async function copyShareUrl(s: KbShareLinkItem) {
@@ -134,7 +147,7 @@ function addAclEntry() {
       subject_type: newSubjType.value,
       subject_id: newSubjId.value,
       subject_name: opt?.label || newSubjId.value,
-      include_sub_depts: true,
+      include_sub_depts: newSubjType.value === 'department' ? newIncludeSubDepts.value : true,
       perm_level: newPermLevel.value,
     },
   ]
@@ -208,12 +221,12 @@ watch(
           </div>
         </div>
 
-        <div class="sa-box">
+        <div v-if="allowShare !== false" class="sa-box">
           <div class="sa-sub-title">创建受控加密分享链</div>
           <a-space wrap style="margin-bottom: 8px">
             <a-radio-group v-model:value="shareScope" size="small">
               <a-radio-button value="tenant">租户内链接</a-radio-button>
-              <a-radio-button value="public">外部脱敏公开链</a-radio-button>
+              <a-radio-button v-if="canShareExternal" value="public">外部脱敏公开链</a-radio-button>
             </a-radio-group>
             <a-input v-model:value="sharePasscode" size="small" placeholder="可选访问密码" style="width: 140px" />
             <a-select v-model:value="shareExpireDays" size="small" style="width: 110px">
@@ -225,6 +238,9 @@ watch(
               生成链接
             </a-button>
           </a-space>
+          <div v-if="shareScope === 'tenant'" style="margin-bottom: 6px">
+            <a-checkbox v-model:checked="shareAllowComment">允许通过该租户内链接发表评论</a-checkbox>
+          </div>
 
           <div v-if="shares.length" class="sa-list">
             <div v-for="s in shares" :key="s.id" class="sa-item">
@@ -279,6 +295,9 @@ watch(
             </a-select>
             <a-button size="small" type="primary" @click="addAclEntry"><PlusOutlined /></a-button>
           </div>
+          <div v-if="newSubjType === 'department'" style="margin-bottom: 8px">
+            <a-checkbox v-model:checked="newIncludeSubDepts">包含该部门的全部下级子部门</a-checkbox>
+          </div>
           <div v-for="(e, i) in aclEntries" :key="i" class="sa-item">
             <span><strong>{{ e.subject_name || e.subject_id }}</strong> · {{ e.perm_level }}</span>
             <a-button type="text" danger size="small" @click="aclEntries.splice(i, 1)"><DeleteOutlined /></a-button>
@@ -315,7 +334,7 @@ watch(
             阅读：{{ simResult.can_read ? '✅' : '❌' }} · 评论批注：{{ simResult.can_comment ? '✅' : '❌' }} · 编辑：{{ simResult.can_edit ? '✅' : '❌' }}
           </div>
           <div class="sa-sub-title" style="margin-top: 10px">命中规则链路：</div>
-          <ul style="margin: 0; padding-left: 18px; font-size: 12.5px; color: #475569">
+          <ul style="margin: 0; padding-left: 18px; font-size: 12.5px; color: rgba(255, 255, 255, 0.72)">
             <li v-for="(r, idx) in simResult.reasons" :key="idx">{{ r }}</li>
           </ul>
         </div>
@@ -327,9 +346,9 @@ watch(
 <style scoped>
 .sa-box {
   padding: 12px 14px;
-  border: 1px solid #e2e8f0;
+  border: 1px solid #303030;
   border-radius: 8px;
-  background: #f8fafc;
+  background: #1a1a1a;
   margin-bottom: 12px;
 }
 .sa-row {
@@ -341,12 +360,12 @@ watch(
 .sa-sub-title {
   font-size: 13px;
   font-weight: 600;
-  color: #334155;
+  color: rgba(255, 255, 255, 0.88);
   margin-bottom: 8px;
 }
 .sa-sub {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.52);
 }
 .sa-list {
   display: flex;
@@ -359,8 +378,8 @@ watch(
   align-items: center;
   justify-content: space-between;
   padding: 6px 10px;
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: #262626;
+  border: 1px solid #383838;
   border-radius: 6px;
 }
 </style>

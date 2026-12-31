@@ -6,7 +6,7 @@
  * - 待我处理卡片（未发布草稿/修改提醒）
  * - 4 类空间广场 + 最近访问 + 星标收藏
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import {
@@ -48,6 +48,8 @@ const overview = ref<KbHomeOverview>({
 })
 
 const searchQuery = ref('')
+const searchSpaceId = ref<string | undefined>(undefined)
+const searchInputRef = ref<any>(null)
 const searching = ref(false)
 const searchHits = ref<KbSearchHit[]>([])
 let searchTimer: number | null = null
@@ -105,7 +107,11 @@ function onSearchInput() {
   searchTimer = window.setTimeout(async () => {
     searching.value = true
     try {
-      searchHits.value = await knowledgeApi.search({ q, limit: 15 })
+      searchHits.value = await knowledgeApi.search({
+        q,
+        space_id: searchSpaceId.value || undefined,
+        limit: 15,
+      })
     } finally {
       searching.value = false
     }
@@ -179,17 +185,37 @@ function openSpace(sp: KbSpaceItem) {
   router.push(`/knowledge/spaces/${sp.id}`)
 }
 
-function openDoc(docId: string, edit = false) {
-  router.push(edit ? { path: `/knowledge/docs/${docId}`, query: { edit: '1' } } : `/knowledge/docs/${docId}`)
+function openDoc(docId: string, edit = false, highlight?: string) {
+  const query: Record<string, string> = {}
+  if (edit) query.edit = '1'
+  if (highlight) query.highlight = highlight
+  router.push(Object.keys(query).length ? { path: `/knowledge/docs/${docId}`, query } : `/knowledge/docs/${docId}`)
 }
 
 async function handleReviewRequest(reqId: string, approve: boolean) {
-  await knowledgeApi.reviewAccessRequest(reqId, { approve })
-  message.success(approve ? '已通过权限申请' : '已拒绝权限申请')
-  await loadHome()
+  try {
+    await knowledgeApi.reviewAccessRequest(reqId, { approve })
+    message.success(approve ? '已通过权限申请' : '已拒绝权限申请')
+    await loadHome()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '审批操作失败')
+  }
 }
 
-onMounted(loadHome)
+function onHomeKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    searchInputRef.value?.focus?.()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onHomeKeydown)
+  void loadHome()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onHomeKeydown)
+})
 </script>
 
 <template>
@@ -210,17 +236,32 @@ onMounted(loadHome)
       </div>
     </div>
 
-    <!-- 搜索栏 + 即时结果浮层 -->
+    <!-- 搜索栏（Cmd/Ctrl+K 速搜 + 空间过滤 + 命中词直达高亮） -->
     <div class="kb-search-wrap">
-      <a-input
-        v-model:value="searchQuery"
-        size="large"
-        allow-clear
-        placeholder="搜索知识库标题或正文关键词（支持短中文词，如：接口、权限）…"
-        @input="onSearchInput"
-      >
-        <template #prefix><SearchOutlined style="color: #94a3b8" /></template>
-      </a-input>
+      <div style="display: flex; gap: 8px; align-items: center">
+        <a-select
+          v-model:value="searchSpaceId"
+          size="large"
+          allow-clear
+          placeholder="全部空间"
+          style="width: 190px; flex-shrink: 0"
+          @change="onSearchInput"
+        >
+          <a-select-option v-for="sp in overview.spaces" :key="sp.id" :value="sp.id">
+            {{ sp.icon || '📚' }} {{ sp.name }}
+          </a-select-option>
+        </a-select>
+        <a-input
+          ref="searchInputRef"
+          v-model:value="searchQuery"
+          size="large"
+          allow-clear
+          placeholder="搜索知识库标题或正文关键词（Cmd/Ctrl+K 聚焦，支持短中文词）…"
+          @input="onSearchInput"
+        >
+          <template #prefix><SearchOutlined style="color: #94a3b8" /></template>
+        </a-input>
+      </div>
 
       <div v-if="searchQuery.trim()" class="kb-search-results">
         <a-spin :spinning="searching">
@@ -231,7 +272,7 @@ onMounted(loadHome)
             v-for="hit in searchHits"
             :key="hit.id"
             class="kb-sr-item"
-            @click="openDoc(hit.id)"
+            @click="openDoc(hit.id, false, searchQuery.trim())"
           >
             <div class="kb-sr-title">
               <FileTextOutlined />
@@ -245,18 +286,26 @@ onMounted(loadHome)
     </div>
 
     <a-spin :spinning="loading">
-      <!-- 待我处理（未发布草稿 + 待审批权限申请） -->
-      <div v-if="overview.my_drafts.length || overview.pending_requests?.length" class="kb-section todo-section">
+      <!-- 待我处理（未发布草稿 + 待审批权限申请 + 保鲜到期复核 + @我的批注） -->
+      <div
+        v-if="
+          overview.my_drafts.length ||
+          overview.pending_requests?.length ||
+          overview.review_due_docs?.length ||
+          overview.mentioned_comments?.length
+        "
+        class="kb-section todo-section"
+      >
         <div class="kb-sec-head">
           <span>📝 待我处理（{{ overview.todo_count }}）</span>
-          <span class="kb-sec-hint">包含待发布草稿与待审批的知识库权限申请</span>
+          <span class="kb-sec-hint">包含待审批申请、保鲜到期文档、@我的批注与未发布草稿</span>
         </div>
         <div v-if="overview.pending_requests?.length" style="margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px">
           <div v-for="req in overview.pending_requests" :key="req.id" class="kb-draft-chip" style="display: flex; align-items: center; justify-content: space-between">
             <div>
               <strong>{{ req.applicant_name }}</strong> 申请 <code>{{ req.requested_role }}</code> 访问
               <strong>{{ req.document_title || req.space_name }}</strong>
-              <span v-if="req.reason" style="color: #64748b; font-size: 12px"> · {{ req.reason }}</span>
+              <span v-if="req.reason" style="color: rgba(255,255,255,0.5); font-size: 12px"> · {{ req.reason }}</span>
             </div>
             <a-space size="small">
               <a-button size="small" type="primary" @click.stop="handleReviewRequest(req.id, true)"><CheckOutlined /> 同意</a-button>
@@ -264,12 +313,43 @@ onMounted(loadHome)
             </a-space>
           </div>
         </div>
-        <div v-if="overview.my_drafts.length" class="kb-draft-strip">
-          <div v-for="d in overview.my_drafts" :key="d.id" class="kb-draft-chip" @click="openDoc(d.id, true)">
-            <div class="kb-dc-title">{{ d.title }}</div>
-            <div class="kb-dc-sub">
-              <span>{{ d.space_name }}</span>
-              <span>{{ d.updated_at ? dayjs(d.updated_at).format('MM-DD HH:mm') : '' }}</span>
+        <div v-if="overview.review_due_docs?.length" style="margin-bottom: 12px">
+          <div style="font-size: 12px; color: #ffc53d; margin-bottom: 6px">⏰ 待复核（已超保鲜周期）</div>
+          <div class="kb-draft-strip">
+            <div v-for="rd in overview.review_due_docs" :key="rd.id" class="kb-draft-chip" @click="openDoc(rd.id)">
+              <div class="kb-dc-title">{{ rd.title }}</div>
+              <div class="kb-dc-sub">
+                <span>{{ rd.space_name }}</span>
+                <span style="color: #ffc53d">已 {{ rd.days_since }} 天未复核</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-if="overview.mentioned_comments?.length" style="margin-bottom: 12px">
+          <div style="font-size: 12px; color: #69b1ff; margin-bottom: 6px">💬 @我的未解决批注</div>
+          <div class="kb-draft-strip">
+            <div
+              v-for="mc in overview.mentioned_comments"
+              :key="mc.id"
+              class="kb-draft-chip"
+              @click="router.push({ path: `/knowledge/docs/${mc.document_id}`, query: { comment: mc.id } })"
+            >
+              <div class="kb-dc-title">{{ mc.document_title }}</div>
+              <div class="kb-dc-sub">
+                <span>{{ mc.content }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-if="overview.my_drafts.length">
+          <div style="font-size: 12px; color: rgba(255,255,255,0.55); margin-bottom: 6px">📄 未发布草稿</div>
+          <div class="kb-draft-strip">
+            <div v-for="d in overview.my_drafts" :key="d.id" class="kb-draft-chip" @click="openDoc(d.id, true)">
+              <div class="kb-dc-title">{{ d.title }}</div>
+              <div class="kb-dc-sub">
+                <span>{{ d.space_name }}</span>
+                <span>{{ d.updated_at ? dayjs(d.updated_at).format('MM-DD HH:mm') : '' }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -379,6 +459,12 @@ onMounted(loadHome)
           <a-radio-group v-model:value="spaceForm.visibility">
             <a-radio value="tenant_open">🌐 全员可读（可评论）</a-radio>
             <a-radio value="space_members">👥 仅空间/部门成员</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-form-item label="默认发布模式">
+          <a-radio-group v-model:value="spaceForm.default_publish_mode">
+            <a-radio value="auto">⚡ 自动发布（推荐，退出编辑即生效）</a-radio>
+            <a-radio value="manual">🛡️ 手动发布（适合规范制度，保留草稿双轨）</a-radio>
           </a-radio-group>
         </a-form-item>
         <a-form-item label="空间简介">

@@ -23,9 +23,19 @@ async def _on_user_offboarded(event: Any) -> None:
 
 
 async def _on_project_access_changed(event: Any) -> None:
+    reason = "项目权限或状态已变更，请刷新文档重新进入协同"
+    affected = getattr(event, "affected_user_ids", None) or ()
+    for uid in affected:
+        if uid:
+            await collab_hub.revoke_user_permission(uid, reason=reason)
+    if getattr(event, "clear_all_tenant", False):
+        tid = getattr(event, "tenant_id", None)
+        if tid:
+            await collab_hub.revoke_tenant_permission(tid, reason=reason)
+    # 兼容单 user_id 形态
     uid = getattr(event, "user_id", None)
-    if uid:
-        await collab_hub.revoke_user_permission(uid, reason="项目权限已变更，请刷新文档重新进入协同")
+    if uid and uid not in affected:
+        await collab_hub.revoke_user_permission(uid, reason=reason)
 
 
 def register_knowledge_events(event_bus: Any) -> None:
@@ -34,10 +44,10 @@ def register_knowledge_events(event_bus: Any) -> None:
 
         event_bus.subscribe(UserOffboardedEvent, _on_user_offboarded)
     except Exception as exc:  # pragma: no cover
-        logger.debug("Skip subscribing UserOffboardedEvent: %s", exc)
+        logger.warning("Failed subscribing UserOffboardedEvent: %s", exc)
     try:
         from app.modules.projects.events import ProjectAccessChangedEvent
 
         event_bus.subscribe(ProjectAccessChangedEvent, _on_project_access_changed)
     except Exception as exc:  # pragma: no cover
-        logger.debug("Skip subscribing ProjectAccessChangedEvent: %s", exc)
+        logger.warning("Failed subscribing ProjectAccessChangedEvent: %s", exc)

@@ -57,6 +57,9 @@ export interface KbDocDetail {
   parent_id: string | null
   doc_type: 'doc' | 'folder' | 'shortcut'
   shortcut_target_id?: string | null
+  is_shortcut?: boolean
+  shortcut_target_title?: string | null
+  shortcut_target_space_id?: string | null
   source_type?: string
   source_ref?: string | null
   title: string
@@ -145,12 +148,35 @@ export interface KbAccessRequestItem {
   created_at?: string | null
 }
 
+export interface KbReviewDueItem {
+  id: string
+  title: string
+  icon?: string | null
+  space_id: string
+  space_name: string
+  days_since: number
+  review_cycle_days: number
+}
+
+export interface KbMentionCommentItem {
+  id: string
+  document_id: string
+  document_title: string
+  space_id: string
+  space_name: string
+  content: string
+  quote_text?: string
+  created_at?: string | null
+}
+
 export interface KbHomeOverview {
   spaces: KbSpaceItem[]
   recent: KbBriefDoc[]
   favorites: KbBriefDoc[]
   my_drafts: KbBriefDoc[]
   pending_requests?: KbAccessRequestItem[]
+  review_due_docs?: KbReviewDueItem[]
+  mentioned_comments?: KbMentionCommentItem[]
   todo_count: number
 }
 
@@ -289,6 +315,8 @@ export interface KbOpsInsights {
   zero_hit_queries: Array<{ query: string; count: number }>
   orphan_assets_count: number
   total_assets_bytes: number
+  broken_links_count?: number
+  broken_links?: Array<{ source_doc_id: string; source_title: string; target_doc_id: string }>
 }
 
 function triggerBlobDownload(blob: Blob, filename: string) {
@@ -350,8 +378,8 @@ export const knowledgeApi = {
     source_ref?: string
   }): Promise<{ id: string; title: string; doc_type: string; space_id: string; parent_id: string | null }> =>
     http.post('/knowledge/docs', data),
-  getDoc: (docId: string, touch = false): Promise<KbDocDetail> =>
-    http.get(`/knowledge/docs/${docId}`, { params: touch ? { touch: true } : undefined }),
+  getDoc: (docId: string, touch = false, signal?: AbortSignal): Promise<KbDocDetail> =>
+    http.get(`/knowledge/docs/${docId}`, { params: touch ? { touch: true } : undefined, signal }),
   updateDocMeta: (
     docId: string,
     data: {
@@ -458,6 +486,8 @@ export const knowledgeApi = {
       mentions?: string[]
     },
   ): Promise<KbCommentItem> => http.post(`/knowledge/docs/${docId}/comments`, data),
+  updateComment: (commentId: string, content: string): Promise<{ id: string; content: string }> =>
+    http.patch(`/knowledge/comments/${commentId}`, { content }),
   resolveComment: (commentId: string, is_resolved: boolean): Promise<{ id: string; is_resolved: boolean }> =>
     http.patch(`/knowledge/comments/${commentId}/resolve`, { is_resolved }),
   deleteComment: (commentId: string): Promise<{ ok: boolean }> => http.delete(`/knowledge/comments/${commentId}`),
@@ -489,6 +519,9 @@ export const knowledgeApi = {
     data: { share_scope: 'tenant' | 'public'; passcode?: string; expires_days?: number | null; allow_comment?: boolean },
   ): Promise<KbShareLinkItem> => http.post(`/knowledge/docs/${docId}/shares`, data),
   revokeShare: (shareId: string): Promise<{ ok: boolean }> => http.delete(`/knowledge/shares/${shareId}`),
+  getTenantShare: (token: string): Promise<any> => http.get(`/knowledge/shares/tenant/${token}`),
+  verifyTenantShare: (token: string, passcode: string): Promise<any> =>
+    http.post(`/knowledge/shares/tenant/${token}/verify`, { passcode }),
   getPublicShare: async (token: string): Promise<any> => {
     const resp = await axios.get(`/api/v1/public/share/kb/${token}`)
     return resp.data
@@ -537,6 +570,8 @@ export const knowledgeApi = {
     http.post('/knowledge/ask', data),
   runCopilot: (data: { action: 'beautify' | 'summarize' | 'mermaid' | 'extract_todos'; text: string; instruction?: string }): Promise<any> =>
     http.post('/knowledge/ai/copilot', data),
+  todosToTasks: (docId: string, data: { todos: string[]; project_id?: string | null }): Promise<{ created: any[]; count: number }> =>
+    http.post(`/knowledge/docs/${docId}/ai/todos-to-tasks`, data),
   reviewDoc: (docId: string, review_cycle_days?: number | null): Promise<any> =>
     http.post(`/knowledge/docs/${docId}/review`, review_cycle_days != null ? { review_cycle_days } : {}),
   supersedeDoc: (docId: string, superseded_by_doc_id?: string | null): Promise<any> =>

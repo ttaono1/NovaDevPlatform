@@ -60,8 +60,8 @@ def _pubsub_channel(doc_id: str) -> str:
     return f"kb:collab:live:{doc_id}"
 
 
-def _user_revoke_channel(user_id: str) -> str:
-    return f"kb:collab:revoke:{user_id}"
+def _global_revoke_channel() -> str:
+    return "kb:collab:revoke:all"
 
 
 async def issue_collab_ticket(
@@ -237,11 +237,13 @@ class CollabClient:
     ws: WebSocket
     conn_id: str
     doc_id: str
+    tenant_id: str
     user_id: str
     user_name: str
     role: str
     can_write: bool
     color: str
+    epoch: int = 1
 
 
 class CollabHub:
@@ -249,9 +251,23 @@ class CollabHub:
 
     def __init__(self) -> None:
         self._rooms: dict[str, dict[str, CollabClient]] = {}
+        self._room_epochs: dict[str, int] = {}
         self._sub_tasks: dict[str, asyncio.Task] = {}
         self._flush_tasks: dict[str, asyncio.Task] = {}
         self._last_editor: dict[str, uuid.UUID] = {}
+        self._revoke_task: asyncio.Task | None = None
+
+    def get_room_epoch(self, doc_id: str, default: int = 1) -> int:
+        return self._room_epochs.get(doc_id, default)
+
+    def set_room_epoch(self, doc_id: str, epoch: int) -> None:
+        cur = self._room_epochs.get(doc_id, 0)
+        if epoch > cur:
+            self._room_epochs[doc_id] = epoch
+
+    def _ensure_revoke_listener(self) -> None:
+        if self._revoke_task is None or self._revoke_task.done():
+            self._revoke_task = asyncio.create_task(self._listen_global_revoke())
 
     def room_peers(self, doc_id: str) -> list[dict[str, Any]]:
         room = self._rooms.get(doc_id) or {}
@@ -274,6 +290,8 @@ class CollabHub:
     async def join(self, client: CollabClient) -> None:
         room = self._rooms.setdefault(client.doc_id, {})
         room[client.conn_id] = client
+        self.set_room_epoch(client.doc_id, client.epoch)
+        self._ensure_revoke_listener()
         if client.doc_id not in self._sub_tasks:
             self._sub_tasks[client.doc_id] = asyncio.create_task(self._listen_redis(client.doc_id))
         await self.broadcast_local(
@@ -298,13 +316,45 @@ class CollabHub:
                 ft = self._flush_tasks.pop(client.doc_id, None)
                 if ft:
                     ft.cancel()
-                # 最后一人离开：强制立即 flush WAL 落盘
+                # 最后一人离开：强制立即 flush WAL 落盘；若空间/文档为 auto 模式且存在未发布草稿，静默自动发布
                 if db_factory is not None:
                     try:
                         async with db_factory() as db:
-                            await flush_wal_to_db(db, uuid.UUID(client.doc_id), self._last_editor.get(client.doc_id))
+                            editor_id = self._last_editor.get(client.doc_id) or uuid.UUID(client.user_id)
+                            await flush_wal_to_db(db, uuid.UUID(client.doc_id), editor_id)
+                            await self._maybe_auto_publish_on_empty(db, uuid.UUID(client.doc_id), editor_id)
                     except Exception as exc:
-                        logger.warning("Final WAL flush failed for %s: %s", client.doc_id, exc)
+                        logger.warning("Final WAL flush/auto-publish failed for %s: %s", client.doc_id, exc)
+
+    async def _maybe_auto_publish_on_empty(self, db: AsyncSession, doc_id: uuid.UUID, editor_id: uuid.UUID) -> None:
+        from app.models.user import User
+        from app.modules.knowledge import service as svc
+        from app.modules.knowledge.models import KbSpace
+
+        doc = (
+            await db.execute(
+                select(KbDocument)
+                .where(KbDocument.id == doc_id, KbDocument.is_deleted.is_(False))
+                .options(undefer(KbDocument.content_json), undefer(KbDocument.content_md))
+            )
+        ).scalars().first()
+        if not doc or doc.doc_type != "doc" or not doc.has_unpublished_changes:
+            return
+        sp = (await db.execute(select(KbSpace).where(KbSpace.id == doc.space_id, KbSpace.is_deleted.is_(False)))).scalars().first()
+        if not sp or sp.is_archived or svc.effective_publish_mode(sp, doc) != "auto":
+            return
+        st = await svc._get_state(db, doc)
+        if not st or (st.draft_content_json is None and st.draft_title is None):
+            return
+        editor = (await db.execute(select(User).where(User.id == editor_id))).scalars().first()
+        if not editor:
+            return
+        try:
+            await svc.publish_document(db, editor, doc.id, change_summary="自动发布（协同离开）", auto=True)
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            logger.debug("Auto-publish on room empty skipped for %s: %s", doc_id, exc)
 
     def schedule_flush(self, doc_id: str, editor_id: uuid.UUID, db_factory: Any) -> None:
         self._last_editor[doc_id] = editor_id
@@ -313,12 +363,17 @@ class CollabHub:
             return
 
         async def _delayed() -> None:
-            await asyncio.sleep(WAL_FLUSH_INTERVAL)
             try:
+                await asyncio.sleep(WAL_FLUSH_INTERVAL)
                 async with db_factory() as db:
                     await flush_wal_to_db(db, uuid.UUID(doc_id), self._last_editor.get(doc_id))
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
                 logger.warning("Scheduled WAL flush failed for %s: %s", doc_id, exc)
+            finally:
+                if self._flush_tasks.get(doc_id) is asyncio.current_task():
+                    self._flush_tasks.pop(doc_id, None)
 
         self._flush_tasks[doc_id] = asyncio.create_task(_delayed())
 
@@ -352,30 +407,82 @@ class CollabHub:
 
     async def broadcast_epoch_reset(self, doc_id: uuid.UUID, new_epoch: int) -> None:
         did = str(doc_id)
+        self._room_epochs[did] = int(new_epoch)
         await clear_wal(did)
-        await self.publish_event(did, {"type": "epoch_reset", "epoch": new_epoch})
+        await self.publish_event(did, {"type": "epoch_reset", "epoch": int(new_epoch)})
 
-    async def revoke_user_permission(self, user_id: uuid.UUID, doc_id: uuid.UUID | None = None, reason: str = "权限已变更") -> None:
-        """权限收回 / 员工离职时实时踢出或通知降级"""
-        uid = str(user_id)
-        targets = [str(doc_id)] if doc_id else list(self._rooms.keys())
+    async def _kick_local(
+        self,
+        *,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+        doc_id: str | None = None,
+        reason: str = "权限已变更",
+    ) -> None:
+        targets = [doc_id] if doc_id else list(self._rooms.keys())
         for did in targets:
             room = self._rooms.get(did) or {}
             for cid, cl in list(room.items()):
-                if cl.user_id == uid:
+                match_user = (user_id is not None and cl.user_id == user_id)
+                match_tenant = (user_id is None and tenant_id is not None and cl.tenant_id == tenant_id)
+                if match_user or match_tenant:
                     try:
                         await cl.ws.send_text(json.dumps({"type": "permission_revoked", "reason": reason}, ensure_ascii=False))
                         await cl.ws.close(code=4403, reason=reason)
                     except Exception:
                         pass
                     room.pop(cid, None)
+
+    async def revoke_user_permission(self, user_id: uuid.UUID, doc_id: uuid.UUID | None = None, reason: str = "权限已变更") -> None:
+        """权限收回 / 员工离职时实时踢出或通知降级（本进程 + 跨 Worker Redis 广播）"""
+        uid = str(user_id)
+        did = str(doc_id) if doc_id else None
+        await self._kick_local(user_id=uid, doc_id=did, reason=reason)
         try:
             await asyncio.wait_for(
-                redis_client.publish(_user_revoke_channel(uid), json.dumps({"doc_id": str(doc_id) if doc_id else None, "reason": reason})),
+                redis_client.publish(
+                    _global_revoke_channel(),
+                    json.dumps({"user_id": uid, "doc_id": did, "reason": reason}, ensure_ascii=False),
+                ),
                 timeout=0.5,
             )
         except Exception:
             pass
+
+    async def revoke_tenant_permission(self, tenant_id: uuid.UUID, doc_id: uuid.UUID | None = None, reason: str = "权限已变更") -> None:
+        """租户级项目可见性变更时踢出该租户活跃协同连接（本进程 + 跨 Worker Redis 广播）"""
+        tid = str(tenant_id)
+        did = str(doc_id) if doc_id else None
+        await self._kick_local(tenant_id=tid, doc_id=did, reason=reason)
+        try:
+            await asyncio.wait_for(
+                redis_client.publish(
+                    _global_revoke_channel(),
+                    json.dumps({"tenant_id": tid, "doc_id": did, "reason": reason}, ensure_ascii=False),
+                ),
+                timeout=0.5,
+            )
+        except Exception:
+            pass
+
+    async def _listen_global_revoke(self) -> None:
+        try:
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(_global_revoke_channel())
+            async for raw in pubsub.listen():
+                if raw.get("type") != "message":
+                    continue
+                data = json.loads(raw["data"])
+                await self._kick_local(
+                    user_id=data.get("user_id"),
+                    tenant_id=data.get("tenant_id"),
+                    doc_id=data.get("doc_id"),
+                    reason=data.get("reason") or "权限已变更",
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("Global revoke redis listener stopped: %s", exc)
 
     async def _listen_redis(self, doc_id: str) -> None:
         try:
@@ -385,6 +492,8 @@ class CollabHub:
                 if raw.get("type") != "message":
                     continue
                 data = json.loads(raw["data"])
+                if data.get("type") == "epoch_reset" and data.get("epoch"):
+                    self.set_room_epoch(doc_id, int(data["epoch"]))
                 origin = data.pop("_origin_conn", None)
                 await self.broadcast_local(doc_id, data, exclude_conn=origin)
         except asyncio.CancelledError:

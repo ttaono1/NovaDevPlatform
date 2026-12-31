@@ -111,6 +111,21 @@ class TestKnowledgeFullPure(unittest.TestCase):
         docx_bytes = ie.export_docx_bytes("测试文档", md)
         self.assertTrue(docx_bytes.startswith(b"PK"))  # 合法 ZIP/DOCX
 
+        # HTML/DOCX 结构化转换保留表格、代码块与有序列表
+        rich_html = "<h2>标题</h2><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><pre><code>x = 1</code></pre><ol><li>第一</li><li>第二</li></ol>"
+        md_from_html = ie.html_to_markdown_simple(rich_html)
+        self.assertIn("| A | B |", md_from_html)
+        self.assertIn("| 1 | 2 |", md_from_html)
+        self.assertIn("```", md_from_html)
+        self.assertIn("1. 第一", md_from_html)
+        # SVG 严格 XML 净化拦截实体编码 javascript: 与 foreignObject
+        dirty_svg2 = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><foreignObject><b>x</b></foreignObject><a href="&#106;avascript:alert(1)" onclick="alert(2)">ok</a></svg>'
+        clean_svg2 = asvc.sanitize_svg(dirty_svg2).decode("utf-8")
+        self.assertNotIn("script", clean_svg2.lower())
+        self.assertNotIn("foreignobject", clean_svg2.lower())
+        self.assertNotIn("onclick", clean_svg2.lower())
+        self.assertNotIn("javascript:", clean_svg2.lower())
+
     def test_chunker_and_link_parser(self) -> None:
         doc_id = str(uuid.uuid4())
         md = f"# 第一章\n\n参考 [[{doc_id}|规范文档]] 与 #REQ-101 #DTS-88。\n\n## 1.1 子节\n\n```python\nx = 1\n```"
@@ -251,8 +266,25 @@ class TestKnowledgeFullIntegration(unittest.IsolatedAsyncioTestCase):
         resolved = await gsvc.resolve_comment(self.db, self.admin, uuid.UUID(cm_item["id"]), True)
         self.assertTrue(resolved["is_resolved"])
 
-        # 外部公开加密分享 + 5 次输错限流 429 + 撤销失效
+        # 外部公开加密分享：默认关闭总开关 kb.allow_public_share 必须拒绝 403
         self.admin.is_superuser = True
+        with self.assertRaises(HTTPException) as cm_off:
+            await gsvc.create_share_link(self.db, self.admin, doc.id, share_scope="public", passcode="8888", expires_days=7)
+        self.assertEqual(cm_off.exception.status_code, 403)
+
+        # 配置中心开启 kb.allow_public_share=True 后可创建外链 + 5 次输错限流 429 + 撤销失效
+        from app.modules.config_center.kv_service import set_kv
+
+        await set_kv(
+            self.db,
+            key="kb.allow_public_share",
+            value=True,
+            scope_type="tenant",
+            scope_id=str(self.admin.tenant_id),
+            tenant_id=self.admin.tenant_id,
+            actor_id=self.admin.id,
+            is_superuser=True,
+        )
         share = await gsvc.create_share_link(self.db, self.admin, doc.id, share_scope="public", passcode="8888", expires_days=7)
         gate = await gsvc.resolve_public_share(self.db, share["token"], passcode=None, client_ip="10.0.0.9")
         self.assertTrue(gate["requires_passcode"])
@@ -269,6 +301,41 @@ class TestKnowledgeFullIntegration(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as cm:
             await gsvc.resolve_public_share(self.db, share["token"], passcode="8888", client_ip="10.0.0.9")
         self.assertEqual(cm.exception.status_code, 404)
+
+        # L2 租户内分享链接验证
+        t_share = await gsvc.create_share_link(self.db, self.admin, doc.id, share_scope="tenant", expires_days=7)
+        t_ok = await gsvc.resolve_tenant_share(self.db, self.reader, t_share["token"], client_ip="10.0.0.10")
+        self.assertEqual(t_ok["title"], "对外指南")
+
+        # 快捷引用穿透正文 + 整树克隆 + 私密子节点过滤 + 附件移除后自动标孤儿
+        sc = await svc.create_shortcut(self.db, self.admin, space_id=sp.id, parent_id=None, target_doc_id=doc.id)
+        sc_read = await svc.read_document(self.db, self.reader, sc.id)
+        self.assertTrue(sc_read.get("is_shortcut"))
+        self.assertIn("第一段说明", sc_read.get("content_md") or "")
+
+        folder = await svc.create_doc(self.db, self.admin, sp, None, "源目录", "folder")
+        sub = await svc.create_doc(self.db, self.admin, sp, folder.id, "子文档", "doc")
+        await svc.save_draft(self.db, self.admin, sub.id, title=None, content_json=ie.markdown_to_tiptap_json("子内容"), finalize=True)
+        secret_sub = await svc.create_doc(self.db, self.admin, sp, folder.id, "机密子节点", "doc")
+        await svc.save_draft(self.db, self.admin, secret_sub.id, title=None, content_json=ie.markdown_to_tiptap_json("机密"), finalize=True)
+        await gsvc.update_doc_acl(self.db, self.admin, secret_sub.id, acl_mode="view_and_edit_restricted", entries=[])
+        folder_read = await svc.read_document(self.db, self.reader, folder.id)
+        child_titles = [c["title"] for c in folder_read["children"]]
+        self.assertIn("子文档", child_titles)
+        self.assertNotIn("机密子节点", child_titles)
+
+        cloned_folder = await svc.duplicate_doc_tree(self.db, self.admin, folder.id)
+        self.assertEqual(cloned_folder.doc_type, "folder")
+
+        asset = await asvc.save_asset_bytes(self.db, self.admin, space=sp, document_id=doc.id, file_name="t.png", data=b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        a_url = asvc.sign_asset_url(asset.id, self.admin.tenant_id)
+        await svc.save_draft(self.db, self.admin, doc.id, title=None, content_json=ie.markdown_to_tiptap_json(f"![img]({a_url})"), finalize=True)
+        await self.db.refresh(asset)
+        self.assertFalse(asset.is_orphan)
+        await svc.save_draft(self.db, self.admin, doc.id, title=None, content_json=ie.markdown_to_tiptap_json("已移除图片"), finalize=True)
+        await self.db.refresh(asset)
+        self.assertTrue(asset.is_orphan)
+        self.assertEqual(asset.ref_count, 0)
 
         # Zip 路径穿越 ../ 必须拦截
         bad_zip = io.BytesIO()

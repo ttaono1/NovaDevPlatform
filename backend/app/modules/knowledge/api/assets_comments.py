@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +35,10 @@ class CommentResolve(BaseModel):
     is_resolved: bool = True
 
 
+class CommentUpdate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 # ------------------------------------------------------ 受控图片与附件 ---
 
 
@@ -62,23 +66,32 @@ async def serve_signed_asset(
     asset_id: uuid.UUID,
     exp: int = Query(...),
     sig: str = Query(...),
+    w: int | None = Query(None, ge=64, le=2560),
     db: AsyncSession = Depends(get_async_session),
 ):
-    """HMAC 短期时间桶签名受控附件流（兼容原生 <img> 零 JWT 401，未带有效签名一律 403）"""
+    """HMAC 短期时间桶签名受控附件流（兼容原生 <img> 零 JWT 401，支持 ?w=1280 轻量缩略图，SVG 强加 CSP sandbox）"""
     asset = (await db.execute(select(KbAsset).where(KbAsset.id == asset_id))).scalars().first()
     if not asset:
         raise HTTPException(status_code=404, detail="附件不存在")
     if not asvc.verify_asset_signature(asset.id, asset.tenant_id, exp, sig):
         raise HTTPException(status_code=403, detail="附件访问签名无效或已过期")
     fpath = asvc.resolve_asset_file_path(asset)
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if "svg" in (asset.mime_type or "").lower() or asset.file_name.lower().endswith(".svg"):
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+    elif w is not None:
+        thumb = asvc.build_thumbnail_bytes(fpath, asset.mime_type, w)
+        if thumb is not None:
+            raw_bytes, out_mt = thumb
+            return Response(content=raw_bytes, media_type=out_mt, headers=headers)
     return FileResponse(
         path=str(fpath),
         media_type=asset.mime_type,
         filename=asset.file_name,
-        headers={
-            "Cache-Control": "private, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=headers,
     )
 
 
@@ -154,14 +167,7 @@ async def clean_orphan_assets(
     sp, role = await svc.get_space(db, user, space_id)
     if not can_admin(role):
         raise HTTPException(status_code=403, detail="仅空间管理员可清理孤儿附件")
-    await asvc.refresh_orphan_flags(db, sp.id)
-    orphans = (
-        await db.execute(select(KbAsset).where(KbAsset.space_id == sp.id, KbAsset.is_orphan.is_(True)))
-    ).scalars().all()
-    freed = sum(a.file_size for a in orphans)
-    cnt = len(orphans)
-    for a in orphans:
-        await db.delete(a)
+    cnt, freed = await asvc.purge_orphan_assets_for_space(db, sp.id)
     await db.commit()
     return {"cleaned": cnt, "freed_bytes": freed}
 
@@ -208,6 +214,18 @@ async def toggle_resolve_comment(
     user: User = Depends(get_current_active_user),
 ):
     res = await gsvc.resolve_comment(db, user, comment_id, body.is_resolved)
+    await db.commit()
+    return res
+
+
+@router.patch("/comments/{comment_id}")
+async def edit_comment(
+    comment_id: uuid.UUID,
+    body: CommentUpdate,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    res = await gsvc.update_comment(db, user, comment_id, body.content)
     await db.commit()
     return res
 

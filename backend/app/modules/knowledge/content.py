@@ -15,6 +15,19 @@ from typing import Any
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 _WORD_RE = re.compile(r"[A-Za-z0-9_\-\.]+|[\u4e00-\u9fff\u3400-\u4dbf]+")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_.\-\u4e00-\u9fff]{2,32})")
+
+try:
+    import jieba as _jieba  # type: ignore
+except Exception:
+    _jieba = None
+
+
+def extract_mentions(text: str | None) -> set[str]:
+    """提取正文中的 @提及 标识（用户名或姓名），用于发布时差量去重通知"""
+    if not text:
+        return set()
+    return {m.group(1).strip() for m in _MENTION_RE.finditer(text) if m.group(1).strip()}
 
 
 def extract_plain_text(node: Any) -> str:
@@ -50,9 +63,23 @@ def make_summary(text: str, limit: int = 160) -> str:
 
 
 def tokenize_for_search(text: str, max_tokens: int = 4000) -> str:
-    """写入 search_tokens：CJK 二元切分（含单字兜底）+ 英文数字词，空格拼接"""
+    """写入 search_tokens：CJK 二元切分（含单字兜底）+ 可选 jieba 词粒度 + 英文数字词"""
     tokens: list[str] = []
-    for m in _WORD_RE.finditer(text.lower()):
+    seen_add: set[str] = set()
+    low = (text or "").lower()
+    if _jieba is not None:
+        try:
+            for w in _jieba.cut_for_search(low):
+                w = w.strip()
+                if w and (_CJK_RE.search(w) or re.match(r"^[a-z0-9_\-\.]+$", w)):
+                    if w not in seen_add:
+                        seen_add.add(w)
+                        tokens.append(w)
+                if len(tokens) >= max_tokens // 2:
+                    break
+        except Exception:
+            pass
+    for m in _WORD_RE.finditer(low):
         w = m.group(0)
         if _CJK_RE.match(w[0]):
             if len(w) == 1:
@@ -90,10 +117,23 @@ def _apply_marks(text: str, marks: list[dict[str, Any]] | None) -> str:
             out = f"*{out}*"
         elif t == "strike":
             out = f"~~{out}~~"
+        elif t == "highlight":
+            out = f"=={out}=="
         elif t == "link":
             href = (mk.get("attrs") or {}).get("href") or ""
             out = f"[{out}]({href})"
     return out
+
+
+def _image_md(attrs: dict[str, Any] | None) -> str:
+    a = attrs or {}
+    base = f"![{a.get('alt') or ''}]({a.get('src') or ''})"
+    extras: list[str] = []
+    if a.get("width"):
+        extras.append(f"width={a['width']}")
+    if a.get("align") and a.get("align") != "left":
+        extras.append(f"align={a['align']}")
+    return f"{base}{{{' '.join(extras)}}}" if extras else base
 
 
 def _inline_md(children: list[dict[str, Any]] | None) -> str:
@@ -105,8 +145,7 @@ def _inline_md(children: list[dict[str, Any]] | None) -> str:
         elif t == "hardBreak":
             parts.append("  \n")
         elif t == "image":
-            a = c.get("attrs") or {}
-            parts.append(f"![{a.get('alt') or ''}]({a.get('src') or ''})")
+            parts.append(_image_md(c.get("attrs")))
         else:
             parts.append(_block_md(c, 0).strip())
     return "".join(parts)
@@ -154,9 +193,16 @@ def _block_md(node: dict[str, Any], depth: int) -> str:
                     else:
                         lines.append(prefix + "  " + text.replace("\n", "\n" + prefix + "  "))
         return "\n".join(lines)
+    if t == "callout":
+        kind = str((node.get("attrs") or {}).get("kind") or "NOTE").upper()
+        inner = "\n\n".join(_block_md(c, depth) for c in ch)
+        return f"> [!{kind}]\n" + "\n".join("> " + ln if ln else ">" for ln in inner.split("\n"))
+    if t in ("details", "toggle"):
+        title = str((node.get("attrs") or {}).get("summary") or "展开详情")
+        inner = "\n\n".join(_block_md(c, depth) for c in ch)
+        return f"<details><summary>{title}</summary>\n\n{inner}\n\n</details>"
     if t == "image":
-        a = node.get("attrs") or {}
-        return f"![{a.get('alt') or ''}]({a.get('src') or ''})"
+        return _image_md(node.get("attrs"))
     if t == "table":
         rows = [r for r in ch if r.get("type") == "tableRow"]
         if not rows:

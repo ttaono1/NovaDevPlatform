@@ -28,6 +28,16 @@ class ProjectBrief:
     id: uuid.UUID
     name: str
     code: str | None = None
+    status: str | None = None
+    visibility: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectAccessInfo:
+    project_id: uuid.UUID
+    project_role: str | None
+    visibility: str
+    is_frozen: bool
 
 
 @dataclass(frozen=True)
@@ -155,13 +165,19 @@ async def get_projects_map(
     clean_ids = {pid for pid in project_ids if pid is not None}
     if not clean_ids:
         return {}
-    stmt = select(Project.id, Project.name, Project.code).where(
+    stmt = select(Project.id, Project.name, Project.code, Project.status, Project.visibility).where(
         Project.id.in_(clean_ids),
         Project.tenant_id == tenant_id,
     )
     rows = (await db.execute(stmt)).all()
     return {
-        row.id: ProjectBrief(id=row.id, name=row.name, code=row.code)
+        row.id: ProjectBrief(
+            id=row.id,
+            name=row.name,
+            code=row.code,
+            status=row.status.value if hasattr(row.status, "value") else (str(row.status) if row.status else None),
+            visibility=row.visibility,
+        )
         for row in rows
     }
 
@@ -610,13 +626,43 @@ def notify_project_metrics_dirty(tenant_id: uuid.UUID, project_id: uuid.UUID | N
         pass
 
 
+async def get_user_project_access_info(
+    db: AsyncSession,
+    user: User,
+    project_id: uuid.UUID,
+) -> ProjectAccessInfo | None:
+    """供 knowledge 等平行模块精确查询用户在单个项目中的角色、可见性与冻结状态"""
+    from app.modules.projects.scope import get_user_project_role, is_project_frozen
+
+    proj = (
+        await db.execute(
+            select(Project).where(
+                Project.id == project_id,
+                Project.tenant_id == user.tenant_id,
+                Project.is_deleted.is_(False),
+            )
+        )
+    ).scalars().first()
+    if not proj:
+        return None
+    role = await get_user_project_role(db, user, proj)
+    return ProjectAccessInfo(
+        project_id=proj.id,
+        project_role=role,
+        visibility=str(proj.visibility or "open"),
+        is_frozen=is_project_frozen(proj),
+    )
+
+
 __all__ = [
     "ProjectBrief",
+    "ProjectAccessInfo",
     "VersionBrief",
     "ProjectDefaultRoles",
     "ScheduleContainerMeta",
     "register_project_scope_resolver",
     "get_projects_map",
+    "get_user_project_access_info",
     "get_versions_map",
     "get_project_default_roles",
     "get_schedule_container_meta",

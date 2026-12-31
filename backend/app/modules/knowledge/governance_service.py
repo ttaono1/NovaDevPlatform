@@ -22,6 +22,7 @@ from app.models.base import utc_now
 from app.models.sys_admin import Group
 from app.models.user import User
 from app.modules.iam.models import IAMDepartment
+from app.modules.knowledge import assets_service as asvc
 from app.modules.knowledge.collab_hub import collab_hub
 from app.modules.knowledge.models import (
     KbAccessRequest,
@@ -29,6 +30,7 @@ from app.modules.knowledge.models import (
     KbDocComment,
     KbDocument,
     KbDocumentAcl,
+    KbDocumentLink,
     KbSearchLog,
     KbShareLink,
     KbSpace,
@@ -40,6 +42,7 @@ from app.modules.knowledge.permissions import (
     can_edit,
     resolve_doc_role_explain,
     resolve_space_role,
+    role_rank,
 )
 
 logger = logging.getLogger(__name__)
@@ -434,8 +437,8 @@ async def review_access_request(
                     granted_by_id=user.id,
                 )
             )
-        elif final_role == "editor" and ex_m.role in ("viewer", "commenter"):
-            ex_m.role = "editor"
+        elif role_rank(final_role) > role_rank(ex_m.role):
+            ex_m.role = final_role
 
     await db.flush()
     await _send_kb_notification(
@@ -586,6 +589,29 @@ async def resolve_comment(db: AsyncSession, user: User, comment_id: uuid.UUID, i
     return {"id": str(c.id), "is_resolved": c.is_resolved}
 
 
+async def update_comment(db: AsyncSession, user: User, comment_id: uuid.UUID, content: str) -> dict[str, Any]:
+    from app.modules.knowledge import service as svc
+
+    c = (
+        await db.execute(
+            select(KbDocComment).where(
+                KbDocComment.id == comment_id, KbDocComment.tenant_id == user.tenant_id, KbDocComment.is_deleted.is_(False)
+            )
+        )
+    ).scalars().first()
+    if not c:
+        raise HTTPException(status_code=404, detail="评论不存在")
+    _doc, _sp, role = await svc.get_doc(db, user, c.document_id)
+    if c.author_id != user.id and not can_admin(role):
+        raise HTTPException(status_code=403, detail="仅评论作者或空间管理员可编辑")
+    text = (content or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="评论内容不能为空")
+    c.content = text
+    await db.flush()
+    return {"id": str(c.id), "content": c.content}
+
+
 async def delete_comment(db: AsyncSession, user: User, comment_id: uuid.UUID) -> None:
     from app.modules.knowledge import service as svc
 
@@ -624,6 +650,20 @@ async def create_share_link(
     if not sp.allow_share and not can_admin(role):
         raise HTTPException(status_code=403, detail="该空间已关闭分享链接功能")
     if share_scope == "public":
+        allow_public = False
+        try:
+            from app.modules.config_center.kv_service import resolve_kv
+
+            kv = await resolve_kv(db, "kb.allow_public_share", tenant_id=user.tenant_id, default=False)
+            val = kv.get("value") if isinstance(kv, dict) else kv
+            allow_public = val is True or str(val).strip().lower() in ("true", "1", "yes")
+        except Exception:
+            allow_public = False
+        if not allow_public:
+            raise HTTPException(
+                status_code=403,
+                detail="全局外部公开分享总开关（kb.allow_public_share）未开启，请联系管理员在配置中心启用",
+            )
         if not user.is_superuser and "kb:doc:share_external" not in user.all_permissions:
             raise HTTPException(status_code=403, detail="缺少外部公开分享权限 kb:doc:share_external")
     token = secrets.token_urlsafe(18)
@@ -751,15 +791,77 @@ async def resolve_public_share(
     if not doc:
         raise HTTPException(status_code=404, detail="文档不存在或尚未发布")
     sp = (await db.execute(select(KbSpace).where(KbSpace.id == doc.space_id))).scalars().first()
+    # 实时重签受控图片 URL，彻底避免外链分享 4 小时后图片失效裂图
+    fresh_md = asvc.resign_asset_urls_in_text(doc.content_md or "", doc.tenant_id)
     return {
         "requires_passcode": False,
         "id": str(doc.id),
         "title": doc.title,
-        "content_md": doc.content_md or "",
+        "content_md": fresh_md,
         "word_count": doc.word_count,
         "published_at": doc.published_at.isoformat() if doc.published_at else None,
         "watermark_enabled": bool(sp and sp.watermark_enabled),
         "allow_copy": bool(sp and sp.allow_export),
+        "space_name": sp.name if sp else "",
+    }
+
+
+async def resolve_tenant_share(
+    db: AsyncSession,
+    user: User,
+    token: str,
+    *,
+    passcode: str | None = None,
+    client_ip: str = "0.0.0.0",
+) -> dict[str, Any]:
+    """L2 租户内凭链接可访问：需本租户已登录账号，凭有效分享链接获得只读或可评论视图"""
+    from sqlalchemy.orm import undefer
+
+    link = (
+        await db.execute(
+            select(KbShareLink).where(
+                KbShareLink.token == token,
+                KbShareLink.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalars().first()
+    if not link or link.is_revoked:
+        raise HTTPException(status_code=404, detail="分享链接无效或已撤销")
+    if link.expires_at and link.expires_at < utc_now():
+        raise HTTPException(status_code=410, detail="分享链接已过期")
+
+    rate_key = f"tenant:{token}:{client_ip}"
+    if link.passcode_hash:
+        await _check_passcode_rate_limit(rate_key)
+        if not passcode:
+            return {"requires_passcode": True, "title": "受保护的租户内分享文档"}
+        if not pbkdf2_sha256.verify(passcode, link.passcode_hash):
+            await _record_passcode_fail(rate_key)
+            raise HTTPException(status_code=403, detail="访问密码错误")
+
+    doc = (
+        await db.execute(
+            select(KbDocument)
+            .where(KbDocument.id == link.document_id, KbDocument.is_deleted.is_(False), KbDocument.status == "published")
+            .options(undefer(KbDocument.content_md), undefer(KbDocument.content_json))
+        )
+    ).scalars().first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="文档不存在或尚未发布")
+    sp = (await db.execute(select(KbSpace).where(KbSpace.id == doc.space_id))).scalars().first()
+    fresh_md = asvc.resign_asset_urls_in_text(doc.content_md or "", doc.tenant_id)
+    return {
+        "requires_passcode": False,
+        "id": str(doc.id),
+        "space_id": str(doc.space_id),
+        "title": doc.title,
+        "content_md": fresh_md,
+        "word_count": doc.word_count,
+        "published_at": doc.published_at.isoformat() if doc.published_at else None,
+        "watermark_enabled": bool(sp and sp.watermark_enabled),
+        "allow_copy": bool(sp and sp.allow_export),
+        "allow_comment": bool(link.allow_comment),
+        "share_scope": link.share_scope,
         "space_name": sp.name if sp else "",
     }
 
@@ -850,6 +952,57 @@ async def get_ops_insights(db: AsyncSession, user: User, space_id: uuid.UUID | N
     orphan_count = (await db.execute(select(func.count(KbAsset.id)).where(*asset_cond, KbAsset.is_orphan.is_(True)))).scalar() or 0
     total_asset_bytes = (await db.execute(select(func.coalesce(func.sum(KbAsset.file_size), 0)).where(*asset_cond))).scalar() or 0
 
+    # 损坏站内双链统计（源文档未删但目标文档已进回收站或不存在）
+    link_stmt = (
+        select(KbDocumentLink.source_doc_id, KbDocumentLink.target_id, KbDocument.title)
+        .join(KbDocument, KbDocument.id == KbDocumentLink.source_doc_id)
+        .where(
+            KbDocumentLink.tenant_id == user.tenant_id,
+            KbDocumentLink.target_type == "kb_doc",
+            KbDocument.is_deleted.is_(False),
+        )
+    )
+    if space_id:
+        link_stmt = link_stmt.where(KbDocument.space_id == space_id)
+    link_rows = (await db.execute(link_stmt.limit(500))).all()
+    target_uuids: set[uuid.UUID] = set()
+    for lr in link_rows:
+        try:
+            target_uuids.add(uuid.UUID(str(lr.target_id)))
+        except ValueError:
+            continue
+    alive_targets = (
+        set(
+            (
+                await db.execute(
+                    select(KbDocument.id).where(
+                        KbDocument.id.in_(target_uuids),
+                        KbDocument.tenant_id == user.tenant_id,
+                        KbDocument.is_deleted.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if target_uuids
+        else set()
+    )
+    broken_links = []
+    for lr in link_rows:
+        try:
+            tid = uuid.UUID(str(lr.target_id))
+        except ValueError:
+            continue
+        if tid not in alive_targets:
+            broken_links.append(
+                {
+                    "source_doc_id": str(lr.source_doc_id),
+                    "source_title": lr.title,
+                    "target_doc_id": str(tid),
+                }
+            )
+
     return {
         "total_docs": int(total_docs),
         "published_docs": int(published_docs),
@@ -858,4 +1011,6 @@ async def get_ops_insights(db: AsyncSession, user: User, space_id: uuid.UUID | N
         "zero_hit_queries": [{"query": r.query_text, "count": int(r.cnt)} for r in gap_rows],
         "orphan_assets_count": int(orphan_count),
         "total_assets_bytes": int(total_asset_bytes),
+        "broken_links_count": len(broken_links),
+        "broken_links": broken_links[:20],
     }

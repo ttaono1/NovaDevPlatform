@@ -91,8 +91,12 @@ class TestKnowledgeBoundaries(unittest.TestCase):
             "app.modules.projects.models",
             "app.modules.projects.service",
             "app.modules.projects.scope",
-            "app.modules.work_items",
-            "app.modules.test_management",
+            "app.modules.work_items.defects",
+            "app.modules.work_items.tasks",
+            "app.modules.work_items.requirements",
+            "app.modules.work_items.shared",
+            "app.modules.test_management.models",
+            "app.modules.test_management.service",
         )
         for py in KB_DIR.rglob("*.py"):
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))

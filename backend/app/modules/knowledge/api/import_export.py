@@ -8,15 +8,18 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user
 from app.core.database import get_async_session
 from app.models.user import User
 from app.modules.knowledge import ai_copilot as copilot
+from app.modules.knowledge import assets_service as asvc
 from app.modules.knowledge import importer_exporter as ie
 from app.modules.knowledge import service as svc
-from app.modules.knowledge.permissions import can_admin, can_edit
+from app.modules.knowledge.models import KbAsset
+from app.modules.knowledge.permissions import can_admin, can_edit, has_export_permission
 
 router = APIRouter()
 
@@ -52,11 +55,32 @@ async def export_doc_docx(
     db: AsyncSession = Depends(get_async_session),
     user: User = Depends(get_current_active_user),
 ):
-    """Word (.docx) 导出（支持前端直传 Mermaid/脑图 2x PNG 预渲染快路径）"""
+    """Word (.docx) 导出（支持前端直传 Mermaid/脑图 2x PNG 预渲染快路径 + 站内受控图片内嵌）"""
     doc, sp, role = await svc.get_doc(db, user, doc_id)
+    if not has_export_permission(user) and not can_admin(role):
+        raise HTTPException(status_code=403, detail="RBAC_ERROR: Permission 'kb:doc:export' missing")
     if not sp.allow_export and not can_admin(role):
         raise HTTPException(status_code=403, detail="该空间已禁止导出")
-    raw = ie.export_docx_bytes(doc.title, doc.content_md, diagram_pngs=body.diagram_pngs if body else None)
+    ref_ids = asvc.extract_referenced_asset_ids(doc.content_md)
+    asset_bytes: dict[str, bytes] = {}
+    if ref_ids:
+        rows = list(
+            (await db.execute(select(KbAsset).where(KbAsset.id.in_(ref_ids), KbAsset.tenant_id == user.tenant_id)))
+            .scalars()
+            .all()
+        )
+        for a in rows:
+            if (a.mime_type or "").startswith("image/") and "svg" not in (a.mime_type or "").lower():
+                try:
+                    asset_bytes[str(a.id)] = asvc.resolve_asset_file_path(a).read_bytes()
+                except Exception:
+                    continue
+    raw = ie.export_docx_bytes(
+        doc.title,
+        doc.content_md,
+        diagram_pngs=body.diagram_pngs if body else None,
+        asset_bytes_by_id=asset_bytes,
+    )
     fname = quote(f"{doc.title}.docx")
     return Response(
         content=raw,
@@ -72,6 +96,8 @@ async def export_space_zip(
     user: User = Depends(get_current_active_user),
 ):
     sp, role = await svc.get_space(db, user, space_id)
+    if not has_export_permission(user) and not can_admin(role):
+        raise HTTPException(status_code=403, detail="RBAC_ERROR: Permission 'kb:doc:export' missing")
     if not sp.allow_export and not can_admin(role):
         raise HTTPException(status_code=403, detail="该空间已禁止导出")
     raw = await ie.export_space_zip_bytes(db, user, sp)

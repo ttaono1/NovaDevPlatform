@@ -32,6 +32,7 @@ class SpaceUpdate(BaseModel):
     allow_export: bool | None = None
     allow_share: bool | None = None
     is_archived: bool | None = None
+    home_doc_id: uuid.UUID | None = None
 
 
 class MemberSet(BaseModel):

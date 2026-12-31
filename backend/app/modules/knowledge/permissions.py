@@ -11,8 +11,11 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -115,27 +118,35 @@ async def _explicit_role(
     return best, reasons
 
 
-async def _project_role(db: AsyncSession, user: User, space: KbSpace) -> tuple[str | None, str | None]:
+async def _project_role(db: AsyncSession, user: User, space: KbSpace) -> tuple[str | None, str | None, bool]:
+    """返回 (空间角色, 命中说明, 项目是否归档/终止冻结)"""
     if space.project_id is None:
-        return None, None
+        return None, None, False
     try:
         from app.modules.projects import facade as projects_facade
     except Exception:
-        return None, None
+        return None, None, False
     pid = space.project_id
-    visible = await projects_facade.get_visible_project_ids(db, user, module="knowledge", action="read")
-    if visible is not None and pid not in visible:
-        return None, None
-    pmap = await projects_facade.get_projects_map(db, user.tenant_id, [pid])
-    if pid not in pmap:
-        return None, None
+    info = await projects_facade.get_user_project_access_info(db, user, pid)
+    if info is None:
+        return None, None, False
+    frozen = bool(info.is_frozen)
+    pr = info.project_role
+    if pr in ("superuser", "project_owner", "project_admin"):
+        return "space_admin", f"项目管理员联动({pr}→space_admin)", frozen
+    if pr == "member":
+        return "editor", "项目成员联动(member→editor)", frozen
+    if pr == "viewer":
+        return "commenter", "项目观察者联动(viewer→commenter)", frozen
+    # 兼容项目默认项目经理字段（旧数据未写入 project_members）
     roles = await projects_facade.get_project_default_roles(db, user.tenant_id, pid)
     if user.id in roles.project_manager_ids:
-        return "space_admin", "项目管理员联动(space_admin)"
-    editable = await projects_facade.get_collaborate_project_ids(db, user, [pid])
-    if pid in editable:
-        return "editor", "项目协作权限联动(editor)"
-    return "commenter", "项目可见成员联动(commenter)"
+        return "space_admin", "项目默认经理联动(space_admin)", frozen
+    # 非项目成员：members_only 不可见；open 按空间 default_tenant_role（默认 commenter）
+    if info.visibility == "members_only":
+        return None, None, frozen
+    open_role = space.default_tenant_role if space.default_tenant_role in SPACE_ROLE_RANK else "commenter"
+    return open_role, f"公开项目非成员默认({open_role})", frozen
 
 
 async def resolve_space_role_explain(db: AsyncSession, user: User, space: KbSpace) -> tuple[str | None, list[str]]:
@@ -155,6 +166,7 @@ async def resolve_space_role_explain(db: AsyncSession, user: User, space: KbSpac
         role = max_role(role, "space_admin")
         reasons.append("平台超级管理员(space_admin)")
 
+    proj_frozen = False
     if space.space_type == "global":
         if space.visibility == "tenant_open" and space.default_tenant_role in SPACE_ROLE_RANK:
             role = max_role(role, space.default_tenant_role)
@@ -178,15 +190,15 @@ async def resolve_space_role_explain(db: AsyncSession, user: User, space: KbSpac
             role = max_role(role, space.default_tenant_role)
             reasons.append(f"部门空间跨部门默认({space.default_tenant_role})")
     elif space.space_type == "project":
-        pr, preason = await _project_role(db, user, space)
+        pr, preason, proj_frozen = await _project_role(db, user, space)
         if pr:
             role = max_role(role, pr)
             if preason:
                 reasons.append(preason)
 
-    if role and space.is_archived and role_rank(role) > role_rank("commenter"):
+    if role and (space.is_archived or proj_frozen) and role_rank(role) > role_rank("commenter"):
         role = "commenter"
-        reasons.append("空间已归档降级为只读可评(commenter)")
+        reasons.append("项目已归档/终止冻结为只读可评(commenter)" if proj_frozen else "空间已归档降级为只读可评(commenter)")
     return role, reasons
 
 
@@ -326,47 +338,59 @@ async def resolve_doc_role(
 
 async def filter_readable_doc_ids(db: AsyncSession, user: User, doc_ids: Iterable[uuid.UUID]) -> set[uuid.UUID]:
     """统一 Fail-Closed 批量过滤：同时校验租户、空间、草稿、祖先私密子树与快捷引用目标"""
-    ids = list({i for i in doc_ids if i is not None})
-    if not ids:
-        return set()
-    docs = list(
-        (
-            await db.execute(
-                select(KbDocument).where(
-                    KbDocument.id.in_(ids),
-                    KbDocument.tenant_id == user.tenant_id,
-                    KbDocument.is_deleted.is_(False),
+    try:
+        ids = list({i for i in doc_ids if i is not None})
+        if not ids:
+            return set()
+        docs = list(
+            (
+                await db.execute(
+                    select(KbDocument).where(
+                        KbDocument.id.in_(ids),
+                        KbDocument.tenant_id == user.tenant_id,
+                        KbDocument.is_deleted.is_(False),
+                    )
                 )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
-    space_ids = {d.space_id for d in docs}
-    spaces = {
-        s.id: s
-        for s in (
-            await db.execute(select(KbSpace).where(KbSpace.id.in_(space_ids), KbSpace.is_deleted.is_(False)))
-        )
-        .scalars()
-        .all()
-    }
-    space_role_cache: dict[uuid.UUID, str | None] = {}
-    allowed: set[uuid.UUID] = set()
-    for d in docs:
-        sp = spaces.get(d.space_id)
-        if not sp:
-            continue
-        if sp.id not in space_role_cache:
-            space_role_cache[sp.id] = await resolve_space_role(db, user, sp)
-        sr = space_role_cache[sp.id]
-        eff = await resolve_doc_role(db, user, sp, d, space_role=sr)
-        if not eff:
-            continue
-        if d.status == "draft" and not can_edit(eff) and d.author_id != user.id:
-            continue
-        allowed.add(d.id)
-    return allowed
+        space_ids = {d.space_id for d in docs}
+        spaces = {
+            s.id: s
+            for s in (
+                await db.execute(select(KbSpace).where(KbSpace.id.in_(space_ids), KbSpace.is_deleted.is_(False)))
+            )
+            .scalars()
+            .all()
+        }
+        space_role_cache: dict[uuid.UUID, str | None] = {}
+        allowed: set[uuid.UUID] = set()
+        for d in docs:
+            sp = spaces.get(d.space_id)
+            if not sp:
+                continue
+            if sp.id not in space_role_cache:
+                space_role_cache[sp.id] = await resolve_space_role(db, user, sp)
+            sr = space_role_cache[sp.id]
+            eff = await resolve_doc_role(db, user, sp, d, space_role=sr)
+            if not eff:
+                continue
+            if d.status == "draft" and not can_edit(eff) and d.author_id != user.id:
+                continue
+            allowed.add(d.id)
+        return allowed
+    except Exception as exc:
+        logger.warning("filter_readable_doc_ids fail-closed triggered: %s", exc)
+        return set()
+
+
+def has_export_permission(user: User) -> bool:
+    """校验 L1 平台 RBAC 导出权限码 kb:doc:export"""
+    if getattr(user, "is_superuser", False):
+        return True
+    perms = getattr(user, "all_permissions", None) or set()
+    return "kb:doc:export" in perms
 
 
 def can_read(role: str | None) -> bool:

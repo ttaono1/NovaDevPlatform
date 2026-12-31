@@ -50,7 +50,9 @@ import { isModuleEnabled } from '@/core/moduleRegistry'
 import { useUserStore } from '@/stores/user'
 import {
   knowledgeApi,
+  type KbCommentItem,
   type KbDocDetail,
+  type KbSearchHit,
   type KbSpaceItem,
   type KbTrashItem,
   type KbTreeNode,
@@ -110,7 +112,40 @@ const importExportOpen = ref(false)
 const shareAclOpen = ref(false)
 const askOpen = ref(false)
 
+// 新增：评论高亮联动、阅读进度条、无 window.prompt 弹窗、移动/快捷方式/替代归档/批量多选/Cmd+K 速搜
+const docComments = ref<KbCommentItem[]>([])
+const readingProgress = ref(0)
+const activeHeadingLabel = ref('')
+const syncingRepo = ref(false)
+
+const promptModalOpen = ref(false)
+const promptModalTitle = ref('')
+const promptModalValue = ref('')
+let promptModalOnOk: ((val: string) => Promise<void>) | null = null
+
+const moveModalOpen = ref(false)
+const moveTargetDoc = ref<KbTreeNode | null>(null)
+const moveDestSpaceId = ref<string>('')
+const moveDestParentId = ref<string | undefined>(undefined)
+
+const shortcutModalOpen = ref(false)
+const shortcutSourceNode = ref<KbTreeNode | null>(null)
+const shortcutDestSpaceId = ref<string>('')
+
+const supersedeModalOpen = ref(false)
+const supersedeTargetId = ref<string | undefined>(undefined)
+
+const batchMode = ref(false)
+const batchSelectedIds = ref<string[]>([])
+
+const quickSearchOpen = ref(false)
+const quickSearchQ = ref('')
+const quickSearchHits = ref<KbSearchHit[]>([])
+const quickSearching = ref(false)
+let quickSearchTimer: number | null = null
+
 let docRequestSeq = 0
+let docAbortController: AbortController | null = null
 
 const canEditSpace = computed(() => {
   const r = currentSpace.value?.my_role
@@ -167,11 +202,16 @@ async function loadSpaceTree(spaceId: string) {
 
 async function loadDoc(docId: string, openEdit = false, focusTitle = false) {
   const seq = ++docRequestSeq
+  docAbortController?.abort()
+  docAbortController = new AbortController()
   loadingDoc.value = true
   isEditing.value = false
   accessDenied.value = null
+  docComments.value = []
+  readingProgress.value = 0
+  activeHeadingLabel.value = ''
   try {
-    const doc = await knowledgeApi.getDoc(docId, true)
+    const doc = await knowledgeApi.getDoc(docId, true, docAbortController.signal)
     if (seq !== docRequestSeq) return
     // 快捷引用节点自动跳转原文档（零提权）
     if (doc.doc_type === 'shortcut' && doc.shortcut_target_id) {
@@ -182,12 +222,20 @@ async function loadDoc(docId: string, openEdit = false, focusTitle = false) {
     if (!currentSpace.value || currentSpace.value.id !== doc.space_id) {
       await loadSpaceTree(doc.space_id)
     }
+    if (doc.doc_type === 'doc') {
+      void knowledgeApi
+        .listComments(doc.id)
+        .then((list) => {
+          if (seq === docRequestSeq) docComments.value = list || []
+        })
+        .catch(() => {})
+    }
     if (openEdit && doc.can_edit && doc.doc_type === 'doc' && doc.source_type !== 'git_repo') {
       focusTitleOnEdit.value = focusTitle
       isEditing.value = true
     }
   } catch (e: any) {
-    if (seq !== docRequestSeq) return
+    if (seq !== docRequestSeq || e?.code === 'ERR_CANCELED' || e?.name === 'CanceledError') return
     const detail = e?.response?.data?.detail
     if (e?.response?.status === 403 && detail && typeof detail === 'object' && detail.code === 'KB_ACCESS_DENIED') {
       accessDenied.value = detail
@@ -250,51 +298,88 @@ function handleSelectNode(node: KbTreeNode) {
   router.push(`/knowledge/docs/${node.id}`)
 }
 
+function openPromptModal(title: string, defaultVal: string, onOk: (val: string) => Promise<void>) {
+  promptModalTitle.value = title
+  promptModalValue.value = defaultVal
+  promptModalOnOk = onOk
+  promptModalOpen.value = true
+}
+
+async function confirmPromptModal() {
+  const val = promptModalValue.value.trim()
+  if (!val) {
+    message.warning('请输入名称')
+    return
+  }
+  promptModalOpen.value = false
+  if (promptModalOnOk) {
+    try {
+      await promptModalOnOk(val)
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败')
+    }
+  }
+}
+
 async function handleCreateNode(parentId: string | null, docType: 'doc' | 'folder') {
   if (!currentSpace.value) return
   if (docType === 'folder') {
-    const folderTitle = window.prompt('请输入目录名称', '新建目录')
-    if (!folderTitle || !folderTitle.trim()) return
+    const sid = currentSpace.value.id
+    openPromptModal('新建目录', '新建目录', async (folderTitle) => {
+      const created = await knowledgeApi.createDoc({
+        space_id: sid,
+        parent_id: parentId,
+        title: folderTitle,
+        doc_type: 'folder',
+      })
+      await loadSpaceTree(sid)
+      router.push(`/knowledge/docs/${created.id}`)
+    })
+    return
+  }
+  try {
     const created = await knowledgeApi.createDoc({
       space_id: currentSpace.value.id,
       parent_id: parentId,
-      title: folderTitle.trim(),
-      doc_type: 'folder',
+      title: '无标题文档',
+      doc_type: 'doc',
     })
     await loadSpaceTree(currentSpace.value.id)
-    router.push(`/knowledge/docs/${created.id}`)
-    return
+    router.push({ path: `/knowledge/docs/${created.id}`, query: { edit: '1', new: '1' } })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '新建文档失败')
   }
-  const created = await knowledgeApi.createDoc({
-    space_id: currentSpace.value.id,
-    parent_id: parentId,
-    title: '无标题文档',
-    doc_type: 'doc',
-  })
-  await loadSpaceTree(currentSpace.value.id)
-  router.push({ path: `/knowledge/docs/${created.id}`, query: { edit: '1', new: '1' } })
 }
 
 async function handleRenameNode(node: KbTreeNode) {
-  const next = window.prompt('重命名', node.title)
-  if (!next || !next.trim() || next.trim() === node.title) return
-  await knowledgeApi.updateDocMeta(node.id, { title: next.trim() })
-  node.title = next.trim()
-  if (activeDoc.value?.id === node.id) activeDoc.value.title = next.trim()
-  message.success('已重命名')
+  openPromptModal('重命名', node.title, async (next) => {
+    if (next === node.title) return
+    await knowledgeApi.updateDocMeta(node.id, { title: next })
+    node.title = next
+    if (activeDoc.value?.id === node.id) activeDoc.value.title = next
+    message.success('已重命名')
+  })
 }
 
 async function handleDuplicateNode(node: { id: string; title: string }) {
-  const copy = await knowledgeApi.duplicateDoc(node.id)
-  message.success('已创建可编辑副本')
-  if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
-  router.push(`/knowledge/docs/${copy.id}`)
+  try {
+    const copy = await knowledgeApi.duplicateDoc(node.id)
+    message.success('已创建可编辑副本')
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+    router.push(`/knowledge/docs/${copy.id}`)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '复制副本失败')
+  }
 }
 
 async function handleTogglePin(node: KbTreeNode) {
-  await knowledgeApi.updateDocMeta(node.id, { is_pinned: !node.is_pinned })
-  if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
-  message.success(node.is_pinned ? '已取消置顶' : '已置顶')
+  try {
+    await knowledgeApi.updateDocMeta(node.id, { is_pinned: !node.is_pinned })
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+    message.success(node.is_pinned ? '已取消置顶' : '已置顶')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '置顶操作失败')
+  }
 }
 
 function handleDeleteNode(node: KbTreeNode) {
@@ -305,22 +390,151 @@ function handleDeleteNode(node: KbTreeNode) {
     okType: 'danger',
     cancelText: '取消',
     async onOk() {
-      await knowledgeApi.deleteDoc(node.id)
-      message.success('已移入回收站')
-      if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
-      if (activeDoc.value?.id === node.id) {
-        activeDoc.value = null
-        isEditing.value = false
-        if (currentSpace.value) router.push(`/knowledge/spaces/${currentSpace.value.id}`)
+      try {
+        await knowledgeApi.deleteDoc(node.id)
+        message.success('已移入回收站')
+        if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+        if (activeDoc.value?.id === node.id) {
+          activeDoc.value = null
+          isEditing.value = false
+          if (currentSpace.value) router.push(`/knowledge/spaces/${currentSpace.value.id}`)
+        }
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || '删除失败')
       }
     },
   })
 }
 
 async function handleMoveNode(docId: string, newParentId: string | null, beforeId: string | null) {
-  await knowledgeApi.moveDoc(docId, newParentId, beforeId)
-  if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
-  message.success('目录位置已更新')
+  try {
+    await knowledgeApi.moveDoc(docId, newParentId, beforeId)
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+    message.success('目录位置已更新')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移动失败')
+  }
+}
+
+function openMoveModal(node: KbTreeNode) {
+  moveTargetDoc.value = node
+  moveDestSpaceId.value = currentSpace.value?.id || ''
+  moveDestParentId.value = undefined
+  moveModalOpen.value = true
+}
+
+async function confirmMoveModal() {
+  if (!moveTargetDoc.value || !moveDestSpaceId.value) return
+  try {
+    await knowledgeApi.moveDoc(
+      moveTargetDoc.value.id,
+      moveDestParentId.value || null,
+      null,
+      moveDestSpaceId.value !== currentSpace.value?.id ? moveDestSpaceId.value : null,
+    )
+    moveModalOpen.value = false
+    message.success('已移动至目标位置')
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '移动失败')
+  }
+}
+
+function openShortcutModal(node: KbTreeNode) {
+  shortcutSourceNode.value = node
+  shortcutDestSpaceId.value = spaces.value.find((s) => s.id !== currentSpace.value?.id)?.id || currentSpace.value?.id || ''
+  shortcutModalOpen.value = true
+}
+
+async function confirmCreateShortcut() {
+  if (!shortcutSourceNode.value || !shortcutDestSpaceId.value) return
+  try {
+    await knowledgeApi.createShortcut({
+      space_id: shortcutDestSpaceId.value,
+      target_doc_id: shortcutSourceNode.value.id,
+    })
+    shortcutModalOpen.value = false
+    message.success('已创建跨空间快捷引用（严格沿用原文档权限）')
+    if (shortcutDestSpaceId.value === currentSpace.value?.id) await loadSpaceTree(currentSpace.value.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '创建快捷引用失败')
+  }
+}
+
+function toggleBatchSelect(docId: string) {
+  if (batchSelectedIds.value.includes(docId)) {
+    batchSelectedIds.value = batchSelectedIds.value.filter((x) => x !== docId)
+  } else {
+    batchSelectedIds.value = [...batchSelectedIds.value, docId]
+  }
+}
+
+async function handleBatchDelete() {
+  if (!batchSelectedIds.value.length) return
+  Modal.confirm({
+    title: `批量移入回收站（${batchSelectedIds.value.length} 项）？`,
+    okType: 'danger',
+    okText: '确认批量删除',
+    cancelText: '取消',
+    async onOk() {
+      try {
+        const res = await knowledgeApi.batchDocs({ doc_ids: batchSelectedIds.value, action: 'delete' })
+        message.success(`已批量移入回收站 ${res.processed} 项`)
+        batchSelectedIds.value = []
+        batchMode.value = false
+        if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || '批量删除失败')
+      }
+    },
+  })
+}
+
+async function handleSyncGitRepo() {
+  if (!activeDoc.value || !currentSpace.value || !activeDoc.value.source_ref) return
+  const repoId = activeDoc.value.source_ref.split(':')[0]
+  if (!repoId) return
+  syncingRepo.value = true
+  try {
+    const res = await knowledgeApi.syncCodeRepo(currentSpace.value.id, repoId)
+    message.success(res.message || `已同步代码仓文档 ${res.synced} 篇`)
+    await loadSpaceTree(currentSpace.value.id)
+    await loadDoc(activeDoc.value.id, false, false)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '同步代码仓失败')
+  } finally {
+    syncingRepo.value = false
+  }
+}
+
+async function handleConfirmSupersede() {
+  if (!activeDoc.value) return
+  try {
+    await knowledgeApi.supersedeDoc(activeDoc.value.id, supersedeTargetId.value || null)
+    supersedeModalOpen.value = false
+    message.success('文档已标记为过时归档')
+    await loadDoc(activeDoc.value.id, false, false)
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '标记过时失败')
+  }
+}
+
+function onQuickSearchInput() {
+  if (quickSearchTimer) window.clearTimeout(quickSearchTimer)
+  const q = quickSearchQ.value.trim()
+  if (!q) {
+    quickSearchHits.value = []
+    return
+  }
+  quickSearchTimer = window.setTimeout(async () => {
+    quickSearching.value = true
+    try {
+      quickSearchHits.value = await knowledgeApi.search({ q, limit: 15 })
+    } finally {
+      quickSearching.value = false
+    }
+  }, 200)
 }
 
 function enterEdit() {
@@ -346,10 +560,14 @@ async function onEditorExit() {
 
 async function handleQuickPublishBanner() {
   if (!activeDoc.value) return
-  const res = await knowledgeApi.publish(activeDoc.value.id)
-  message.success(`已发布 v${res.version_no}`)
-  await loadDoc(activeDoc.value.id, false, false)
-  if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+  try {
+    const res = await knowledgeApi.publish(activeDoc.value.id)
+    message.success(`已发布 v${res.version_no}`)
+    await loadDoc(activeDoc.value.id, false, false)
+    if (currentSpace.value) await loadSpaceTree(currentSpace.value.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '发布失败')
+  }
 }
 
 function handleDiscardBanner() {
@@ -362,49 +580,73 @@ function handleDiscardBanner() {
     cancelText: '取消',
     async onOk() {
       if (!activeDoc.value) return
-      await knowledgeApi.discardDraft(activeDoc.value.id)
-      message.success('已放弃未发布修改')
-      await loadDoc(activeDoc.value.id, false, false)
+      try {
+        await knowledgeApi.discardDraft(activeDoc.value.id)
+        message.success('已放弃未发布修改')
+        await loadDoc(activeDoc.value.id, false, false)
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || '放弃草稿失败')
+      }
     },
   })
 }
 
 async function handleToggleFavorite() {
   if (!activeDoc.value) return
-  const res = await knowledgeApi.toggleFavorite(activeDoc.value.id)
-  activeDoc.value.is_favorite = res.is_favorite
-  message.success(res.is_favorite ? '已加入收藏' : '已取消收藏')
+  try {
+    const res = await knowledgeApi.toggleFavorite(activeDoc.value.id)
+    activeDoc.value.is_favorite = res.is_favorite
+    message.success(res.is_favorite ? '已加入收藏' : '已取消收藏')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '收藏操作失败')
+  }
 }
 
 async function handleToggleHelpful() {
   if (!activeDoc.value) return
-  const res = await knowledgeApi.toggleHelpful(activeDoc.value.id)
-  activeDoc.value.is_helpful = res.is_helpful
-  activeDoc.value.helpful_count = res.helpful_count
+  try {
+    const res = await knowledgeApi.toggleHelpful(activeDoc.value.id)
+    activeDoc.value.is_helpful = res.is_helpful
+    activeDoc.value.helpful_count = res.helpful_count
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '反馈失败')
+  }
 }
 
 async function handleToggleAutoNumber() {
   if (!activeDoc.value) return
-  const next = !autoNumberHeadings.value
-  await knowledgeApi.updateDocMeta(activeDoc.value.id, { doc_settings: { auto_number_headings: next } })
-  activeDoc.value.doc_settings = { ...(activeDoc.value.doc_settings || {}), auto_number_headings: next }
-  message.success(next ? '已开启自动多级章节编号' : '已关闭自动章节编号')
+  try {
+    const next = !autoNumberHeadings.value
+    await knowledgeApi.updateDocMeta(activeDoc.value.id, { doc_settings: { auto_number_headings: next } })
+    activeDoc.value.doc_settings = { ...(activeDoc.value.doc_settings || {}), auto_number_headings: next }
+    message.success(next ? '已开启自动多级章节编号' : '已关闭自动章节编号')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '切换编号失败')
+  }
 }
 
 async function handleTogglePublishMode() {
   if (!activeDoc.value) return
-  const next = activeDoc.value.effective_publish_mode === 'auto' ? 'manual' : 'auto'
-  await knowledgeApi.updateDocMeta(activeDoc.value.id, { publish_mode: next })
-  activeDoc.value.publish_mode = next
-  activeDoc.value.effective_publish_mode = next
-  message.success(next === 'manual' ? '已切换为手动发布模式' : '已切换为自动发布模式')
+  try {
+    const next = activeDoc.value.effective_publish_mode === 'auto' ? 'manual' : 'auto'
+    await knowledgeApi.updateDocMeta(activeDoc.value.id, { publish_mode: next })
+    activeDoc.value.publish_mode = next
+    activeDoc.value.effective_publish_mode = next
+    message.success(next === 'manual' ? '已切换为手动发布模式' : '已切换为自动发布模式')
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '切换发布模式失败')
+  }
 }
 
 async function handleMarkReviewed() {
   if (!activeDoc.value) return
-  await knowledgeApi.reviewDoc(activeDoc.value.id, activeDoc.value.review_cycle_days || 90)
-  message.success('已确认文档内容有效，保鲜期已续期 90 天')
-  await loadDoc(activeDoc.value.id, false, false)
+  try {
+    await knowledgeApi.reviewDoc(activeDoc.value.id, activeDoc.value.review_cycle_days || 90)
+    message.success('已确认文档内容有效，保鲜期已续期 90 天')
+    await loadDoc(activeDoc.value.id, false, false)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '保鲜复核失败')
+  }
 }
 
 function handlePrintPdf() {
@@ -430,19 +672,33 @@ function onFocusQuote(quoteText: string) {
 async function openTrash() {
   if (!currentSpace.value) return
   trashOpen.value = true
-  trashList.value = await knowledgeApi.listTrash(currentSpace.value.id)
+  try {
+    trashList.value = await knowledgeApi.listTrash(currentSpace.value.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '加载回收站失败')
+  }
 }
 
 async function handleRestoreTrash(id: string) {
-  await knowledgeApi.restoreDoc(id)
-  message.success('已恢复文档')
-  if (currentSpace.value) {
-    trashList.value = await knowledgeApi.listTrash(currentSpace.value.id)
-    await loadSpaceTree(currentSpace.value.id)
+  try {
+    await knowledgeApi.restoreDoc(id)
+    message.success('已恢复文档')
+    if (currentSpace.value) {
+      trashList.value = await knowledgeApi.listTrash(currentSpace.value.id)
+      await loadSpaceTree(currentSpace.value.id)
+    }
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '恢复失败')
   }
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    quickSearchOpen.value = true
+    return
+  }
+  const activeEl = document.activeElement as HTMLElement | null
   if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
     e.preventDefault()
     sidebarCollapsed.value = !sidebarCollapsed.value
@@ -452,8 +708,9 @@ function onGlobalKeydown(e: KeyboardEvent) {
     !e.metaKey &&
     !e.ctrlKey &&
     !e.altKey &&
-    document.activeElement?.tagName !== 'INPUT' &&
-    document.activeElement?.tagName !== 'TEXTAREA'
+    activeEl?.tagName !== 'INPUT' &&
+    activeEl?.tagName !== 'TEXTAREA' &&
+    !activeEl?.isContentEditable
   ) {
     enterEdit()
   }
@@ -468,6 +725,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  docAbortController?.abort()
   window.removeEventListener('keydown', onGlobalKeydown)
 })
 </script>
@@ -503,6 +761,14 @@ onBeforeUnmount(() => {
         <a-tooltip v-if="canEditSpace" title="新建目录">
           <a-button size="small" @click="handleCreateNode(null, 'folder')"><FolderAddOutlined /></a-button>
         </a-tooltip>
+        <a-tooltip v-if="canEditSpace" :title="batchMode ? '退出批量选择' : '批量多选治理'">
+          <a-button size="small" :type="batchMode ? 'primary' : 'default'" @click="batchMode = !batchMode; batchSelectedIds = []">☑</a-button>
+        </a-tooltip>
+      </div>
+
+      <div v-if="batchMode && batchSelectedIds.length" class="kb-batch-strip">
+        <span>已选 {{ batchSelectedIds.length }} 项</span>
+        <a-button size="small" danger @click="handleBatchDelete">批量移入回收站</a-button>
       </div>
 
       <div class="kb-sb-tree">
@@ -513,6 +779,8 @@ onBeforeUnmount(() => {
             :can-edit="canEditSpace"
             :can-admin="canAdminSpace"
             :filter-text="treeFilter"
+            :batch-mode="batchMode"
+            :selected-ids="batchSelectedIds"
             @select="handleSelectNode"
             @create="handleCreateNode"
             @rename="handleRenameNode"
@@ -520,6 +788,9 @@ onBeforeUnmount(() => {
             @toggle-pin="handleTogglePin"
             @delete="handleDeleteNode"
             @move="handleMoveNode"
+            @open-move-modal="openMoveModal"
+            @create-shortcut="openShortcutModal"
+            @toggle-select="toggleBatchSelect"
           />
         </a-spin>
       </div>
@@ -545,6 +816,7 @@ onBeforeUnmount(() => {
     <!-- 中间主工作区 -->
     <main class="kb-main">
       <header class="kb-topbar">
+        <div v-if="readingProgress > 0 && !isEditing" class="kb-progress-line" :style="{ width: `${readingProgress}%` }" />
         <div class="kb-tb-left">
           <a-tooltip :title="sidebarCollapsed ? '展开目录 (Cmd+\\)' : '收起目录 (Cmd+\\)'">
             <a-button type="text" size="small" @click="sidebarCollapsed = !sidebarCollapsed">
@@ -562,10 +834,16 @@ onBeforeUnmount(() => {
               <a @click.prevent="router.push(`/knowledge/docs/${c.id}`)">{{ c.title }}</a>
             </a-breadcrumb-item>
             <a-breadcrumb-item v-if="activeDoc">{{ activeDoc.title }}</a-breadcrumb-item>
+            <a-breadcrumb-item v-if="activeHeadingLabel && readingProgress > 5 && !isEditing">
+              <span style="color: #69b1ff">{{ activeHeadingLabel }}</span>
+            </a-breadcrumb-item>
           </a-breadcrumb>
         </div>
 
         <div class="kb-tb-right">
+          <a-tooltip title="快速搜索知识库 (Cmd/Ctrl+K)">
+            <a-button size="small" @click="quickSearchOpen = true"><SearchOutlined /> 速搜</a-button>
+          </a-tooltip>
           <a-button size="small" @click="askOpen = true"><RobotOutlined /> 问知识库</a-button>
 
           <template v-if="activeDoc && activeDoc.doc_type === 'doc'">
@@ -604,6 +882,19 @@ onBeforeUnmount(() => {
                   </a-menu-item>
                   <a-menu-item v-if="activeDoc.can_edit" key="review" @click="handleMarkReviewed">
                     <CheckCircleOutlined /> 确认内容有效（保鲜续期）
+                  </a-menu-item>
+                  <a-menu-item v-if="activeDoc.can_edit && activeDoc.status !== 'archived'" key="supersede" @click="supersedeTargetId = undefined; supersedeModalOpen = true">
+                    📦 标记过时归档并指定替代文档…
+                  </a-menu-item>
+                  <a-menu-divider />
+                  <a-menu-item key="copy-rich" @click="viewerRef?.copyDocAs('rich')">
+                    <CopyOutlined /> 复制全文为富文本（适配飞书/Word）
+                  </a-menu-item>
+                  <a-menu-item key="copy-md" @click="viewerRef?.copyDocAs('md')">
+                    <CopyOutlined /> 复制全文为标准 Markdown
+                  </a-menu-item>
+                  <a-menu-item key="copy-link" @click="viewerRef?.copyDocAs('link')">
+                    <LinkOutlined /> 复制带标题文档链接
                   </a-menu-item>
                   <a-menu-divider />
                   <a-menu-item v-if="isModuleEnabled('test_management')" key="aigen" @click="handleSendToAiCaseGen">
@@ -653,12 +944,30 @@ onBeforeUnmount(() => {
 
           <!-- 情况 1：已选中文档 -->
           <div v-else-if="activeDoc && activeDoc.doc_type === 'doc'" class="kb-paper" :class="{ wide: wideMode }">
+            <!-- 已过时归档强提示横幅 -->
+            <div v-if="activeDoc.status === 'archived'" class="kb-draft-banner">
+              <span>📦 本文档已被标记为「已过时归档」，默认不参与 AI 问答召回。</span>
+              <a-button
+                v-if="activeDoc.superseded_by_doc_id"
+                size="small"
+                type="primary"
+                @click="router.push(`/knowledge/docs/${activeDoc.superseded_by_doc_id}`)"
+              >
+                前往替代新文档 →
+              </a-button>
+            </div>
+
             <!-- 代码仓只读镜像横幅 -->
             <div v-if="activeDoc.source_type === 'git_repo'" class="kb-info-banner">
               <span>📦 本文档为代码仓只读镜像（支持划词批注与评论，下次同步自动更新）</span>
-              <a-button size="small" @click="handleDuplicateNode({ id: activeDoc.id, title: activeDoc.title })">
-                复制为可编辑副本
-              </a-button>
+              <a-space size="small">
+                <a-button v-if="canEditSpace" size="small" :loading="syncingRepo" @click="handleSyncGitRepo">
+                  🔄 立即同步
+                </a-button>
+                <a-button size="small" @click="handleDuplicateNode({ id: activeDoc.id, title: activeDoc.title })">
+                  复制为可编辑副本
+                </a-button>
+              </a-space>
             </div>
 
             <!-- 编辑保护锁提示 -->
@@ -704,6 +1013,7 @@ onBeforeUnmount(() => {
               v-if="isEditing"
               :doc-id="activeDoc.id"
               :space-id="activeDoc.space_id"
+              :project-id="activeDoc.space.project_id"
               :initial-title="editInitialTitle"
               :initial-content-json="editInitialContent"
               :initial-epoch="activeDoc.draft?.collab_epoch || 1"
@@ -714,6 +1024,7 @@ onBeforeUnmount(() => {
               @saved="() => currentSpace && loadSpaceTree(currentSpace.id)"
               @exit-edit="onEditorExit"
               @discarded="onEditorExit"
+              @request-import="importExportOpen = true"
             />
 
             <!-- 纯净阅读态 -->
@@ -732,13 +1043,17 @@ onBeforeUnmount(() => {
               <KbDocViewer
                 ref="viewerRef"
                 :doc-id="activeDoc.id"
+                :title="activeDoc.title"
                 :markdown="activeDoc.content_md"
+                :comments="docComments"
                 :auto-number-headings="autoNumberHeadings"
                 :can-comment="canCommentDoc"
                 :highlight-text="highlightQuery"
                 :watermark-text="watermarkText"
                 @request-edit="enterEdit"
                 @annotate-selection="onAnnotateSelection"
+                @select-comment="commentsOpen = true"
+                @reading-progress="({ percent, activeHeading }) => { readingProgress = percent; activeHeadingLabel = activeHeading }"
               />
 
               <!-- 底部反向引用 Backlinks -->
@@ -857,7 +1172,7 @@ onBeforeUnmount(() => {
       :can-edit="activeDoc.can_edit"
       :has-draft="activeDoc.has_unpublished_changes"
       :initial-compare-draft="revCompareDraft"
-      @reverted="loadDoc(activeDoc.id, false, false)"
+      @reverted="async () => { if (activeDoc) await loadDoc(activeDoc.id, false, false); if (currentSpace) await loadSpaceTree(currentSpace.id) }"
     />
 
     <KbAssetManagerDrawer
@@ -890,6 +1205,7 @@ onBeforeUnmount(() => {
       :doc-title="activeDoc.title"
       :can-manage-acl="canManageDocAcl"
       :can-simulate="canAdminSpace"
+      :allow-share="currentSpace.allow_share"
       @acl-updated="loadDoc(activeDoc.id, false, false)"
     />
 
@@ -917,6 +1233,89 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </a-modal>
+
+    <!-- 统一输入弹窗（取代原生 window.prompt） -->
+    <a-modal v-model:open="promptModalOpen" :title="promptModalTitle" ok-text="确定" cancel-text="取消" @ok="confirmPromptModal">
+      <a-input v-model:value="promptModalValue" placeholder="请输入名称" @press-enter="confirmPromptModal" />
+    </a-modal>
+
+    <!-- 跨空间/目录移动弹窗 -->
+    <a-modal v-model:open="moveModalOpen" title="移动文档 / 目录" ok-text="确认移动" cancel-text="取消" @ok="confirmMoveModal">
+      <a-form layout="vertical">
+        <a-form-item label="目标知识空间">
+          <a-select v-model:value="moveDestSpaceId" @change="moveDestParentId = undefined">
+            <a-select-option v-for="sp in spaces" :key="sp.id" :value="sp.id">{{ sp.icon || '📚' }} {{ sp.name }}</a-select-option>
+          </a-select>
+        </a-form-item>
+        <a-form-item v-if="moveDestSpaceId === currentSpace?.id" label="目标父目录（留空则移至根目录）">
+          <a-select v-model:value="moveDestParentId" allow-clear placeholder="空间根目录">
+            <a-select-option
+              v-for="f in treeNodes.filter((n) => n.doc_type === 'folder' && n.id !== moveTargetDoc?.id)"
+              :key="f.id"
+              :value="f.id"
+            >
+              📁 {{ f.title }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- 跨空间挂载快捷引用弹窗 -->
+    <a-modal v-model:open="shortcutModalOpen" title="跨空间挂载快捷引用（永不提权）" ok-text="挂载快捷方式" cancel-text="取消" @ok="confirmCreateShortcut">
+      <p style="font-size: 12.5px; color: rgba(255,255,255,0.6)">
+        将「{{ shortcutSourceNode?.title }}」以快捷引用形式挂载到目标空间；原文档更新时所有挂载处同步最新，访问权限 100% 沿用原文档。
+      </p>
+      <a-select v-model:value="shortcutDestSpaceId" style="width: 100%">
+        <a-select-option v-for="sp in spaces" :key="sp.id" :value="sp.id">{{ sp.icon || '📚' }} {{ sp.name }}</a-select-option>
+      </a-select>
+    </a-modal>
+
+    <!-- 标记过时归档并指定替代文档弹窗 -->
+    <a-modal v-model:open="supersedeModalOpen" title="标记文档过时归档" ok-text="确认归档" cancel-text="取消" @ok="handleConfirmSupersede">
+      <a-form layout="vertical">
+        <a-form-item label="可选：指定替代新文档（读者访问时将引导跳转）">
+          <a-select v-model:value="supersedeTargetId" allow-clear show-search option-filter-prop="label" placeholder="不指定替代文档">
+            <a-select-option
+              v-for="n in treeNodes.filter((x) => x.doc_type === 'doc' && x.id !== activeDoc?.id)"
+              :key="n.id"
+              :value="n.id"
+              :label="n.title"
+            >
+              📄 {{ n.title }}
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- Cmd/Ctrl+K 知识库全局速搜面板 -->
+    <a-modal v-model:open="quickSearchOpen" title="🔍 知识库速搜（Cmd/Ctrl+K）" :footer="null" width="600px">
+      <a-input
+        v-model:value="quickSearchQ"
+        size="large"
+        allow-clear
+        placeholder="输入关键词直达命中段落…"
+        @input="onQuickSearchInput"
+      />
+      <a-spin :spinning="quickSearching">
+        <div style="max-height: 360px; overflow-y: auto; margin-top: 10px">
+          <a-empty v-if="quickSearchQ.trim() && !quickSearchHits.length && !quickSearching" description="未匹配到已发布文档" />
+          <div
+            v-for="h in quickSearchHits"
+            :key="h.id"
+            class="kb-trash-row"
+            style="cursor: pointer; margin-bottom: 6px"
+            @click="quickSearchOpen = false; router.push({ path: `/knowledge/docs/${h.id}`, query: { highlight: quickSearchQ.trim() } })"
+          >
+            <div>
+              <strong>📄 {{ h.title }}</strong> <a-tag>{{ h.space_name }}</a-tag>
+              <div class="kb-trash-sub">{{ h.snippet }}</div>
+            </div>
+          </div>
+        </div>
+      </a-spin>
+    </a-modal>
   </div>
 </template>
 
@@ -940,6 +1339,7 @@ onBeforeUnmount(() => {
 .kb-topbar {
   height: 48px;
   flex-shrink: 0;
+  position: relative;
   padding: 0 16px;
   border-bottom: 1px solid #2f2f2f;
   background: #1a1a1a;
@@ -947,6 +1347,26 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+.kb-progress-line {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 2px;
+  background: #1890ff;
+  transition: width 0.12s linear;
+}
+.kb-batch-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  margin: 0 8px 6px;
+  background: rgba(24, 144, 255, 0.14);
+  border: 1px solid rgba(24, 144, 255, 0.35);
+  border-radius: 6px;
+  font-size: 12px;
+  color: #69b1ff;
 }
 .kb-tb-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 .kb-crumbs { overflow: hidden; white-space: nowrap; }
@@ -1047,6 +1467,18 @@ onBeforeUnmount(() => {
 .kb-trash-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border: 1px solid #303030; border-radius: 8px; }
 .kb-trash-sub { font-size: 12px; color: rgba(255, 255, 255, 0.45); margin-top: 2px; }
 
+@media (max-width: 768px) {
+  .kb-workspace { position: relative; }
+  .kb-sidebar {
+    position: absolute;
+    z-index: 30;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.6);
+  }
+  .kb-scroll-body { padding: 14px 14px 48px; }
+}
 @media print {
   .kb-sidebar, .kb-topbar, .kb-draft-banner, .kb-info-banner, .kb-collab-banner, .kb-doc-footer { display: none !important; }
   .kb-workspace { height: auto; overflow: visible; background: #fff; border: none; }

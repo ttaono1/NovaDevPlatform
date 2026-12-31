@@ -34,10 +34,50 @@ async def create_doc_draft(
     return doc.id
 
 
+async def archive_test_report(
+    db: AsyncSession,
+    user: User,
+    *,
+    project_id: uuid.UUID,
+    title: str,
+    content_json: dict[str, Any],
+    source_ref: str | None = None,
+) -> dict[str, Any]:
+    """测试质量报告定稿一键归档至项目知识空间（自动挂载至「🧪 测试与复盘」目录并发布）"""
+    from sqlalchemy import select
+    from app.modules.knowledge import service as svc
+    from app.modules.knowledge.models import KbDocument
+
+    sp = await svc.ensure_project_space(db, user, project_id)
+    folder = (
+        await db.execute(
+            select(KbDocument).where(
+                KbDocument.space_id == sp.id,
+                KbDocument.doc_type == "folder",
+                KbDocument.is_deleted.is_(False),
+                KbDocument.title.like("%测试与复盘%"),
+            )
+        )
+    ).scalars().first()
+    doc = await svc.create_doc(
+        db,
+        user,
+        sp,
+        folder.id if folder else None,
+        title,
+        "doc",
+        template_json=content_json,
+        source_type="test_report",
+        source_ref=source_ref,
+    )
+    pub = await svc.publish_document(db, user, doc.id, change_summary="归档发布质量报告")
+    return {"document_id": str(doc.id), "space_id": str(sp.id), "version_no": pub.get("version_no", 1)}
+
+
 async def search_docs(db: AsyncSession, user: User, query: str, *, project_id: uuid.UUID | None = None, limit: int = 10) -> list[dict[str, Any]]:
     from app.modules.knowledge import service as svc
 
     return await svc.search_docs(db, user, query, project_id=project_id, limit=limit)
 
 
-__all__ = ["get_project_space", "create_doc_draft", "search_docs"]
+__all__ = ["get_project_space", "create_doc_draft", "archive_test_report", "search_docs"]

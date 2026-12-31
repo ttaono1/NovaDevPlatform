@@ -8,9 +8,11 @@
  * - 内嵌 /ai 写作美化副驾驶（排版美化 / 摘要 / 生成 Mermaid / 提取 Todo）与 [[ 站内双链速插
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import Collaboration from '@tiptap/extension-collaboration'
+import CollaborationCaret from '@tiptap/extension-collaboration-caret'
 import { Table } from '@tiptap/extension-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableHeader from '@tiptap/extension-table-header'
@@ -22,6 +24,7 @@ import Image from '@tiptap/extension-image'
 import Placeholder from '@tiptap/extension-placeholder'
 import * as Y from 'yjs'
 import { IndexeddbPersistence } from 'y-indexeddb'
+import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from 'y-protocols/awareness'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import TurndownService from 'turndown'
@@ -37,11 +40,13 @@ import {
   SaveOutlined,
   TableOutlined,
 } from '@ant-design/icons-vue'
+import { useUserStore } from '@/stores/user'
 import { knowledgeApi, type KbOnlinePeer, type KbSearchHit } from '../api/knowledgeApi'
 
 const props = defineProps<{
   docId: string
   spaceId: string
+  projectId?: string | null
   initialTitle: string
   initialContentJson: Record<string, any> | null
   initialEpoch?: number
@@ -55,10 +60,13 @@ const emit = defineEmits<{
   (e: 'saved', payload: { published: boolean; version_no: number; collab_epoch: number }): void
   (e: 'exit-edit'): void
   (e: 'discarded'): void
+  (e: 'request-import'): void
 }>()
 
+const userStore = useUserStore()
 const titleInputRef = ref<HTMLInputElement | null>(null)
 const imgInputRef = ref<HTMLInputElement | null>(null)
+const replaceImgInputRef = ref<HTMLInputElement | null>(null)
 const localTitle = ref(props.initialTitle || '无标题文档')
 const epoch = ref(props.initialEpoch || 1)
 const syncState = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle')
@@ -68,27 +76,167 @@ const sourceMode = ref(false)
 const markdownSource = ref('')
 const pendingUploads = ref(0)
 
-// Yjs 协同状态
+// Yjs 协同 + Awareness 实时彩色光标
 const collabStatus = ref<'connecting' | 'connected' | 'offline'>('connecting')
 const onlinePeers = ref<KbOnlinePeer[]>([])
 const onlineEditors = ref(1)
 const ydoc = new Y.Doc()
+const awareness = new Awareness(ydoc)
+const PALETTE = ['#2563eb', '#16a34a', '#d97706', '#db2777', '#7c3aed', '#0891b2', '#ea580c', '#4f46e5']
+const selfName = userStore.userInfo?.full_name || userStore.userInfo?.username || '协作者'
+const selfUid = String(userStore.userInfo?.id || selfName)
+const selfColor = PALETTE[Array.from(selfUid).reduce((a, ch) => a + ch.charCodeAt(0), 0) % PALETTE.length]
 let idbProvider: IndexeddbPersistence | null = null
 let ws: WebSocket | null = null
 let pingTimer: number | null = null
 let saveTimer: number | null = null
 let seededFromInitial = false
+let unmounted = false
 
-// /ai 写作副驾驶 & [[ 双链插入状态
+// 超链接 Popover（替换 window.prompt）
+const linkPopoverOpen = ref(false)
+const linkUrlInput = ref('')
+
+// /ai 写作副驾驶 + Diff 确认 + Todo 批量建任务 + [[ 双链插入 + / 命令菜单
 const aiLoading = ref(false)
 const aiPrompt = ref('')
+const beautifyPreviewOpen = ref(false)
+const beautifyOldMd = ref('')
+const beautifyNewMd = ref('')
+const todosModalOpen = ref(false)
+const extractedTodos = ref<string[]>([])
+const selectedTodos = ref<string[]>([])
+const creatingTasks = ref(false)
 const linkQuery = ref('')
 const linkHits = ref<KbSearchHit[]>([])
+const slashOpen = ref(false)
+const slashFilter = ref('')
 
-const turndown = new TurndownService({
+const CELL_BG_TOKENS = [
+  { key: '', label: '清除', preview: 'transparent' },
+  { key: 'tint-blue', label: '浅蓝', preview: 'rgba(24, 144, 255, 0.22)' },
+  { key: 'tint-green', label: '浅绿', preview: 'rgba(82, 196, 26, 0.22)' },
+  { key: 'tint-amber', label: '浅黄', preview: 'rgba(250, 173, 20, 0.24)' },
+  { key: 'tint-red', label: '浅红', preview: 'rgba(255, 77, 79, 0.22)' },
+  { key: 'tint-purple', label: '浅紫', preview: 'rgba(146, 84, 222, 0.22)' },
+]
+
+const SLASH_ITEMS: Array<{ key: string; label: string; keywords: string; desc: string }> = [
+  { key: 'h1', label: 'H1 一级标题', keywords: 'h1 bt biaoti title', desc: '章节主标题' },
+  { key: 'h2', label: 'H2 二级标题', keywords: 'h2 bt biaoti', desc: '小节标题' },
+  { key: 'h3', label: 'H3 三级标题', keywords: 'h3 bt biaoti', desc: '子节标题' },
+  { key: 'table', label: '📊 插入表格', keywords: 'bg table biaoge', desc: '3×3 可拖拽列宽表格' },
+  { key: 'code', label: '💻 代码块', keywords: 'dm code daima', desc: '多语言代码块' },
+  { key: 'mermaid', label: '📈 Mermaid 流程图', keywords: 'mmd mermaid liuchengtu chart', desc: '架构/时序/流程图' },
+  { key: 'callout', label: '💡 提示高亮框 (Callout)', keywords: 'ts callout note tip tishi', desc: 'GitHub Alerts 标准提示框' },
+  { key: 'task', label: '☑️ 待办清单', keywords: 'todo task daiban', desc: '可勾选任务清单' },
+  { key: 'hr', label: '➖ 分割线', keywords: 'hr fgx divider', desc: '水平分割线' },
+  { key: 'ai_beautify', label: '✨ /ai 一键排版美化', keywords: 'ai beautify paiban', desc: 'AI 结构化整理正文（含 Diff 预览）' },
+  { key: 'ai_mermaid', label: '🤖 /ai 生成 Mermaid 图', keywords: 'ai mmd mermaid shengtu', desc: '用自然语言生成流程图' },
+]
+
+const filteredSlashItems = computed(() => {
+  const kw = slashFilter.value.trim().toLowerCase()
+  if (!kw) return SLASH_ITEMS
+  return SLASH_ITEMS.filter((it) => it.label.toLowerCase().includes(kw) || it.keywords.includes(kw))
+})
+
+const turndown: any = new TurndownService({
   headingStyle: 'atx',
   codeBlockStyle: 'fenced',
   bulletListMarker: '-',
+})
+// 扩展 Turndown 规则：源码切换时无损保留 GFM 表格、待办清单、高亮标记与代码块语言
+turndown.addRule('gfmTable', {
+  filter: 'table',
+  replacement: (_content: string, node: any) => {
+    const rows = Array.from(node.querySelectorAll('tr') || []) as HTMLElement[]
+    if (!rows.length) return ''
+    const mat = rows.map((tr) =>
+      Array.from(tr.querySelectorAll('th,td')).map((c) => (c.textContent || '').replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|')),
+    )
+    const cols = Math.max(...mat.map((r) => r.length), 1)
+    const norm = mat.map((r) => [...r, ...Array(Math.max(0, cols - r.length)).fill('')])
+    const hdr = `| ${norm[0].join(' | ')} |`
+    const sep = `| ${Array(cols).fill('---').join(' | ')} |`
+    const body = norm.slice(1).map((r) => `| ${r.join(' | ')} |`)
+    return `\n\n${[hdr, sep, ...body].join('\n')}\n\n`
+  },
+})
+turndown.addRule('taskListItem', {
+  filter: (node: any) => node.nodeName === 'LI' && node.getAttribute?.('data-type') === 'taskItem',
+  replacement: (content: string, node: any) => {
+    const checked = node.getAttribute?.('data-checked') === 'true'
+    return `- [${checked ? 'x' : ' '}] ${content.trim()}\n`
+  },
+})
+turndown.addRule('highlightMark', {
+  filter: 'mark',
+  replacement: (content: string) => `==${content}==`,
+})
+turndown.addRule('fencedCodeWithLang', {
+  filter: (node: any) => node.nodeName === 'PRE' && node.firstChild?.nodeName === 'CODE',
+  replacement: (_content: string, node: any) => {
+    const code = node.firstChild as HTMLElement
+    const cls = code.className || ''
+    const m = cls.match(/language-([a-zA-Z0-9_+#-]+)/)
+    const lang = m ? m[1] : ''
+    return `\n\n\`\`\`${lang}\n${code.textContent || ''}\n\`\`\`\n\n`
+  },
+})
+
+const SemanticTableCell = TableCell.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      backgroundColor: {
+        default: null,
+        parseHTML: (el) => el.getAttribute('data-bg') || null,
+        renderHTML: (attrs) => (attrs.backgroundColor ? { 'data-bg': attrs.backgroundColor } : {}),
+      },
+      textAlign: {
+        default: null,
+        parseHTML: (el) => el.style.textAlign || null,
+        renderHTML: (attrs) => (attrs.textAlign ? { style: `text-align: ${attrs.textAlign}` } : {}),
+      },
+    }
+  },
+})
+
+const SemanticTableHeader = TableHeader.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      backgroundColor: {
+        default: null,
+        parseHTML: (el) => el.getAttribute('data-bg') || null,
+        renderHTML: (attrs) => (attrs.backgroundColor ? { 'data-bg': attrs.backgroundColor } : {}),
+      },
+      textAlign: {
+        default: null,
+        parseHTML: (el) => el.style.textAlign || null,
+        renderHTML: (attrs) => (attrs.textAlign ? { style: `text-align: ${attrs.textAlign}` } : {}),
+      },
+    }
+  },
+})
+
+const RichImage = Image.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      width: {
+        default: null,
+        parseHTML: (el) => el.getAttribute('width') || el.style.width || null,
+        renderHTML: (attrs) => (attrs.width ? { style: `width: ${attrs.width}` } : {}),
+      },
+      align: {
+        default: 'left',
+        parseHTML: (el) => el.getAttribute('data-align') || 'left',
+        renderHTML: (attrs) => ({ 'data-align': attrs.align || 'left' }),
+      },
+    }
+  },
 })
 
 const QUICK_TEMPLATES: Array<{ key: string; label: string; headings: string[] }> = [
@@ -120,31 +268,47 @@ const editor = useEditor({
       undoRedo: false, // 由 Yjs Collaboration 本地 UndoManager 独立接管（多人撤销互不误伤）
     }),
     Collaboration.configure({ document: ydoc }),
+    CollaborationCaret.configure({
+      provider: { awareness },
+      user: { name: selfName, color: selfColor },
+    }),
     Table.configure({ resizable: true }),
     TableRow,
-    TableHeader,
-    TableCell,
+    SemanticTableHeader,
+    SemanticTableCell,
     TaskList,
     TaskItem.configure({ nested: true }),
     Highlight.configure({ multicolor: true }),
-    Image,
+    RichImage,
     Placeholder.configure({
-      placeholder: '开始协同写作… 支持 Markdown 快捷键、Ctrl+V 粘贴截图与上方 /ai 副驾驶',
+      placeholder: '开始协同写作… 输入 / 唤出快捷块菜单，支持 Ctrl+V 批量贴图与 /ai 副驾驶',
     }),
   ],
   editorProps: {
+    handleKeyDown: (_view, event) => {
+      if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        slashFilter.value = ''
+        slashOpen.value = true
+      } else if (event.key === 'Escape' && slashOpen.value) {
+        slashOpen.value = false
+        return true
+      }
+      return false
+    },
     handlePaste: (_view, event) => {
       const items = event.clipboardData?.items
       if (!items) return false
+      const imgFiles: File[] = []
       for (const it of Array.from(items)) {
         if (it.type.startsWith('image/')) {
           const file = it.getAsFile()
-          if (file) {
-            event.preventDefault()
-            void uploadAndInsertImage(file)
-            return true
-          }
+          if (file) imgFiles.push(file)
         }
+      }
+      if (imgFiles.length) {
+        event.preventDefault()
+        void enqueueImageUploads(imgFiles)
+        return true
       }
       return false
     },
@@ -154,7 +318,7 @@ const editor = useEditor({
       const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'))
       if (!imgs.length) return false
       event.preventDefault()
-      for (const f of imgs) void uploadAndInsertImage(f)
+      void enqueueImageUploads(imgs)
       return true
     },
   },
@@ -165,6 +329,7 @@ const editor = useEditor({
 
 const isBodyEmpty = computed(() => Boolean(editor.value?.isEmpty))
 const isInTable = computed(() => Boolean(editor.value?.isActive('table')))
+const isImageSelected = computed(() => Boolean(editor.value?.isActive('image')))
 const isMultiUserOnline = computed(() => onlineEditors.value >= 2)
 
 function seedInitialContentIfEmpty() {
@@ -176,25 +341,55 @@ function seedInitialContentIfEmpty() {
   }
 }
 
-async function connectCollab() {
-  const idbName = `novadev-kb-${props.docId}-e${epoch.value}`
+function attachIndexedDb(targetEpoch: number) {
+  idbProvider?.destroy()
+  const idbName = `novadev-kb-${props.docId}-e${targetEpoch}`
   try {
     idbProvider = new IndexeddbPersistence(idbName, ydoc)
   } catch {
     idbProvider = null
   }
+}
 
+async function connectCollab() {
   ydoc.on('update', (update: Uint8Array, origin: any) => {
     if (origin === 'remote') return
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'yjs_update', update_b64: u8ToB64(update) }))
+      ws.send(JSON.stringify({ type: 'yjs_update', epoch: epoch.value, update_b64: u8ToB64(update) }))
+    }
+  })
+
+  awareness.on('update', ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: any) => {
+    if (origin === 'remote') return
+    const changed = [...added, ...updated, ...removed]
+    if (!changed.length || !ws || ws.readyState !== WebSocket.OPEN) return
+    try {
+      const u8 = encodeAwarenessUpdate(awareness, changed)
+      ws.send(JSON.stringify({ type: 'awareness', update_b64: u8ToB64(u8) }))
+    } catch {
+      // 忽略
     }
   })
 
   try {
+    // 1. 先向服务端获取权威 collab_epoch 与一次性票据，杜绝先开旧代次 IndexedDB 导致反扑覆盖
     const tk = await knowledgeApi.createCollabTicket(props.docId)
-    epoch.value = tk.epoch
+    if (unmounted) return
+    const serverEpoch = tk.epoch || 1
+    if (serverEpoch > (props.initialEpoch || 1)) {
+      // 清理已知旧代次缓存
+      for (let oldE = 1; oldE < serverEpoch; oldE++) {
+        try {
+          window.indexedDB?.deleteDatabase(`novadev-kb-${props.docId}-e${oldE}`)
+        } catch {
+          // 忽略
+        }
+      }
+    }
+    epoch.value = serverEpoch
     onlinePeers.value = tk.peers || []
+    attachIndexedDb(serverEpoch)
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const wsUrl = `${proto}//${window.location.host}/api/v1/knowledge/ws/collab/${props.docId}?ticket=${encodeURIComponent(tk.ticket)}`
     ws = new WebSocket(wsUrl)
@@ -209,7 +404,9 @@ async function connectCollab() {
         const msg = JSON.parse(ev.data)
         if (msg.type === 'init') {
           if (msg.epoch && msg.epoch > epoch.value) {
+            idbProvider?.clearData().catch(() => {})
             epoch.value = msg.epoch
+            attachIndexedDb(msg.epoch)
           }
           if (msg.state_b64) {
             Y.applyUpdate(ydoc, b64ToU8(msg.state_b64), 'remote')
@@ -219,6 +416,8 @@ async function connectCollab() {
           seedInitialContentIfEmpty()
         } else if (msg.type === 'yjs_update' && msg.update_b64) {
           Y.applyUpdate(ydoc, b64ToU8(msg.update_b64), 'remote')
+        } else if (msg.type === 'awareness' && msg.update_b64) {
+          applyAwarenessUpdate(awareness, b64ToU8(msg.update_b64), 'remote')
         } else if (msg.type === 'presence') {
           onlinePeers.value = msg.peers || []
           onlineEditors.value = msg.online_editors || 1
@@ -243,30 +442,75 @@ async function connectCollab() {
       seedInitialContentIfEmpty()
     }
   } catch {
+    attachIndexedDb(epoch.value)
     collabStatus.value = 'offline'
     seedInitialContentIfEmpty()
   }
 }
 
-async function uploadAndInsertImage(file: File) {
-  pendingUploads.value += 1
-  try {
-    const asset = await knowledgeApi.uploadAsset(props.spaceId, file, props.docId)
-    editor.value?.chain().focus().setImage({ src: asset.url, alt: asset.file_name }).run()
-    message.success(`图片已上传：${asset.file_name}`)
-    scheduleAutoSave()
-  } catch (e: any) {
-    message.error(e?.response?.data?.detail || '图片上传失败')
-  } finally {
-    pendingUploads.value = Math.max(0, pendingUploads.value - 1)
+// 3 路并发受控图片上传队列（多图粘贴/拖拽非阻塞）
+const uploadQueue: File[] = []
+let activeUploadWorkers = 0
+async function enqueueImageUploads(files: File[]) {
+  uploadQueue.push(...files)
+  pendingUploads.value += files.length
+  while (activeUploadWorkers < 3 && uploadQueue.length > 0) {
+    activeUploadWorkers += 1
+    void (async () => {
+      try {
+        while (uploadQueue.length > 0) {
+          const f = uploadQueue.shift()!
+          try {
+            const asset = await knowledgeApi.uploadAsset(props.spaceId, f, props.docId)
+            editor.value?.chain().focus().setImage({ src: asset.url, alt: asset.file_name }).run()
+            scheduleAutoSave()
+          } catch (e: any) {
+            message.error(e?.response?.data?.detail || `图片上传失败：${f.name}`)
+          } finally {
+            pendingUploads.value = Math.max(0, pendingUploads.value - 1)
+          }
+        }
+      } finally {
+        activeUploadWorkers = Math.max(0, activeUploadWorkers - 1)
+      }
+    })()
   }
 }
 
 function onPickImageFile(e: Event) {
   const input = e.target as HTMLInputElement
   const files = Array.from(input.files || [])
-  for (const f of files) void uploadAndInsertImage(f)
+  if (files.length) void enqueueImageUploads(files)
   input.value = ''
+}
+
+function updateSelectedImageAttr(patch: Record<string, any>) {
+  editor.value?.chain().focus().updateAttributes('image', patch).run()
+  scheduleAutoSave()
+}
+
+async function onReplaceSelectedImage(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !editor.value) return
+  const attrs = editor.value.getAttributes('image') || {}
+  const src: string = attrs.src || ''
+  const aidMatch = src.match(/\/api\/v1\/knowledge\/assets\/([0-9a-fA-F-]{36})/)
+  pendingUploads.value += 1
+  try {
+    const asset = aidMatch
+      ? await knowledgeApi.replaceAsset(aidMatch[1], file)
+      : await knowledgeApi.uploadAsset(props.spaceId, file, props.docId)
+    const bust = `${asset.url}${asset.url.includes('?') ? '&' : '?'}t=${Date.now()}`
+    editor.value.chain().focus().updateAttributes('image', { src: bust, alt: asset.file_name }).run()
+    message.success('图片已替换（原有尺寸与对齐已保留）')
+    scheduleAutoSave()
+  } catch (err: any) {
+    message.error(err?.response?.data?.detail || '替换图片失败')
+  } finally {
+    pendingUploads.value = Math.max(0, pendingUploads.value - 1)
+  }
 }
 
 function scheduleAutoSave() {
@@ -389,9 +633,9 @@ async function runAiAction(action: 'beautify' | 'summarize' | 'mermaid' | 'extra
       instruction: aiPrompt.value.trim() || undefined,
     })
     if (action === 'beautify' && res.markdown) {
-      applyMarkdownToEditor(res.markdown)
-      scheduleAutoSave()
-      message.success('AI 已结构化排版美化正文')
+      beautifyOldMd.value = currentText
+      beautifyNewMd.value = res.markdown
+      beautifyPreviewOpen.value = true
     } else if (action === 'mermaid' && res.mermaid) {
       ed.chain().focus().insertContent({
         type: 'codeBlock',
@@ -410,10 +654,9 @@ async function runAiAction(action: 'beautify' | 'summarize' | 'mermaid' | 'extra
       if (!list.length) {
         message.info('未在文档中识别到待办行动项')
       } else {
-        Modal.info({
-          title: `已识别 ${list.length} 条行动项（可复制建任务）`,
-          content: list.map((t, idx) => `${idx + 1}. ${t}`).join('\n'),
-        })
+        extractedTodos.value = list
+        selectedTodos.value = [...list]
+        todosModalOpen.value = true
       }
     }
   } catch (e: any) {
@@ -459,16 +702,90 @@ function applyTemplate(tpl: { headings: string[] }) {
   scheduleAutoSave()
 }
 
-function insertLink() {
+function confirmApplyBeautify() {
+  applyMarkdownToEditor(beautifyNewMd.value)
+  beautifyPreviewOpen.value = false
+  scheduleAutoSave()
+  message.success('已应用 AI 结构化排版')
+}
+
+async function handleCreateTasksFromTodos() {
+  if (!selectedTodos.value.length) {
+    message.warning('请至少勾选 1 条行动项')
+    return
+  }
+  creatingTasks.value = true
+  try {
+    const res = await knowledgeApi.todosToTasks(props.docId, {
+      todos: selectedTodos.value,
+      project_id: props.projectId || undefined,
+    })
+    message.success(`已成功转为 ${res.count} 条研发任务`)
+    todosModalOpen.value = false
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '转为研发任务失败（请确认文档在项目空间下）')
+  } finally {
+    creatingTasks.value = false
+  }
+}
+
+function executeSlashItem(key: string) {
   const ed = editor.value
+  slashOpen.value = false
   if (!ed) return
-  const url = window.prompt('请输入链接地址（https://...）', ed.getAttributes('link').href || '')
-  if (url === null) return
-  if (!url.trim()) {
+  // 移除触发用的 "/" 字符
+  const { from } = ed.state.selection
+  if (from > 1 && ed.state.doc.textBetween(from - 1, from) === '/') {
+    ed.chain().focus().deleteRange({ from: from - 1, to: from }).run()
+  }
+  if (key === 'h1') ed.chain().focus().toggleHeading({ level: 1 }).run()
+  else if (key === 'h2') ed.chain().focus().toggleHeading({ level: 2 }).run()
+  else if (key === 'h3') ed.chain().focus().toggleHeading({ level: 3 }).run()
+  else if (key === 'table') ed.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+  else if (key === 'code') ed.chain().focus().toggleCodeBlock().run()
+  else if (key === 'mermaid') {
+    ed.chain().focus().insertContent({
+      type: 'codeBlock',
+      attrs: { language: 'mermaid' },
+      content: [{ type: 'text', text: 'flowchart TD\n    A[开始] --> B[核心处理]\n    B --> C[完成]' }],
+    }).run()
+  } else if (key === 'callout') {
+    ed.chain().focus().insertContent({
+      type: 'blockquote',
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: '[!NOTE] 在此输入重点提示说明…' }] }],
+    }).run()
+  } else if (key === 'task') ed.chain().focus().toggleTaskList().run()
+  else if (key === 'hr') ed.chain().focus().setHorizontalRule().run()
+  else if (key === 'ai_beautify') void runAiAction('beautify')
+  else if (key === 'ai_mermaid') void runAiAction('mermaid')
+}
+
+function openLinkPopover() {
+  linkUrlInput.value = editor.value?.getAttributes('link').href || ''
+  linkPopoverOpen.value = true
+}
+
+function applyLinkUrl() {
+  const ed = editor.value
+  linkPopoverOpen.value = false
+  if (!ed) return
+  const url = linkUrlInput.value.trim()
+  if (!url) {
     ed.chain().focus().extendMarkRange('link').unsetLink().run()
     return
   }
-  ed.chain().focus().extendMarkRange('link').setLink({ href: url.trim() }).run()
+  ed.chain().focus().extendMarkRange('link').setLink({ href: url }).run()
+  scheduleAutoSave()
+}
+
+function setCellBg(token: string) {
+  editor.value?.chain().focus().setCellAttribute('backgroundColor', token || null).run()
+  scheduleAutoSave()
+}
+
+function setCellAlign(align: 'left' | 'center' | 'right') {
+  editor.value?.chain().focus().setCellAttribute('textAlign', align).run()
+  scheduleAutoSave()
 }
 
 function onTitleInput() {
@@ -505,12 +822,23 @@ onMounted(async () => {
   }
 })
 
+onBeforeRouteLeave(async () => {
+  if (syncState.value === 'dirty') {
+    await persistDraft(false)
+  }
+})
+
 onBeforeUnmount(() => {
+  unmounted = true
+  if (syncState.value === 'dirty') {
+    void persistDraft(false)
+  }
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('beforeunload', handleBeforeUnload)
   if (saveTimer) window.clearTimeout(saveTimer)
   if (pingTimer) window.clearInterval(pingTimer)
   ws?.close()
+  awareness.destroy()
   idbProvider?.destroy()
   editor.value?.destroy()
   ydoc.destroy()
@@ -548,7 +876,42 @@ onBeforeUnmount(() => {
           <button type="button" class="tb-btn" :class="{ active: editor.isActive('codeBlock') }" @click="editor.chain().focus().toggleCodeBlock().run()">&lt;/&gt;</button>
           <button type="button" class="tb-btn" title="插入表格" @click="editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()"><TableOutlined /></button>
           <button type="button" class="tb-btn" title="上传图片（亦支持 Ctrl+V 直粘）" @click="imgInputRef?.click()"><PictureOutlined /></button>
-          <button type="button" class="tb-btn" :class="{ active: editor.isActive('link') }" title="超链接" @click="insertLink">🔗</button>
+          <a-popover v-model:open="linkPopoverOpen" trigger="click" placement="bottomLeft">
+            <template #content>
+              <div style="width: 260px">
+                <a-input
+                  v-model:value="linkUrlInput"
+                  size="small"
+                  placeholder="https://...（留空则移除链接）"
+                  @press-enter="applyLinkUrl"
+                />
+                <div style="display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px">
+                  <a-button size="small" @click="linkPopoverOpen = false">取消</a-button>
+                  <a-button size="small" type="primary" @click="applyLinkUrl">确定</a-button>
+                </div>
+              </div>
+            </template>
+            <button type="button" class="tb-btn" :class="{ active: editor.isActive('link') }" title="超链接" @click="openLinkPopover">🔗</button>
+          </a-popover>
+          <a-popover v-model:open="slashOpen" trigger="click" placement="bottomLeft">
+            <template #content>
+              <div style="width: 260px">
+                <a-input v-model:value="slashFilter" size="small" placeholder="输入 / 关键词（bg/dm/mmd/todo/ai）" />
+                <div style="max-height: 240px; overflow-y: auto; margin-top: 6px">
+                  <div
+                    v-for="item in filteredSlashItems"
+                    :key="item.key"
+                    class="kb-slash-item"
+                    @click="executeSlashItem(item.key)"
+                  >
+                    <div class="kb-slash-label">{{ item.label }}</div>
+                    <div class="kb-slash-desc">{{ item.desc }}</div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <button type="button" class="tb-btn" title="插入快捷块（正文输入 / 也可唤出）">/ 插入</button>
+          </a-popover>
 
           <!-- [[ 插入站内文档双链 -->
           <a-popover trigger="click" placement="bottomLeft">
@@ -645,22 +1008,57 @@ onBeforeUnmount(() => {
     </div>
 
     <input ref="imgInputRef" type="file" accept="image/*" multiple hidden @change="onPickImageFile" />
+    <input ref="replaceImgInputRef" type="file" accept="image/*" hidden @change="onReplaceSelectedImage" />
 
     <!-- 多人在线源码只读保护提示 -->
     <div v-if="sourceMode && isMultiUserOnline" class="kb-readonly-src-tip">
       👥 当前有 {{ onlineEditors }} 位成员同时在线协同，为防止纯文本覆盖冲掉他人输入，Markdown 源码已自动切为只读查看模式。
     </div>
 
-    <!-- 表格上下文快捷栏 -->
+    <!-- 表格上下文快捷栏（含语义底色、对齐与表头切换） -->
     <div v-if="editor && isInTable && !sourceMode" class="kb-table-bar">
-      <span>表格操作：</span>
-      <button type="button" @click="editor.chain().focus().addRowAfter().run()">+ 下方加行</button>
-      <button type="button" @click="editor.chain().focus().addColumnAfter().run()">+ 右侧加列</button>
+      <span>表格：</span>
+      <button type="button" @click="editor.chain().focus().addRowAfter().run()">+ 加行</button>
+      <button type="button" @click="editor.chain().focus().addColumnAfter().run()">+ 加列</button>
       <button type="button" @click="editor.chain().focus().deleteRow().run()">删行</button>
       <button type="button" @click="editor.chain().focus().deleteColumn().run()">删列</button>
       <button type="button" @click="editor.chain().focus().mergeCells().run()">合并</button>
       <button type="button" @click="editor.chain().focus().splitCell().run()">拆分</button>
+      <button type="button" @click="editor.chain().focus().toggleHeaderRow().run()">表头行</button>
+      <span class="tb-sep" />
+      <button type="button" title="左对齐" @click="setCellAlign('left')">左</button>
+      <button type="button" title="居中" @click="setCellAlign('center')">中</button>
+      <button type="button" title="右对齐" @click="setCellAlign('right')">右</button>
+      <span class="tb-sep" />
+      <span>底色：</span>
+      <button
+        v-for="c in CELL_BG_TOKENS"
+        :key="c.key"
+        type="button"
+        class="kb-color-dot"
+        :style="{ background: c.preview }"
+        :title="c.label"
+        @click="setCellBg(c.key)"
+      >
+        {{ c.key ? '' : '×' }}
+      </button>
       <button type="button" class="danger" @click="editor.chain().focus().deleteTable().run()">删整表</button>
+    </div>
+
+    <!-- 图片选中上下文快捷栏（缩放 / 对齐 / 一键替换） -->
+    <div v-if="editor && isImageSelected && !sourceMode" class="kb-table-bar">
+      <span>图片排版：</span>
+      <button type="button" @click="updateSelectedImageAttr({ width: '30%' })">30%</button>
+      <button type="button" @click="updateSelectedImageAttr({ width: '55%' })">55%</button>
+      <button type="button" @click="updateSelectedImageAttr({ width: '80%' })">80%</button>
+      <button type="button" @click="updateSelectedImageAttr({ width: '100%' })">原宽</button>
+      <span class="tb-sep" />
+      <button type="button" @click="updateSelectedImageAttr({ align: 'left' })">左对齐</button>
+      <button type="button" @click="updateSelectedImageAttr({ align: 'center' })">居中</button>
+      <button type="button" @click="updateSelectedImageAttr({ align: 'right' })">右对齐</button>
+      <span class="tb-sep" />
+      <button type="button" @click="replaceImgInputRef?.click()">🔄 一键替换图片</button>
+      <button type="button" class="danger" @click="editor.chain().focus().deleteSelection().run()">删除</button>
     </div>
 
     <!-- 独立主标题 -->
@@ -680,6 +1078,7 @@ onBeforeUnmount(() => {
       <button v-for="tpl in QUICK_TEMPLATES" :key="tpl.key" type="button" class="kb-tpl-pill" @click="applyTemplate(tpl)">
         {{ tpl.label }}
       </button>
+      <button type="button" class="kb-tpl-pill" @click="emit('request-import')">📥 导入本地文档</button>
     </div>
 
     <div v-if="!sourceMode" class="kb-editor-canvas">
@@ -693,6 +1092,42 @@ onBeforeUnmount(() => {
       placeholder="在此编写标准 Markdown…"
       @input="!isMultiUserOnline && scheduleAutoSave()"
     />
+
+    <!-- AI 排版美化 Diff 确认弹窗（防盲目覆盖） -->
+    <a-modal
+      v-model:open="beautifyPreviewOpen"
+      title="✨ AI 排版美化预览对比"
+      width="860px"
+      ok-text="应用此排版"
+      cancel-text="取消"
+      @ok="confirmApplyBeautify"
+    >
+      <div class="kb-ai-diff-grid">
+        <div>
+          <div class="kb-ai-diff-head">原正文</div>
+          <pre class="kb-ai-diff-pre">{{ beautifyOldMd }}</pre>
+        </div>
+        <div>
+          <div class="kb-ai-diff-head new">AI 整理后</div>
+          <pre class="kb-ai-diff-pre">{{ beautifyNewMd }}</pre>
+        </div>
+      </div>
+    </a-modal>
+
+    <!-- AI 提取 Todo 一键转研发任务弹窗 -->
+    <a-modal
+      v-model:open="todosModalOpen"
+      title="✅ 识别到会议行动项（可一键转为研发任务）"
+      width="600px"
+      :confirm-loading="creatingTasks"
+      ok-text="🚀 一键批量转为研发任务"
+      cancel-text="关闭"
+      @ok="handleCreateTasksFromTodos"
+    >
+      <a-checkbox-group v-model:value="selectedTodos" style="display: flex; flex-direction: column; gap: 8px">
+        <a-checkbox v-for="(t, i) in extractedTodos" :key="i" :value="t">{{ t }}</a-checkbox>
+      </a-checkbox-group>
+    </a-modal>
   </div>
 </template>
 
@@ -820,7 +1255,64 @@ onBeforeUnmount(() => {
 .kb-editor-canvas :deep(table) { border-collapse: collapse; width: 100%; margin: 12px 0; table-layout: fixed; }
 .kb-editor-canvas :deep(th), .kb-editor-canvas :deep(td) { border: 1px solid #383838; padding: 8px 10px; position: relative; }
 .kb-editor-canvas :deep(th) { background: #262626; font-weight: 600; color: rgba(255, 255, 255, 0.92); }
-.kb-editor-canvas :deep(img) { max-width: 100%; border-radius: 6px; }
+.kb-editor-canvas :deep([data-bg='tint-blue']) { background: rgba(24, 144, 255, 0.2) !important; }
+.kb-editor-canvas :deep([data-bg='tint-green']) { background: rgba(82, 196, 26, 0.2) !important; }
+.kb-editor-canvas :deep([data-bg='tint-amber']) { background: rgba(250, 173, 20, 0.22) !important; }
+.kb-editor-canvas :deep([data-bg='tint-red']) { background: rgba(255, 77, 79, 0.2) !important; }
+.kb-editor-canvas :deep([data-bg='tint-purple']) { background: rgba(146, 84, 222, 0.22) !important; }
+.kb-editor-canvas :deep(img) { max-width: 100%; border-radius: 6px; display: block; }
+.kb-editor-canvas :deep(img[data-align='center']) { margin-left: auto; margin-right: auto; }
+.kb-editor-canvas :deep(img[data-align='right']) { margin-left: auto; }
+.kb-editor-canvas :deep(.collaboration-carets__caret) {
+  position: relative;
+  margin-left: -1px;
+  margin-right: -1px;
+  border-left: 2px solid;
+  pointer-events: none;
+  word-break: normal;
+}
+.kb-editor-canvas :deep(.collaboration-carets__label) {
+  position: absolute;
+  top: -1.4em;
+  left: -1px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: #fff;
+  padding: 2px 5px;
+  border-radius: 3px 3px 3px 0;
+  white-space: nowrap;
+  user-select: none;
+}
+.kb-color-dot {
+  width: 20px;
+  height: 20px;
+  padding: 0 !important;
+  border-radius: 4px !important;
+  font-size: 11px !important;
+}
+.kb-slash-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.kb-slash-item:hover { background: rgba(24, 144, 255, 0.16); }
+.kb-slash-label { font-size: 13px; font-weight: 500; }
+.kb-slash-desc { font-size: 11.5px; color: rgba(255, 255, 255, 0.5); }
+.kb-ai-diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.kb-ai-diff-head { font-size: 12px; font-weight: 600; margin-bottom: 6px; color: rgba(255, 255, 255, 0.65); }
+.kb-ai-diff-head.new { color: #95de64; }
+.kb-ai-diff-pre {
+  max-height: 420px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 6px;
+  background: #141414;
+  border: 1px solid #303030;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .kb-md-textarea {
   width: 100%;
   min-height: 500px;

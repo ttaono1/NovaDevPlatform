@@ -3,12 +3,14 @@
  * 统一附件与图片管理列表抽屉（预览灯箱、一键替换保持排版、孤儿附件清理）
  */
 import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   ClearOutlined,
   CopyOutlined,
   DownloadOutlined,
   FileOutlined,
+  LinkOutlined,
   SwapOutlined,
   UploadOutlined,
 } from '@ant-design/icons-vue'
@@ -28,6 +30,7 @@ const emit = defineEmits<{
   (e: 'insert-url', asset: KbAssetItem): void
 }>()
 
+const router = useRouter()
 const loading = ref(false)
 const assets = ref<KbAssetItem[]>([])
 const scopeMode = ref<'doc' | 'space' | 'orphan'>('space')
@@ -104,9 +107,13 @@ function handleCleanOrphans() {
     okType: 'danger',
     cancelText: '取消',
     async onOk() {
-      const res = await knowledgeApi.cleanOrphanAssets(props.spaceId)
-      message.success(`已清理 ${res.cleaned} 个孤儿附件，释放 ${formatSize(res.freed_bytes)}`)
-      await loadAssets()
+      try {
+        const res = await knowledgeApi.cleanOrphanAssets(props.spaceId)
+        message.success(`已清理 ${res.cleaned} 个孤儿附件，释放 ${formatSize(res.freed_bytes)}`)
+        await loadAssets()
+      } catch (e: any) {
+        message.error(e?.response?.data?.detail || '清理孤儿附件失败')
+      }
     },
   })
 }
@@ -175,6 +182,15 @@ watch(
             </div>
           </div>
           <div class="am-ops">
+            <a-tooltip v-if="a.document_id" title="定位所在文档">
+              <a-button
+                type="text"
+                size="small"
+                @click="emit('update:open', false); router.push(`/knowledge/docs/${a.document_id}`)"
+              >
+                <LinkOutlined />
+              </a-button>
+            </a-tooltip>
             <a-tooltip title="复制链接">
               <a-button type="text" size="small" @click="copyUrl(a)"><CopyOutlined /></a-button>
             </a-tooltip>
@@ -207,7 +223,7 @@ watch(
 }
 .am-summary {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.52);
   margin-bottom: 12px;
 }
 .am-upload-btn {
@@ -217,7 +233,7 @@ watch(
   padding: 2px 10px;
   font-size: 12.5px;
   border-radius: 6px;
-  background: #2563eb;
+  background: #1890ff;
   color: #fff;
   cursor: pointer;
 }
@@ -231,14 +247,15 @@ watch(
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border: 1px solid #eef0f4;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 8px;
 }
 .am-thumb {
   width: 48px;
   height: 48px;
   border-radius: 6px;
-  background: #f8fafc;
+  background: #262626;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -258,7 +275,7 @@ watch(
 .am-name {
   font-size: 13.5px;
   font-weight: 500;
-  color: #0f172a;
+  color: rgba(255, 255, 255, 0.9);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -269,7 +286,7 @@ watch(
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.5);
   margin-top: 3px;
 }
 .am-ops {

@@ -33,27 +33,47 @@ async function load() {
   loading.value = true
   try {
     data.value = await knowledgeApi.getOpsInsights(props.spaceId || undefined)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '加载运营看板失败')
   } finally {
     loading.value = false
   }
 }
 
 async function handleRenew(docId: string) {
-  await knowledgeApi.reviewDoc(docId)
-  message.success('已续期（内容确认有效）')
-  await load()
+  try {
+    await knowledgeApi.reviewDoc(docId)
+    message.success('已续期（内容确认有效）')
+    await load()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '续期失败')
+  }
+}
+
+async function handleArchiveStale(docId: string) {
+  try {
+    await knowledgeApi.supersedeDoc(docId, null)
+    message.success('已标记为过时归档')
+    await load()
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '归档失败')
+  }
 }
 
 async function createForGap(query: string) {
-  let spId = props.spaceId
-  if (!spId) {
-    const list = await knowledgeApi.listSpaces()
-    spId = list.find((s) => s.space_type === 'global')?.id || list[0]?.id
+  try {
+    let spId = props.spaceId
+    if (!spId) {
+      const list = await knowledgeApi.listSpaces()
+      spId = list.find((s) => s.space_type === 'global')?.id || list[0]?.id
+    }
+    if (!spId) return
+    const doc = await knowledgeApi.createDoc({ space_id: spId, title: query, doc_type: 'doc' })
+    emit('update:open', false)
+    router.push({ path: `/knowledge/docs/${doc.id}`, query: { edit: '1', new: '1' } })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '创建文档失败')
   }
-  if (!spId) return
-  const doc = await knowledgeApi.createDoc({ space_id: spId, title: query, doc_type: 'doc' })
-  emit('update:open', false)
-  router.push({ path: `/knowledge/docs/${doc.id}`, query: { edit: '1', new: '1' } })
 }
 
 watch(
@@ -102,9 +122,27 @@ watch(
                 <a @click.prevent="emit('update:open', false); router.push(`/knowledge/docs/${d.id}`)">{{ d.title }}</a>
                 <span class="ops-sub"> 已 {{ d.days_since_review }} 天未复核（周期 {{ d.review_cycle_days }} 天）</span>
               </div>
-              <a-button size="small" type="primary" ghost @click="handleRenew(d.id)">
-                <CheckCircleOutlined /> 内容仍有效
-              </a-button>
+              <a-space size="small">
+                <a-button size="small" type="primary" ghost @click="handleRenew(d.id)">
+                  <CheckCircleOutlined /> 内容仍有效
+                </a-button>
+                <a-button size="small" danger ghost @click="handleArchiveStale(d.id)">
+                  标过时归档
+                </a-button>
+              </a-space>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="data.broken_links?.length" class="ops-sec">
+          <h4>🔗 损坏引用巡检（{{ data.broken_links_count }} 处双链目标已删除）</h4>
+          <div class="ops-list">
+            <div v-for="(bl, idx) in data.broken_links" :key="idx" class="ops-row">
+              <div>
+                <a @click.prevent="emit('update:open', false); router.push(`/knowledge/docs/${bl.source_doc_id}`)">{{ bl.source_title }}</a>
+                <span class="ops-sub"> 引用了已移入回收站的文档</span>
+              </div>
+              <a-tag color="red">失效双链</a-tag>
             </div>
           </div>
         </div>
@@ -138,19 +176,19 @@ watch(
 }
 .ops-kpi {
   padding: 12px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 8px;
   text-align: center;
 }
 .ops-val {
   font-size: 18px;
   font-weight: 700;
-  color: #0f172a;
+  color: rgba(255, 255, 255, 0.92);
 }
 .ops-lbl {
   font-size: 12px;
-  color: #64748b;
+  color: rgba(255, 255, 255, 0.52);
   margin-top: 3px;
 }
 .ops-sec {
@@ -159,6 +197,7 @@ watch(
 .ops-sec h4 {
   font-size: 14px;
   font-weight: 600;
+  color: rgba(255, 255, 255, 0.88);
   margin-bottom: 8px;
 }
 .ops-list {
@@ -173,12 +212,14 @@ watch(
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
-  border: 1px solid #eef0f4;
+  background: #1a1a1a;
+  border: 1px solid #303030;
   border-radius: 7px;
   font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
 }
 .ops-sub {
   font-size: 12px;
-  color: #94a3b8;
+  color: rgba(255, 255, 255, 0.48);
 }
 </style>

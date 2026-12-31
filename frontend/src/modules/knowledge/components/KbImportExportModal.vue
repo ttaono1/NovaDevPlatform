@@ -4,7 +4,7 @@
  * - 导入支持：.md / .docx / .pdf / .html / .txt / .xmind / .opml / .zip（语雀/Confluence/Obsidian 包）
  * - 导出支持：.md / .html / .docx（自动抓取页面 Mermaid SVG 转 2x PNG）/ .xmind / 整空间 .zip
  */
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import {
   DownloadOutlined,
@@ -29,21 +29,22 @@ const emit = defineEmits<{
   (e: 'open-doc', docId: string): void
 }>()
 
-const activeTab = ref<'import' | 'export'>('import')
+const activeTab = ref<'import' | 'export'>(props.canEdit ? 'import' : 'export')
+const dragHover = ref(false)
 const xmindMode = ref<'doc' | 'mindmap'>('doc')
 const importing = ref(false)
 const exporting = ref(false)
-const report = ref<{
-  created: Array<{ id: string; title: string }>
-  assets_saved: number
-  skipped: string[]
-  warnings: string[]
-} | null>(null)
+const report = ref<Awaited<ReturnType<typeof knowledgeApi.importFile>> | null>(null)
 
-async function handleFileSelect(e: Event) {
-  const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+watch(
+  () => [props.open, props.canEdit],
+  () => {
+    if (!props.canEdit) activeTab.value = 'export'
+  },
+  { immediate: true },
+)
+
+async function runImportFile(file: File) {
   importing.value = true
   report.value = null
   try {
@@ -57,8 +58,22 @@ async function handleFileSelect(e: Event) {
     message.error(err?.response?.data?.detail || '导入失败')
   } finally {
     importing.value = false
-    input.value = ''
   }
+}
+
+async function handleFileSelect(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  await runImportFile(file)
+}
+
+async function handleDropFile(e: DragEvent) {
+  dragHover.value = false
+  const file = e.dataTransfer?.files?.[0]
+  if (!file) return
+  await runImportFile(file)
 }
 
 async function captureMermaidPngs(): Promise<string[]> {
@@ -135,12 +150,12 @@ async function handleExportSpaceZip() {
   >
     <a-tabs v-model:activeKey="activeTab">
       <a-tab-pane v-if="canEdit" key="import" tab="📥 导入文档 / 知识包">
-        <div style="margin-bottom: 12px; font-size: 13px; color: #475569">
+        <div style="margin-bottom: 12px; font-size: 13px; color: rgba(255, 255, 255, 0.7)">
           原生支持：<strong>.md / .docx / .pdf / .html / .txt / .xmind / .opml / .zip</strong>（兼容语雀、Confluence、Obsidian 目录图片包，自动转存图片并防护 GBK 中文乱码）
         </div>
 
         <div style="margin-bottom: 12px">
-          <span style="font-size: 12.5px; color: #64748b; margin-right: 8px">导入 .xmind / .opml 方式：</span>
+          <span style="font-size: 12.5px; color: rgba(255, 255, 255, 0.55); margin-right: 8px">导入 .xmind / .opml 方式：</span>
           <a-radio-group v-model:value="xmindMode" size="small">
             <a-radio value="doc">转为结构化 Wiki 文档</a-radio>
             <a-radio value="mindmap">保留交互式脑图块 + 大纲</a-radio>
@@ -148,10 +163,16 @@ async function handleExportSpaceZip() {
         </div>
 
         <a-spin :spinning="importing" tip="正在解析并转存图片…">
-          <label class="ie-dropzone">
-            <InboxOutlined style="font-size: 32px; color: #2563eb" />
-            <div style="font-weight: 600; margin-top: 6px">点击选择文件开始导入</div>
-            <div style="font-size: 12px; color: #94a3b8; margin-top: 4px">
+          <label
+            class="ie-dropzone"
+            :class="{ hover: dragHover }"
+            @dragover.prevent="dragHover = true"
+            @dragleave="dragHover = false"
+            @drop.prevent="handleDropFile"
+          >
+            <InboxOutlined style="font-size: 32px; color: #69b1ff" />
+            <div style="font-weight: 600; margin-top: 6px; color: rgba(255, 255, 255, 0.9)">点击或拖拽文件到此处开始导入</div>
+            <div style="font-size: 12px; color: rgba(255, 255, 255, 0.48); margin-top: 4px">
               PDF 自动保留原件内嵌并抽取文本层入搜索索引
             </div>
             <input
@@ -179,8 +200,11 @@ async function handleExportSpaceZip() {
               <FileTextOutlined /> {{ c.title }}
             </div>
           </div>
+          <div v-if="report.skipped.length" class="ie-rep-warn">
+            已跳过不支持条目：{{ report.skipped.join('、') }}
+          </div>
           <div v-if="report.warnings.length" class="ie-rep-warn">
-            提示：{{ report.warnings.slice(0, 3).join('；') }}
+            提示：{{ report.warnings.join('；') }}
           </div>
         </div>
       </a-tab-pane>
@@ -216,26 +240,26 @@ async function handleExportSpaceZip() {
   align-items: center;
   justify-content: center;
   padding: 28px 16px;
-  border: 2px dashed #cbd5e1;
+  border: 2px dashed #434343;
   border-radius: 10px;
-  background: #f8fafc;
+  background: #1a1a1a;
   cursor: pointer;
   transition: all 0.15s;
 }
-.ie-dropzone:hover {
-  border-color: #2563eb;
-  background: #eff6ff;
+.ie-dropzone:hover, .ie-dropzone.hover {
+  border-color: #1890ff;
+  background: rgba(24, 144, 255, 0.12);
 }
 .ie-report {
   margin-top: 14px;
   padding: 12px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
+  background: rgba(82, 196, 26, 0.1);
+  border: 1px solid rgba(82, 196, 26, 0.35);
   border-radius: 8px;
 }
 .ie-rep-summary {
   font-size: 13px;
-  color: #166534;
+  color: #95de64;
   margin-bottom: 8px;
 }
 .ie-rep-list {
@@ -247,27 +271,30 @@ async function handleExportSpaceZip() {
 }
 .ie-rep-row {
   font-size: 13px;
-  color: #1d4ed8;
+  color: #69b1ff;
   cursor: pointer;
   padding: 3px 6px;
   border-radius: 4px;
 }
-.ie-rep-row:hover { background: #dcfce7; }
+.ie-rep-row:hover { background: rgba(24, 144, 255, 0.16); }
 .ie-rep-warn {
   margin-top: 6px;
   font-size: 12px;
-  color: #b45309;
+  color: #ffc53d;
+  max-height: 80px;
+  overflow-y: auto;
 }
 .ie-export-group {
   padding: 14px;
-  border: 1px solid #eef0f4;
+  border: 1px solid #303030;
+  background: #1a1a1a;
   border-radius: 8px;
   margin-bottom: 12px;
 }
 .ie-eg-title {
   font-size: 13.5px;
   font-weight: 600;
-  color: #0f172a;
+  color: rgba(255, 255, 255, 0.9);
   margin-bottom: 10px;
 }
 .ie-btn-grid {

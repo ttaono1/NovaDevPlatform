@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
@@ -239,8 +240,24 @@ async def ensure_personal_space(db: AsyncSession, user: User) -> KbSpace:
         owner_id=user.id,
         default_publish_mode="auto",
     )
-    db.add(sp)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(sp)
+            await db.flush()
+    except IntegrityError:
+        existing = (
+            await db.execute(
+                select(KbSpace).where(
+                    KbSpace.tenant_id == _tenant(user),
+                    KbSpace.space_type == "personal",
+                    KbSpace.owner_id == user.id,
+                    KbSpace.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if existing:
+            return existing
+        raise
     return sp
 
 
@@ -268,12 +285,28 @@ async def ensure_default_global_space(db: AsyncSession, user: User) -> KbSpace:
         default_tenant_role="commenter",
         owner_id=user.id,
     )
-    db.add(sp)
-    await db.flush()
-    welcome = await create_doc(db, user, sp, None, "👋 欢迎使用知识库（3 分钟上手）", "doc", role="space_admin")
-    await _publish_content(db, user, welcome, sp, WELCOME_DOC_JSON, title=welcome.title, summary_note="初始化示例")
-    sp.home_doc_id = welcome.id
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(sp)
+            await db.flush()
+            welcome = await create_doc(db, user, sp, None, "👋 欢迎使用知识库（3 分钟上手）", "doc", role="space_admin")
+            await _publish_content(db, user, welcome, sp, WELCOME_DOC_JSON, title=welcome.title, summary_note="初始化示例")
+            sp.home_doc_id = welcome.id
+            await db.flush()
+    except IntegrityError:
+        existing = (
+            await db.execute(
+                select(KbSpace).where(
+                    KbSpace.tenant_id == _tenant(user),
+                    KbSpace.space_type == "global",
+                    KbSpace.code == "team-public",
+                    KbSpace.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if existing:
+            return existing
+        raise
     return sp
 
 
@@ -312,13 +345,29 @@ async def ensure_project_space(db: AsyncSession, user: User, project_id: uuid.UU
         project_id=project_id,
         owner_id=user.id,
     )
-    db.add(sp)
-    await db.flush()
-    for i, title in enumerate(DEFAULT_PROJECT_FOLDERS):
-        f = await create_doc(db, user, sp, None, title, "folder", role="space_admin")
-        f.status = "published"
-        f.sort_order = SORT_STEP * (i + 1)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(sp)
+            await db.flush()
+            for i, title in enumerate(DEFAULT_PROJECT_FOLDERS):
+                f = await create_doc(db, user, sp, None, title, "folder", role="space_admin")
+                f.status = "published"
+                f.sort_order = SORT_STEP * (i + 1)
+            await db.flush()
+    except IntegrityError:
+        existing2 = (
+            await db.execute(
+                select(KbSpace).where(
+                    KbSpace.tenant_id == _tenant(user),
+                    KbSpace.space_type == "project",
+                    KbSpace.project_id == project_id,
+                    KbSpace.is_deleted.is_(False),
+                )
+            )
+        ).scalars().first()
+        if existing2:
+            return existing2
+        raise
     return sp
 
 
@@ -402,9 +451,13 @@ async def update_space(db: AsyncSession, user: User, space_id: uuid.UUID, data: 
         "allow_export",
         "allow_share",
         "is_archived",
+        "home_doc_id",
     ):
-        if k in data and data[k] is not None:
-            setattr(sp, k, data[k])
+        if k in data:
+            if k == "home_doc_id":
+                sp.home_doc_id = uuid.UUID(str(data[k])) if data[k] else None
+            elif data[k] is not None:
+                setattr(sp, k, data[k])
     await db.flush()
     return sp
 
@@ -585,6 +638,9 @@ async def create_doc(
         ).scalars().first()
         if not parent:
             raise HTTPException(status_code=404, detail="父目录不存在")
+        p_role = await resolve_doc_role(db, user, space, parent, space_role=role)
+        if not can_edit(p_role):
+            raise HTTPException(status_code=403, detail="您在该受保护或私密目录下无新建文档权限")
         path = f"{parent.materialized_path}{parent.id}/"
     last = (
         await db.execute(
@@ -635,19 +691,43 @@ async def _get_state(db: AsyncSession, doc: KbDocument) -> KbCollabState | None:
     ).scalars().first()
 
 
-async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict[str, Any]:
+async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID, *, touch: bool = False) -> dict[str, Any]:
     doc, sp, role = await get_doc(db, user, doc_id)
+    # 快捷引用节点穿透读取目标原文档内容（get_doc 已经按原文档完成权限裁决，绝不提权）
+    target_doc: KbDocument | None = None
+    if doc.doc_type == "shortcut" and doc.shortcut_target_id:
+        target_doc = (
+            await db.execute(
+                select(KbDocument)
+                .where(
+                    KbDocument.id == doc.shortcut_target_id,
+                    KbDocument.tenant_id == _tenant(user),
+                    KbDocument.is_deleted.is_(False),
+                )
+                .options(undefer(KbDocument.content_json), undefer(KbDocument.content_md))
+            )
+        ).scalars().first()
+    content_src = target_doc or doc
+    if touch and content_src.doc_type == "doc":
+        await touch_read(db, user, content_src)
     out = _doc_dict(doc)
     out["my_role"] = role
     out["space"] = {"id": str(sp.id), "name": sp.name, "space_type": sp.space_type, "project_id": str(sp.project_id) if sp.project_id else None}
-    out["can_edit"] = can_edit(role) and not sp.is_archived
+    out["can_edit"] = can_edit(role) and not sp.is_archived and doc.doc_type != "shortcut"
     out["effective_publish_mode"] = effective_publish_mode(sp, doc)
-    out["content_json"] = doc.content_json
-    out["content_md"] = doc.content_md
-    out["outline"] = kc.extract_headings(doc.content_json)
+    out["content_json"] = content_src.content_json
+    out["content_md"] = content_src.content_md
+    out["outline"] = kc.extract_headings(content_src.content_json)
+    if target_doc is not None:
+        out["is_shortcut"] = True
+        out["shortcut_target_title"] = target_doc.title
+        out["shortcut_target_space_id"] = str(target_doc.space_id)
+        out["version_no"] = target_doc.version_no
+        out["word_count"] = target_doc.word_count
+        out["published_at"] = target_doc.published_at.isoformat() if target_doc.published_at else None
     out["draft"] = None
     last_ed_id: uuid.UUID | None = None
-    if can_edit(role):
+    if can_edit(role) and doc.doc_type != "shortcut":
         st = await _get_state(db, doc)
         if st and (doc.has_unpublished_changes or doc.status == "draft"):
             last_ed_id = st.last_editor_id
@@ -664,7 +744,7 @@ async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict
     out["updated_by_name"] = unames.get(doc.updated_by_id) if doc.updated_by_id else None
     if out["draft"] is not None:
         out["draft"]["last_editor_name"] = unames.get(last_ed_id) if last_ed_id else None
-    # 子文档卡片（文件夹导读页或父文档子目录卡片）
+    # 子文档卡片（严格过私密子树 filter_readable_doc_ids 防标题泄露）
     child_stmt = select(
         KbDocument.id,
         KbDocument.title,
@@ -682,6 +762,7 @@ async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict
     if not can_edit(role):
         child_stmt = child_stmt.where(or_(KbDocument.status == "published", KbDocument.doc_type == "folder"))
     crows = (await db.execute(child_stmt.order_by(KbDocument.is_pinned.desc(), KbDocument.sort_order, KbDocument.created_at))).all()
+    readable_children = await filter_readable_doc_ids(db, user, [c.id for c in crows]) if crows else set()
     out["children"] = [
         {
             "id": str(c.id),
@@ -693,6 +774,7 @@ async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict
             "updated_at": c.updated_at.isoformat() if c.updated_at else None,
         }
         for c in crows
+        if c.id in readable_children
     ]
     # 面包屑
     crumbs: list[dict[str, str]] = []
@@ -722,7 +804,7 @@ async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict
     out["has_new_updates_since_last_read"] = bool(ust and ust.last_read_version_no and doc.version_no > ust.last_read_version_no)
     out["is_helpful"] = bool(ust and ust.is_helpful)
     out["backlinks"] = await idx.get_backlinks_filtered(db, user, doc.id)
-    sibs = (
+    sibs_raw = (
         await db.execute(
             select(KbDocument.id, KbDocument.title)
             .where(
@@ -735,6 +817,8 @@ async def read_document(db: AsyncSession, user: User, doc_id: uuid.UUID) -> dict
             .order_by(KbDocument.is_pinned.desc(), KbDocument.sort_order, KbDocument.created_at)
         )
     ).all()
+    readable_sibs = await filter_readable_doc_ids(db, user, [s.id for s in sibs_raw]) if sibs_raw else set()
+    sibs = [s for s in sibs_raw if s.id in readable_sibs]
     sib_idx = next((i for i, s in enumerate(sibs) if s.id == doc.id), -1)
     out["prev_doc"] = {"id": str(sibs[sib_idx - 1].id), "title": sibs[sib_idx - 1].title} if sib_idx > 0 else None
     out["next_doc"] = {"id": str(sibs[sib_idx + 1].id), "title": sibs[sib_idx + 1].title} if 0 <= sib_idx < len(sibs) - 1 else None
@@ -790,6 +874,7 @@ async def move_doc(
     if not can_edit(role) or sp.is_archived:
         raise HTTPException(status_code=403, detail="无移动权限")
     dest_sp = sp
+    dest_role = role
     cross_space = bool(target_space_id and target_space_id != sp.id)
     if cross_space and target_space_id:
         dest_sp, dest_role = await get_space(db, user, target_space_id)
@@ -806,6 +891,9 @@ async def move_doc(
         ).scalars().first()
         if not parent:
             raise HTTPException(status_code=404, detail="目标目录不存在")
+        p_role = await resolve_doc_role(db, user, dest_sp, parent, space_role=dest_role)
+        if not can_edit(p_role):
+            raise HTTPException(status_code=403, detail="对目标受保护/私密目录无写入权限")
         if parent.id == doc.id or f"/{doc.id}/" in parent.materialized_path:
             raise HTTPException(status_code=400, detail="不能把目录移动到自己的子级（防环路）")
         new_path = f"{parent.materialized_path}{parent.id}/"
@@ -847,11 +935,86 @@ async def move_doc(
         from sqlalchemy import delete as sql_delete
 
         doc.acl_mode = "inherit"
-        moved_ids = [doc.id] + [d.id for d in descendants]
+        moved_docs = [doc, *descendants]
+        moved_ids = [d.id for d in moved_docs]
         await db.execute(sql_delete(KbDocumentAcl).where(KbDocumentAcl.document_id.in_(moved_ids)))
-        await idx.reindex_document_chunks(db, doc, dest_sp)
+        # 跨空间搬家同步校验/保留附件引用并对所有移动子节点重算检索分块 space_id / project_id
+        for md_doc in moved_docs:
+            if md_doc.doc_type == "doc":
+                await db.refresh(md_doc, attribute_names=["content_md"])
+                if md_doc.content_md:
+                    await asvc.sync_document_asset_refs(db, user, md_doc, md_doc.content_md)
+                await idx.reindex_document_chunks(db, md_doc, dest_sp)
     await db.flush()
     return doc
+
+
+async def duplicate_doc_tree(db: AsyncSession, user: User, doc_id: uuid.UUID) -> KbDocument:
+    """整树克隆文档或目录（连带子文档、元信息与附件引用授权；git_repo 镜像克隆自动转为可编辑 manual 副本）"""
+    src_root, sp, role = await get_doc(db, user, doc_id)
+    if not can_edit(role) or sp.is_archived:
+        raise HTTPException(status_code=403, detail="您在该空间无克隆权限")
+    if src_root.doc_type == "shortcut":
+        raise HTTPException(status_code=400, detail="快捷引用暂不支持克隆，请克隆原文档")
+
+    async def _clone_one(src: KbDocument, new_parent_id: uuid.UUID | None, is_root: bool) -> KbDocument:
+        st = await _get_state(db, src) if src.doc_type == "doc" else None
+        content_json = (st.draft_content_json if st and st.draft_content_json else src.content_json) if src.doc_type == "doc" else None
+        new_title = f"{src.title}（副本）" if is_root else src.title
+        copy = await create_doc(
+            db,
+            user,
+            sp,
+            new_parent_id,
+            new_title,
+            src.doc_type,
+            role=role,
+            template_json=content_json,
+            source_type="manual",
+            source_ref=None,
+        )
+        copy.icon = src.icon
+        copy.tags = list(src.tags or [])
+        copy.doc_settings_json = dict(src.doc_settings_json or {})
+        if src.doc_type == "folder":
+            copy.status = "published"
+        if src.doc_type == "doc":
+            md_src = kc.json_to_markdown(content_json) if content_json else (src.content_md or "")
+            if md_src:
+                await asvc.sync_document_asset_refs(db, user, copy, md_src)
+        await db.flush()
+        return copy
+
+    root_copy = await _clone_one(src_root, src_root.parent_id, True)
+    # 若为目录或包含子文档，按祖先顺序克隆所有可读后代
+    desc_rows = list(
+        (
+            await db.execute(
+                select(KbDocument)
+                .where(
+                    KbDocument.space_id == sp.id,
+                    KbDocument.materialized_path.like(f"{src_root.materialized_path}{src_root.id}/%"),
+                    KbDocument.is_deleted.is_(False),
+                )
+                .options(undefer(KbDocument.content_json), undefer(KbDocument.content_md))
+                .order_by(func.length(KbDocument.materialized_path), KbDocument.sort_order)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if desc_rows:
+        readable = await filter_readable_doc_ids(db, user, [d.id for d in desc_rows])
+        id_map: dict[uuid.UUID, uuid.UUID] = {src_root.id: root_copy.id}
+        for child in desc_rows:
+            if child.id not in readable or child.doc_type == "shortcut":
+                continue
+            mapped_parent = id_map.get(child.parent_id) if child.parent_id else root_copy.id
+            if not mapped_parent:
+                continue
+            c_copy = await _clone_one(child, mapped_parent, False)
+            id_map[child.id] = c_copy.id
+    return root_copy
 
 
 async def create_shortcut(
@@ -920,7 +1083,7 @@ async def save_draft(
         st.draft_title = title.strip()[:300] or doc.title
     if content_json is not None:
         st.draft_content_json = content_json
-        st.draft_content_md = None  # 延迟到发布时序列化，避免高频打字路径全量序列化
+        st.draft_content_md = kc.json_to_markdown(content_json) if finalize else None  # 高频打字不序列化，退出/发布时生成
     st.last_editor_id = user.id
     doc.has_unpublished_changes = True
     doc.updated_by_id = user.id
@@ -943,6 +1106,7 @@ async def _publish_content(
     summary_note: str | None = None,
     auto: bool = False,
 ) -> KbDocument:
+    prev_md = doc.content_md or ""
     plain = kc.extract_plain_text(content_json)
     md = kc.json_to_markdown(content_json)
     doc.title = title
@@ -993,6 +1157,40 @@ async def _publish_content(
     await asvc.sync_document_asset_refs(db, user, doc, md)
     await idx.reindex_document_chunks(db, doc, sp)
     await idx.sync_document_links(db, doc)
+    # 正文 @提及 发布时差量去重通知（避免草稿阶段半成品轰炸）
+    new_mentions = kc.extract_mentions(md) - kc.extract_mentions(prev_md)
+    if new_mentions:
+        try:
+            mentioned_users = list(
+                (
+                    await db.execute(
+                        select(User).where(
+                            User.tenant_id == _tenant(user),
+                            User.is_active.is_(True),
+                            or_(User.username.in_(new_mentions), User.full_name.in_(new_mentions)),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            from app.modules.knowledge import governance_service as gsvc
+
+            recips = [mu.id for mu in mentioned_users if mu.id != user.id]
+            if recips:
+                await gsvc._send_kb_notification(
+                    db,
+                    tenant_id=_tenant(user),
+                    actor_id=user.id,
+                    recipients=recips,
+                    event_type="kb_doc_mention",
+                    title=f"{user.full_name or user.username} 在《{title}》中提到了你",
+                    summary=doc.summary or f"文档《{title}》已发布并提及了你",
+                    link_id=str(doc.id),
+                    action_url=f"/knowledge/docs/{doc.id}",
+                )
+        except Exception:
+            pass
     return doc
 
 
@@ -1122,16 +1320,18 @@ async def revert_to_revision(db: AsyncSession, user: User, doc_id: uuid.UUID, ve
     rev = await _get_revision(db, doc, version_no)
     await _publish_content(db, user, doc, sp, rev.content_json, title=rev.title, summary_note=f"恢复自 v{version_no}")
     st = await _get_state(db, doc)
-    if st:
+    if st is None:
+        st = KbCollabState(tenant_id=_tenant(user), document_id=doc.id, collab_epoch=2)
+        db.add(st)
+    else:
         st.draft_title = None
         st.draft_content_json = None
         st.draft_content_md = None
         st.yjs_state = None
         st.collab_epoch = (st.collab_epoch or 1) + 1
     await db.flush()
-    if st:
-        await collab_hub.broadcast_epoch_reset(doc.id, st.collab_epoch)
-    return {"version_no": doc.version_no, "collab_epoch": st.collab_epoch if st else 1}
+    await collab_hub.broadcast_epoch_reset(doc.id, st.collab_epoch)
+    return {"version_no": doc.version_no, "collab_epoch": st.collab_epoch}
 
 
 # ------------------------------------------------------------ trash / fav ---
@@ -1218,14 +1418,21 @@ async def restore_doc(db: AsyncSession, user: User, doc_id: uuid.UUID) -> KbDocu
 
 
 async def purge_expired_trash(db: AsyncSession) -> int:
-    """物理清理超期（默认 30 天）回收站文档，供定时任务调用"""
+    """物理清理超期（默认 30 天）回收站文档，并同步回收孤儿附件引用计数与磁盘文件"""
     cutoff = utc_now() - timedelta(days=TRASH_RETENTION_DAYS)
     rows = (
         await db.execute(select(KbDocument).where(KbDocument.is_deleted.is_(True), KbDocument.deleted_at < cutoff))
     ).scalars().all()
+    affected_spaces = {d.space_id for d in rows}
     for d in rows:
         await db.delete(d)
     await db.flush()
+    for sid in affected_spaces:
+        try:
+            await asvc.refresh_orphan_flags(db, sid)
+            await asvc.purge_orphan_assets_for_space(db, sid)
+        except Exception:
+            pass
     return len(rows)
 
 
@@ -1296,13 +1503,88 @@ async def home_overview(db: AsyncSession, user: User) -> dict[str, Any]:
     from app.modules.knowledge import governance_service as gsvc
 
     pending_reqs = await gsvc.list_pending_access_requests(db, user)
+    # 待我复核（保鲜到期且由我维护/创建的已发布文档）
+    now = utc_now()
+    review_due: list[dict[str, Any]] = []
+    if space_ids:
+        cand_review = (
+            await db.execute(
+                select(
+                    KbDocument.id,
+                    KbDocument.title,
+                    KbDocument.icon,
+                    KbDocument.space_id,
+                    KbDocument.review_cycle_days,
+                    KbDocument.last_reviewed_at,
+                    KbDocument.published_at,
+                    KbDocument.updated_at,
+                ).where(
+                    KbDocument.space_id.in_(space_ids),
+                    KbDocument.is_deleted.is_(False),
+                    KbDocument.status == "published",
+                    KbDocument.review_cycle_days.is_not(None),
+                    or_(KbDocument.maintainer_id == user.id, KbDocument.author_id == user.id),
+                )
+            )
+        ).all()
+        for r in cand_review:
+            base_dt = r.last_reviewed_at or r.published_at or r.updated_at
+            if base_dt and (now - base_dt).days >= int(r.review_cycle_days or 90):
+                review_due.append(
+                    {
+                        "id": str(r.id),
+                        "title": r.title,
+                        "icon": r.icon,
+                        "space_id": str(r.space_id),
+                        "space_name": space_name.get(str(r.space_id), ""),
+                        "days_since": (now - base_dt).days,
+                        "review_cycle_days": r.review_cycle_days,
+                    }
+                )
+    # @我的未解决批注/评论
+    mentioned_comments: list[dict[str, Any]] = []
+    if space_ids:
+        c_rows = (
+            await db.execute(
+                select(KbDocComment, KbDocument.title, KbDocument.space_id)
+                .join(KbDocument, KbDocument.id == KbDocComment.document_id)
+                .where(
+                    KbDocComment.tenant_id == _tenant(user),
+                    KbDocComment.is_resolved.is_(False),
+                    KbDocument.is_deleted.is_(False),
+                    KbDocument.space_id.in_(space_ids),
+                )
+                .order_by(KbDocComment.created_at.desc())
+                .limit(100)
+            )
+        ).all()
+        uid_str = str(user.id)
+        for cm, dtitle, sid in c_rows:
+            mentions = cm.mentions_json or []
+            if uid_str in [str(x) for x in mentions]:
+                mentioned_comments.append(
+                    {
+                        "id": str(cm.id),
+                        "document_id": str(cm.document_id),
+                        "document_title": dtitle,
+                        "space_id": str(sid),
+                        "space_name": space_name.get(str(sid), ""),
+                        "content": (cm.content or "")[:120],
+                        "quote_text": (cm.quote_text or "")[:80],
+                        "created_at": cm.created_at.isoformat() if cm.created_at else None,
+                    }
+                )
+                if len(mentioned_comments) >= 20:
+                    break
     return {
         "spaces": spaces,
         "recent": [brief(r) for r in recent],
         "favorites": [brief(r) for r in favs],
         "my_drafts": [brief(r) for r in drafts],
         "pending_requests": pending_reqs,
-        "todo_count": len(drafts) + len(pending_reqs),
+        "review_due_docs": review_due[:20],
+        "mentioned_comments": mentioned_comments,
+        "todo_count": len(drafts) + len(pending_reqs) + len(review_due) + len(mentioned_comments),
     }
 
 

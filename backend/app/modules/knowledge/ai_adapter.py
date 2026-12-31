@@ -63,8 +63,36 @@ async def _filter_visible_wiki(db: AsyncSession, user: User, entity_ids: list[st
 
 
 async def _fetch_wiki_docs(db: AsyncSession, tenant_id: uuid.UUID) -> list[dict[str, Any]]:
-    """K2 向量化接入预留：K1 阶段走实时检索，无需批量拉取"""
-    return []
+    """供 ai_platform 统一向量化批量拉取已发布知识库文档（绝不返回未发布草稿）"""
+    from sqlalchemy.orm import undefer
+    from app.modules.knowledge.models import KbDocument, KbSpace
+
+    rows = (
+        await db.execute(
+            select(KbDocument, KbSpace.project_id, KbSpace.name)
+            .join(KbSpace, KbSpace.id == KbDocument.space_id)
+            .where(
+                KbDocument.tenant_id == tenant_id,
+                KbDocument.is_deleted.is_(False),
+                KbDocument.doc_type == "doc",
+                KbDocument.status == "published",
+                KbSpace.is_deleted.is_(False),
+            )
+            .options(undefer(KbDocument.content_md))
+            .limit(500)
+        )
+    ).all()
+    return [
+        {
+            "entity_id": str(doc.id),
+            "title": doc.title,
+            "content": doc.content_md or doc.summary or "",
+            "project_id": str(proj_id) if proj_id else None,
+            "url_path": f"/knowledge/docs/{doc.id}",
+            "meta": {"space_id": str(doc.space_id), "space_name": sp_name, "source_ref": doc.source_ref},
+        }
+        for doc, proj_id, sp_name in rows
+    ]
 
 
 async def _get_doc_entity_snapshot(db: AsyncSession, user: User, entity_id: str):

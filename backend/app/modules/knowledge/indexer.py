@@ -249,6 +249,26 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
+async def _compute_query_embedding(user: User, query: str) -> list[float] | None:
+    """尽力调用平台 Embedding 模型；未配置或禁用 ai_platform 时返回 None 无缝退化关键词检索"""
+    try:
+        from app.core.module_registry import module_registry
+
+        if not module_registry.is_enabled("ai_platform"):
+            return None
+        from app.modules.ai_platform.facade import ai_service
+
+        embed_fn = getattr(ai_service, "embed", None)
+        if not callable(embed_fn):
+            return None
+        vec = await embed_fn(query, tenant_id=user.tenant_id)
+        if isinstance(vec, list) and vec and isinstance(vec[0], (int, float)):
+            return [float(x) for x in vec]
+    except Exception:
+        return None
+    return None
+
+
 async def hybrid_search_chunks(
     db: AsyncSession,
     user: User,
@@ -259,7 +279,7 @@ async def hybrid_search_chunks(
     limit: int = 8,
     log_search: bool = True,
 ) -> list[dict[str, Any]]:
-    """标题树分块 RRF 混合检索（无向量模型时自动退化为分词 + 短词精确召回）"""
+    """标题树分块 RRF 混合检索（关键词排名 + 可选语义向量余弦排名 RRF 融合 + 置顶权威度加权）"""
     q = (query or "").strip()
     if not q:
         return []
@@ -268,12 +288,34 @@ async def hybrid_search_chunks(
     for t in terms[:8]:
         conds.append(KbDocumentChunk.search_tokens.like(f"%{t}%"))
 
-    stmt = select(KbDocumentChunk).where(KbDocumentChunk.tenant_id == user.tenant_id, or_(*conds))
+    stmt = (
+        select(KbDocumentChunk)
+        .where(KbDocumentChunk.tenant_id == user.tenant_id, or_(*conds))
+        .options(undefer(KbDocumentChunk.embedding_json))
+    )
     if space_id:
         stmt = stmt.where(KbDocumentChunk.space_id == space_id)
     if project_id:
         stmt = stmt.where(KbDocumentChunk.project_id == project_id)
     rows = list((await db.execute(stmt.limit(limit * 6))).scalars().all())
+
+    # 若存在已向量化分块且查询可向量化，补充拉取空间内有 embedding 的候选做 RRF 融合
+    q_vec = await _compute_query_embedding(user, q)
+    if q_vec:
+        vec_stmt = (
+            select(KbDocumentChunk)
+            .where(KbDocumentChunk.tenant_id == user.tenant_id, KbDocumentChunk.embedding_json.is_not(None))
+            .options(undefer(KbDocumentChunk.embedding_json))
+        )
+        if space_id:
+            vec_stmt = vec_stmt.where(KbDocumentChunk.space_id == space_id)
+        if project_id:
+            vec_stmt = vec_stmt.where(KbDocumentChunk.project_id == project_id)
+        seen_chunk_ids = {r.id for r in rows}
+        for vr in (await db.execute(vec_stmt.limit(200))).scalars().all():
+            if vr.id not in seen_chunk_ids:
+                rows.append(vr)
+                seen_chunk_ids.add(vr.id)
 
     readable_ids = await filter_readable_doc_ids(db, user, [r.document_id for r in rows])
     rows = [r for r in rows if r.document_id in readable_ids]
@@ -293,25 +335,48 @@ async def hybrid_search_chunks(
     ) if doc_map else {}
 
     ql = q.lower()
-    scored: list[tuple[float, KbDocumentChunk]] = []
+    kw_ranked: list[tuple[float, KbDocumentChunk]] = []
+    vec_ranked: list[tuple[float, KbDocumentChunk]] = []
     for r in rows:
         d = doc_map.get(r.document_id)
         if not d:
             continue
-        score = 1.0
+        kw_score = 0.0
         if ql in (d.title or "").lower():
-            score += 3.0
+            kw_score += 3.0
         if ql in (r.heading_path or "").lower():
-            score += 2.0
+            kw_score += 2.0
         if ql in (r.content or "").lower():
-            score += 2.5
+            kw_score += 2.5
         for t in terms:
             if t in (r.search_tokens or ""):
-                score += 0.4
-        if d.is_pinned:
-            score += 0.8
-        scored.append((score, r))
-    scored.sort(key=lambda x: -x[0])
+                kw_score += 0.4
+        if kw_score > 0:
+            kw_ranked.append((kw_score, r))
+        if q_vec and r.embedding_json:
+            sim = _cosine(q_vec, r.embedding_json)
+            if sim > 0.15:
+                vec_ranked.append((sim, r))
+
+    kw_ranked.sort(key=lambda x: -x[0])
+    vec_ranked.sort(key=lambda x: -x[0])
+
+    # RRF 倒数排名融合（k = 60）+ 置顶文档权威度加权
+    rrf_k = 60.0
+    rrf_scores: dict[uuid.UUID, float] = {}
+    chunk_by_id: dict[uuid.UUID, KbDocumentChunk] = {}
+    for rank, (kw_s, r) in enumerate(kw_ranked, 1):
+        chunk_by_id[r.id] = r
+        rrf_scores[r.id] = rrf_scores.get(r.id, 0.0) + (1.0 / (rrf_k + rank)) + min(kw_s, 10.0) * 0.002
+    for rank, (sim, r) in enumerate(vec_ranked, 1):
+        chunk_by_id[r.id] = r
+        rrf_scores[r.id] = rrf_scores.get(r.id, 0.0) + (1.0 / (rrf_k + rank)) + sim * 0.01
+    for cid, r in chunk_by_id.items():
+        d = doc_map.get(r.document_id)
+        if d and d.is_pinned:
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) * 1.15
+
+    scored = sorted(((sc, chunk_by_id[cid]) for cid, sc in rrf_scores.items()), key=lambda x: -x[0])
 
     hits = []
     for sc, r in scored[:limit]:
@@ -325,7 +390,7 @@ async def hybrid_search_chunks(
                 "space_name": space_map.get(d.space_id, ""),
                 "heading_path": r.heading_path,
                 "snippet": r.content[:420],
-                "score": round(sc, 3),
+                "score": round(sc, 4),
                 "url_path": f"/knowledge/docs/{r.document_id}" + (f"?highlight={q}" if q else ""),
             }
         )

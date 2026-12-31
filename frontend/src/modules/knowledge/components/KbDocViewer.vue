@@ -11,12 +11,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { knowledgeApi } from '../api/knowledgeApi'
+import { message } from 'ant-design-vue'
+import { knowledgeApi, type KbCommentItem } from '../api/knowledgeApi'
 import type { PendingQuoteSelection } from './KbInlineCommentSidebar.vue'
 
 const props = defineProps<{
   docId?: string
+  title?: string
   markdown?: string | null
+  comments?: KbCommentItem[]
   autoNumberHeadings?: boolean
   showOutline?: boolean
   compact?: boolean
@@ -28,6 +31,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'request-edit'): void
   (e: 'annotate-selection', payload: PendingQuoteSelection): void
+  (e: 'select-comment', commentId: string): void
+  (e: 'reading-progress', payload: { percent: number; activeHeading: string }): void
 }>()
 
 interface HeadingAnchor {
@@ -41,11 +46,26 @@ const bodyRef = ref<HTMLElement | null>(null)
 const headings = ref<HeadingAnchor[]>([])
 const activeHeadingId = ref('')
 const outlinePinned = ref(true)
-const lightboxSrc = ref<string | null>(null)
+const lightboxOpen = ref(false)
+const lightboxImages = ref<string[]>([])
+const lightboxIdx = ref(0)
+const lightboxZoom = ref(1)
 const selectionPopup = ref<{ top: number; left: number; payload: PendingQuoteSelection } | null>(null)
 
 const mermaidSvgCache = new Map<string, string>()
-let refreshedOnce = false
+let refreshPromise: Promise<Record<string, string>> | null = null
+let lazyObserver: IntersectionObserver | null = null
+let scrollSpyObserver: IntersectionObserver | null = null
+let scrollTarget: HTMLElement | Window | null = null
+
+const currentLightboxSrc = computed(() => lightboxImages.value[lightboxIdx.value] || '')
+
+const watermarkBgStyle = computed(() => {
+  if (!props.watermarkText) return {}
+  const txt = props.watermarkText.replace(/[<>&"']/g, '')
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="190"><text x="50%" y="50%" fill="rgba(255,255,255,0.07)" font-size="15" font-family="sans-serif" text-anchor="middle" transform="rotate(-24 160 95)">${txt}</text></svg>`
+  return { backgroundImage: `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}")` }
+})
 
 const sanitizedHtml = computed(() => {
   const md = props.markdown || ''
@@ -78,43 +98,263 @@ function collectHeadings() {
     const id = `kb-h-${idx}`
     h.id = id
     h.dataset.num = numLabel
-    list.push({ id, level, text: (h.textContent || '').trim(), numberLabel: numLabel })
+    // H1~H3 章节折叠按钮（不污染 h.textContent 大纲文本）
+    if (level <= 3 && !h.querySelector('.kb-fold-btn')) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'kb-fold-btn'
+      btn.textContent = '▾'
+      btn.title = '折叠/展开本节'
+      btn.onclick = (ev) => {
+        ev.stopPropagation()
+        toggleSectionFold(h, level, btn)
+      }
+      h.prepend(btn)
+    }
+    const cleanText = (h.textContent || '').replace(/^[▾▸]\s*/, '').trim()
+    list.push({ id, level, text: cleanText, numberLabel: numLabel })
   })
   headings.value = list
   if (list.length && !activeHeadingId.value) activeHeadingId.value = list[0].id
+  setupScrollSpy(nodes)
+}
+
+function toggleSectionFold(headingEl: HTMLElement, level: number, btn: HTMLButtonElement) {
+  const collapsed = headingEl.dataset.folded === '1'
+  headingEl.dataset.folded = collapsed ? '0' : '1'
+  btn.textContent = collapsed ? '▾' : '▸'
+  let cur = headingEl.nextElementSibling as HTMLElement | null
+  while (cur) {
+    if (/^H[1-4]$/.test(cur.tagName)) {
+      const nextLvl = Number(cur.tagName.slice(1))
+      if (nextLvl <= level) break
+    }
+    cur.style.display = collapsed ? '' : 'none'
+    cur = cur.nextElementSibling as HTMLElement | null
+  }
+}
+
+function setupScrollSpy(headingNodes: HTMLElement[]) {
+  scrollSpyObserver?.disconnect()
+  if (!headingNodes.length) return
+  scrollSpyObserver = new IntersectionObserver(
+    (entries) => {
+      const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
+      if (visible.length) {
+        const hit = visible[0].target as HTMLElement
+        activeHeadingId.value = hit.id
+        emitReadingProgress()
+      }
+    },
+    { rootMargin: '-10% 0px -75% 0px', threshold: 0 },
+  )
+  headingNodes.forEach((n) => scrollSpyObserver?.observe(n))
+}
+
+function findScrollContainer(el: HTMLElement | null): HTMLElement | Window {
+  let cur = el?.parentElement || null
+  while (cur) {
+    const oy = window.getComputedStyle(cur).overflowY
+    if (oy === 'auto' || oy === 'scroll') return cur
+    cur = cur.parentElement
+  }
+  return window
+}
+
+function emitReadingProgress() {
+  const sc = scrollTarget
+  let percent = 0
+  if (sc && sc !== window) {
+    const el = sc as HTMLElement
+    const max = Math.max(1, el.scrollHeight - el.clientHeight)
+    percent = Math.min(100, Math.max(0, Math.round((el.scrollTop / max) * 100)))
+  } else {
+    const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight)
+    percent = Math.min(100, Math.max(0, Math.round((window.scrollY / max) * 100)))
+  }
+  const active = headings.value.find((h) => h.id === activeHeadingId.value)
+  emit('reading-progress', { percent, activeHeading: active?.text || '' })
+}
+
+async function renderSingleMermaid(pre: HTMLElement, codeEl: HTMLElement, idx: number) {
+  if (pre.dataset.mmdDone === '1') return
+  pre.dataset.mmdDone = '1'
+  try {
+    const mermaidMod = await import('mermaid')
+    const mermaid = mermaidMod.default
+    mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
+    const src = (codeEl.textContent || '').trim()
+    let svg = mermaidSvgCache.get(src)
+    if (!svg) {
+      const out = await mermaid.render(`kb-mmd-${Date.now()}-${idx}`, src)
+      svg = out.svg
+      mermaidSvgCache.set(src, svg)
+    }
+    const wrap = document.createElement('div')
+    wrap.className = 'kb-mermaid-box'
+    wrap.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
+    pre.replaceWith(wrap)
+  } catch {
+    // 保留源码块兜底
+  }
+}
+
+async function renderKatexElement(el: HTMLElement, displayMode: boolean) {
+  if (el.dataset.katexDone === '1') return
+  el.dataset.katexDone = '1'
+  try {
+    const [katexMod] = await Promise.all([import('katex'), import('katex/dist/katex.min.css')])
+    const katex = katexMod.default
+    if (displayMode) {
+      const expr = (el.textContent || '').trim().slice(2, -2).trim()
+      el.innerHTML = katex.renderToString(expr, { displayMode: true, throwOnError: false })
+    } else {
+      const html = el.innerHTML
+      el.innerHTML = html.replace(/(?<!\$)\$(?!\$)([^$\n]+?)\$(?!\$)/g, (_m, expr) => {
+        try {
+          return katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false })
+        } catch {
+          return _m
+        }
+      })
+    }
+  } catch {
+    // 降级保留原公式文本
+  }
+}
+
+function enhanceCodeBlocks(root: HTMLElement) {
+  const pres = Array.from(root.querySelectorAll('pre')) as HTMLElement[]
+  for (const pre of pres) {
+    const code = pre.querySelector('code')
+    if (!code) continue
+    if (code.classList.contains('language-mermaid') || code.classList.contains('language-mindmap')) continue
+    if (pre.parentElement?.classList.contains('kb-code-wrap')) continue
+
+    const langMatch = (code.className || '').match(/language-([a-zA-Z0-9_+#-]+)/)
+    const lang = langMatch ? langMatch[1] : 'code'
+    const text = code.textContent || ''
+    const lineCount = text.split('\n').length
+
+    const wrap = document.createElement('div')
+    wrap.className = 'kb-code-wrap'
+    const bar = document.createElement('div')
+    bar.className = 'kb-code-bar'
+    const badge = document.createElement('span')
+    badge.className = 'kb-code-lang'
+    badge.textContent = `${lang} · ${lineCount} 行`
+    const actions = document.createElement('div')
+    actions.className = 'kb-code-actions'
+    if (lineCount > 40) {
+      pre.classList.add('kb-code-folded')
+      const foldBtn = document.createElement('button')
+      foldBtn.type = 'button'
+      foldBtn.textContent = '展开全部'
+      foldBtn.onclick = () => {
+        const folded = pre.classList.toggle('kb-code-folded')
+        foldBtn.textContent = folded ? '展开全部' : '收起代码'
+      }
+      actions.appendChild(foldBtn)
+    }
+    const copyBtn = document.createElement('button')
+    copyBtn.type = 'button'
+    copyBtn.textContent = '复制'
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(text)
+        copyBtn.textContent = '✓ 已复制'
+        window.setTimeout(() => { copyBtn.textContent = '复制' }, 1500)
+      } catch {
+        message.warning('复制失败')
+      }
+    }
+    actions.appendChild(copyBtn)
+    bar.appendChild(badge)
+    bar.appendChild(actions)
+    pre.parentNode?.insertBefore(wrap, pre)
+    wrap.appendChild(bar)
+    wrap.appendChild(pre)
+  }
+}
+
+function applyCommentHighlights() {
+  const el = bodyRef.value
+  const list = (props.comments || []).filter((c) => !c.is_resolved && c.quote_text && c.quote_text.trim().length >= 2)
+  if (!el || !list.length) return
+  // 清理旧标记防止重复嵌套
+  el.querySelectorAll('mark.kb-quote-mark').forEach((m) => {
+    m.replaceWith(document.createTextNode(m.textContent || ''))
+  })
+  el.normalize()
+  const blocks = Array.from(el.querySelectorAll('p, li, td, blockquote')) as HTMLElement[]
+  for (const c of list) {
+    const q = (c.quote_text || '').trim()
+    const pre = (c.prefix_text || '').trim().slice(-12)
+    const suf = (c.suffix_text || '').trim().slice(0, 12)
+    const candidate =
+      blocks.find((b) => {
+        const t = b.textContent || ''
+        if (!t.includes(q)) return false
+        if (pre && t.includes(pre + q)) return true
+        if (suf && t.includes(q + suf)) return true
+        return false
+      }) || blocks.find((b) => (b.textContent || '').includes(q))
+    if (!candidate) continue
+    const walker = document.createTreeWalker(candidate, NodeFilter.SHOW_TEXT)
+    let node: Text | null
+    while ((node = walker.nextNode() as Text | null)) {
+      const idx = (node.nodeValue || '').indexOf(q)
+      if (idx >= 0) {
+        const range = document.createRange()
+        range.setStart(node, idx)
+        range.setEnd(node, idx + q.length)
+        const mark = document.createElement('mark')
+        mark.className = 'kb-quote-mark'
+        mark.dataset.commentId = c.id
+        mark.title = `${c.author_name}: ${c.content}`
+        mark.onclick = (ev) => {
+          ev.stopPropagation()
+          emit('select-comment', c.id)
+        }
+        try {
+          range.surroundContents(mark)
+        } catch {
+          // 跨节点选区跳过
+        }
+        break
+      }
+    }
+  }
 }
 
 async function enhanceRichBlocks() {
   const el = bodyRef.value
   if (!el) return
 
-  // 1. 按需动态渲染 Mermaid 图表（带 SVG 内存哈希缓存）
-  const mermaidBlocks = Array.from(el.querySelectorAll('pre > code.language-mermaid')) as HTMLElement[]
-  if (mermaidBlocks.length) {
-    try {
-      const mermaidMod = await import('mermaid')
-      const mermaid = mermaidMod.default
-      mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' })
-      for (let i = 0; i < mermaidBlocks.length; i++) {
-        const codeEl = mermaidBlocks[i]
-        const pre = codeEl.parentElement
-        if (!pre) continue
-        const src = (codeEl.textContent || '').trim()
-        let svg = mermaidSvgCache.get(src)
-        if (!svg) {
-          const out = await mermaid.render(`kb-mmd-${Date.now()}-${i}`, src)
-          svg = out.svg
-          mermaidSvgCache.set(src, svg)
+  lazyObserver?.disconnect()
+  const lazyTasks = new WeakMap<Element, () => void>()
+  lazyObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue
+        const fn = lazyTasks.get(entry.target)
+        if (fn) {
+          lazyObserver?.unobserve(entry.target)
+          fn()
         }
-        const wrap = document.createElement('div')
-        wrap.className = 'kb-mermaid-box'
-        wrap.innerHTML = DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } })
-        pre.replaceWith(wrap)
       }
-    } catch {
-      // 保留源码块兜底
-    }
-  }
+    },
+    { rootMargin: '400px 0px' },
+  )
+
+  // 1. 按需视口懒渲染 Mermaid 图表（IntersectionObserver 400px 预热 + SVG 哈希缓存）
+  const mermaidBlocks = Array.from(el.querySelectorAll('pre > code.language-mermaid')) as HTMLElement[]
+  mermaidBlocks.forEach((codeEl, idx) => {
+    const pre = codeEl.parentElement
+    if (!pre) return
+    lazyTasks.set(pre, () => void renderSingleMermaid(pre, codeEl, idx))
+    lazyObserver?.observe(pre)
+  })
 
   // 2. 按需渲染 XMind 交互式折叠脑图块（```mindmap）
   const mindmapBlocks = Array.from(el.querySelectorAll('pre > code.language-mindmap')) as HTMLElement[]
@@ -132,50 +372,69 @@ async function enhanceRichBlocks() {
     }
   }
 
-  // 3. 按需动态渲染 KaTeX 块级公式（$$...$$）
-  if ((props.markdown || '').includes('$$')) {
-    const katexBlocks = Array.from(el.querySelectorAll('p')).filter((p) => {
+  // 3. 常规代码块增强（语言徽章 + 一键复制 + >40行折叠）
+  enhanceCodeBlocks(el)
+
+  // 4. 按需视口懒渲染 KaTeX 块级（$$...$$）与行内公式（$...$）
+  if ((props.markdown || '').includes('$')) {
+    const paras = Array.from(el.querySelectorAll('p, li, td')) as HTMLElement[]
+    for (const p of paras) {
       const t = (p.textContent || '').trim()
-      return t.startsWith('$$') && t.endsWith('$$') && t.length > 4
-    })
-    if (katexBlocks.length) {
-      try {
-        const [katexMod] = await Promise.all([import('katex'), import('katex/dist/katex.min.css')])
-        const katex = katexMod.default
-        for (const p of katexBlocks) {
-          const expr = (p.textContent || '').trim().slice(2, -2).trim()
-          p.innerHTML = katex.renderToString(expr, { displayMode: true, throwOnError: false })
-        }
-      } catch {
-        // 降级显示原公式文本
+      if (t.startsWith('$$') && t.endsWith('$$') && t.length > 4) {
+        lazyTasks.set(p, () => void renderKatexElement(p, true))
+        lazyObserver?.observe(p)
+      } else if (/(?<!\$)\$(?!\$)[^$\n]+?\$(?!\$)/.test(t)) {
+        lazyTasks.set(p, () => void renderKatexElement(p, false))
+        lazyObserver?.observe(p)
       }
     }
   }
 
-  // 4. 图片懒加载、灯箱放大与过期签名静默续签
+  // 5. 图片懒加载、灯箱多图导航与批量 HMAC 过期签名静默续签（支持整页多图同时恢复）
   const imgs = Array.from(el.querySelectorAll('img')) as HTMLImageElement[]
-  for (const img of imgs) {
+  lightboxImages.value = imgs.map((i) => i.src)
+  imgs.forEach((img, idx) => {
     img.loading = 'lazy'
     img.decoding = 'async'
     img.style.cursor = 'zoom-in'
     img.onclick = () => {
-      lightboxSrc.value = img.src
+      lightboxImages.value = imgs.map((i) => i.src)
+      lightboxIdx.value = idx
+      lightboxZoom.value = 1
+      lightboxOpen.value = true
     }
     img.onerror = async () => {
-      if (!props.docId || refreshedOnce) return
-      refreshedOnce = true
+      if (!props.docId || img.dataset.kbRefreshed === '1') return
+      img.dataset.kbRefreshed = '1'
       try {
-        const { urls } = await knowledgeApi.refreshAssetUrls(props.docId)
-        for (const [aid, newUrl] of Object.entries(urls || {})) {
-          if (img.src.includes(aid)) img.src = newUrl
+        if (!refreshPromise) {
+          refreshPromise = knowledgeApi
+            .refreshAssetUrls(props.docId)
+            .then((r) => r.urls || {})
+            .finally(() => {
+              window.setTimeout(() => { refreshPromise = null }, 3000)
+            })
+        }
+        const urls = await refreshPromise
+        // 一次性更新整页所有已过期图片，避免多图只有第一张刷新的 Bug
+        for (const pageImg of imgs) {
+          for (const [aid, newUrl] of Object.entries(urls)) {
+            if (pageImg.src.includes(aid) && pageImg.src !== newUrl) {
+              pageImg.dataset.kbRefreshed = '1'
+              pageImg.src = newUrl
+            }
+          }
         }
       } catch {
         // 忽略
       }
     }
-  }
+  })
 
-  // 5. 搜索/AI 引用关键词自动定位高亮
+  // 6. 划词批注高亮标记
+  applyCommentHighlights()
+
+  // 7. 搜索/AI 引用关键词自动定位高亮
   if (props.highlightText && props.highlightText.trim()) {
     focusAndFlashText(props.highlightText.trim())
   }
@@ -234,8 +493,13 @@ function handleMouseUp() {
     selectionPopup.value = null
     return
   }
+  // 计算选区在正文中的精确偏移（避免全文重复词总是命中第一次出现）
+  const preRange = document.createRange()
+  preRange.selectNodeContents(bodyRef.value)
+  preRange.setEnd(range.startContainer, range.startOffset)
+  const exactPos = preRange.toString().length
   const full = bodyRef.value.textContent || ''
-  const pos = full.indexOf(text)
+  const pos = exactPos >= 0 && full.slice(exactPos, exactPos + text.length) === text ? exactPos : full.indexOf(text)
   const prefix = pos >= 0 ? full.slice(Math.max(0, pos - 30), pos) : ''
   const suffix = pos >= 0 ? full.slice(pos + text.length, pos + text.length + 30) : ''
   const rect = range.getBoundingClientRect()
@@ -244,6 +508,41 @@ function handleMouseUp() {
     left: Math.max(8, rect.left + rect.width / 2 - 56),
     payload: { quote_text: text, prefix_text: prefix, suffix_text: suffix },
   }
+}
+
+async function copyDocAs(mode: 'rich' | 'md' | 'link') {
+  try {
+    if (mode === 'md') {
+      await navigator.clipboard.writeText(`# ${props.title || ''}\n\n${props.markdown || ''}`)
+      message.success('已复制标准 Markdown')
+    } else if (mode === 'link') {
+      const url = window.location.href
+      await navigator.clipboard.writeText(`[${props.title || '知识文档'}](${url})`)
+      message.success('已复制带标题链接')
+    } else {
+      const html = bodyRef.value?.innerHTML || sanitizedHtml.value
+      const plain = bodyRef.value?.innerText || props.markdown || ''
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/html': new Blob([html], { type: 'text/html' }),
+            'text/plain': new Blob([plain], { type: 'text/plain' }),
+          }),
+        ])
+      } else {
+        await navigator.clipboard.writeText(plain)
+      }
+      message.success('已复制富文本（可直接粘贴至飞书/Word/邮件）')
+    }
+  } catch {
+    message.warning('复制失败，请检查浏览器剪贴板权限')
+  }
+}
+
+function onLightboxWheel(e: WheelEvent) {
+  e.preventDefault()
+  const delta = e.deltaY < 0 ? 0.15 : -0.15
+  lightboxZoom.value = Math.min(3, Math.max(0.4, Number((lightboxZoom.value + delta).toFixed(2))))
 }
 
 function triggerAnnotate() {
@@ -262,17 +561,26 @@ function jumpToHeading(id: string) {
   window.setTimeout(() => el.classList.remove('kb-heading-flash'), 1400)
 }
 
-defineExpose({ focusAndFlashText })
+defineExpose({ focusAndFlashText, copyDocAs })
 
 watch(
   () => [sanitizedHtml.value, props.autoNumberHeadings, props.highlightText],
   async () => {
-    refreshedOnce = false
+    refreshPromise = null
     await nextTick()
     collectHeadings()
     await enhanceRichBlocks()
   },
   { immediate: true },
+)
+
+watch(
+  () => props.comments,
+  async () => {
+    await nextTick()
+    applyCommentHighlights()
+  },
+  { deep: true },
 )
 
 function onDocClick(e: MouseEvent) {
@@ -281,13 +589,26 @@ function onDocClick(e: MouseEvent) {
   }
 }
 
-onMounted(() => document.addEventListener('mousedown', onDocClick))
-onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
+function onScrollUpdate() {
+  emitReadingProgress()
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', onDocClick)
+  scrollTarget = findScrollContainer(bodyRef.value)
+  scrollTarget.addEventListener('scroll', onScrollUpdate, { passive: true })
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocClick)
+  scrollTarget?.removeEventListener('scroll', onScrollUpdate)
+  lazyObserver?.disconnect()
+  scrollSpyObserver?.disconnect()
+})
 </script>
 
 <template>
   <div class="kb-viewer-layout" :class="{ 'has-outline': showOutline !== false && headings.length > 0 && !compact }">
-    <div v-if="watermarkText" class="kb-watermark-layer">{{ watermarkText }}</div>
+    <div v-if="watermarkText" class="kb-watermark-layer" :style="watermarkBgStyle" />
 
     <div
       ref="bodyRef"
@@ -342,10 +663,27 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
       </div>
     </aside>
 
-    <!-- 图片点击灯箱放大 -->
-    <a-modal v-model:open="lightboxSrc" :footer="null" width="84%" centered>
-      <div style="text-align: center">
-        <img v-if="lightboxSrc" :src="lightboxSrc" style="max-width: 100%; max-height: 80vh; border-radius: 6px" />
+    <!-- 图片点击灯箱放大（滚轮缩放 + 上/下一张切换） -->
+    <a-modal v-model:open="lightboxOpen" :footer="null" width="86%" centered>
+      <div class="kb-lightbox-wrap" @wheel="onLightboxWheel">
+        <div class="kb-lightbox-bar">
+          <span>{{ lightboxIdx + 1 }} / {{ lightboxImages.length }} · 缩放 {{ Math.round(lightboxZoom * 100) }}%</span>
+          <a-space size="small">
+            <a-button size="small" :disabled="lightboxIdx <= 0" @click="lightboxIdx--; lightboxZoom = 1">上一张</a-button>
+            <a-button size="small" :disabled="lightboxIdx >= lightboxImages.length - 1" @click="lightboxIdx++; lightboxZoom = 1">下一张</a-button>
+            <a-button size="small" @click="lightboxZoom = Math.max(0.4, Number((lightboxZoom - 0.2).toFixed(2)))">-</a-button>
+            <a-button size="small" @click="lightboxZoom = 1">100%</a-button>
+            <a-button size="small" @click="lightboxZoom = Math.min(3, Number((lightboxZoom + 0.2).toFixed(2)))">+</a-button>
+          </a-space>
+        </div>
+        <div class="kb-lightbox-stage">
+          <img
+            v-if="currentLightboxSrc"
+            :src="currentLightboxSrc"
+            :style="{ transform: `scale(${lightboxZoom})`, transition: 'transform 0.15s ease' }"
+            style="max-width: 100%; max-height: 76vh; border-radius: 6px"
+          />
+        </div>
       </div>
     </a-modal>
   </div>
@@ -364,13 +702,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
   inset: 0;
   pointer-events: none;
   z-index: 40;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 28px;
-  font-weight: 700;
-  color: rgba(255, 255, 255, 0.04);
-  transform: rotate(-22deg);
+  background-repeat: repeat;
 }
 .kb-sel-pop {
   position: fixed;
@@ -480,11 +812,84 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 .kb-prose :deep(.kb-mermaid-box) {
   margin: 14px 0;
   padding: 16px;
-  background: #f8fafc;
+  background: #1a1a1a;
   border: 1px solid #303030;
   border-radius: 10px;
   overflow-x: auto;
   text-align: center;
+}
+.kb-prose :deep(.kb-fold-btn) {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.45);
+  cursor: pointer;
+  font-size: 13px;
+  margin-right: 4px;
+  padding: 0 3px;
+  border-radius: 4px;
+}
+.kb-prose :deep(.kb-fold-btn:hover) { background: #2c2c2c; color: #fff; }
+.kb-prose :deep(.kb-code-wrap) {
+  margin: 0.9em 0;
+  border: 1px solid #303030;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #111;
+}
+.kb-prose :deep(.kb-code-wrap pre) {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+.kb-prose :deep(.kb-code-folded) {
+  max-height: 360px;
+  overflow-y: hidden;
+  mask-image: linear-gradient(180deg, #000 72%, transparent 100%);
+}
+.kb-prose :deep(.kb-code-bar) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  background: #1c1c1c;
+  border-bottom: 1px solid #2c2c2c;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.kb-prose :deep(.kb-code-actions) { display: flex; gap: 6px; }
+.kb-prose :deep(.kb-code-actions button) {
+  border: 1px solid #383838;
+  background: #262626;
+  color: rgba(255, 255, 255, 0.8);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.kb-prose :deep(.kb-code-actions button:hover) { border-color: #1890ff; color: #69b1ff; }
+.kb-prose :deep(mark.kb-quote-mark) {
+  background: rgba(250, 173, 20, 0.25);
+  color: inherit;
+  border-bottom: 2px solid rgba(250, 173, 20, 0.75);
+  border-radius: 2px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.kb-prose :deep(mark.kb-quote-mark:hover) { background: rgba(250, 173, 20, 0.42); }
+.kb-lightbox-wrap { display: flex; flex-direction: column; gap: 10px; }
+.kb-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.75);
+}
+.kb-lightbox-stage {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 55vh;
+  overflow: auto;
 }
 .kb-prose :deep(.kb-mindmap-box) {
   margin: 14px 0;

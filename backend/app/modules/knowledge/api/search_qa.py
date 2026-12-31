@@ -32,6 +32,11 @@ class CopilotReq(BaseModel):
     instruction: str | None = Field(default=None, max_length=600)
 
 
+class TodosToTasksIn(BaseModel):
+    todos: list[str] = Field(..., min_length=1, max_length=20)
+    project_id: uuid.UUID | None = None
+
+
 class AclEntryIn(BaseModel):
     subject_type: Literal["user", "department", "group"]
     subject_id: uuid.UUID
@@ -108,6 +113,19 @@ async def ask_kb(body: AskReq, db: AsyncSession = Depends(get_async_session), us
 @router.post("/ai/copilot")
 async def ai_copilot(body: CopilotReq, user: User = Depends(get_current_active_user)):
     return await copilot.run_editor_copilot(user, action=body.action, text=body.text, instruction=body.instruction)
+
+
+@router.post("/docs/{doc_id}/ai/todos-to-tasks")
+async def todos_to_tasks(
+    doc_id: uuid.UUID,
+    body: TodosToTasksIn,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    doc, sp, _role = await svc.get_doc(db, user, doc_id)
+    res = await copilot.create_tasks_from_todos(db, user, doc=doc, space=sp, todos=body.todos, project_id=body.project_id)
+    await db.commit()
+    return res
 
 
 # -------------------------------------------------------- 快捷引用 / 有帮助 / 批量治理 ---
@@ -218,6 +236,29 @@ async def revoke_share(share_id: uuid.UUID, db: AsyncSession = Depends(get_async
     await gsvc.revoke_share_link(db, user, share_id)
     await db.commit()
     return {"ok": True}
+
+
+@router.get("/shares/tenant/{token}")
+async def tenant_share_read(
+    token: str,
+    request: Request,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    ip = request.client.host if request.client else "0.0.0.0"
+    return await gsvc.resolve_tenant_share(db, user, token, passcode=None, client_ip=ip)
+
+
+@router.post("/shares/tenant/{token}/verify")
+async def tenant_share_verify(
+    token: str,
+    body: ShareVerifyIn,
+    request: Request,
+    db: AsyncSession = Depends(get_async_session),
+    user: User = Depends(get_current_active_user),
+):
+    ip = request.client.host if request.client else "0.0.0.0"
+    return await gsvc.resolve_tenant_share(db, user, token, passcode=body.passcode, client_ip=ip)
 
 
 @public_router.get("/{token}")

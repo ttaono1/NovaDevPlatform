@@ -16,7 +16,7 @@ from app.models.user import User
 from app.modules.knowledge import content as kc
 from app.modules.knowledge import importer_exporter as ie
 from app.modules.knowledge import indexer as idx
-from app.modules.knowledge.models import KbDocument, KbSpace
+from app.modules.knowledge.models import KbCollabState, KbDocument, KbSpace
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +219,61 @@ async def sync_code_repo_docs_to_space(
         if not doc:
             doc = await svc.create_doc(db, user, space, root_folder.id, title, "doc", source_type="git_repo", source_ref=sref)
         await svc._publish_content(db, user, doc, space, doc_json, title=title, summary_note=f"Git 镜像同步 ({repo.branch})", auto=True)
-        await collab_hub.broadcast_epoch_reset(doc.id, (doc.version_no or 1) + 1)
+        st = await svc._get_state(db, doc)
+        if st is None:
+            st = KbCollabState(tenant_id=user.tenant_id, document_id=doc.id, collab_epoch=2)
+            db.add(st)
+        else:
+            st.yjs_state = None
+            st.draft_title = None
+            st.draft_content_json = None
+            st.draft_content_md = None
+            st.collab_epoch = (st.collab_epoch or 1) + 1
+        await db.flush()
+        await collab_hub.broadcast_epoch_reset(doc.id, st.collab_epoch)
         synced += 1
     return {"synced": synced, "repo_name": repo.name, "folder_id": str(root_folder.id)}
+
+
+async def create_tasks_from_todos(
+    db: AsyncSession,
+    user: User,
+    *,
+    doc: KbDocument,
+    space: KbSpace,
+    todos: list[str],
+    project_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """将会议纪要/文档中提取的 Todo 行动项一键批量转为 wi_tasks 研发任务"""
+    target_pid = project_id or space.project_id
+    if not target_pid:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=400, detail="当前空间未绑定项目，请先指定目标项目后再转研发任务")
+    try:
+        from app.core.module_registry import module_registry
+
+        if not module_registry.is_enabled("work_items"):
+            raise RuntimeError("disabled")
+        from app.modules.work_items.facade import create_requirement_or_task_via_facade
+    except Exception as exc:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=400, detail="工作项模块未启用，无法转为研发任务") from exc
+
+    created: list[dict[str, Any]] = []
+    for raw in todos[:20]:
+        t = (raw or "").strip()
+        if not t:
+            continue
+        item = await create_requirement_or_task_via_facade(
+            db,
+            actor=user,
+            item_type="task",
+            project_id=target_pid,
+            title=t[:200],
+            description=f"来自知识库文档《{doc.title}》（/knowledge/docs/{doc.id}）提取的行动项",
+            auto_commit=False,
+        )
+        created.append(item)
+    return {"created": created, "count": len(created)}
