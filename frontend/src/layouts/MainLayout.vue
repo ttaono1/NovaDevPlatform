@@ -42,6 +42,7 @@ import {
   UnorderedListOutlined,
   BarChartOutlined,
   DiffOutlined,
+  BookOutlined,
 } from '@ant-design/icons-vue'
 
 const route = useRoute()
@@ -224,6 +225,8 @@ const selectedKeys = computed(() => {
   // 项目管理
   if (path === '/management/projects' || path.startsWith('/management/projects/')) return ['mgmt-projects']
   if (path === '/management/versions') return ['mgmt-versions']
+  // 系统知识库
+  if (path === '/knowledge' || path.startsWith('/knowledge/')) return ['knowledge']
   // 工作项（需求/任务/缺陷）
   if (path === '/requirements' || path.startsWith('/requirements/')) return ['wi-requirements']
   if (path === '/tasks' || path.startsWith('/tasks/')) return ['wi-tasks']
@@ -300,6 +303,7 @@ function handleMenuClick({ key }: { key: string }) {
     // 工作项管理
     'wi-requirements': '/requirements',
     'wi-tasks': '/tasks',
+    'knowledge': '/knowledge',
     'defect-list': '/defects',
     'defect-metrics': '/defects/metrics',
     'defect-config': '/defects/config',
@@ -456,6 +460,12 @@ const handleUpdatePwd = async () => {
           </a-menu-item>
         </a-sub-menu>
         
+        <!-- 系统知识库（knowledge 模块开关守卫，独立一级入口） -->
+        <a-menu-item key="knowledge" v-if="isModuleEnabled('knowledge')">
+          <BookOutlined />
+          <span>知识库</span>
+        </a-menu-item>
+
         <!-- AI 工作台（ai_platform 模块开关守卫） -->
         <a-sub-menu key="ai-platform" v-if="isModuleEnabled('ai_platform')">
           <template #icon><RobotOutlined /></template>

@@ -1,6 +1,8 @@
-# NovaDev 系统知识库模块（`knowledge`）需求与架构方案（v3.5 全动线体验与逻辑闭环终版）
+# NovaDev 系统知识库模块（`knowledge`）需求与架构方案（v3.6 现网对齐与落地收口版）
 
-> **文档状态**：施工定稿终版 v3.5（在 v3.4 工程底座上，从真实用户全动线出发完成 **9 项易用性、逻辑自洽与可操作性闭环升级**：团队初稿共创可见性与「放弃草稿修改」后悔药、一键免弹窗极速新建与直发、图片签名时间桶缓存与超时静默续签、项目空间零配置懒初始化与 `ProjectDocsTab` 单入口收口、正文 `@` 发布时去重通知防半成品轰炸、未传完图片关页拦截、搜索/引用直达高亮段落、小屏嵌入防挤压与深浅主题语义底色、移动端卡片流式阅读）  
+> **v3.6 修订摘要（本次检视后更正与优化）**：① **更正与现网关系**：现网没有独立 Wiki，`ai_platform/knowledge` 仅是检索聚合层，新模块是其预留的 `wiki` provider（见 1.3）；PRD 文档属测试管理，不迁移、不收拢；② 发布模型改为 `publish_mode: auto|manual`（3.1.2.5）；③ 补齐 Yjs 内核 4 项缺口（3.1.2.6）；④ 中文检索落地方案（3.4）；⑤ 导入导出与上传安全红线（3.3.5）；⑥ 权限预设化与易用性收口（2.6）；⑦ 工期重估并拆分 K1A-1/K1A-2，P2 项后置（第五章）；⑧ 新增易用性验收（6.8）。
+
+> **文档状态（v3.5 基线，以上 v3.6 修订优先）**：施工定稿终版 v3.5（在 v3.4 工程底座上，从真实用户全动线出发完成 **9 项易用性、逻辑自洽与可操作性闭环升级**：团队初稿共创可见性与「放弃草稿修改」后悔药、一键免弹窗极速新建与直发、图片签名时间桶缓存与超时静默续签、项目空间零配置懒初始化与 `ProjectDocsTab` 单入口收口、正文 `@` 发布时去重通知防半成品轰炸、未传完图片关页拦截、搜索/引用直达高亮段落、小屏嵌入防挤压与深浅主题语义底色、移动端卡片流式阅读）  
 > **现网代码基线**：严格对齐已落地的全平台 11 模块架构（`registry_bootstrap.py`）、最新 Alembic 迁移头 **`v91_project_dev_qa_alignment`**（知识库接续为 **`v92_knowledge_base_core`**）、`iam`（`iam_departments` 部门树 + `sys_groups` 职能组 + `UserOffboardedEvent`）、`projects`（`ProjectWorkspace.vue` 工作台 + `ProjectScopeResolver` Redis 缓存与 4 级项目角色）、`work_items`（`requirement` / `task` / `defect` + `work_item_links`）及 `ai_platform/knowledge/service.py`（`KnowledgeSourceProvider` IoC + `pgvector:pg16`）。  
 > **核心定位**：构建 **“能独立用、能联动用、零锁实时协同、排版美观、进出兼容、五层权限严密隔离、人可读、AI 可写可查、易维护不腐烂”** 的企业级 AI 原生研发与质量 Wiki 知识库。
 
@@ -27,9 +29,21 @@
    - 企业超过一半的高价值研发知识不归属单一项目：**公司级规范/安全红线/新人入职指南（`global`）**、**后端/前端/测试职能沉淀与排障手册（`department`）**、**跨项目公共架构与基础协议**、**个人调研笔记与草稿（`personal`）**；
    - **独立运行保障**：在 `registry_bootstrap.py` 注册 `MODULE_MANIFEST(code="knowledge")`（一级导航 `/knowledge`）。即使部署环境通过 `ENABLED_MODULES` 关闭了 `projects` / `work_items` / `test_management` / `ai_platform`，`/knowledge` 依然是一套功能完备、可独立交付的企业级协同 Wiki。
 2. **与现有业务模块的无缝联动方式**：
-   - **项目管理工作台单入口融合 + 零配置懒初始化**：对齐现网 `ProjectWorkspace.vue`（`/management/projects/:id?tab=docs` → `ProjectDocsTab.vue`），通过 `isModuleEnabled('knowledge')` 原地挂载 **`KbProjectEmbeddedTab.vue`** 并收拢原有零散项目文档列表（统一归为树底「📎 历史上传原件，可一键转入 Wiki」，彻底消灭“一个项目两套文档入口”的困惑）；**首次点进任意项目的知识库 Tab（或归档报告/沉淀缺陷）时自动懒初始化该项目专属知识空间与默认 3 个标准目录（PRD 需求 / 技术方案 / 测试与复盘）**，普通成员无需干等项目管理员手动点“开通”；系统初始化同步幂等预置 1 个「🏢 团队公共知识库」与 3 分钟上手示例文档，彻底告别冷启动空白页；
+   - **项目管理工作台单入口融合 + 零配置懒初始化**：对齐现网 `ProjectWorkspace.vue`（`/management/projects/:id?tab=docs` → `ProjectDocsTab.vue`），通过 `isModuleEnabled('knowledge')` 原地挂载 **`KbProjectEmbeddedTab.vue`** ，**与现有「本项目需求文档 / PRD 中心」并列保留**（v3.6 更正：该 PRD 区块读取的是 `test_management` 的 PRD 业务文档，作为 AI 用例生成的输入，**不迁移、不收拢进 Wiki**；页面分为「📖 项目知识空间（Wiki）」与「📄 需求 PRD（测试管理）」两个清晰区块，PRD 行提供可选动作「转为 Wiki 文档」）；**首次点进任意项目的知识库 Tab（或归档报告/沉淀缺陷）时自动懒初始化该项目专属知识空间与默认 3 个标准目录（PRD 需求 / 技术方案 / 测试与复盘）**，普通成员无需干等项目管理员手动点“开通”；系统初始化同步幂等预置 1 个「🏢 团队公共知识库」与 3 分钟上手示例文档，彻底告别冷启动空白页；
    - **工作项与测试管理联动**：缺陷结单/复盘一键生成《排障经验文档》草稿；测试管理《发布质量报告》定稿一键归档至项目知识空间；需求/设计 Wiki 文档一键送入 `test_management` AI 生成测试用例；文档内动作项一键转为 `wi_tasks`；
    - **AI 中台零耦合直连**：向 `ai_platform.domain_registry` 注册 `WIKI_KB_PROVIDER`（`source_type="wiki"`）与 `WIKI_ENTITY_PROVIDER`（`entity_type="kb_doc"`），悬浮助手、`EntityAiPanel`、飞书 `/ai`、Claude MCP `search_knowledge` 零改造立即获得系统知识库检索与上下文能力。
+
+### 1.3 与现网 `ai_platform/knowledge` 的关系（v3.6 新增：现网核实结论）
+
+**现网核实**：`ai_platform/knowledge/service.py` 仅是 **检索聚合层（IoC）**——自身无表、无文档存储，只通过 `domain_registry.list_kb_providers()` 向各知识源发查询并统一做 Fail-Closed 权限复核；今日已注册源：需求文档（测试管理 PRD）、缺陷经验库、项目长期记忆、代码仓文档。其文件头注释已预留「未来挂接 Wiki 只需注册 1 个 `wiki` provider」。**现网不存在独立的知识库/Wiki 产品，因此没有“存量 Wiki 文档迁移”问题，新模块是全新建设。**
+
+| 议题 | 结论 |
+|---|---|
+| 命名与分工 | 后端模块 `knowledge`（内容生产与存储：空间/文档/协同/权限/导入导出）；`ai_platform/knowledge`（检索聚合）保持不变。对用户统一叫「知识库」，仅一个入口 `/knowledge`，不出现第二套知识库 |
+| 现有 PRD 文档 | 继续由 `test_management` 持有，**不迁移**；通过现有需求文档 provider 在统一检索/RAG 中可被命中，**不复制数据**；Wiki 文档可一键送入用例生成，PRD 可一键「转为 Wiki 文档」（可选，复制而非搬迁） |
+| `ProjectDocsTab` | 不拆除 PRD 区块，新增「项目知识空间」区块（见第一章第 2 点） |
+| RAG 索引链路 | **只保留一条对外检索链路**：Wiki 仅注册 `WIKI_KB_PROVIDER`（`source_type="wiki"`）接入 `ai_platform/knowledge` 聚合；`kb_document_chunks` 仅作为该 provider 的内部索引数据，不另开对外检索入口；其他源（缺陷/记忆/代码仓）索引不动 |
+| 代码仓镜像 | 代码仓 `docs/**/*.md` 现为 `CODE_REPO_KB_PROVIDER` 检索源；K3 镜像进 Wiki 后，需在聚合层按 `source_ref` 去重，避免同一文档双份命中 |
 
 ---
 
@@ -122,6 +136,15 @@
 
 ---
 
+### 2.6 权限易用性收口与「待我处理」（v3.6 新增）
+
+1. **权限弹窗预设化**：对管理员只露 **3 个预设**——「🌐 全员可读（可评论）/ 👥 仅成员 / 🔒 私密」，人/部门/职能组细分、单页保护锁、私密子树、角色细调均折叠在「高级」；底层五层模型不变；
+2. **分享收敛**：L1 与 L2 合并为「租户内链接分享」一级（可选仅已授权者 / 登录即可看，含过期时间）；L3 外部公开分享默认关闭，保持 K3；
+3. **权限模拟器**后置至 K1B（K1A 先用预设 + 命中规则来源文案）；
+4. **`KnowledgeHome`「待我处理」卡片**：待复核（保鲜到期）、@我的批注、待审批权限申请、未发布草稿提醒；计数同步接入「首页个人工作台」待办聚合。
+
+---
+
 ## 三、核心产品体验与技术架构深度设计（易用 · 美观 · 多兼容 · 易维护）
 
 ### 3.1 `TipTap + Yjs` 实时协同的 4 大工程防坑设计（一期一步到位）
@@ -140,6 +163,11 @@
      2. **未发布草稿阅读态提醒 + 一键放弃后悔药**：已发布文档若存在未发布协同修改（`has_unpublished_changes=True`），`editor` 打开阅读态时顶栏温和提醒 `📝 本文有未发布的协同草稿（XXX 刚刚修改） [继续编辑/预览草稿] [对比线上版] [立即发布]`；编辑器菜单提供 **「放弃未发布修改（重置回当前线上版 `vN`）」** 后悔药（一键重置草稿并 `collab_epoch + 1`，改乱了随时退回重来）；
      3. **一键免弹窗极速发布 + 同步状态防丢**：点击「发布（`Cmd/Ctrl+Enter`）」**默认一键直发不强弹窗打断**（版本说明 `change_summary` 为按钮旁可选轻下拉输入）；顶栏常驻 `☁️ 已同步 / 🔄 同步中 / 📴 离线暂存` 状态标，若存在**尚未上传完毕的图片队列或未确认 WAL 增量**时关闭标签页自动触发 `beforeunload` 防丢拦截；
      4. **正文 `@提及` 与批注 `@提及` 通知触发解耦（防半成品轰炸）**：评论与划词批注中的 `@同事` 提交即刻通知（点通知直达对应批注高亮处）；**正文编辑过程中的 `@同事` 仅在点击「正式发布」时对相对上一版新增的提及去重发送 1 次通知**（避免草稿反复删改轰炸同事、或同事点进来阅读态看不到半成品内容；如需立刻喊人进来一起写，点顶栏「邀请协同」发送即时协同链接）。
+   5. **发布模型 `publish_mode`（v3.6 新增，消除“忘记点发布”）**：空间/文档可设 `publish_mode`：
+      - **`auto`（普通团队/项目/个人空间默认）**：所有编辑者离开编辑态或空闲 5~10 分钟后自动静默发布（触发版本快照、搜索与 RAG 更新、正文 `@` 去重通知）；同一作者 N 分钟内的自动发布合并为一个版本，保留最近 50 个版本，更早按天抽稀；
+      - **`manual`（规范类文档、`edit_restricted` 文档、空间管理员指定）**：保留手动「发布」+ 放弃草稿后悔药 + 未发布提醒；
+      - 发布权限：`editor` 即可发布，`manual` 下可限定为作者与 `space_admin`；**不引入审批流**（避免过度设计）。
+   6. **Yjs 内核 4 项补齐（v3.6 新增）**：① **连接首次同步**：新连接时服务端加载 `yjs_state` + 未合并 WAL 合并后下发（state-vector 同步），再进入增量广播；② **WAL 持久性**：Redis 需开 AOF `appendfsync everysec`，且「最后一个客户端断开 / 房间空闲」强制 flush 落盘；③ **状态膨胀治理**：长期编辑文档定期做 Yjs GC/压缩快照，`yjs_state` 超阈值告警；④ **纯文本冗余字段降频**：`draft_content_md/json` 仅在空闲/退出编辑/发布时生成，不在每次 3~5s 增量落盘时序列化。
 3. **`collab_epoch` 协同代次防护（彻底解决回滚/导入被本地旧缓存覆盖）**：
    - 当执行「回滚到历史版本 `vK`」「单人源码模式应用修改」「重新导入覆盖」或「Git 仓库文档同步更新」时，后端在同一事务内清空旧 Redis WAL、将 `kb_collab_states.collab_epoch + 1` 并用新正文初始化全新 Yjs 状态，同时向 Redis 广播 `{type: "epoch_reset", epoch: new_epoch}`；
    - 在线或断网重连的前端发现本地 `IndexedDB` 的 `epoch < server_epoch` 时，自动丢弃旧代次本地缓存并加载服务端最新状态，**100% 杜绝旧浏览器标签页把回滚后的文档又覆盖回去**。
@@ -154,7 +182,7 @@
    - **0 弹窗极速新建动线**：点击空间或任意目录节点旁 `+`，**0 表单弹窗、0.1 秒直接创建空白页并将光标停在大标题**；当正文为空时，标题下方内联展示轻量模板/导入快捷胶囊（`[📋 PRD 需求] [🏗️ 技术方案] [🐛 缺陷复盘] [🔌 接口排障] [📝 会议纪要] [📥 导入本地文档]`，一旦开始打字自动隐去）；顶栏常驻「随手记」一键写入个人空间，写熟后一键「迁移发布至团队/项目空间」（URL 自动重定向不死链）；
    - **目录树快捷与批量治理**：节点 `···` 菜单支持重命名、置顶、**连带子文档整树克隆 Duplicate**、移动、另存为模板；支持开启**多选批量模式**（一键批量移动目录、批量改标签、批量归档、批量导出）；
    - **跨空间快捷引用节点（`doc_type='shortcut'`，一处维护多处挂载）**：例如《统一发版与网关鉴权规范》存放在全局空间，各项目知识空间可在目录树创建指向它的快捷引用节点——无需复制两份导致内容分裂，原文档更新所有挂载处同步最新；
-   - **搜索直达命中段落（`Cmd/Ctrl + K`）与回收站防孤儿恢复**：速搜弹窗默认秒出「最近浏览 + 星标置顶」，输入时**标题前缀匹配优先置顶**，支持按 `空间 / 标签 / 作者 / 更新时间 / 附件文件名 / 代码块内容` 过滤；**点击搜索结果或 AI 问答 `[1][2]` 引用徽章时，直接自动滚动定位至命中的具体小节锚点并临时高亮关键词**（绝不只跳文档开头让用户二次 `Ctrl+F`）；回收站支持**整树恢复**，若单篇恢复时原父目录已删，自动安全挂回空间根目录并提示。
+   - **搜索直达命中段落（复用平台**全局命令面板 `Cmd/Ctrl + K`**，知识库作为其中一个搜索范围，不再自建第二套速搜）与回收站防孤儿恢复**：速搜弹窗默认秒出「最近浏览 + 星标置顶」，输入时**标题前缀匹配优先置顶**，支持按 `空间 / 标签 / 作者 / 更新时间 / 附件文件名 / 代码块内容` 过滤；**点击搜索结果或 AI 问答 `[1][2]` 引用徽章时，直接自动滚动定位至命中的具体小节锚点并临时高亮关键词**（绝不只跳文档开头让用户二次 `Ctrl+F`）；回收站支持**整树恢复**，若单篇恢复时原父目录已删，自动安全挂回空间根目录并提示。
 2. **文档标题、结构大纲体系与三重目录导航（对标并超越飞书大纲体验）**：
    - **独立主标题与正文 `H1~H4` 严格解耦**：顶部独立文档大标题（修改即与左侧空间目录树节点名**实时双向同步**），正文主推清晰的 `H1 ~ H4` 四级结构（兼容解析 `H5/H6`）；
    - **一键「自动章节多级编号（`1 / 1.1 / 1.1.1`）」开关**：文档属性可一键开启自动编号（由渲染层动态计算注入，不污染底层标题纯文本）——中间任意插入或调换小节，**全文编号、右侧大纲与导出的 PDF/Word 0 秒自动重排，彻底根治飞书手动编号与列表回车容易断号、串号的顽疾**；
@@ -220,10 +248,17 @@
    - 飞书云文档链接一键迁入（复用 `feishu_client`）；
    - 缺陷结单「一键沉淀排障经验」、质量报告「归档至项目知识库」、AI/Claude 高价值回答「一键存入草稿」（当 Ask Knowledge 问答未命中知识库时，一键「登记缺失文档需求 / 新建此主题草稿」形成补库飞轮）。
 
+### 3.3.5 导入导出与上传安全红线（v3.6 新增）
+
+1. **XSS 清洗**：`.html` / `.md` / `.docx` 导入及粘贴内容统一经 DOMPurify 白名单清洗；原始 HTML 仅放行白名单标签（含 `<details>`）；**SVG 附件禁止内联脚本**，以 `<img>` 方式加载或服务端净化；
+2. **上传限制**：文件类型白名单、单文件大小上限、空间存储配额；`.zip` 限制文件数与解压后总大小（防 Zip Bomb，已含 `../` 拦截）；
+3. **跨空间搬家规则**：移动文档须同时具备源/目标空间权限；自动迁移 `kb_document_assets` 引用、清理失效 ACL、保留 `shortcut`；
+4. **回收站**：默认保留 30 天，到期物理删除并回收附件引用计数。
+
 ### 3.4 零外部扩展依赖的混合检索引擎（RAG 2.0）与防腐烂治理
 
 1. **100% 兼容现网 `pgvector:pg16` 的混合检索管线**：
-   - **不依赖第三方数据库编译扩展（免装 `zhparser` 防运维踩坑）**：采用 PostgreSQL 官方内置 **`pg_trgm`（GIN 三元组索引，精准召回中文词组、报错码、配置键名、API URL）** + 轻量中文切词 `tsvector` + **`pgvector` HNSW 语义向量索引**；
+   - **不依赖第三方数据库编译扩展（免装 `zhparser` 防运维踩坑）**：采用 PostgreSQL 官方内置 **`pg_trgm`（GIN 三元组索引，精准召回中文词组、报错码、配置键名、API URL）** + **写入时 Python `jieba` 切词、存入 `search_tokens` 列并建 GIN 索引**（v3.6 落地：避免 `pg_trgm` 对 1~2 字中文词召回差；查询词 ≤2 字走 `ILIKE` 兜底，免装 `zhparser`） + **`pgvector` HNSW 语义向量索引**；
    - **智能语义切片**：按 `H1 > H2 > H3` 标题树切分（400~800 字/块，代码块与表格尽量保持完整不腰斩），每块头部自动拼接 `【空间名 / 目录路径 / 文档标题 / 章节标题】` 上下文前缀，并通过 `content_hash(SHA-256)` 增量比对——**未改动的段落绝不重复调用 Embedding 接口，大幅节省 Token 成本**；
    - **RRF 倒数排名融合 + 权威度加权**：合并关键词精确召回与向量语义召回，对 `is_pinned` 置顶规范文档适度提权，对 `archived` 归档过时文档默认排除出 AI 问答（支持历史搜索开关显式勾选查看），未配置 Embedding 模型时自动无缝降级为 `pg_trgm + tsvector` 全文检索。
 2. **知识保鲜与反腐烂运营闭环**：
@@ -264,9 +299,9 @@
 
 | 表名 | 职责定位 | 核心字段与关键约束 |
 |---|---|---|
-| **`kb_spaces`** | 知识空间主表（4 类空间） | `id`, `tenant_id`, `name`, `code`, `description`, `icon`, `space_type`(`global`/`department`/`project`/`personal`), `visibility`(`tenant_open`/`space_members`/`dept_members`/`tenant_readonly`/`inherit_project`/`private`), `default_tenant_role`(`commenter`/`viewer`/`none`), `department_id`(FK `iam_departments.id` SET NULL), `project_id`(弱关联可空 UUID), `owner_id`, `home_doc_id`(UUID NULL 空间门户导读页), `auto_publish`(bool default false 个人空间随手记即改即发开关), `watermark_enabled`(bool), `allow_export`(bool default true), `allow_share`(bool default true), `is_archived`, `settings_json` <br>索引：`uq_kb_space_tenant_code(tenant_id, code)`；`ix_kb_spaces_project(project_id)`；`ix_kb_spaces_dept(department_id)` |
+| **`kb_spaces`** | 知识空间主表（4 类空间） | `id`, `tenant_id`, `name`, `code`, `description`, `icon`, `space_type`(`global`/`department`/`project`/`personal`), `visibility`(`tenant_open`/`space_members`/`dept_members`/`tenant_readonly`/`inherit_project`/`private`), `default_tenant_role`(`commenter`/`viewer`/`none`), `department_id`(FK `iam_departments.id` SET NULL), `project_id`(弱关联可空 UUID), `owner_id`, `home_doc_id`(UUID NULL 空间门户导读页), `default_publish_mode`(`auto`/`manual` default `auto`，v3.6 取代 `auto_publish`), `watermark_enabled`(bool), `allow_export`(bool default true), `allow_share`(bool default true), `is_archived`, `settings_json` <br>索引：`uq_kb_space_tenant_code(tenant_id, code)`；`ix_kb_spaces_project(project_id)`；`ix_kb_spaces_dept(department_id)` |
 | **`kb_space_members`** | 空间多主体授权表（支持人/部门/职能组） | `id`, `tenant_id`, `space_id`(FK CASCADE), `subject_type`(`user`/`department`/`group`), `subject_id`(UUID), `include_sub_depts`(bool default true), `role`(`space_admin`/`editor`/`commenter`/`viewer`), `granted_by_id` <br>唯一约束：`uq_kb_space_subject(space_id, subject_type, subject_id)`；`ix_kb_space_members_subj(tenant_id, subject_type, subject_id)` |
-| **`kb_documents`** | 文档/目录/快捷引用/模板主表（存正式发布态与树结构） | `id`, `tenant_id`, `space_id`, `parent_id`(自引用 SET NULL，移动时强制空间级防环路事务校验), `materialized_path`(String 1000，如 `/root_id/parent_id/`，加速子树检索与祖先 ACL 继承), `doc_type`(`doc`/`folder`/`shortcut`/`template`), `shortcut_target_id`(UUID NULL 指向跨空间被引用原文档，严格校验原文档权限绝不提权), `title`, `slug`, `icon`, `cover_url`, `content_md`(Text 已发布扩展 Markdown，`deferred` 延迟加载), `content_json`(JSONB 已发布 TipTap JSON，`deferred` 延迟加载), `summary`(String 500), `doc_settings_json`(JSONB 持久化 `auto_number_headings` 自动章节编号 / `page_width` 默认宽窄版心 / `show_inline_toc`), `status`(`draft`/`published`/`archived`), `has_unpublished_changes`(bool default false), `acl_mode`(`inherit`/`edit_restricted`/`view_and_edit_restricted`), `source_type`(`manual`/`import`/`git_repo`/`feishu`/`defect_postmortem`/`test_report`), `source_ref`(String 300), `tags`(JSONB), `is_pinned`(bool), `sort_order`(Float default 1024.0 稀疏浮点步长，拖拽排序单行更新), `version_no`(int default 0), `word_count`(int), `view_count`(int default 0), `helpful_count`(int default 0), `author_id`, `maintainer_id`, `updated_by_id`, `published_at`, `review_cycle_days`(int NULL), `last_reviewed_at`, `superseded_by_doc_id`(UUID NULL 指向替代新文档), `index_status`(`pending`/`indexed`/`failed`), `is_deleted`, `deleted_at` <br>索引：`ix_kb_docs_space_parent(space_id, parent_id, sort_order)`；`ix_kb_docs_path(tenant_id, materialized_path)`；`pg_trgm` GIN 标题与正文索引 |
+| **`kb_documents`** | 文档/目录/快捷引用/模板主表（存正式发布态与树结构） | `id`, `tenant_id`, `space_id`, `parent_id`(自引用 SET NULL，移动时强制空间级防环路事务校验), `materialized_path`(String 1000，如 `/root_id/parent_id/`，加速子树检索与祖先 ACL 继承), `doc_type`(`doc`/`folder`/`shortcut`/`template`), `shortcut_target_id`(UUID NULL 指向跨空间被引用原文档，严格校验原文档权限绝不提权), `title`, `slug`, `icon`, `cover_url`, `content_md`(Text 已发布扩展 Markdown，`deferred` 延迟加载), `content_json`(JSONB 已发布 TipTap JSON，`deferred` 延迟加载), `summary`(String 500), `doc_settings_json`(JSONB 持久化 `auto_number_headings` 自动章节编号 / `page_width` 默认宽窄版心 / `show_inline_toc`), `status`(`draft`/`published`/`archived`), `has_unpublished_changes`(bool default false), `acl_mode`(`inherit`/`edit_restricted`/`view_and_edit_restricted`), `source_type`(`manual`/`import`/`git_repo`/`feishu`/`defect_postmortem`/`test_report`), `source_ref`(String 300), `tags`(JSONB), `is_pinned`(bool), `sort_order`(Float default 1024.0 稀疏浮点步长，拖拽排序单行更新), `version_no`(int default 0), `word_count`(int), `view_count`(int default 0), `helpful_count`(int default 0), `author_id`, `maintainer_id`, `updated_by_id`, `published_at`, `review_cycle_days`(int NULL), `last_reviewed_at`, `superseded_by_doc_id`(UUID NULL 指向替代新文档), `publish_mode`(`auto`/`manual`/NULL 继承空间), `search_tokens`(Text jieba 切词，GIN 索引，deferred), `index_status`(`pending`/`indexed`/`failed`), `is_deleted`, `deleted_at` <br>索引：`ix_kb_docs_space_parent(space_id, parent_id, sort_order)`；`ix_kb_docs_path(tenant_id, materialized_path)`；`pg_trgm` GIN 标题与正文索引 |
 | **`kb_document_acl`** | 目录/单文档精细权限覆写白名单 | `id`, `tenant_id`, `document_id`(FK CASCADE), `subject_type`(`user`/`department`/`group`), `subject_id`(UUID), `include_sub_depts`(bool default true), `perm_level`(`edit`/`comment`/`view`) <br>唯一约束：`uq_kb_doc_acl_subj(document_id, subject_type, subject_id)` |
 | **`kb_collab_states`** | Yjs 实时协同高频状态表（与主表解耦防膨胀） | `document_id`(UUID PK FK CASCADE), `tenant_id`, `collab_epoch`(int default 1 防回滚/源码修改旧缓存反扑), `yjs_state`(BYTEA 经 Redis WAL 单锁合并的 CRDT 快照), `draft_title`(String 300 NULL), `draft_content_md`(Text NULL), `draft_content_json`(JSONB NULL), `last_editor_id`(UUID NULL), `updated_at` |
 | **`kb_document_revisions`** | 不可篡改历史版本快照表 | `id`, `tenant_id`, `document_id`(FK CASCADE), `version_no`(int), `title`, `content_md`, `content_json`, `change_summary`(String 300), `word_count`, `editor_id`, `created_at` <br>唯一约束：`uq_kb_doc_rev(document_id, version_no)` |
@@ -321,14 +356,16 @@ frontend/src/modules/knowledge/
 
 ## 五、分阶段稳态实施路线图（架构一次立稳，3 个里程碑平滑上线）
 
+> **v3.6 范围与工期调整**：K1A 原 5~6 天严重低估，重估并拆分——**K1A-1**：空间/文档树、阅读与编辑、`publish_mode` 发布、版本与回滚、空间角色+预设权限、回收站、`ProjectDocsTab` 并列嵌入、`wiki` provider 接入检索；**K1A-2**：Yjs 协同、评论、标准导入导出、保护锁/私密子树、403 申请。**后置/削减（P2）**：PDF 模式 B 与 AI 断行修复（K1 仅做内嵌+全文索引）、`.xmind` 导出与可编辑脑图块（先导入+只读预览）、链接三态/分栏/Catch-up Diff（K1B 之后）、权限模拟器/知识缺口洞察/保鲜巡检（K1B 以后）、L3 外部分享与水印（K3）。
+
 > **对齐现网进度说明**：全平台模块化收口（`v82`~`v85`）、测试管理 M1（`v86`~`v87`）、现代项目管理与需求任务（`v88`~`v91`）**均已在代码库落地**，无需等待前置阻塞，可直接基于 `v91` 启动知识库建设！
 
 | 里程碑 | 核心交付内容 | 预计投入 | 阶段交付状态 |
 |---|---|---|---|
-| **🚀 Phase K1A（核心地基 + 五层权限 + `TipTap+Yjs` 实时协同 + 基础导入导出 + 项目嵌入）** | ① Alembic `v92_knowledge_base_core` 全套数据表（含 `kb_doc_user_states`）与 `init_db.py` `kb:*` RBAC 权限码；<br>② **五层权限体系完整落地**：4 类空间（全局/部门/项目/个人）、人/部门（含子部门）/职能组多主体 4 级角色、联动 `ProjectScopeResolver`、单页编辑保护锁 & 私密子树、**权限模拟器（谁能看预览）**、403 一键申请权限、**HMAC 短期签名受控附件流 `/assets/{id}`**；<br>③ **`TipTap + Yjs`（`pycrdt` + Redis Pub/Sub + Redis WAL 单锁合并）零锁多人实时协同**：阅读态/编辑态双态切换、一次性 `collab-ticket` 握手、草稿与发布双轨分离、`collab_epoch` 防回滚反扑、多人在线源码模式只读保护、独立主标题与一键自动多级编号、右侧浮动大纲、核心富排版块/表格（增删行列/列宽/底色/合并/横滚）/图片（缩放/环绕/替换/灯箱/统一附件列表）、底部评论、历史版本双栏/单栏彩色 Diff 与回滚、空间门户首页与回收站（含防环路稀疏排序）；<br>④ 标准格式导入导出（`.md` / `.docx` 含前端 SVG→PNG 快路径 / `.html` / `.zip` 含中文编码自适应与图片转存）+ 浏览器 `@media print` 单篇 PDF 秒导；<br>⑤ 接入 `ai_platform` 统一知识源（`pg_trgm + tsvector` 零配置即搜）+ **嵌入 `ProjectDocsTab.vue` 项目知识空间** | 5 ~ 6 天 | **达到主力协同 Wiki 生产上线标准**：架构、五层权限与实时协同一次闭环，稳定零半吊子 |
-| **🚀 Phase K1B（飞书级精修手感 + 原生 XMind + 划词批注 + Worker 异步高保真导出）** | ① **无侵入 `TextQuoteSelector` 划词批注**（支持 `commenter` 在阅读态直接划词批注 + 原文变更折叠兜底）+ **「✨ 距您上次阅读有新修改」高亮对比** + 页脚 `👍` 有帮助反馈；<br>② **大纲面板拖拽 `H2` 整节搬家** + 跨空间 **`shortcut` 快捷引用节点**（严格校验源文档权限不提权）+ 目录树多选批量治理；<br>③ **`@` 万物提及菜单**（人/日期胶囊/文档/工作项）+ **粘贴链接三态自由切换**；<br>④ **原生 `.xmind` / `.opml` 全链路**（导入转文档或在线脑图预览、正文 `/mindmap` 脑图块、导出真 `.xmind` 双击直开）+ **PDF 双模导入** + **`ai-worker` 单实例限流 Playwright 高保真带书签 PDF / 整空间异步打包导出** | 4 ~ 5 天 | 补齐全部高阶文档交互与全格式兼容护城河 |
-| **🚀 Phase K2（`pgvector` 混合 RAG 2.0 + 双链反查 + `/ai` 副驾驶 + 业务反向沉淀）** | ① `ai-worker` 异步标题树智能切片 + `content_hash` 增量 Embedding + `pgvector` RRF 混合检索；<br>② 知识库专属 **Ask Knowledge AI 问答（`[1][2]` 精确段落引用）** + **编辑器 `/ai` 写作美化副驾驶**（一键排版美化、自然语言生 Mermaid、自动摘要、纪要转 `wi_tasks`）；<br>③ **`[[` 站内文档双链 + 底部权限过滤「反向引用（Backlinks）」** + `#` 需求/任务/缺陷/用例/报告/接口实时状态胶囊；<br>④ **缺陷详情一键沉淀排障文档** + **质量报告一键归档知识库** + **AI/Claude 结论一键入库** | 3 ~ 4 天 | 放大 NovaDev 研测产 + AI 一体化护城河，知识自动活水沉淀 |
-| **✨ Phase K3（外部生态同步 + 三级外链水印 + 知识保鲜运营）** | ① 代码仓 `README.md` / `docs/**/*.md` 定时只读镜像同步 + 飞书云文档链接一键迁入；<br>② L3 外部脱敏加密分享（`pbkdf2_sha256` 密码 + 限流 + 有效期）与网页动态防泄密水印；<br>③ 文档 `review_cycle_days` 保鲜到期提醒 + 知识运营看板（索引健康度、高频引用 Top 10、高频无结果搜索词 Top 10） | 2 ~ 3 天 | 外部生态打通与长期防腐烂治理闭环 |
+| **🚀 Phase K1A（核心地基 + 五层权限 + `TipTap+Yjs` 实时协同 + 基础导入导出 + 项目嵌入）** | ① Alembic `v92_knowledge_base_core` 全套数据表（含 `kb_doc_user_states`）与 `init_db.py` `kb:*` RBAC 权限码；<br>② **五层权限体系完整落地**：4 类空间（全局/部门/项目/个人）、人/部门（含子部门）/职能组多主体 4 级角色、联动 `ProjectScopeResolver`、单页编辑保护锁 & 私密子树、**权限模拟器（谁能看预览）**、403 一键申请权限、**HMAC 短期签名受控附件流 `/assets/{id}`**；<br>③ **`TipTap + Yjs`（`pycrdt` + Redis Pub/Sub + Redis WAL 单锁合并）零锁多人实时协同**：阅读态/编辑态双态切换、一次性 `collab-ticket` 握手、草稿与发布双轨分离、`collab_epoch` 防回滚反扑、多人在线源码模式只读保护、独立主标题与一键自动多级编号、右侧浮动大纲、核心富排版块/表格（增删行列/列宽/底色/合并/横滚）/图片（缩放/环绕/替换/灯箱/统一附件列表）、底部评论、历史版本双栏/单栏彩色 Diff 与回滚、空间门户首页与回收站（含防环路稀疏排序）；<br>④ 标准格式导入导出（`.md` / `.docx` 含前端 SVG→PNG 快路径 / `.html` / `.zip` 含中文编码自适应与图片转存）+ 浏览器 `@media print` 单篇 PDF 秒导；<br>⑤ 接入 `ai_platform` 统一知识源（`pg_trgm + tsvector` 零配置即搜）+ **嵌入 `ProjectDocsTab.vue` 项目知识空间** | 3 ~ 4 周（K1A-1 ≈ 2 周 / K1A-2 ≈ 1.5~2 周） | **达到主力协同 Wiki 生产上线标准**：架构、五层权限与实时协同一次闭环，稳定零半吊子 |
+| **🚀 Phase K1B（飞书级精修手感 + 原生 XMind + 划词批注 + Worker 异步高保真导出）** | ① **无侵入 `TextQuoteSelector` 划词批注**（支持 `commenter` 在阅读态直接划词批注 + 原文变更折叠兜底）+ **「✨ 距您上次阅读有新修改」高亮对比** + 页脚 `👍` 有帮助反馈；<br>② **大纲面板拖拽 `H2` 整节搬家** + 跨空间 **`shortcut` 快捷引用节点**（严格校验源文档权限不提权）+ 目录树多选批量治理；<br>③ **`@` 万物提及菜单**（人/日期胶囊/文档/工作项）+ **粘贴链接三态自由切换**；<br>④ **原生 `.xmind` / `.opml` 全链路**（导入转文档或在线脑图预览、正文 `/mindmap` 脑图块、导出真 `.xmind` 双击直开）+ **PDF 双模导入** + **`ai-worker` 单实例限流 Playwright 高保真带书签 PDF / 整空间异步打包导出** | 2 ~ 3 周 | 补齐全部高阶文档交互与全格式兼容护城河 |
+| **🚀 Phase K2（`pgvector` 混合 RAG 2.0 + 双链反查 + `/ai` 副驾驶 + 业务反向沉淀）** | ① `ai-worker` 异步标题树智能切片 + `content_hash` 增量 Embedding + `pgvector` RRF 混合检索；<br>② 知识库专属 **Ask Knowledge AI 问答（`[1][2]` 精确段落引用）** + **编辑器 `/ai` 写作美化副驾驶**（一键排版美化、自然语言生 Mermaid、自动摘要、纪要转 `wi_tasks`）；<br>③ **`[[` 站内文档双链 + 底部权限过滤「反向引用（Backlinks）」** + `#` 需求/任务/缺陷/用例/报告/接口实时状态胶囊；<br>④ **缺陷详情一键沉淀排障文档** + **质量报告一键归档知识库** + **AI/Claude 结论一键入库** | 1.5 ~ 2 周 | 放大 NovaDev 研测产 + AI 一体化护城河，知识自动活水沉淀 |
+| **✨ Phase K3（外部生态同步 + 三级外链水印 + 知识保鲜运营）** | ① 代码仓 `README.md` / `docs/**/*.md` 定时只读镜像同步 + 飞书云文档链接一键迁入；<br>② L3 外部脱敏加密分享（`pbkdf2_sha256` 密码 + 限流 + 有效期）与网页动态防泄密水印；<br>③ 文档 `review_cycle_days` 保鲜到期提醒 + 知识运营看板（索引健康度、高频引用 Top 10、高频无结果搜索词 Top 10） | 1 ~ 1.5 周 | 外部生态打通与长期防腐烂治理闭环 |
 
 ---
 
@@ -376,3 +413,14 @@ frontend/src/modules/knowledge/
 - **大文档 60fps 打字与零抖动阅读**：单篇 **20,000 字 + 30 张高分图片 + 8 张 Mermaid 图 + 100 行表格** 的重型技术文档中，连续打字无卡顿掉帧（按键帧耗时 `< 16ms`，编辑其他段落时已有 Mermaid 图零重绘），长文滚动加载图片无上下跳动（`CLS = 0`），宽表容器内独立横滚不撑破版心；
 - **多人撤销隔离与非阻塞贴图**：A、B 两人同时协同输入时，A 按 `Ctrl+Z` 仅撤销 A 本人操作；一次性粘贴 10 张截图立即本地预览可继续打字，后台队列自动完成受控上传替换；
 - **双模、XMind 与多格式高保真往返**：含 Callout（`> [!NOTE]`）、折叠块、调整过尺寸/对齐的图片、代码块与表格的文档在「所见即所得 ↔ Markdown 源码」切换后**零样式丢失**；跨空间复制带图段落后目标空间读者看图零 403 裂图；支持原生 `.xmind` 导入（转结构化文档或在线脑图预览）与导出双击直开；导入含中文目录与图片的 `.zip` 及 `.docx` 零乱码；导出 `.docx` 自动将 Mermaid/脑图预渲染为高清 PNG 图片不露源码，导出 `.pdf` 完整保真渲染中文、矢量图表、公式与彩色表格。
+
+
+### 6.8 日常易用性与现网融合验收标准（v3.6 新增）
+- **零心智发布**：`auto` 空间内编辑后无需任何「发布」操作，退出编辑或空闲后其他读者、全局搜索与 RAG 在 1 分钟内看到最新内容；`manual` 文档保留发布按钮与放弃草稿后悔药；
+- **上手步数**：点击 `+` 到光标可输入 ≤ 1 秒；新人 3 步内完成「新建 → 写 → 分享链接」；新建、移动、分享、导出等常用动作均 ≤ 2 次点击；
+- **权限弹窗**：管理员仅凭 3 个预设即可完成 90% 常见授权；高级选项折叠且不影响默认流程；
+- **单一知识入口**：用户界面仅一个「知识库」入口；全局 `Cmd/Ctrl+K` 可限定搜索范围为知识库；AI 问答与悬浮助手对 Wiki 与 PRD/缺陷经验库等现有知识源统一返回带 `[1][2]` 引用的结果，Wiki 文档与 PRD 同一内容不重复命中；
+- **现网零回归**：`ProjectDocsTab` 原有 PRD 区块功能与链路（`/testing/ai-studio?tab=docs`）保持不变；关闭 `knowledge` 模块后，`ai_platform/knowledge` 聚合检索与现有 4 个知识源行为完全不变；
+- **协同内核健壮性**：新连接首次同步含未合并 WAL 增量；Redis 重启后最多丢失 ≤ 1 秒增量（AOF everysec）；最后一人离开房间时必定落盘；
+- **安全**：含 `<script>`/`onerror`/内联脚本 SVG 的导入内容渲染后无脚本执行；超限文件与 Zip Bomb 被拒并给出明确提示；
+- **中文检索**：1~2 字中文词（如「接口」「权限」）可正常召回，无需向量模型。

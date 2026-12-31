@@ -154,6 +154,13 @@ DEFAULT_PERMISSIONS = [
     {"module": "统一配置中心", "name": "职能团队:查看", "code": "sys:group:view"},
     {"module": "统一配置中心", "name": "职能团队:新建/编辑", "code": "sys:group:edit"},
     {"module": "统一配置中心", "name": "职能团队:删除", "code": "sys:group:delete"},
+
+    # ==================== 系统知识库 ====================
+    {"module": "知识库", "name": "知识库:访问与阅读", "code": "kb:space:view"},
+    {"module": "知识库", "name": "知识库:创建公共/部门空间", "code": "kb:space:create"},
+    {"module": "知识库", "name": "知识库:全局空间治理", "code": "kb:space:manage_all"},
+    {"module": "知识库", "name": "知识库:文档与空间导出", "code": "kb:doc:export"},
+    {"module": "知识库", "name": "知识库:创建外部公开分享链", "code": "kb:doc:share_external"},
 ]
 
 # 模型名 -> Midscene MIDSCENE_MODEL_FAMILY 匹配规则的默认值（keyword, model_family,

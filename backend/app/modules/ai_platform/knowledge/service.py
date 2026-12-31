@@ -148,10 +148,17 @@ async def search_unified_knowledge(
         except Exception:
             pass
 
-    # 去重 + 综合得分排序
+    # 去重（含 Wiki 镜像代码仓文档按 source_ref 去重，避免同一份 README 双份命中）+ 综合得分排序
     seen: set[tuple[str, str]] = set()
+    wiki_mirror_refs: set[str] = {
+        str((it.get("meta") or {}).get("source_ref") or "")
+        for it in merged
+        if it.get("source_type") == "wiki" and (it.get("meta") or {}).get("source_ref")
+    }
     unique_items: list[dict[str, Any]] = []
     for item in sorted(merged, key=lambda x: x["score"], reverse=True):
+        if item.get("source_type") == "code_repo" and item.get("entity_id") in wiki_mirror_refs:
+            continue
         key = (item["source_type"], item["entity_id"])
         if key in seen:
             continue

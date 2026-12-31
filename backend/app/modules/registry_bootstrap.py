@@ -1,7 +1,7 @@
 """
 全平台模块注册装配入口（同时服务 main.py 与 worker_main.py）
 
-全平台 11 个内置模块（4 个 L0 基础模块 + 6 个 L1 业务域 + 1 个 L2 AI 中台）已 100% 完成独立模块化，
+全平台 12 个内置模块（4 个 L0 基础模块 + 7 个 L1 业务域（含 knowledge 系统知识库）+ 1 个 L2 AI 中台）已 100% 完成独立模块化，
 全部由 ModuleRegistry 按 ENABLED_MODULES 统一驱动装配。
 """
 
@@ -13,6 +13,7 @@ from app.modules.ai_platform.manifest import MODULE_MANIFEST as AI_PLATFORM_MANI
 from app.modules.api_testing import MODULE_MANIFEST as API_TESTING_MANIFEST
 from app.modules.config_center import MODULE_MANIFEST as CONFIG_CENTER_MANIFEST
 from app.modules.iam import MODULE_MANIFEST as IAM_MANIFEST
+from app.modules.knowledge import MODULE_MANIFEST as KNOWLEDGE_MANIFEST
 from app.modules.infra import MODULE_MANIFEST as INFRA_MANIFEST
 from app.modules.notification_center import MODULE_MANIFEST as NOTIFICATION_CENTER_MANIFEST
 from app.modules.notification_center.facade import notification_center
@@ -34,6 +35,7 @@ ALL_BUILTIN_MANIFESTS: tuple[ModuleManifest, ...] = (
     UI_TESTING_MANIFEST,
     SPECIALIZED_TESTING_MANIFEST,
     AI_PLATFORM_MANIFEST,
+    KNOWLEDGE_MANIFEST,
 )
 
 

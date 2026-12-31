@@ -239,6 +239,16 @@
             <span class="assignee-chip-label">责任人：</span>
             <span class="assignee-chip-names">{{ assigneeNamesDisplay }}</span>
           </span>
+
+          <a-button
+            v-if="knowledgeEnabled && displayDefect?.id"
+            size="small"
+            style="margin-left: auto"
+            :loading="capturingWiki"
+            @click="handleCapturePostmortemToWiki"
+          >
+            📝 沉淀排障文档
+          </a-button>
         </div>
       </div>
 
@@ -753,10 +763,73 @@ import DefectMediaPreviewModal from '../../shared/WorkItemMediaPreview.vue'
 import DefectPropsSidePanel from './DefectPropsSidePanel.vue'
 import DefectActivityStream from './DefectActivityStream.vue'
 import { sanitizeHtml } from '@/utils/safeHtml'
+import { knowledgeApi } from '@/modules/knowledge/api/knowledgeApi'
 
 const router = useRouter()
 const aiPlatformEnabled = useModuleEnabled('ai_platform')
 const testMgmtEnabled = useModuleEnabled('test_management')
+const knowledgeEnabled = useModuleEnabled('knowledge')
+const capturingWiki = ref(false)
+
+async function handleCapturePostmortemToWiki() {
+  const d = displayDefect.value
+  if (!d?.id) return
+  capturingWiki.value = true
+  try {
+    let spaceId: string | null = null
+    if (d.project_id) {
+      const sp = await knowledgeApi.getProjectSpace(d.project_id)
+      spaceId = sp.id
+    } else {
+      const spaces = await knowledgeApi.listSpaces()
+      spaceId = spaces.find((s) => s.space_type === 'personal')?.id || spaces[0]?.id || null
+    }
+    if (!spaceId) {
+      message.warning('未找到可用知识空间')
+      return
+    }
+    const plainDesc = String(d.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    const contentJson = {
+      type: 'doc',
+      content: [
+        {
+          type: 'blockquote',
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                {
+                  type: 'text',
+                  text: `来源缺陷：#${d.defect_num || d.id.slice(0, 8)} ${d.title} · 严重程度：${d.severity || '-'} · 状态：${d.status || '-'}`,
+                },
+              ],
+            },
+          ],
+        },
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '问题现象' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: plainDesc || '请补充复现步骤与现象…' }] },
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '根因分析' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '' }] },
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '修复与预防措施' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '' }] },
+      ],
+    }
+    const created = await knowledgeApi.createDoc({
+      space_id: spaceId,
+      title: `排障复盘：${d.title}`.slice(0, 120),
+      doc_type: 'doc',
+      content_json: contentJson,
+      source_type: 'defect_postmortem',
+      source_ref: `DTS-${d.defect_num || d.id}`,
+    })
+    message.success('已生成排障复盘草稿，正在前往知识库编辑')
+    router.push({ path: `/knowledge/docs/${created.id}`, query: { edit: '1' } })
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '沉淀排障文档失败')
+  } finally {
+    capturingWiki.value = false
+  }
+}
 
 export interface DefectSharedLookups {
   states: DefectState[]

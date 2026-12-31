@@ -23,6 +23,8 @@ import dayjs from 'dayjs'
 import { projectWorkspaceApi } from '@/modules/projects/api/projectApi'
 import AiCodeReposPanel from '@/components/ai/AiCodeReposPanel.vue'
 import ProjectCommentList from './ProjectCommentList.vue'
+import KbProjectEmbeddedTab from '@/modules/knowledge/components/KbProjectEmbeddedTab.vue'
+import { knowledgeApi } from '@/modules/knowledge/api/knowledgeApi'
 import { isModuleEnabled } from '@/core/moduleRegistry'
 
 const props = defineProps<{
@@ -46,6 +48,67 @@ const route = useRoute()
 const router = useRouter()
 const loading = ref(false)
 const docs = ref<any[]>([])
+const kbTabRef = ref<InstanceType<typeof KbProjectEmbeddedTab> | null>(null)
+const convertingPrdId = ref<string | null>(null)
+
+async function handleConvertPrdToWiki(d: any) {
+  convertingPrdId.value = d.id
+  try {
+    let spaceId = kbTabRef.value?.getSpaceId()
+    if (!spaceId) {
+      const sp = await knowledgeApi.getProjectSpace(props.projectId)
+      spaceId = sp.id
+    }
+    const parentId = kbTabRef.value?.getPrdFolderId() || null
+    const contentJson = {
+      type: 'doc',
+      content: [
+        {
+          type: 'blockquote',
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                {
+                  type: 'text',
+                  text: `来源 PRD：${d.code || ''} ${d.name}（v${d.version || '1'}）${d.filename ? ` · 文件：${d.filename}` : ''}`,
+                },
+              ],
+            },
+          ],
+        },
+        ...(d.link
+          ? [
+              {
+                type: 'paragraph',
+                content: [
+                  { type: 'text', text: '原始 PRD 链接：' },
+                  { type: 'text', text: d.link, marks: [{ type: 'link', attrs: { href: d.link } }] },
+                ],
+              },
+            ]
+          : []),
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '需求摘要与补充说明' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '在此补充团队评审结论、技术边界与验收要点…' }] },
+      ],
+    }
+    const created = await knowledgeApi.createDoc({
+      space_id: spaceId,
+      parent_id: parentId,
+      title: `${d.code ? `[${d.code}] ` : ''}${d.name}`,
+      doc_type: 'doc',
+      content_json: contentJson,
+      source_type: 'import',
+      source_ref: `prd:${d.id}`,
+    })
+    message.success('已生成 Wiki 草稿（原 PRD 保持不变）')
+    await kbTabRef.value?.openCreatedDoc(created.id)
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || '转为 Wiki 失败')
+  } finally {
+    convertingPrdId.value = null
+  }
+}
 const risks = ref<any[]>([])
 const codeActivity = ref<any[]>([])
 const intrinsic = ref<{
@@ -404,6 +467,9 @@ defineExpose({ reload: loadAll })
       </a-table>
     </div>
 
+    <!-- 1.5 项目知识空间（Wiki，与下方测试管理 PRD 中心并列共存） -->
+    <KbProjectEmbeddedTab v-if="isModuleEnabled('knowledge')" ref="kbTabRef" :project-id="projectId" />
+
     <!-- 2. PRD 需求文档中心 -->
     <div class="panel-card">
       <div class="pc-head">
@@ -421,7 +487,19 @@ defineExpose({ reload: loadAll })
             </div>
             <div class="di-foot">
               <span>{{ d.filename || '外部文档链接' }} · {{ d.updated_at ? dayjs(d.updated_at).format('YYYY-MM-DD') : '' }}</span>
-              <a v-if="d.link" :href="d.link" target="_blank" rel="noopener"><LinkOutlined /> 打开外链</a>
+              <a-space size="small">
+                <a v-if="d.link" :href="d.link" target="_blank" rel="noopener"><LinkOutlined /> 打开外链</a>
+                <a-button
+                  v-if="isModuleEnabled('knowledge') && canEdit"
+                  type="link"
+                  size="small"
+                  style="padding: 0"
+                  :loading="convertingPrdId === d.id"
+                  @click="handleConvertPrdToWiki(d)"
+                >
+                  转为 Wiki
+                </a-button>
+              </a-space>
             </div>
           </div>
         </div>

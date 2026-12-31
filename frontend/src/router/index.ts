@@ -23,6 +23,7 @@ import { apiTestingModuleManifest } from '@/modules/api-testing/manifest'
 import { specializedTestingModuleManifest } from '@/modules/specialized-testing/manifest'
 import { uiTestingModuleManifest } from '@/modules/ui-testing/manifest'
 import { aiPlatformModuleManifest, aiPlatformStandaloneRoutes } from '@/modules/ai-platform/manifest'
+import { knowledgeModuleManifest, knowledgeStandaloneRoutes } from '@/modules/knowledge/manifest'
 
 const routes: RouteRecordRaw[] = [
     {
@@ -77,6 +78,9 @@ const routes: RouteRecordRaw[] = [
             // ==================== 8. 工作项域（一期：缺陷管理，由 work_items 模块清单声明） ====================
             ...workItemsModuleManifest.routes,
 
+            // ==================== 8.5 系统知识库（由 knowledge 模块清单声明） ====================
+            ...knowledgeModuleManifest.routes,
+
             // ==================== 9. 租户账号与个人中心（由 iam 模块清单声明） ====================
             ...iamModuleManifest.routes,
         ]
@@ -86,6 +90,8 @@ const routes: RouteRecordRaw[] = [
     ...aiPlatformStandaloneRoutes,
     // 测试管理受控脱敏发布质量报告公开访问页
     ...testManagementStandaloneRoutes,
+    // 知识库受控脱敏外链分享访问页
+    ...knowledgeStandaloneRoutes,
 
     // 登录
     {

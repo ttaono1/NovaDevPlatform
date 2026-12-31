@@ -26,6 +26,7 @@ import './modules/api-testing/manifest'
 import './modules/specialized-testing/manifest'
 import './modules/ui-testing/manifest'
 import './modules/ai-platform/manifest'
+import './modules/knowledge/manifest'
 
 registerNovadevAi()
 initModuleRegistry()

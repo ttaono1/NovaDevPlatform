@@ -20,6 +20,7 @@ import {
 import { aiApi, documentApi, settingsApi } from '@/api'
 import { isModuleEnabled } from '@/core/moduleRegistry'
 import { requirementApi } from '@/modules/work-items/api/reqTaskApi'
+import { knowledgeApi } from '@/modules/knowledge/api/knowledgeApi'
 import { useProjectStore } from '@/stores/project'
 
 const projectStore = useProjectStore()
@@ -173,10 +174,37 @@ watch(
   }
 )
 
+async function prefillFromKbDocQuery() {
+  const kbDocId = typeof route.query.kbDocId === 'string' ? route.query.kbDocId.trim() : ''
+  if (!kbDocId || !isModuleEnabled('knowledge')) return
+  try {
+    const doc = await knowledgeApi.getDoc(kbDocId)
+    if (doc.space?.project_id) {
+      const hitProj = projectStore.projects.find((p) => p.id === doc.space.project_id)
+      if (hitProj) projectStore.setCurrentProject(hitProj)
+      else await projectStore.fetchProject(doc.space.project_id)
+    }
+    inputMode.value = 'manual'
+    manualDocName.value = `Wiki_${doc.title}`.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)
+    requirementText.value = `# ${doc.title}\n\n${doc.content_md || ''}`.trim()
+    message.success(`已从知识库带入《${doc.title}》，可直接开始生成测试用例`)
+  } catch (e: any) {
+    message.warning(e?.response?.data?.detail || '未能自动读取知识库文档内容，请手动输入')
+  }
+}
+
+watch(
+  () => route.query.kbDocId,
+  (val) => {
+    if (val) void prefillFromKbDocQuery()
+  }
+)
+
 onMounted(() => {
   fetchDocuments()
   fetchSettings()
   prefillFromRequirementQuery()
+  void prefillFromKbDocQuery()
 })
 
 // ============ 方法 ============

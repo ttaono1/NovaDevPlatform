@@ -78,6 +78,24 @@ from app.models.defect import (
     UserDefectView,
 )
 from app.modules.work_items.shared.link_models import WorkItemLink
+from app.modules.knowledge.models import (  # noqa: F401
+    KbAccessRequest,
+    KbAsset,
+    KbCollabState,
+    KbDocComment,
+    KbDocFavorite,
+    KbDocUserState,
+    KbDocument,
+    KbDocumentAcl,
+    KbDocumentAsset,
+    KbDocumentChunk,
+    KbDocumentLink,
+    KbDocumentRevision,
+    KbSearchLog,
+    KbShareLink,
+    KbSpace,
+    KbSpaceMember,
+)
 from app.modules.work_items.shared.req_task_models import (
     WIRequirement,
     WITask,

@@ -36,7 +36,9 @@ class TestV92ReqTaskUpgrade(unittest.TestCase):
             if m_tup:
                 for part in re.findall(r'["\']([^"\']+)["\']', m_tup.group(1)):
                     downs.add(part)
-        self.assertEqual(revs - downs, {"v92_req_task_rich_work_items"})
+        heads = revs - downs
+        self.assertEqual(len(heads), 1, f"Alembic 必须保持单头迁移，实测 heads={heads}")
+        self.assertIn("v92_req_task_rich_work_items", revs)
 
     def test_work_items_ast_boundaries_and_imports(self) -> None:
         modules_dir = BACKEND_ROOT / "app" / "modules" / "work_items"

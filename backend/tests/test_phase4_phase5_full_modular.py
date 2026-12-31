@@ -70,6 +70,7 @@ class TestPhase4And5BoundariesAndPaths(unittest.TestCase):
                 "ui_testing",
                 "specialized_testing",
                 "ai_platform",
+                "knowledge",
             },
         )
         for mf in ALL_BUILTIN_MANIFESTS:
